@@ -1,0 +1,5 @@
+# Lumix DC-S5 High-Precision 33x33x33 LUT Manifest (FAT32 8.3)
+001.S5L
+002.S5L
+003.S5L
+004.S5L

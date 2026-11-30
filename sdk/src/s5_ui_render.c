@@ -71,8 +71,11 @@
 /* Official Panasonic V2.90 FDL Vector Font Engine (05_postboot1) */
 #define S5_FDL_CTX_PTR_VA      0x0B14BF4Cu
 #define S5_FDL_ENTRY_VA        0x072A09B6u
-#define S5_FDL_SIZE_MAIN       26u  /* Style 0: Header / list labels & values */
+#define S5_FDL_SIZE_MAIN       52u  /* Style 0: 菜单/标题/列表整体放大一倍 */
 #define S5_FDL_SIZE_SUB        20u  /* Style 1: Sub-captions / toast / hints */
+#define S5_FDL_SIZE_BIG        32u  /* Style 2: 大标题（实时LUT悬浮条等） */
+#define S5_FDL_SIZE_HUGE       48u  /* Style 3: 超大标题（实时LUT悬浮条名称放大） */
+#define S5_FDL_SIZE_LARGE      40u  /* Style 4: 说明文字放大一倍（20→40） */
 
 /* Design Tokens (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
 static const uint32_t C_BLACK[4]        = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };
@@ -300,11 +303,17 @@ static uint32_t ui_color_rgba(uint32_t color_id) {
         return 0x14161AFFu; /* #14161A */
     if (color_id == S5_UI_COL_MUTED)
         return 0xA2A8B2FFu; /* #A2A8B2 */
+    if (color_id == S5_UI_COL_YELLOW)
+        return 0xFFD60AFFu; /* #FFD60A 琥珀黄 */
     return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 
 static uint8_t ui_style_px(uint32_t style) {
-    return (style == 1u) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
+    if (style == 1u) return S5_FDL_SIZE_SUB;
+    if (style == 2u) return S5_FDL_SIZE_BIG;
+    if (style == 3u) return S5_FDL_SIZE_HUGE;
+    if (style == 4u) return S5_FDL_SIZE_LARGE;
+    return S5_FDL_SIZE_MAIN;
 }
 
 static int ui_fdl_ready(void) {
@@ -474,7 +483,7 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
 
     /* 2. Centered floating dark card with solid Lumix amber border (centered inside visible viewport!) */
     int32_t dw = (vp_w >= 680) ? 640 : (vp_w - 48);
-    int32_t dh = 286;
+    int32_t dh = 470;
     int32_t dx = (vp_w - dw) / 2;
     int32_t dy = (vp_h - dh) / 2;
 
@@ -484,13 +493,13 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     ui_draw_rrect(surf_h, dx, dy, dw, dh, 10, VG_FILL_PATH | VG_STROKE_PATH);
 
     /* 3. Dialog Header & Hairline */
-    ui_fill_solid_rect(surf_h, dx + 22, dy + 18, 5, 28, C_HIGHLIGHT);
+    ui_fill_solid_rect(surf_h, dx + 22, dy + 14, 5, 52, C_HIGHLIGHT);
     ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 36, dy + 16, dw - 56, 0, dlg->title);
-    ui_fill_solid_rect(surf_h, dx + 18, dy + 62, dw - 36, 1, C_DIVIDER_HI);
+    ui_fill_solid_rect(surf_h, dx + 18, dy + 82, dw - 36, 1, C_DIVIDER_HI);
 
     /* 4. Multi-line Message Body (up to 3 lines split on '\n', overflow-safe) */
     const char *p = dlg->message;
-    int32_t line_y = dy + 78;
+    int32_t line_y = dy + 100;
     for (int line = 0; line < 3 && p && *p; ++line) {
         char lbuf[96];
         uint32_t n = 0u;
@@ -501,13 +510,13 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         lbuf[n] = '\0';
         if (*p == '\n') p++;
         ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 26, line_y, dw - 52, 0, lbuf);
-        line_y += 38;
+        line_y += 60;
     }
 
     /* 5. Action Buttons (1 centered or 2 side-by-side) */
-    int32_t by = dy + dh - 68;
-    int32_t bh = 48;
-    int32_t bw = 200;
+    int32_t by = dy + dh - 88;
+    int32_t bh = 72;
+    int32_t bw = 240;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
@@ -535,10 +544,10 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         int32_t btn_pad = 10;
         if (tw <= bw - 2 * btn_pad) {
             ui_draw_text_col(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + (bw - tw) / 2, by + 7, dlg->btn_labels[b]);
+                             bx + (bw - tw) / 2, by + 10, dlg->btn_labels[b]);
         } else {
             ui_draw_text_fit(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + btn_pad, by + 7, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
+                             bx + btn_pad, by + 10, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
         }
     }
 }
@@ -562,8 +571,8 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
     int32_t hdr_h = 64;
     ui_fill_solid_rect(surf_h, 0, hdr_h, vp_w, 1, C_DIVIDER_HI);
-    ui_fill_solid_rect(surf_h, 20, 17, 5, 30, C_HIGHLIGHT);
-    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "Luminol");
+    ui_fill_solid_rect(surf_h, 20, 10, 5, 44, C_HIGHLIGHT);
+    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 6, "Luminol");
 
     /* Header right: dynamic page counter */
     uint32_t total_pages = (total_items == 0u) ? 1u : ((total_items + S5_UI_ROWS_PER_PAGE - 1u) / S5_UI_ROWS_PER_PAGE);
@@ -606,7 +615,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         }
 
         const char *tname = s5_ui_get_page_title(s_render_rail.l1_ids[idx]);
-        ui_draw_text_fit(surf_h, tcol, 0u, 16, ty + 18, l1_w - 26, 0, tname);
+        ui_draw_text_fit(surf_h, tcol, 0u, 16, ty + 9, l1_w - 26, 0, tname);
     }
 
     /* 4. Optional Left Secondary Vertical Rail (L2 二级菜单纵向条, x=165..327)
@@ -642,7 +651,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             }
 
             const char *tname = s5_ui_get_page_title(s_render_rail.l2_ids[idx]);
-            ui_draw_text_fit(surf_h, tcol, 0u, l2_x + 16, ty + 18, l2_w - 26, 0, tname);
+            ui_draw_text_fit(surf_h, tcol, 0u, l2_x + 16, ty + 9, l2_w - 26, 0, tname);
         }
     }
 
@@ -663,7 +672,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     if (rows_to_draw == 0u) {
         const char *empty_msg = "当前分类暂无项目";
         int32_t ew = s5_ui_gfx_measure_text(0u, empty_msg);
-        ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u, rx + (rw - ew) / 2, vp_h / 2 - 14, empty_msg);
+        ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u, rx + (rw - ew) / 2, vp_h / 2 - 26, empty_msg);
     }
 
     int list_focused = (s_render_rail.focus_zone == S5_UI_FOCUS_LIST);
@@ -698,7 +707,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         int32_t lbl_x = rx + pad_l;
         int32_t val_right_x = rx + rw - val_right_pad;
         int32_t content_w = val_right_x - lbl_x;
-        int32_t text_y = ry + 18;
+        int32_t text_y = ry + 9;
 
         if (vbuf[0] == '\0') {
             ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, content_w, 0, sp->label);

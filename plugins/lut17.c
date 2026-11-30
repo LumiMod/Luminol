@@ -36,6 +36,14 @@
 #define VA_LV_STYLE_GATE_CALL  0x066AE7C4u /* BL 0x066A07F4 (Live View ISP gate ONLY!) */
 #define FN_LV_LUT_APPLY        0x066AE6BDu /* Thumb |1 */
 
+/* 实时LUT悬浮条：物理按键 4 路分发入口（与原厂/核心 Hook 链尾插，绝不改写 NAND） */
+#define VA_PHYS_DISPATCH_MAIN  0x0663EB5Au
+#define VA_PHYS_DISPATCH_REP   0x0663E87Eu
+#define VA_PHYS_DISPATCH_ALT   0x0663FE34u
+#define VA_PHYS_DISPATCH_DIAL  0x0663E3A6u
+/* 软键分发调用点：fn(uint32_t *ev)，ev[0]=键码，ev[1]==1 表示按下（解码后的高层键码） */
+#define VA_SOFT_KEY_CALL       0x064759C6u
+
 #define ADDR_PHOTO_STYLE       0x08CC1864u
 #define ADDR_LUT_SLOT_U8       0x08CC576Au
 #define ADDR_LCD_VA_EN_U8      0x08CC576Bu
@@ -189,12 +197,13 @@ static S5LHeader        s_scan_hdr    __attribute__((aligned(32)));
 static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(32)));
 static uint8_t          s_lut17_y[S5L_YCBCR17_NODES]  __attribute__((aligned(32)));
 static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(8)));
-static char             s_log_buf[4096] __attribute__((aligned(32)));
+static char             s_log_buf[16384] __attribute__((aligned(32)));
 static S5LutEntry       s_catalog[MAX_SD_LUTS];
 static uint32_t         s_catalog_cnt = 0u;
 
 /* User-configurable settings (auto-persisted via DevKit UI KV) */
 static int32_t          s_enabled     = 1;
+static int32_t          s_fn2_en      = 1;   /* Fn2 热键总开关：1=启用，0=关闭（按键交还原厂）*/
 static int32_t          s_mode        = 1;   /* 0=OFF, 1..s_catalog_cnt = active SD LUT */
 static int32_t          s_strength    = 100; /* 0..100% */
 static int32_t          s_dither      = 1;   /* 2x2 Bayer ordered dithering */
@@ -223,6 +232,77 @@ static uint32_t         s_prev_w      = 0u;
 static uint32_t         s_prev_h      = 0u;
 static char             s_active_title[24];
 
+/* ---- 实时LUT取景悬浮条状态（Fn2 物理键直挂，纯 SD 插件实现，零 NAND 写入） ---- */
+#define RT_PKT_WORDS           22u
+static S5KvHandle       s_kv          = S5_KV_INVALID_HANDLE;
+static S5UiHandle       s_hud         = S5_UI_INVALID_HANDLE;
+static S5UiHandle       s_page_l1     = S5_UI_INVALID_HANDLE;
+static int32_t          s_rt_visible  = 0;   /* 1=悬浮条正在显示 */
+static int32_t          s_rt_bypass   = 0;   /* 1=DISP 对比旁路（临时不套 LUT） */
+static int32_t          s_rt_arm      = 0;   /* 1=热键学习模式，等待一次 Fn 按键 */
+static uint32_t         s_arm_prev[RT_PKT_WORDS]; /* 学习模式上一帧原始按键包 */
+static int32_t          s_hk_word     = -1;  /* 已学习热键所在 32 位字（-1=未绑定） */
+static uint32_t         s_hk_mask     = 0u;  /* 已学习热键位掩码 */
+static uint32_t         s_hk_prev     = 0u;  /* 上一次该字的值（上升沿检测） */
+static uint32_t         s_dial_prev   = 0u;  /* 后拨盘方向位上升沿检测 */
+static uint32_t         s_dial5_prev  = 0u;  /* pkt[5] 拨盘低 4 位上一状态（逐格脉冲检测） */
+static uint32_t         s_rear_dir    = 0u;  /* 后拨盘方向：0=无 1=左(bit26) 2=右(bit27) */
+static uint32_t         s_rear_cnt    = 0u;  /* 后拨盘自动重复节流计数 */
+/* 热键联调计数（只写内存，由“导出诊断日志”落盘，便于定位 Fn 键路径） */
+static uint32_t         s_dbg_hk_ok   = 0u;
+static uint32_t         s_dbg_disp    = 0u;
+static uint32_t         s_dbg_hits    = 0u;
+static uint32_t         s_dbg_dial_phys = 0u;  /* 物理分发里命中拨盘次数 */
+static uint32_t         s_dbg_dial_hud  = 0u;  /* HUD 回调里收到拨盘次数 */
+static uint32_t         s_dbg_bind    = 0u;
+static uint32_t         s_dbg_lrn_n   = 0u;
+static uint32_t         s_dbg_lrn_w[8];
+static uint32_t         s_dbg_lrn_d[8];
+/* 热键学习候选：需“同一键位、松开后再按一次”才确认，避免误绑半按快门 */
+static uint32_t         s_cand_w      = 0u;
+static uint32_t         s_cand_m      = 0u;
+static uint32_t         s_cand_cnt    = 0u;
+static uint32_t         s_cand_held   = 0u;
+/* 被动按键包诊断：无论是否学习，始终记录 4 路分发中出现的原始字与上升沿。
+ * 只读 pkt 并写内存，绝不消费按键，用于判定 Fn2 是否真的进入按键包。 */
+static uint32_t         s_pkt_prev[RT_PKT_WORDS];
+static uint32_t         s_pkt_seen[RT_PKT_WORDS];  /* 曾经出现过的位（OR） */
+static uint32_t         s_pkt_edge[RT_PKT_WORDS];  /* 曾经出现过的上升沿位（OR） */
+static uint32_t         s_pkt_calls   = 0u;        /* 被动捕获累计调用数 */
+/* 逐次快照：仅在“规范化签名”变化时记录，过滤自动重复与多路表示差异。
+ * 仅取关键低字；w12~w15 经两次开机比对为常量噪声，已排除。 */
+#define RT_SNAP_MAX        32u
+#define RT_SNAP_WORDS      7u
+static const uint8_t    k_snap_words[RT_SNAP_WORDS] = {
+    0u, 1u, 2u, 3u, 5u, 9u, 10u
+};
+/* 拨盘事件专用环形记录：每次“方向位变化”的完整 16 字包，用于找出逐格计数位/前后拨盘差异 */
+#define RT_DIAL_MAX        32u
+static uint32_t         s_dial_ev[RT_DIAL_MAX][16];
+static uint8_t          s_dial_ev_vis[RT_DIAL_MAX];
+static uint32_t         s_dial_ev_n   = 0u;
+static uint32_t         s_dial_last[16];
+static uint8_t          s_dial_last_have = 0u;
+/* 后拨盘逐次原始序列：记录每次调用时 (pkt0|1|3)>>26 的值(1=0x04,2=0x08)与悬浮条状态 */
+static uint8_t          s_rseq_val[64];
+static uint8_t          s_rseq_vis[64];
+static uint32_t         s_rseq_n     = 0u;
+static uint32_t         s_rear_calls = 0u;
+static uint32_t         s_snap[RT_SNAP_MAX][RT_SNAP_WORDS];
+static uint8_t          s_snap_src[RT_SNAP_MAX];
+static uint32_t         s_snap_n      = 0u;
+static uint32_t         s_sig_prev    = 0u;
+static uint8_t          s_sig_have    = 0u;
+/* 软键码诊断：记录解码后的键码 ev[0] 与按下标志 ev[1]，用于识别 Fn2 的稳定键码 */
+typedef void (*soft_key_fn)(uint32_t *ev);
+#define RT_SK_MAX          32u
+static soft_key_fn      s_next_soft_key = 0;
+static S5HookId         s_id_soft_key   = S5_HOOK_INVALID_ID;
+static uint32_t         s_sk_calls      = 0u;
+static uint32_t         s_sk_n          = 0u;
+static uint32_t         s_sk_code[RT_SK_MAX];
+static uint32_t         s_sk_flag[RT_SK_MAX];
+
 /* Lock-free in-RAM diagnostic ring & hardware micro-profiler (flushed ONLY on UI click) */
 static Lut17DiagRec     s_diag_ring[DIAG_RING_MAX];
 static uint32_t         s_diag_wr     = 0u;
@@ -232,6 +312,7 @@ static S5ProfSession    s_prof;
 static S5LutJob         s_job         __attribute__((aligned(32)));
 static uint8_t          s_smp_state   = 0u; /* 0=uninit, 1=ready(3-core), 2=disabled/unavailable */
 static uint8_t          s_smp_workers = 0u; /* count of active worker threads (0..2) */
+static volatile int32_t s_enc_busy    = 0;  /* 编码重入/并发保护：高连拍时防止多线程同时改写共享 SMP 作业状态 */
 static int32_t          s_w_tid[2]    = { 0, 0 };
 static uint32_t         s_w_aff[2]    = { 0u, 0u };
 static uint32_t         s_w_pri       = 0u;
@@ -545,7 +626,13 @@ static void sync_liveview_isp(void) {
     volatile uint32_t *slot_ptrs = (volatile uint32_t *)(uintptr_t)ADDR_LUT_SLOT_PTRS;
     uint32_t beef_addr = (uint32_t)(uintptr_t)&s_beef_act[0];
 
-    if (!s_lv_sync || !s_enabled || s_mode == MODE_OFF || !s_beef_ready) {
+    /* 生效格调判定：仅 V-Log(0x0A)/HLG(0x0B)，或“全部照片格调” */
+    uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+    int style_ok = s_all_styles || (ps == 0x0Au) || (ps == 0x0Bu);
+
+    /* 悬浮条激活期间强制实时同步 ISP 3D-LUT；DISP 对比旁路或关闭时恢复原槽位 */
+    if (!style_ok || !(s_lv_sync || (s_rt_visible && !s_rt_bypass)) ||
+        !s_enabled || s_mode == MODE_OFF || !s_beef_ready) {
         /* Restore original Slot 1 pointer if we previously swapped it */
         if (slot_ptrs[1] == beef_addr && s_saved_slot1 != 0u) {
             slot_ptrs[1] = s_saved_slot1;
@@ -1514,6 +1601,10 @@ static void smp_ensure_init(uint32_t cur_core) {
     s_smp_state = (active > 0u) ? 1u : 2u;
 }
 
+/* 连拍卡死隔离开关：0 = 强制单核烘焙（确定路径，无 worker/跨核等待）；
+ * 置 1 可恢复多核 SMP。待根因确认后再决定是否彻底移除 SMP。 */
+#define LUT17_SMP_ENABLE 0
+
 static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t h,
                              uint32_t ys, uint32_t cs, int y_cached, int c_cached, int use_dith,
                              S5ProfSession *out_prof) {
@@ -1524,10 +1615,10 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
 
     __asm__ volatile("dsb sy" ::: "memory");
 
-    if (s_smp_en && h >= 64u)
+    if (LUT17_SMP_ENABLE && s_smp_en && h >= 64u)
         smp_ensure_init(cur_core);
 
-    if (s_smp_en && s_smp_workers > 0u && h >= 64u) {
+    if (LUT17_SMP_ENABLE && s_smp_en && s_smp_workers > 0u && h >= 64u) {
         smp_used = 1u;
         s_job.y_va         = y_va;
         s_job.c_va         = c_va;
@@ -1576,12 +1667,20 @@ static void apply_lut17_nv16(uint32_t y_va, uint32_t c_va, uint32_t w, uint32_t 
 
         uint32_t tw_prev = s5_prof_cyc();
         uint32_t spins = 0u;
+        uint32_t timeouts = 0u;
         while (s_job.active_mask != 0u) {
             if (++spins < 4096u) {
                 __asm__ volatile("yield" ::: "memory");
             } else {
                 (void)fn_tslp(1); /* yield 1ms even in worst-case preemption */
                 spins = 0u;
+                /* 兜底：worker 异常时最多等待约 3 秒，随后强制收尾，绝不让整机永久卡死 */
+                if (++timeouts > 3000u) {
+                    s_job.running = 0u;
+                    s_job.active_mask = 0u;
+                    __asm__ volatile("dmb sy" ::: "memory");
+                    break;
+                }
             }
             uint32_t tw_now = s5_prof_cyc();
             cyc_wait += (uint64_t)(uint32_t)(tw_now - tw_prev);
@@ -2232,8 +2331,8 @@ static void lut17_cdu_process(uint8_t site, void *param) {
     (void)dual_4c;
 
     uint8_t photo_style = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
-    int style_ok = s_all_styles || (photo_style == 0x0Au) || (photo_style == 0x0Bu) ||
-                   (photo_style >= 0x1Eu && photo_style <= 0x27u);
+    /* 仅 V-Log(0x0A)/HLG(0x0B)。注意：0x1E..0x27 实为主预设格调(生动/自然/平坦/单色…)，不能放行 */
+    int style_ok = s_all_styles || (photo_style == 0x0Au) || (photo_style == 0x0Bu);
     if (!style_ok)
         do_lut = 0;
 
@@ -2343,20 +2442,29 @@ static void lut17_cdu_process(uint8_t site, void *param) {
 
 static uint32_t lut17_cdu_hook_a(void *param) {
     s_calls_a++;
+    /* 并发/重入保护：上一张仍在处理时直接直通，避免共享 s_job/active_mask 竞态导致死锁 */
+    if (__sync_lock_test_and_set(&s_enc_busy, 1)) {
+        return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
+    }
     lut17_cdu_process('A', param);
+    __sync_lock_release(&s_enc_busy);
     return s_next_cdu_a ? s_next_cdu_a(param) : 0x12Cu;
 }
 
 static uint32_t lut17_cdu_hook_b(void *param) {
     s_calls_b++;
+    if (__sync_lock_test_and_set(&s_enc_busy, 1)) {
+        return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
+    }
     lut17_cdu_process('B', param);
+    __sync_lock_release(&s_enc_busy);
     return s_next_cdu_b ? s_next_cdu_b(param) : 0x12Cu;
 }
 
 static int lut17_lv_style_gate(uint32_t style) {
     int ret = s_next_style ? s_next_style(style) : 0;
     if (ret == 0 && s_lv_sync && s_enabled && s_beef_ready) {
-        if (s_all_styles || (style >= 0x1Eu && style <= 0x27u))
+        if (s_all_styles || style == 0x0Au || style == 0x0Bu)
             return 1;
     }
     return ret;
@@ -2447,6 +2555,119 @@ static int flush_diag_log(void) {
         str_append(s_log_buf, &pos, cap, "\r\n");
     }
 
+    /* 实时LUT热键联调信息：hook 安装数 / 分发调用数 / 命中数 / 学习样本 */
+    str_append(s_log_buf, &pos, cap, "rt: hook=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_hk_ok);
+    str_append(s_log_buf, &pos, cap, " calls=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_disp);
+    str_append(s_log_buf, &pos, cap, " hits=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_hits);
+    str_append(s_log_buf, &pos, cap, " dp=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_dial_phys);
+    str_append(s_log_buf, &pos, cap, " dh=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_dial_hud);
+    str_append(s_log_buf, &pos, cap, " bind=");
+    str_append_u32(s_log_buf, &pos, cap, s_dbg_bind);
+    str_append(s_log_buf, &pos, cap, " arm=");
+    str_append_u32(s_log_buf, &pos, cap, s_rt_arm ? 1u : 0u);
+    str_append(s_log_buf, &pos, cap, " cand=");
+    str_append_u32(s_log_buf, &pos, cap, s_cand_cnt);
+    str_append(s_log_buf, &pos, cap, " w=");
+    str_append_i32(s_log_buf, &pos, cap, s_hk_word);
+    str_append(s_log_buf, &pos, cap, " m=0x");
+    str_append_hex32(s_log_buf, &pos, cap, s_hk_mask);
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    for (uint32_t i = 0u; i < s_dbg_lrn_n && i < 8u; ++i) {
+        str_append(s_log_buf, &pos, cap, "  lrn w=");
+        str_append_u32(s_log_buf, &pos, cap, s_dbg_lrn_w[i]);
+        str_append(s_log_buf, &pos, cap, " d=0x");
+        str_append_hex32(s_log_buf, &pos, cap, s_dbg_lrn_d[i]);
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+    /* 被动按键包捕获：列出所有出现过位/上升沿的 32 位字（用于判定 Fn2 是否在包内） */
+    str_append(s_log_buf, &pos, cap, "pkt: calls=");
+    str_append_u32(s_log_buf, &pos, cap, s_pkt_calls);
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    {
+        uint32_t dumped = 0u;
+        for (uint32_t w = 0u; w < RT_PKT_WORDS && dumped < 16u; ++w) {
+            if (s_pkt_seen[w] == 0u && s_pkt_edge[w] == 0u) continue;
+            str_append(s_log_buf, &pos, cap, "  pkt w=");
+            str_append_u32(s_log_buf, &pos, cap, w);
+            str_append(s_log_buf, &pos, cap, " seen=0x");
+            str_append_hex32(s_log_buf, &pos, cap, s_pkt_seen[w]);
+            str_append(s_log_buf, &pos, cap, " edge=0x");
+            str_append_hex32(s_log_buf, &pos, cap, s_pkt_edge[w]);
+            str_append(s_log_buf, &pos, cap, "\r\n");
+            dumped++;
+        }
+    }
+    /* 逐次原始包快照：每行一次分发调用，格式 K<源> w<字>值…（源 0=MAIN 1=REP 2=ALT 3=DIAL） */
+    str_append(s_log_buf, &pos, cap, "snap: n=");
+    str_append_u32(s_log_buf, &pos, cap, s_snap_n);
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    for (uint32_t i = 0u; i < s_snap_n; ++i) {
+        str_append(s_log_buf, &pos, cap, "  K");
+        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_snap_src[i]);
+        for (uint32_t j = 0u; j < RT_SNAP_WORDS; ++j) {
+            str_append(s_log_buf, &pos, cap, " ");
+            str_append_u32(s_log_buf, &pos, cap, (uint32_t)k_snap_words[j]);
+            str_append(s_log_buf, &pos, cap, ":");
+            str_append_hex32(s_log_buf, &pos, cap, s_snap[i][j]);
+        }
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+    /* 拨盘完整包序列：每次方向位变化的整包 16 字（仅列非零字），用于找逐格计数位与前后拨盘差异 */
+    str_append(s_log_buf, &pos, cap, "dial: n=");
+    str_append_u32(s_log_buf, &pos, cap, s_dial_ev_n);
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    for (uint32_t i = 0u; i < s_dial_ev_n; ++i) {
+        str_append(s_log_buf, &pos, cap, "  D");
+        str_append_u32(s_log_buf, &pos, cap, i);
+        str_append(s_log_buf, &pos, cap, s_dial_ev_vis[i] ? " V" : " -");
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            if (s_dial_ev[i][w] == 0u) continue;
+            str_append(s_log_buf, &pos, cap, " ");
+            str_append_u32(s_log_buf, &pos, cap, w);
+            str_append(s_log_buf, &pos, cap, "=");
+            str_append_hex32(s_log_buf, &pos, cap, s_dial_ev[i][w]);
+        }
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+    /* 当前照片格调码：用于确认“标准”等格调的真实取值 */
+    {
+        uint8_t ps = *(const volatile uint8_t *)(uintptr_t)ADDR_PHOTO_STYLE;
+        str_append(s_log_buf, &pos, cap, "style: cur=0x");
+        str_append_hex32(s_log_buf, &pos, cap, (uint32_t)ps);
+        str_append(s_log_buf, &pos, cap, " all=");
+        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_all_styles);
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+    /* 后拨盘逐次序列：每项 1/2 = (pkt0|1|3)>>26，后缀 V=悬浮条开 -=关，按调用顺序 */
+    str_append(s_log_buf, &pos, cap, "rseq: n=");
+    str_append_u32(s_log_buf, &pos, cap, s_rseq_n);
+    str_append(s_log_buf, &pos, cap, " calls=");
+    str_append_u32(s_log_buf, &pos, cap, s_rear_calls);
+    str_append(s_log_buf, &pos, cap, "\r\n  ");
+    for (uint32_t i = 0u; i < s_rseq_n; ++i) {
+        str_append_u32(s_log_buf, &pos, cap, (uint32_t)s_rseq_val[i]);
+        str_append(s_log_buf, &pos, cap, s_rseq_vis[i] ? "V " : "- ");
+    }
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    /* 软键码序列：每行一次分发，k=键码 down=按下标志（1=按下），用于识别 Fn2 稳定键码 */
+    str_append(s_log_buf, &pos, cap, "sk: calls=");
+    str_append_u32(s_log_buf, &pos, cap, s_sk_calls);
+    str_append(s_log_buf, &pos, cap, " n=");
+    str_append_u32(s_log_buf, &pos, cap, s_sk_n);
+    str_append(s_log_buf, &pos, cap, "\r\n");
+    for (uint32_t i = 0u; i < s_sk_n; ++i) {
+        str_append(s_log_buf, &pos, cap, "  k=0x");
+        str_append_hex32(s_log_buf, &pos, cap, s_sk_code[i]);
+        str_append(s_log_buf, &pos, cap, " down=");
+        str_append_u32(s_log_buf, &pos, cap, s_sk_flag[i]);
+        str_append(s_log_buf, &pos, cap, "\r\n");
+    }
+
     int rc = s_api->file_write_all("A:\\LUT17.LOG", s_log_buf, pos);
     if (rc != 0)
         rc = s_api->file_write_all("B:\\LUT17.LOG", s_log_buf, pos);
@@ -2458,7 +2679,7 @@ static int flush_diag_log(void) {
  * ============================================================================ */
 
 static const char *const STYLE_LABELS[2] = {
-    "仅V-Log/自定",
+    "仅V-Log/HLG",
     "全部照片格调",
 };
 
@@ -2630,6 +2851,482 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
 }
 
 /* ============================================================================
+ * 实时LUT取景悬浮条（Fn2 物理键直挂，纯 SD 插件实现，零 NAND 写入）
+ *   - 触发：在 4 路物理按键分发入口尾插 Hook，学习并匹配 Fn2 的原始按键位
+ *   - 显示：ui_register_hud 取景叠加（顶部 ◀ 名称 ▶ + 底部软键提示）
+ *   - 交互：拨盘/左右切换、SET 确认、DISP 对比、MENU 进入 Luminol 设置
+ * ============================================================================ */
+
+typedef void (*phys_disp_fn)(const uint32_t *pkt);
+
+static phys_disp_fn s_next_disp[4] = { 0, 0, 0, 0 };
+static S5HookId     s_id_disp[4]   = { S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID,
+                                       S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID };
+
+/* 标准导航键位掩码：学习热键时排除，避免把方向键/拨盘误当成 Fn2 */
+static uint32_t rt_std_mask(uint32_t w) {
+    if (w == 1u || w == 2u)  return 0x0C0020FFu;
+    if (w == 5u)             return 0x002040FFu;
+    if (w == 9u || w == 10u) return 0x000003FFu;
+    return 0u;
+}
+
+/* 生成悬浮条标题文本：「< 序号/总数 名称 >」 */
+static void rt_build_title(char *buf, uint32_t cap) {
+    uint32_t pos = 0u;
+    if (cap == 0u) return;
+    buf[0] = '\0';
+    str_append(buf, &pos, cap, "< ");
+    if (s_mode == MODE_OFF) {
+        str_append(buf, &pos, cap, "关闭");
+    } else {
+        str_append_u32(buf, &pos, cap, (uint32_t)s_mode);
+        str_append(buf, &pos, cap, "/");
+        str_append_u32(buf, &pos, cap, s_catalog_cnt);
+        str_append(buf, &pos, cap, " ");
+        str_append(buf, &pos, cap, s_active_title);
+    }
+    if (s_rt_bypass) str_append(buf, &pos, cap, " (对比)");
+    str_append(buf, &pos, cap, " >");
+}
+
+/* 拨盘/左右切换：0=关闭直通，1..总数=对应 SD LUT（循环） */
+static void rt_step(int32_t d) {
+    if (s_catalog_cnt == 0u) return;
+    int32_t n = (int32_t)s_catalog_cnt + 1;
+    int32_t v = s_mode + d;
+    if (v < 0)     v = n - 1;
+    if (v >= n)    v = 0;
+    set_mode(0, v);
+    if (s_api) s_api->ui_invalidate();
+}
+
+/* 打开悬浮条：打开期间强制取景实时套用 LUT（不改用户持久配置） */
+static void rt_open(void) {
+    if (!s_api || s_hud == S5_UI_INVALID_HANDLE) return;
+    /* LUT 直出已关闭时不允许弹出悬浮条（Fn2 不再生效） */
+    if (!s_enabled || s_mode == MODE_OFF) {
+        s_api->ui_toast("LUT 直出已关闭", 1200u);
+        return;
+    }
+    if (s_catalog_cnt == 0u) {
+        s_api->ui_toast("LUT 目录为空", 1200u);
+        return;
+    }
+    if (s_rt_visible) return;
+    s_rt_visible = 1;
+    s_rt_bypass  = 0;
+    (void)s_api->ui_set_hud_visible(s_hud, 1);
+    sync_liveview_isp();
+    s_api->ui_invalidate();
+}
+
+/* 关闭悬浮条：恢复用户原有 lv_sync 配置与原槽位指针 */
+static void rt_close(void) {
+    if (!s_api || s_hud == S5_UI_INVALID_HANDLE) return;
+    if (!s_rt_visible) return;
+    s_rt_visible = 0;
+    s_rt_bypass  = 0;
+    (void)s_api->ui_set_hud_visible(s_hud, 0);
+    sync_liveview_isp();
+    s_api->ui_invalidate();
+}
+
+/* 取景叠加渲染：顶部信息条 + 底部软键提示（仅内存绘制，不读 SD） */
+static void rt_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
+    (void)ctx;
+    if (!s_api || !s_rt_visible) return;
+
+    int32_t vw = (surf_w > 960) ? 960 : surf_w;
+    int32_t vh = (surf_h > 640) ? 640 : surf_h;
+    char line[96];
+    rt_build_title(line, sizeof(line));
+    if (s_rt_arm) {
+        uint32_t pos = 0u;
+        line[0] = '\0';
+        str_append(line, &pos, sizeof(line), "连按两次 Fn2 绑定热键");
+    } else {
+        /* 标题后缀显示当前 LUT 强度，便于拨盘调节时观察 */
+        uint32_t pos = 0u;
+        while (pos < sizeof(line) && line[pos]) pos++;
+        str_append(line, &pos, sizeof(line), "  强度");
+        str_append_u32(line, &pos, sizeof(line), (uint32_t)s_strength);
+        str_append(line, &pos, sizeof(line), "%");
+    }
+
+    int32_t tw = s_api->gfx_measure_text(S5_UI_STYLE_HUGE, line);
+    int32_t bw = tw + 96;
+    if (bw < 420) bw = 420;
+    if (bw > vw - 40) bw = vw - 40;
+    int32_t bx = (vw - bw) / 2;
+    int32_t by = 42;   /* 下移，避开取景顶部状态图标 */
+    int32_t bh = 86;   /* 48px 标题更高，条高相应加大 */
+
+    /* 标题条背景：改用直角矩形接口（gfx_rect_rgba8，底层走硬件 vgClear，实机可靠）。
+     * 圆角接口 gfx_fill_rrect 的 QUAD 路径在取景 HUD 叠层上不绘制，故弃用。
+     * 外框红色不透明，内嵌 20% 透明浅灰底，形成约 6px 红框。 */
+    s_api->gfx_rect_rgba8(bx, by, bw, bh, 0xE0, 0x1B, 0x24, 0xFF);
+    s_api->gfx_rect_rgba8(bx + 6, by + 6, bw - 12, bh - 12, 0xC8, 0xC8, 0xC8, 0x33);
+    s_api->gfx_draw_text(bx + (bw - tw) / 2, by + 18, S5_UI_STYLE_HUGE, S5_UI_COL_YELLOW, line);
+
+    /* 底部说明：40px（放大一倍），分两行居中，避免超宽并避开底部图标 */
+    const char *hint1 = s_rt_arm ? "SET 取消" : "拨盘 强度   DISP 对比";
+    const char *hint2 = s_rt_arm ? "（先半按进入取景）" : "SET 确认   MENU 设置";
+    int32_t h1w = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, hint1);
+    int32_t h2w = s_api->gfx_measure_text(S5_UI_STYLE_LARGE, hint2);
+    s_api->gfx_draw_text((vw - h1w) / 2, vh - 150, S5_UI_STYLE_LARGE, S5_UI_COL_MUTED, hint1);
+    s_api->gfx_draw_text((vw - h2w) / 2, vh - 104, S5_UI_STYLE_LARGE, S5_UI_COL_MUTED, hint2);
+}
+
+/* 悬浮条按键：拨盘/左右切换，SET 确认，DISP 对比，MENU 进设置 */
+static int rt_hud_key(void *ctx, uint32_t key) {
+    (void)ctx;
+    if (!s_rt_visible) return 0;
+    switch (key) {
+    case S5_UI_KEY_DIAL_L:
+        ++s_dbg_dial_hud;
+        return 0;   /* 不消费：交还原厂（前拨盘光圈等），强度由物理包处理 */
+    case S5_UI_KEY_LEFT:
+        rt_step(-1);
+        return 1;
+    case S5_UI_KEY_DIAL_R:
+        ++s_dbg_dial_hud;
+        return 0;   /* 不消费：交还原厂 */
+    case S5_UI_KEY_RIGHT:
+        rt_step(1);
+        return 1;
+    case S5_UI_KEY_SET:
+    case S5_UI_KEY_CENTER:
+        if (s_rt_arm) {
+            s_rt_arm = 0;
+            rt_close();
+        } else {
+            rt_close();
+        }
+        return 1;
+    case S5_UI_KEY_DISP:
+        s_rt_bypass = s_rt_bypass ? 0 : 1;
+        sync_liveview_isp();
+        if (s_api) s_api->ui_invalidate();
+        return 1;
+    case S5_UI_KEY_Q_MENU: {
+        S5UiHandle pg = s_page_l1;
+        rt_close();
+        if (s_api && pg != S5_UI_INVALID_HANDLE) s_api->ui_open(pg);
+        return 1;
+    }
+    default:
+        return 1; /* 悬浮条激活期间吞掉其余按键，避免误触原生功能 */
+    }
+}
+
+/* 保存/读取已学习的热键（KV 持久化到 SD，A/B 双备份） */
+static void rt_hk_save(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
+    (void)s_api->kv_set_i32(s_kv, "hk2_w", s_hk_word);
+    (void)s_api->kv_set_u32(s_kv, "hk2_m", s_hk_mask);
+    (void)s_api->kv_flush();
+}
+
+static void rt_hk_load(const S5CoreApi *api) {
+    int32_t  w = -1;
+    uint32_t m = 0u;
+    if (s_kv == S5_KV_INVALID_HANDLE) return;
+    if (api->kv_get_i32(s_kv, "hk2_w", &w) != 0 || w < 0 || w >= (int32_t)RT_PKT_WORDS)
+        return;
+    if (api->kv_get_u32(s_kv, "hk2_m", &m) != 0 || m == 0u)
+        return;
+    s_hk_word = w;
+    s_hk_mask = m;
+}
+
+/* 被动捕获：记录全局位/上升沿，并在规范化签名变化时保存一次原始快照；
+ * 只写内存、不消费任何按键。src 为分发来源（0=MAIN 1=REP 2=ALT 3=DIAL）。 */
+static void rt_passive_capture(const uint32_t *pkt, uint8_t src) {
+    if (!pkt) return;
+    ++s_pkt_calls;
+    for (uint32_t w = 0u; w < RT_PKT_WORDS; ++w) {
+        uint32_t cur  = pkt[w];
+        uint32_t edge = cur & ~s_pkt_prev[w];
+        s_pkt_prev[w] = cur;
+        s_pkt_seen[w] |= cur;
+        s_pkt_edge[w] |= edge;
+    }
+    /* 后拨盘逐次序列：每次带方向位的调用都记录值(1/2)与悬浮条状态，用于判断逐格/方向 */
+    if (((pkt[0] | pkt[1] | pkt[3]) & 0x0C000000u) != 0u) {
+        ++s_rear_calls;
+        if (s_rseq_n < 64u) {
+            s_rseq_val[s_rseq_n] = (uint8_t)(((pkt[0] | pkt[1] | pkt[3]) >> 26) & 0x3u);
+            s_rseq_vis[s_rseq_n] = s_rt_visible ? 1u : 0u;
+            s_rseq_n++;
+        }
+    }
+    /* 拨盘事件完整包记录（含 w12..w15 的逐格计数/差异位），供逐格与前后拨盘区分 */
+    if (((pkt[4] | pkt[5] | pkt[7]) != 0u) ||
+        (((pkt[0] | pkt[1] | pkt[3]) & 0x0C000000u) != 0u)) {
+        int diff = s_dial_last_have ? 0 : 1;
+        if (!diff) {
+            for (uint32_t w = 0u; w < 16u; ++w)
+                if (pkt[w] != s_dial_last[w]) { diff = 1; break; }
+        }
+        if (diff) {
+            if (s_dial_ev_n < RT_DIAL_MAX) {
+                for (uint32_t w = 0u; w < 16u; ++w)
+                    s_dial_ev[s_dial_ev_n][w] = pkt[w];
+                s_dial_ev_vis[s_dial_ev_n] = s_rt_visible ? 1u : 0u;
+                s_dial_ev_n++;
+            }
+            for (uint32_t w = 0u; w < 16u; ++w)
+                s_dial_last[w] = pkt[w];
+            s_dial_last_have = 1u;
+        }
+    }
+    /* 规范化签名：仅关键低字做 OR，消除“同一键在 w0/w1 与 w3 间切换表示”的差异 */
+    uint32_t sig = 0u;
+    for (uint32_t j = 0u; j < RT_SNAP_WORDS; ++j)
+        sig |= pkt[k_snap_words[j]];
+    if (s_sig_have && sig == s_sig_prev) return;   /* 自动重复/等价表示，跳过 */
+    s_sig_prev = sig;
+    s_sig_have = 1u;
+    if (s_snap_n < RT_SNAP_MAX) {
+        s_snap_src[s_snap_n] = src;
+        for (uint32_t j = 0u; j < RT_SNAP_WORDS; ++j)
+            s_snap[s_snap_n][j] = pkt[k_snap_words[j]];
+        s_snap_n++;
+    }
+}
+
+/* 原始按键包处理：学习模式捕获 Fn2；已绑定则上升沿切换悬浮条 */
+static int rt_hk_process(const uint32_t *pkt) {
+    /* LUT 直出关闭：完全让路，Fn2 及拨盘均交还原生绑定（不提示、不消费） */
+    if (!s_enabled || s_mode == MODE_OFF) {
+        if (s_rt_visible) rt_close();
+        s_dial5_prev = pkt[5] & 0x0000000Fu; /* 同步拨盘边沿，避免重新启用时误触发 */
+        s_rear_dir = 0u;
+        s_rear_cnt = 0u;
+        return 0;
+    }
+    /* 拨盘事件在 pkt[5] 低 4 位，脉冲式（每格置位后归零）。两位一组区分拨盘与方向：
+     *   前拨盘 右=0x02 左=0x01（不碰，原生光圈）
+     *   顶拨盘 右=0x08 左=0x04（切换 LUT，并消费以压制其原生功能）
+     * 后拨盘调强度：其方向位尚未确认，待下阶段按日志绑定。 */
+    {
+        uint32_t d5   = pkt[5] & 0x0000000Fu;
+        uint32_t rise = d5 & ~s_dial5_prev;
+        s_dial5_prev = d5;
+        if (s_rt_visible && rise != 0u) {
+            if (rise & 0x08u) { ++s_dbg_dial_phys; rt_step(1);  return 1; }
+            if (rise & 0x04u) { ++s_dbg_dial_phys; rt_step(-1); return 1; }
+            /* 前拨盘 0x02/0x01：不消费，透传原厂光圈 */
+        }
+    }
+
+    /* 后拨盘调强度：pkt[0|1|3] bit27=右(2) bit26=左(1)，实测为“保持型+自动重复”连续上报。
+     * 悬浮条显示时消费并按调用节流(≈逐格)调强度；关闭时完全透传，保留原厂光圈。 */
+    {
+        uint32_t r = ((pkt[0] | pkt[1] | pkt[3]) & 0x0C000000u) >> 26; /* 0 无 / 1 左 / 2 右 */
+        if (r == 0u) {
+            s_rear_dir = 0u;
+            s_rear_cnt = 0u;
+        } else if (s_rt_visible) {
+            int do_step = 0;
+            if (r != s_rear_dir) { s_rear_dir = r; s_rear_cnt = 0u; do_step = 1; }
+            else if (++s_rear_cnt >= 3u) { s_rear_cnt = 0u; do_step = 1; }
+            if (do_step) {
+                set_strength(0, s_strength + (r == 2u ? 5 : -5));
+                sync_liveview_isp();
+                if (s_api) s_api->ui_invalidate();
+                ++s_dbg_dial_phys;
+            }
+            return 1;   /* 消费：悬浮条期间压制后拨盘原生光圈 */
+        } else {
+            s_rear_dir = r;
+            s_rear_cnt = 0u;
+        }
+    }
+    if (s_rt_arm) {
+        /* 候选键已松开后，才允许下一次按下计数（避免同一次按键被 4 路分发重复计数） */
+        if (s_cand_m != 0u &&
+            (s_cand_w >= RT_PKT_WORDS || (pkt[s_cand_w] & s_cand_m) == 0u)) {
+            s_cand_held = 0u;
+        }
+        for (uint32_t w = 0u; w < RT_PKT_WORDS; ++w) {
+            uint32_t cur  = pkt[w];
+            uint32_t any  = cur & ~s_arm_prev[w];
+            uint32_t cand = any & ~rt_std_mask(w);
+            s_arm_prev[w] = cur;
+            if (any != 0u && s_dbg_lrn_n < 8u) {
+                s_dbg_lrn_w[s_dbg_lrn_n] = w;
+                s_dbg_lrn_d[s_dbg_lrn_n] = any;
+                s_dbg_lrn_n++;
+            }
+            if (cand != 0u) {
+                cand &= (0u - cand); /* 仅取最低位，保证候选稳定 */
+                if (w == s_cand_w && cand == s_cand_m) {
+                    if (!s_cand_held) {
+                        s_cand_held = 1u;
+                        ++s_cand_cnt;
+                    }
+                } else {
+                    s_cand_w = w;
+                    s_cand_m = cand;
+                    s_cand_cnt = 1u;
+                    s_cand_held = 1u;
+                    if (s_api) s_api->ui_toast("再按一次同一键确认", 1500u);
+                }
+                if (s_cand_cnt >= 2u) {
+                    s_hk_word = (int32_t)s_cand_w;
+                    s_hk_mask = s_cand_m;
+                    s_hk_prev = s_hk_mask;
+                    s_rt_arm  = 0;
+                    ++s_dbg_hits;
+                    rt_hk_save();
+                    if (s_api) s_api->ui_toast("Fn2 热键已绑定", 1500u);
+                }
+                return 0; /* 学习期间绝不消费按键，保证半按快门/对焦正常 */
+            }
+        }
+        return 0;
+    }
+
+    /* Fn2 总开关关闭时，完全不介入：按键原样透传，保留原厂功能 */
+    if (!s_fn2_en) return 0;
+
+    /* Fn2 硬绑定：实测 Fn2 独有特征位 = pkt[0]/pkt[1]/pkt[2] 的 bit20 (0x00100000)。
+     * 方向键与菜单导航从不置该位，因此在其它按键上不会误触发。
+     * 仅在该位上升沿切换悬浮条，并消费该事件以尝试压制原生“水准仪”。 */
+    {
+        uint32_t cur = (pkt[0] | pkt[1] | pkt[2]) & 0x00100000u;
+        if (cur != 0u && s_hk_prev == 0u) {
+            s_hk_prev = cur;
+            ++s_dbg_hits;
+            if (s_rt_visible) rt_close(); else rt_open();
+            return 1;
+        }
+        s_hk_prev = cur;
+    }
+    return 0;
+}
+
+/* 4 路物理分发入口公共处理：命中热键则消费，否则透传原厂 */
+static void rt_disp_common(const uint32_t *pkt, phys_disp_fn next, uint8_t src) {
+    ++s_dbg_disp;
+    rt_passive_capture(pkt, src);        /* 先被动记录，供导出日志判定 Fn2 路径 */
+    if (pkt && rt_hk_process(pkt)) return;
+    if (next) next(pkt);
+}
+
+static void rt_disp_main(const uint32_t *pkt) { rt_disp_common(pkt, s_next_disp[0], 0u); }
+static void rt_disp_rep(const uint32_t *pkt)  { rt_disp_common(pkt, s_next_disp[1], 1u); }
+static void rt_disp_alt(const uint32_t *pkt)  { rt_disp_common(pkt, s_next_disp[2], 2u); }
+static void rt_disp_dial(const uint32_t *pkt) { rt_disp_common(pkt, s_next_disp[3], 3u); }
+
+/* 尾插安装 4 路分发 Hook（失败仅禁用本功能，不影响 LUT 主体） */
+/* 软键码捕获：记录 ev[0]/ev[1]，不消费，原样透传（仅诊断，先看清 Fn2 的键码） */
+static void rt_soft_key(uint32_t *ev) {
+    ++s_sk_calls;
+    if (ev && s_sk_n < RT_SK_MAX) {
+        s_sk_code[s_sk_n] = ev[0];
+        s_sk_flag[s_sk_n] = ev[1];
+        s_sk_n++;
+    }
+    if (s_next_soft_key) s_next_soft_key(ev);
+}
+
+static void rt_install_hotkey_hooks(const S5CoreApi *api) {
+    int ok = 0;
+    if (api->hook_inline(VA_PHYS_DISPATCH_MAIN, (void *)rt_disp_main,
+                         &s_id_disp[0], (void **)&s_next_disp[0]) == S5_HOOK_OK) ok++;
+    if (api->hook_inline(VA_PHYS_DISPATCH_REP, (void *)rt_disp_rep,
+                         &s_id_disp[1], (void **)&s_next_disp[1]) == S5_HOOK_OK) ok++;
+    if (api->hook_inline(VA_PHYS_DISPATCH_ALT, (void *)rt_disp_alt,
+                         &s_id_disp[2], (void **)&s_next_disp[2]) == S5_HOOK_OK) ok++;
+    if (api->hook_inline(VA_PHYS_DISPATCH_DIAL, (void *)rt_disp_dial,
+                         &s_id_disp[3], (void **)&s_next_disp[3]) == S5_HOOK_OK) ok++;
+    /* 软键码路径（方案A）：独立于物理分发，Hook 独立计数，不影响 ok 判定 */
+    api->hook_inline(VA_SOFT_KEY_CALL, (void *)rt_soft_key,
+                     &s_id_soft_key, (void **)&s_next_soft_key);
+    s_dbg_hk_ok = (uint32_t)ok;
+    api->log_str(ok > 0 ? "[lut17] rt-lut hotkey hooks ok\n"
+                        : "[lut17] rt-lut hotkey hooks FAILED\n");
+}
+
+/* 菜单动作：打开/关闭悬浮条 */
+static void on_rt_open(void *ctx) {
+    (void)ctx;
+    if (s_rt_visible) rt_close(); else rt_open();
+}
+
+/* 菜单回调：Fn2 热键总开关（关闭时收起悬浮条并把按键交还原厂） */
+static void set_fn2_en(void *ctx, int32_t v) {
+    (void)ctx;
+    s_fn2_en = v ? 1 : 0;
+    if (!s_fn2_en && s_rt_visible) rt_close();
+}
+
+/* 菜单动作：进入热键学习（退出面板后按一次 Fn2） */
+static void on_rt_bind(void *ctx) {
+    (void)ctx;
+    s_rt_arm = 1;
+    s_dbg_lrn_n = 0u;
+    ++s_dbg_bind;
+    s_cand_w = 0u;
+    s_cand_m = 0u;
+    s_cand_cnt = 0u;
+    s_cand_held = 0u;
+    for (uint32_t i = 0u; i < RT_PKT_WORDS; ++i) s_arm_prev[i] = 0u;
+    if (s_api) {
+        s_api->ui_close(0);   /* 先关面板，让物理按键恢复分发 */
+        rt_open();            /* 悬浮条显示“连按两次 Fn2”提示 */
+        s_api->ui_toast("先半按进入取景，再连按两次 Fn2", 3000u);
+    }
+}
+
+/* 菜单动作：清除已绑定的 Fn2 热键（误绑时一键复位） */
+static void on_rt_clear(void *ctx) {
+    (void)ctx;
+    s_hk_word = -1;
+    s_hk_mask = 0u;
+    s_hk_prev = 0u;
+    s_dial_prev = 0u;
+    s_dial5_prev = 0u;
+    s_dbg_dial_phys = 0u;
+    s_dbg_dial_hud = 0u;
+    s_rt_arm  = 0;
+    s_cand_m  = 0u;
+    s_cand_cnt = 0u;
+    rt_hk_save();
+    if (s_api) s_api->ui_toast("已清除 Fn2 绑定", 1500u);
+}
+
+/* 菜单动作：清空被动按键捕获并退出面板，便于只按 Fn2 做干净实验 */
+static void on_rt_diag_reset(void *ctx) {
+    (void)ctx;
+    for (uint32_t i = 0u; i < RT_PKT_WORDS; ++i) {
+        s_pkt_prev[i] = 0u;
+        s_pkt_seen[i] = 0u;
+        s_pkt_edge[i] = 0u;
+    }
+    s_pkt_calls = 0u;
+    s_snap_n = 0u;
+    s_sig_have = 0u;
+    s_sig_prev = 0u;
+    s_dial_ev_n = 0u;
+    s_dial_last_have = 0u;
+    s_dial5_prev = 0u;
+    s_rear_dir = 0u;
+    s_rear_cnt = 0u;
+    s_rseq_n = 0u;
+    s_rear_calls = 0u;
+    s_sk_calls = 0u;
+    s_sk_n = 0u;
+    if (s_api) {
+        s_api->ui_close(0);   /* 关面板回到取景，避免菜单按键污染捕获 */
+        s_api->ui_toast("捕获已清空，请只按 Fn2 三次，再导出日志", 3000u);
+    }
+}
+
+/* ============================================================================
  * Plugin Entry Point (Mandatory .text.s5_plugin_init)
  * ============================================================================ */
 
@@ -2659,7 +3356,45 @@ int s5_plugin_init(const S5CoreApi *api) {
     S5UiHandle l1 = api->ui_add_l1_tab("LUT", FOURCC_LUT17);
     if (l1 < 0)
         return -3;
+    s_page_l1 = l1;
 
+    /* 读取已学习的热键（KV 持久化在 SD，缺失则保持未绑定） */
+    s_kv = api->kv_open_self();
+    rt_hk_load(api);
+
+    /* ---- 实时LUT悬浮条：菜单入口 / Fn2 热键学习 / 热键状态 / 清除（置于页首便于操作） ---- */
+    static const S5UiItemSpec it_rt = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 12u, .kind = S5_UI_ACTION,
+        .flags = 0u,
+        .label = "实时LUT悬浮条",
+        .on_action = on_rt_open,
+    };
+    static const S5UiItemSpec it_bind = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 13u, .kind = S5_UI_ACTION,
+        .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "绑定Fn2按键",
+        .on_action = on_rt_bind,
+    };
+    static const S5UiItemSpec it_clr = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 15u, .kind = S5_UI_ACTION,
+        .flags = 0u,
+        .label = "热键记录重置",
+        .on_action = on_rt_clear,
+    };
+    static const S5UiItemSpec it_diag = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 16u, .kind = S5_UI_ACTION,
+        .flags = 0u,
+        .label = "按键诊断(清空)",
+        .on_action = on_rt_diag_reset,
+    };
+    static const S5UiItemSpec it_fn2en = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 17u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "启用Fn2按键",
+        .ctx = &s_fn2_en, .get_val = get_i32, .set_val = set_fn2_en,
+    };
+    /* 增强功能项统一注册在原厂主项之后：必须保持“第 0 行=启用直出LUT”，
+     * 否则会破坏 QEMU Test 11 以第 0 行为基准的按键断言。 */
     static const S5UiItemSpec it_en = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 1u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -2745,8 +3480,32 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(l1, &it_stamp) < 0) return -19;
     if (api->ui_register_item(l1, &it_stsz)  < 0) return -20;
     if (api->ui_register_item(l1, &it_stat)  < 0) return -16;
-    if (api->ui_register_item(l1, &it_log)   < 0) return -17;
     if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
+
+    /* 增强功能项（Fn2总开关/绑定/悬浮条/热键重置/诊断）：注册失败仅禁用悬浮条，不影响 LUT 主体 */
+    (void)api->ui_register_item(l1, &it_fn2en);
+    (void)api->ui_register_item(l1, &it_bind);
+    (void)api->ui_register_item(l1, &it_rt);
+    (void)api->ui_register_item(l1, &it_clr);
+    (void)api->ui_register_item(l1, &it_diag);
+    /* 导出日志置于页面最下方 */
+    (void)api->ui_register_item(l1, &it_log);
+
+    /* 注册取景 HUD（仅叠加绘制，不接管取景合成；失败仅禁用悬浮条） */
+    static const S5UiHudSpec hud_spec = {
+        .plugin_fourcc = FOURCC_LUT17,
+        .name = "RTLUT",
+        .refresh_ms = 0u,
+        .ctx = 0,
+        .on_render = rt_hud_render,
+        .on_key = rt_hud_key,
+    };
+    s_hud = api->ui_register_hud(&hud_spec);
+    if (s_hud == S5_UI_INVALID_HANDLE)
+        api->log_str("[lut17] rt-lut HUD unavailable\n");
+
+    /* 尾插 4 路物理按键分发 Hook（Fn2 触发；失败仅禁用热键） */
+    rt_install_hotkey_hooks(api);
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     return 0;

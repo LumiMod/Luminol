@@ -77,6 +77,15 @@ typedef enum {
 #define S5_UI_COL_WHITE           0u
 #define S5_UI_COL_DARK            1u
 #define S5_UI_COL_MUTED           2u
+#define S5_UI_COL_YELLOW          3u  /* 琥珀黄，用于实时LUT悬浮条标题 */
+
+/* Text style IDs for HUD gfx_draw_text
+ *   0 = 52px (MAIN), 1 = 20px (SUB), 2 = 32px (BIG), 3 = 48px (HUGE), 4 = 40px (LARGE) */
+#define S5_UI_STYLE_MAIN          0u
+#define S5_UI_STYLE_SUB           1u
+#define S5_UI_STYLE_BIG           2u
+#define S5_UI_STYLE_HUGE          3u
+#define S5_UI_STYLE_LARGE         4u
 
 /* Standard UI key codes (matching verified DC-S5 V2.9 0x0663EB5A / 0x06F10054 table:
  *   b0 0x01=LEFT->3, 0x02=RIGHT->4, 0x04=UP->5, 0x08=DOWN->6, 0x10=CENTER->7) */

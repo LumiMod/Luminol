@@ -1712,7 +1712,9 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     if (b1_trig & 0x000000AAu)                                                       return S5_UI_KEY_DIAL_R;
     if ((b0_trig & 0x00000010u) || (b2_trig & 0x00000210u) || (b1_trig & 0x00200000u)) return S5_UI_KEY_CENTER;
     if (b0_trig & 0x00000040u)                                                       return S5_UI_KEY_DISP;
-    if ((b0_trig & 0x000020A0u) || (b1_trig & 0x00004000u))                          return S5_UI_KEY_Q_MENU;
+    /* 仅真正的 Q.MENU（b0 bit13=0x2000）与 b1 bit14 视为菜单键。
+     * 之前误把 PLAY(回放, 0x20) 与 DELETE(0x80) 并入，导致回放键偶发弹出菜单，现剔除。 */
+    if ((b0_trig & 0x00002000u) || (b1_trig & 0x00004000u))                          return S5_UI_KEY_Q_MENU;
     return 0u;
 }
 
