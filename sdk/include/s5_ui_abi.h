@@ -368,6 +368,7 @@ void       s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
 void       s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t rgba8);
 void       s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8);
 int32_t    s5_ui_gfx_measure_text(uint8_t style, const char *utf8);
+void       s5_ui_gfx_draw_rgba8888(int32_t x, int32_t y, int32_t w, int32_t h, const uint32_t *rgba_128aligned);
 
 /* Renderer data accessors exposed by s5_ui_mgr.c */
 const char *s5_ui_get_page_title(S5UiHandle page);

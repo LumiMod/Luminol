@@ -450,6 +450,27 @@ void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, 
     ui_draw_text_col(s_cur_surf_h, (uint32_t)color_id, (uint32_t)style, x, y, utf8);
 }
 
+void s5_ui_gfx_draw_rgba8888(int32_t x, int32_t y_top, int32_t w, int32_t h, const uint32_t *rgba_128aligned) {
+    if (!g_ui_state.gpu_ready || !rgba_128aligned || w <= 0 || h <= 0)
+        return;
+    /* Panasonic DMP hardware requirement (0x065E7BFE): 128B-aligned buffer, w%16==0, h%8==0 */
+    if ((((uintptr_t)rgba_128aligned) & 0x7Fu) != 0u || (w & 15) != 0 || (h & 7) != 0)
+        return;
+    uint32_t bytes = (uint32_t)w * (uint32_t)h * 4u;
+    s5_dcache_clean((uint32_t)(uintptr_t)rgba_128aligned, bytes);
+    uint32_t img = s5_fw_vg_create_std_img_dmp(
+        VG_FMT_SRGBA_8888_PRE, w, h, bytes, rgba_128aligned, VG_IMAGE_QUAL_BETTER
+    );
+    if (img == 0u) return;
+    s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);
+    s5_fw_vg_load_identity();
+    s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(s_cur_surf_h - y_top - h));
+    s5_fw_vg_draw_subimg_dmp(img, 0, 0, w, h);
+    s5_fw_vg_finish();
+    s5_fw_vg_destroy_image(img);
+    s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+}
+
 static void ui_fmt_page_counter(char *dst, uint32_t max_len, uint32_t cur_p, uint32_t tot_p) {
     if (max_len < 6u) return;
     if (cur_p > 99u) cur_p = 99u;
@@ -972,10 +993,11 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         goto out_restore;
     }
 
-    /* 3. Render Control Panel or active HUDs, then float Modal Dialog Popup on top! */
+    /* 3. Render Control Panel + active HUD overlays (so conversion progress & previews show inside menu too!),
+     *    then float Modal Dialog Popup on top! */
     if (g_ui_state.visible)
         ui_render_panel(vp_w, vp_h, surf_w, surf_h);
-    else if (s5_ui_has_active_huds())
+    if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
     if (dlg)

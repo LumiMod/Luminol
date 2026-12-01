@@ -136,6 +136,9 @@ typedef struct {
     void       *(*heap_alloc)(uint32_t size, uint32_t align);
     void        (*heap_free)(void *ptr);
     void        (*heap_get_stats)(S5HeapStats *out_stats);
+    /* Optional UI preview extensions (guard via api->struct_size >= sizeof(S5CoreApi)) */
+    void        (*gfx_draw_rgba8888)(int32_t x, int32_t y, int32_t w, int32_t h, const uint32_t *rgba_128aligned);
+    S5UiHandle  (*ui_get_current_page)(void);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

@@ -89,6 +89,8 @@ static const S5CoreApi g_core_api = {
     .heap_alloc           = s5_heap_alloc,
     .heap_free            = s5_heap_free,
     .heap_get_stats       = s5_heap_get_stats,
+    .gfx_draw_rgba8888    = s5_ui_gfx_draw_rgba8888,
+    .ui_get_current_page  = s5_ui_get_current_page,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
