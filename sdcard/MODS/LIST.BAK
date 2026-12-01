@@ -1,0 +1,6 @@
+# Luminol explicit plugin load list (strict FAT32 8.3, top-to-bottom Hook & UI order)
+# Lines starting with # are disabled. Only listed .s5p files are loaded.
+lut17.s5p
+v_patch.s5p
+# neontst.s5p
+# sfx.s5p

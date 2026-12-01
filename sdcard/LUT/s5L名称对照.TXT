@@ -1,0 +1,10 @@
+# Luminol LUT 对照表（S5L <-> Folder 源文件），由一键转换脚本自动维护
+# 请勿手工删改；新增 LUT 请放进 Folder 后重新运行脚本
+# S5L编号	源文件	基准格调
+001.S5L	Autumn Dawn.cube	VLOG
+002.S5L	vlog to kd400s.cube	VLOG
+003.S5L	富士N.vlt	VLOG
+004.S5L	柯达G.vlt	新经典
+005.S5L	繁花夜景2.vlt	新经典
+006.S5L	繁花白天.vlt	新经典
+007.S5L	青橙lut.cube	标准
