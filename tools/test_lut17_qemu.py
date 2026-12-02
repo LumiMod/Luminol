@@ -1690,6 +1690,17 @@ def main() -> None:
             set_gui_screen(0x1001, rec=1, busy=0, lv_act=1, disp_en=1, disp_supp=0, disp_mode=1)
             vg_pre = canvas.snapshot_vg_state()
             bg_ref = seed_liveview_bg()
+
+            # 13B-Fn2. The shared Core selector must hand the existing LUT card
+            # picker to LUT without replacing its renderer or key behavior.
+            assert phys_tick(b0=0x00100000) == 1, "Fn2 press was not consumed by the shared router"
+            assert phys_tick() == 1, "Fn2 release did not open the Core selector"
+            assert phys_tick(b1=0x00200000) == 1, "Fn2 SET did not select the default LUT route"
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert np.abs(canvas.fb[200:260, 120:320, :3] - bg_ref[200:260, 120:320, :3]).max() > 0.05, \
+                "Fn2-selected LUT route did not open the existing card picker"
+            assert phys_tick(b1=0x00200000) == 1, "SET did not close the LUT picker after Fn2 selection"
+
             assert phys_tick(b0=0x00200000) == 1, "DC-S5 AF Mode (b0=0x00200000) hotkey did not open HUD picker!"
             # Hold auto-repeat (b0_rep=0x00200000) MUST consume without bounce-closing the picker!
             assert phys_tick(b0=0, b0_rep=0x00200000) == 1, "AF Mode auto-repeat was not consumed!"

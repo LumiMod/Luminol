@@ -3308,6 +3308,10 @@ static void lut17_on_deinit(void) {
     s_lv_sync = 0;
     s_picker_open = 0u;
     s_hud_h = S5_UI_INVALID_HANDLE;
+    if (s_api && s_api->struct_size >=
+        (uint32_t)(offsetof(S5CoreApi, fn2_unregister) + sizeof(s_api->fn2_unregister)) &&
+        s_api->fn2_unregister)
+        (void)s_api->fn2_unregister(S5_FN2_OWNER_LUT);
     s5_dmb_sy();
 
     if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
@@ -4073,6 +4077,41 @@ static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
     return S5_KEY_PASS;
 }
 
+static int lut17_fn2_short_press(void *ctx) {
+    (void)ctx;
+    if (!s_enabled || s_catalog_cnt == 0u)
+        return 0;
+    s_picker_open = 1u;
+    lut17_sync_picker_scroll(lut17_active_picker_row());
+    if (s_api) {
+        if (s_api->ui_invalidate) s_api->ui_invalidate();
+        if (s_api->fw_commit_ui) s_api->fw_commit_ui();
+    }
+    return 1;
+}
+
+static void lut17_fn2_owner_changed(void *ctx, int active) {
+    (void)ctx;
+    if (!active && s_picker_open) {
+        s_picker_open = 0u;
+        if (s_api && s_api->ui_invalidate)
+            s_api->ui_invalidate();
+    }
+}
+
+static void lut17_install_fn2_handler(const S5CoreApi *api) {
+    static const S5Fn2HandlerSpec fn2_spec = {
+        .ctx = 0,
+        .on_packet = 0,
+        .on_short_press = lut17_fn2_short_press,
+        .on_owner_changed = lut17_fn2_owner_changed,
+    };
+    if (api && api->struct_size >=
+        (uint32_t)(offsetof(S5CoreApi, fn2_register) + sizeof(api->fn2_register)) &&
+        api->fn2_register)
+        (void)api->fn2_register(S5_FN2_OWNER_LUT, &fn2_spec);
+}
+
 static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
     if (!ev) return S5_KEY_PASS;
     if (!s_picker_open) {
@@ -4171,6 +4210,7 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+    lut17_install_fn2_handler(api);
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
 
