@@ -39,6 +39,12 @@
 #define VA_EGL_SWAP_BUFFERS     0x064C3CDAu
 #define VA_OSD_GET_CHAR         0x073636ACu
 #define VA_OSD_GET_STR          0x073636F2u
+#define S5_FN2_KEY_STATE_ADDR   0x08AA82C2u
+#define S5_FN2_PACKET_MASK      0x00100000u
+#define S5_FN2_HUD_TOP_Y        88
+#define S5_FN2_HUD_TOP_X_SHIFT  14
+#define S5_FN2_HUD_SUB_Y        126
+#define S5_FN2_HUD_BOTTOM_PAD   100
 
 #define S5_OSD_STR_ID_ONLINE_MANUAL 0x084Au /* 2,122: 在线使用手册 / 線上手冊 / Online Manual */
 
@@ -119,6 +125,27 @@ static void         (*s_dialog_cb)(void *ctx, int32_t btn_idx) = 0;
 
 static S5UiHandle     s_mgr_vis_ids[S5_UI_MAX_ITEMS];
 static char           s_plg_dlg_msg[S5_UI_DIALOG_MSG_MAX];
+
+typedef struct {
+    uint8_t          used;
+    int8_t           owner_slot;
+    uint8_t          reserved[2];
+    S5Fn2HandlerSpec  spec;
+} S5Fn2RouteSlot;
+
+static S5Fn2RouteSlot s_fn2_routes[S5_FN2_OWNER_COUNT];
+static uint32_t       s_fn2_owner_cfg     = S5_FN2_OWNER_LUT;
+static uint32_t       s_fn2_selector_choice = S5_FN2_OWNER_LUT;
+static uint8_t        s_fn2_down          = 0u;
+static uint8_t        s_fn2_selector_open = 0u;
+static uint32_t       s_fn2_dispatch_seq  = 0u;
+static S5UiHandle     s_fn2_selector_hud  = S5_UI_INVALID_HANDLE;
+
+static const char *const S5_FN2_OWNER_LABELS[S5_FN2_OWNER_COUNT] = {
+    "关闭", "LUT快捷切换", "闪光灯实时预览",
+};
+
+static void fn2_remove_owner_slot(int32_t owner_slot);
 static char           s_key_learn_msg[S5_UI_DIALOG_MSG_MAX];
 static char           s_key_toast_buf[S5_UI_TOAST_MAX];
 static S5KeyHandle    s_learn_target_act = S5_KEY_INVALID_HANDLE;
@@ -485,6 +512,7 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
+    fn2_remove_owner_slot(owner_slot);
     if (g_ui_state.dialog_open)
         s5_ui_close_dialog();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
@@ -618,6 +646,247 @@ int s5_ui_set_hud_visible(S5UiHandle hud, int visible) {
         return -1;
     s_huds[hud].visible = visible ? 1u : 0u;
     ui_commit_now(1);
+    return 0;
+}
+
+static int fn2_owner_valid(uint32_t owner) {
+    return owner < S5_FN2_OWNER_COUNT;
+}
+
+static int fn2_route_available(uint32_t owner) {
+    return fn2_owner_valid(owner) && owner != S5_FN2_OWNER_NONE &&
+           s_fn2_routes[owner].used;
+}
+
+static int fn2_any_route_available(void) {
+    return fn2_route_available(S5_FN2_OWNER_LUT) ||
+           fn2_route_available(S5_FN2_OWNER_FLASH);
+}
+
+static void fn2_notify_owner(uint32_t owner, int active) {
+    if (!fn2_route_available(owner))
+        return;
+    if (s_fn2_routes[owner].spec.on_owner_changed)
+        s_fn2_routes[owner].spec.on_owner_changed(
+            s_fn2_routes[owner].spec.ctx, active);
+}
+
+static void fn2_selector_close(void) {
+    if (s_fn2_selector_hud != S5_UI_INVALID_HANDLE)
+        (void)s5_ui_set_hud_visible(s_fn2_selector_hud, 0);
+    s_fn2_selector_open = 0u;
+    s_fn2_selector_choice = fn2_route_available(s_fn2_owner_cfg) ?
+        s_fn2_owner_cfg : S5_FN2_OWNER_NONE;
+    s5_ui_invalidate();
+}
+
+static void fn2_selector_open(void) {
+    if (!fn2_any_route_available() ||
+        s_fn2_selector_hud == S5_UI_INVALID_HANDLE)
+        return;
+    s_fn2_selector_choice = fn2_route_available(s_fn2_owner_cfg) ?
+        s_fn2_owner_cfg : S5_FN2_OWNER_NONE;
+    s_fn2_selector_open = 1u;
+    (void)s5_ui_set_hud_visible(s_fn2_selector_hud, 1);
+    s5_ui_invalidate();
+}
+
+static void fn2_selector_step(int32_t delta) {
+    uint32_t next = s_fn2_selector_choice;
+    for (uint32_t i = 0u; i < S5_FN2_OWNER_COUNT; ++i) {
+        if (delta > 0)
+            next = (next + 1u) % S5_FN2_OWNER_COUNT;
+        else
+            next = (next == 0u) ? (S5_FN2_OWNER_COUNT - 1u) : next - 1u;
+        if (next == S5_FN2_OWNER_NONE || fn2_route_available(next)) {
+            s_fn2_selector_choice = next;
+            s5_ui_invalidate();
+            return;
+        }
+    }
+}
+
+static void fn2_selector_render(void *ctx, int32_t surf_w, int32_t surf_h) {
+    char line[64];
+    char hint[64];
+    int32_t viewport_w = (surf_w > 960) ? 960 : surf_w;
+    int32_t viewport_h = (surf_h > 640) ? 640 : surf_h;
+    int32_t width;
+    int32_t x;
+
+    (void)ctx;
+    if (!s_fn2_selector_open)
+        return;
+    if (viewport_w < 320) viewport_w = 320;
+    if (viewport_h < 240) viewport_h = 240;
+    ui_strcpy_lim(line, "Fn2功能：", sizeof(line));
+    ui_strcat_lim(line, S5_FN2_OWNER_LABELS[s_fn2_selector_choice], sizeof(line));
+    width = s5_ui_gfx_measure_text(0u, line);
+    x = (viewport_w - width) / 2 + S5_FN2_HUD_TOP_X_SHIFT;
+    s5_ui_gfx_draw_text(x, S5_FN2_HUD_TOP_Y, 0u, S5_UI_COL_WHITE, line);
+    ui_strcpy_lim(line, "左右/拨轮选择", sizeof(line));
+    width = s5_ui_gfx_measure_text(1u, line);
+    x = (viewport_w - width) / 2 + S5_FN2_HUD_TOP_X_SHIFT;
+    s5_ui_gfx_draw_text(x, S5_FN2_HUD_SUB_Y, 1u, S5_UI_COL_WHITE, line);
+    ui_strcpy_lim(hint, "SET进入   Q退出", sizeof(hint));
+    width = s5_ui_gfx_measure_text(1u, hint);
+    x = (viewport_w - width) / 2 + S5_FN2_HUD_TOP_X_SHIFT;
+    s5_ui_gfx_draw_text(x, viewport_h - S5_FN2_HUD_BOTTOM_PAD, 1u,
+                        S5_UI_COL_MUTED, hint);
+}
+
+static void fn2_prepare_owner(uint32_t owner) {
+    if (owner == s_fn2_owner_cfg)
+        fn2_notify_owner(owner, 1);
+    else
+        (void)s5_ui_fn2_set_owner(owner);
+}
+
+static int fn2_selector_key(void *ctx, uint32_t key) {
+    (void)ctx;
+    if (!s_fn2_selector_open)
+        return 0;
+    if (key == S5_UI_KEY_LEFT || key == S5_UI_KEY_DIAL_L) {
+        fn2_selector_step(-1);
+        return 1;
+    }
+    if (key == S5_UI_KEY_RIGHT || key == S5_UI_KEY_DIAL_R) {
+        fn2_selector_step(1);
+        return 1;
+    }
+    if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
+        uint32_t owner = s_fn2_selector_choice;
+        fn2_prepare_owner(owner);
+        fn2_selector_close();
+        if (fn2_route_available(owner) &&
+            s_fn2_routes[owner].spec.on_short_press)
+            (void)s_fn2_routes[owner].spec.on_short_press(
+                s_fn2_routes[owner].spec.ctx);
+        s5_ui_toast("Fn2功能已切换", 1200u);
+        return 1;
+    }
+    if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+        fn2_selector_close();
+        return 1;
+    }
+    return 1;
+}
+
+static const S5UiHudSpec s_fn2_selector_spec = {
+    .plugin_fourcc = S5_UI_FOURCC_SYS,
+    .name = "Fn2功能选择",
+    .refresh_ms = 0u,
+    .ctx = 0,
+    .on_render = fn2_selector_render,
+    .on_key = fn2_selector_key,
+};
+
+static int fn2_ensure_selector_hud(void) {
+    int32_t saved_owner;
+
+    if (s_fn2_selector_hud != S5_UI_INVALID_HANDLE)
+        return 1;
+    saved_owner = s_loading_owner;
+    s_loading_owner = -1;
+    s_fn2_selector_hud = s5_ui_register_hud(&s_fn2_selector_spec);
+    s_loading_owner = saved_owner;
+    return s_fn2_selector_hud != S5_UI_INVALID_HANDLE;
+}
+
+int s5_ui_fn2_register(uint32_t owner, const S5Fn2HandlerSpec *spec) {
+    if (!fn2_owner_valid(owner) || owner == S5_FN2_OWNER_NONE || !spec ||
+        (!spec->on_packet && !spec->on_short_press))
+        return S5_ERR_INVAL;
+    if (s_fn2_routes[owner].used)
+        return S5_ERR_INVAL;
+    if (!fn2_ensure_selector_hud())
+        return S5_ERR_INVAL;
+    s_fn2_routes[owner].used = 1u;
+    s_fn2_routes[owner].owner_slot = (int8_t)s_loading_owner;
+    s_fn2_routes[owner].spec = *spec;
+    if (s_fn2_owner_cfg == owner)
+        fn2_notify_owner(owner, 1);
+    return S5_OK;
+}
+
+int s5_ui_fn2_unregister(uint32_t owner) {
+    if (!fn2_owner_valid(owner) || owner == S5_FN2_OWNER_NONE)
+        return S5_ERR_INVAL;
+    if (!s_fn2_routes[owner].used)
+        return S5_OK;
+    if (s_fn2_owner_cfg == owner) {
+        fn2_notify_owner(owner, 0);
+        s_fn2_owner_cfg = S5_FN2_OWNER_NONE;
+    }
+    s_fn2_routes[owner].used = 0u;
+    s_fn2_routes[owner].owner_slot = -1;
+    if (s_fn2_selector_choice == owner)
+        s_fn2_selector_choice = S5_FN2_OWNER_NONE;
+    s5_ui_invalidate();
+    return S5_OK;
+}
+
+static void fn2_remove_owner_slot(int32_t owner_slot) {
+    for (uint32_t owner = 1u; owner < S5_FN2_OWNER_COUNT; ++owner) {
+        if (!s_fn2_routes[owner].used ||
+            s_fn2_routes[owner].owner_slot != (int8_t)owner_slot)
+            continue;
+        if (s_fn2_owner_cfg == owner) {
+            fn2_notify_owner(owner, 0);
+            s_fn2_owner_cfg = S5_FN2_OWNER_NONE;
+        }
+        s_fn2_routes[owner].used = 0u;
+        s_fn2_routes[owner].owner_slot = -1;
+    }
+    if (s_fn2_selector_choice >= S5_FN2_OWNER_COUNT ||
+        !fn2_route_available(s_fn2_selector_choice))
+        s_fn2_selector_choice = S5_FN2_OWNER_NONE;
+}
+
+int s5_ui_fn2_set_owner(uint32_t owner) {
+    if (!fn2_owner_valid(owner))
+        return S5_ERR_INVAL;
+    if (owner == s_fn2_owner_cfg)
+        return S5_OK;
+    fn2_notify_owner(s_fn2_owner_cfg, 0);
+    s_fn2_owner_cfg = owner;
+    fn2_notify_owner(s_fn2_owner_cfg, 1);
+    g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+    s5_ui_invalidate();
+    return S5_OK;
+}
+
+uint32_t s5_ui_fn2_get_owner(void) {
+    return s_fn2_owner_cfg;
+}
+
+static int __attribute__((unused)) fn2_route_packet(const uint32_t *pkt) {
+    uint32_t pressed;
+
+    if (!pkt || g_ui_state.visible || g_ui_state.dialog_open ||
+        !fn2_any_route_available())
+        return 0;
+    pressed = ((pkt[0] | pkt[1] | pkt[2]) & S5_FN2_PACKET_MASK) != 0u;
+#ifndef S5_HOST_TEST
+    if (*(const volatile uint16_t *)(uintptr_t)S5_FN2_KEY_STATE_ADDR != 0u)
+        pressed = 1u;
+#endif
+    if (pressed) {
+        s_fn2_down = 1u;
+        return 1;
+    }
+    if (s_fn2_down) {
+        s_fn2_down = 0u;
+        if (!s_fn2_selector_open)
+            fn2_selector_open();
+        return 1;
+    }
+    if (s_fn2_selector_open)
+        return 0;
+    if (fn2_route_available(s_fn2_owner_cfg) &&
+        s_fn2_routes[s_fn2_owner_cfg].spec.on_packet)
+        return s_fn2_routes[s_fn2_owner_cfg].spec.on_packet(
+            s_fn2_routes[s_fn2_owner_cfg].spec.ctx, pkt) ? 1 : 0;
     return 0;
 }
 
@@ -2018,6 +2287,16 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(uint32_t *
         }
     }
 
+    if (pkt && s_fn2_dispatch_seq != s_poll_seq) {
+        s_fn2_dispatch_seq = s_poll_seq;
+        if (fn2_route_packet(pkt)) {
+            s_last_consumed_seq = s_poll_seq;
+            s_hud_blocked_seq   = s_poll_seq;
+            g_ui_state.blocked_phys_events++;
+            return 1;
+        }
+    }
+
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
         uint32_t key = ui_decode_phys_pkt(pkt);
         uint32_t any_ev = pkt[1] | pkt[2] | pkt[5] | pkt[9] | pkt[10] | pkt[19];
@@ -2109,6 +2388,16 @@ static int ui_intercept_phys_pkt(uint32_t *pkt) {
         }
         g_ui_state.blocked_phys_events++;
         return 1;
+    }
+
+    if (pkt && s_fn2_dispatch_seq != s_poll_seq) {
+        s_fn2_dispatch_seq = s_poll_seq;
+        if (fn2_route_packet(pkt)) {
+            s_last_consumed_seq = s_poll_seq;
+            s_hud_blocked_seq   = s_poll_seq;
+            g_ui_state.blocked_phys_events++;
+            return 1;
+        }
     }
     if (!g_ui_state.visible && !g_ui_state.dialog_open &&
         !s5_ui_has_active_huds() && !s5_key_has_active_hooks())
@@ -2243,6 +2532,7 @@ void s5_ui_init(void) {
     p = (uint8_t *)s_huds;      for (uint32_t i = 0u; i < sizeof(s_huds); ++i) p[i] = 0u;
     p = (uint8_t *)s_nav;       for (uint32_t i = 0u; i < sizeof(s_nav); ++i) p[i] = 0u;
     p = (uint8_t *)&s_dialog;   for (uint32_t i = 0u; i < sizeof(s_dialog); ++i) p[i] = 0u;
+    p = (uint8_t *)s_fn2_routes; for (uint32_t i = 0u; i < sizeof(s_fn2_routes); ++i) p[i] = 0u;
 
     s_loading_owner = -1;
     s_last_commit_ms = 0u;
@@ -2267,6 +2557,12 @@ void s5_ui_init(void) {
     s_l1_scroll = 0u;
     s_l2_sel = 0u;
     s_l2_scroll = 0u;
+    s_fn2_owner_cfg = S5_FN2_OWNER_LUT;
+    s_fn2_selector_choice = S5_FN2_OWNER_LUT;
+    s_fn2_down = 0u;
+    s_fn2_selector_open = 0u;
+    s_fn2_dispatch_seq = 0u;
+    s_fn2_selector_hud = S5_UI_INVALID_HANDLE;
 
     /* Slot 0: default legacy L1 tab (auto-hidden on L1 rail if unused!) */
     s_pages[0].used = 1u;
@@ -2306,6 +2602,13 @@ void s5_ui_shutdown(void) {
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
+    s_fn2_selector_open = 0u;
+    s_fn2_down = 0u;
+    s_fn2_dispatch_seq = 0u;
+    for (uint32_t owner = 1u; owner < S5_FN2_OWNER_COUNT; ++owner) {
+        s_fn2_routes[owner].used = 0u;
+        s_fn2_routes[owner].owner_slot = -1;
+    }
 }
 
 const char *s5_ui_get_page_title(S5UiHandle page) {

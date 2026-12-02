@@ -115,6 +115,10 @@ static const S5CoreApi g_core_api = {
     .key_learn_start          = s5_key_learn_start,
     .key_learn_cancel         = s5_key_learn_cancel,
     .key_get_last_capture     = s5_key_get_last_capture,
+    .fn2_register              = s5_ui_fn2_register,
+    .fn2_unregister            = s5_ui_fn2_unregister,
+    .fn2_set_owner             = s5_ui_fn2_set_owner,
+    .fn2_get_owner             = s5_ui_fn2_get_owner,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

@@ -109,6 +109,24 @@ typedef enum {
 #define S5_UI_KEY_OPEN_PANEL      0x100u     /* DevLink synthetic action: open Luminol panel */
 #define S5_UI_KEY_CLOSE_PANEL     0x101u     /* DevLink synthetic action: close Luminol panel */
 
+/* Shared Fn2 shortcut ownership. Core serializes this physical edge so
+ * independent plugins cannot consume the same button concurrently. */
+#define S5_FN2_OWNER_NONE          0u
+#define S5_FN2_OWNER_LUT           1u
+#define S5_FN2_OWNER_FLASH         2u
+#define S5_FN2_OWNER_COUNT         3u
+
+typedef int  (*S5Fn2PacketHandler)(void *ctx, const uint32_t *pkt);
+typedef int  (*S5Fn2ShortPressHandler)(void *ctx);
+typedef void (*S5Fn2OwnerHandler)(void *ctx, int active);
+
+typedef struct S5Fn2HandlerSpec {
+    void *ctx;
+    S5Fn2PacketHandler     on_packet;
+    S5Fn2ShortPressHandler on_short_press;
+    S5Fn2OwnerHandler      on_owner_changed;
+} S5Fn2HandlerSpec;
+
 /* Declarative UI item descriptor passed to api->ui_register_item() */
 typedef struct S5UiItemSpec {
     uint32_t           plugin_fourcc; /* Namespace FourCC e.g. 'ALPH', 'BETA' */
@@ -358,6 +376,10 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec);
 int        s5_ui_unregister_item(S5UiHandle item);
 S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec);
 int        s5_ui_set_hud_visible(S5UiHandle hud, int visible);
+int        s5_ui_fn2_register(uint32_t owner, const S5Fn2HandlerSpec *spec);
+int        s5_ui_fn2_unregister(uint32_t owner);
+int        s5_ui_fn2_set_owner(uint32_t owner);
+uint32_t   s5_ui_fn2_get_owner(void);
 
 void       s5_ui_invalidate(void);
 void       s5_ui_mark_cfg_dirty(void);

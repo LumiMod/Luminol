@@ -180,6 +180,11 @@ typedef struct {
     int              (*key_learn_start)(s5_key_learn_cb_fn cb, void *ctx);
     void             (*key_learn_cancel)(void);
     int              (*key_get_last_capture)(S5KeyCaptureInfo *out_cap);
+    /* Shared Fn2 router (appended for ABI-v2 struct_size compatibility) */
+    int              (*fn2_register)(uint32_t owner, const S5Fn2HandlerSpec *spec);
+    int              (*fn2_unregister)(uint32_t owner);
+    int              (*fn2_set_owner)(uint32_t owner);
+    uint32_t         (*fn2_get_owner)(void);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */
