@@ -231,7 +231,103 @@ int s5_plugin_init(const S5CoreApi *api) {
 }
 ```
 
-### 3. UI 交互、原生 FDL 矢量字库与 KV 持久存储要点
+### 3. 接入共享 FN2 快捷切换
+
+Core 提供一个**单所有权**的 FN2 路由器，避免 LUT、闪光灯或其他插件同时拦截同一个实体按键。当前内置 owner 为：
+
+| Owner | 用途 | 选择后行为 |
+| :--- | :--- | :--- |
+| `S5_FN2_OWNER_NONE` | 关闭 | 还原当前插件的补丁与按键钩子 |
+| `S5_FN2_OWNER_LUT` | `lut17` | 打开现有 LUT 卡片选择器 |
+| `S5_FN2_OWNER_FLASH` | `flash` | 启用闪光灯 Fn2 环境光实时预览 |
+
+物理 FN2 按键的一次按下/释放会打开 Core 的“Fn2功能选择”HUD；左右键或拨轮选择 owner，`SET` 确认，`Q.MENU`/`PLAY` 取消。选择器只负责切换所有权，插件自己的 LUT/闪光灯 UI 和业务逻辑仍由插件实现。
+
+#### 插件注册方式
+
+插件在 `s5_plugin_init()` 中通过 `api->fn2_register()` 注册一个 `S5Fn2HandlerSpec`。实际 owner 必须由 Core 分配，不能在插件里私自复用或创造 owner 数字：
+
+```c
+#include <stddef.h>
+#include "s5_plugin_abi.h"
+
+static const S5CoreApi *s_api = 0;
+static uint8_t s_fn2_registered = 0u;
+
+/* active=1：本插件成为 FN2 owner，应安装/启用自己的补丁。
+ * active=0：失去 owner，应完整还原补丁和运行时状态。 */
+static void my_fn2_owner_changed(void *ctx, int active) {
+    (void)ctx;
+    if (active) {
+        /* my_apply_fn2_patches(1); */
+    } else {
+        /* my_apply_fn2_patches(0); */
+    }
+}
+
+/* SET 确认选择本插件后调用。返回 1 表示事件已消费。 */
+static int my_fn2_short_press(void *ctx) {
+    (void)ctx;
+    /* 打开本插件已有的快捷 UI，或切换一次业务状态。 */
+    return 1;
+}
+
+static void my_on_deinit(void) {
+    if (s_fn2_registered && s_api &&
+        s_api->struct_size >=
+            (uint32_t)(offsetof(S5CoreApi, fn2_unregister) +
+                       sizeof(s_api->fn2_unregister)) &&
+        s_api->fn2_unregister) {
+        /* 替换为 Core 为本插件分配的 owner。 */
+        (void)s_api->fn2_unregister(S5_FN2_OWNER_FLASH);
+        s_fn2_registered = 0u;
+    }
+}
+
+static int my_install_fn2(const S5CoreApi *api) {
+    static const S5Fn2HandlerSpec spec = {
+        .ctx = 0,
+        .on_packet = 0,  /* 仅需短按时保持 NULL。 */
+        .on_short_press = my_fn2_short_press,
+        .on_owner_changed = my_fn2_owner_changed,
+    };
+
+    if (!api ||
+        api->struct_size <
+            (uint32_t)(offsetof(S5CoreApi, fn2_register) +
+                       sizeof(api->fn2_register)) ||
+        !api->fn2_register) {
+        /* 旧 Core：不注册，并保留插件的兼容/菜单入口。 */
+        return 1;
+    }
+
+    if (api->fn2_register(S5_FN2_OWNER_FLASH, &spec) != S5_OK)
+        return 0;
+    s_fn2_registered = 1u;
+    return 1;
+}
+```
+
+`S5_FN2_OWNER_FLASH` 仅用于示例中的闪光灯 owner；其他插件必须使用 Core 明确分配的 owner。插件初始化时应保存 `api`、调用 `my_install_fn2(api)`，并通过 `api->register_deinit(my_on_deinit)` 注册卸载清理。
+
+#### 其他插件加入 FN2 的步骤
+
+1. **先确认 owner 槽位**：当前 Core 只有 LUT 和 FLASH 两个业务槽位，不能让第三个插件直接复用这两个值，否则 `fn2_register()` 会拒绝重复注册。若需要新增插件，先在 `sdk/include/s5_ui_abi.h` 增加一个明确的 `S5_FN2_OWNER_*` 常量，并同步扩大 `S5_FN2_OWNER_COUNT`、owner 标签表、可用性判断和 QEMU 测试；不要在插件源码里定义私有数字。
+2. **只在成为 owner 时安装补丁**：把 Hook、原地 RAM 补丁或硬件状态启用放在 `on_owner_changed(ctx, 1)`；在 `active=0` 时逐项还原。这样从 LUT 切到闪光灯、选择“关闭”、插件热卸载和 `dram_sleep` 热重启都能恢复现场。
+3. **把快捷动作放在 `on_short_press`**：Core 完成 owner 切换后才会调用它。插件可以打开自己的 HUD/弹窗或切换自己的状态，但不要再次读取同一个物理 FN2 位，也不要在这里重复安装核心路由。
+4. **只有需要原始事件流时才实现 `on_packet`**：短按型功能应保持 `NULL`；需要连续按下/释放数据的插件才实现它，并确保在返回前正确区分按下、释放和重复事件。
+5. **必须实现卸载清理**：在 `on_deinit` 中调用 `fn2_unregister(owner)`，还原所有补丁、移除 Hook、关闭 HUD、释放动态堆。卸载路径禁止阻塞 SD 写入。
+6. **兼容旧 Core**：调用前检查 `struct_size` 和函数指针；如果旧核心没有 FN2 API，应安全跳过注册，并保留插件原有菜单或旧快捷键路径。新 owner 需要新核心，因此部署时必须同时更新匹配的 `S5_DK.BIN` 和相关 `.s5p` 文件。
+7. **补齐测试**：至少覆盖“FN2 打开选择器 → 选择插件 → SET → 功能启用 → 切换到其他 owner/关闭 → 补丁逐字节还原”，并覆盖插件热卸载和异常初始化回滚。
+
+#### 常见错误
+
+- 只更新 `.s5p` 而不更新 `S5_DK.BIN`：插件会因缺少 `fn2_register` 或 owner 表不匹配而不出现在选择器中。
+- 两个插件都注册 `S5_FN2_OWNER_LUT` 或 `S5_FN2_OWNER_FLASH`：后注册者会失败，不能靠加载顺序解决冲突。
+- 失去 owner 后仍保留原始按键 Hook：会造成二次响应、Fn2 穿透或闪光灯补丁残留。
+- 在 `on_short_press` 中重新实现选择菜单：会绕过 Core 的统一所有权管理，导致 LUT 与闪光灯互相抢键。
+
+### 4. UI 交互、原生 FDL 矢量字库与 KV 持久存储要点
 
 - **弹窗 & Toast**：`ui_toast(msg, ms)` 轻量不夺焦点；`ui_show_dialog(&spec)` 支持单/双按钮（`btn_right=NULL` 为单按钮）、`\n` 最多 3 行（单行建议 `<= 22` 全角字），显示期间自动 72% 压暗遮罩并独占全部物理按键。
 - **3 级刷新**：L1（按键事件驱动，空闲 0 开销）、L2（后台改态后调 `api->ui_invalidate()`，内置 50ms 防抖）、L3（`S5_UI_FLAG_LIVE` + `refresh_ms` 默认 100ms / 最快 50ms，FNV-1a 文本哈希未变不重绘）。
