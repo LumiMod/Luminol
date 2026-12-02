@@ -1005,25 +1005,77 @@ static void fn2_publish(void) {
     ((void (*)(void))(uintptr_t)FN_FN2_PUBLISH)();
 }
 
+static int fn2_apply(int32_t enable);
+
+static int fn2_router_active(void) {
+    return s_api && s_api->struct_size >=
+           (uint32_t)(offsetof(S5CoreApi, fn2_get_owner) + sizeof(s_api->fn2_get_owner)) &&
+           s_api->fn2_get_owner &&
+           s_api->fn2_get_owner() == S5_FN2_OWNER_FLASH;
+}
+
+static void fn2_toggle_preview(void) {
+    s_fn2.fn2_edges++;
+    if (s_fn2.phase != 0u) {
+        s_fn2.phase = 0u;
+        s_fn2.ticks = 0u;
+        fn2_publish();
+        return;
+    }
+    s_fn2.last_iso = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_APPLIED_ISO;
+    s_fn2.phase = 1u;
+    s_fn2.ticks = 0u;
+    fn2_publish();
+}
+
+static int flash_fn2_short_press(void *ctx) {
+    (void)ctx;
+    if (!s_fn2_en)
+        return 0;
+    fn2_toggle_preview();
+    return 1;
+}
+
+static void flash_fn2_owner_changed(void *ctx, int active) {
+    (void)ctx;
+    if (active && !s_fn2_en) {
+        if (fn2_apply(1))
+            s_fn2_en = 1;
+        else if (s_api && s_api->ui_toast)
+            s_api->ui_toast("闪光灯Fn2挂钩失败", 1800u);
+    }
+    if (!active) {
+        if (s_fn2_en && fn2_apply(0))
+            s_fn2_en = 0;
+        if (s_fn2.phase != 0u) {
+            s_fn2.phase = 0u;
+            s_fn2.ticks = 0u;
+            fn2_publish();
+        }
+    }
+}
+
 static void fn2_dispatch_tick_c(void) __asm__("fn2_dispatch_tick_c_sym") __attribute__((used));
 static void fn2_dispatch_tick_c(void) {
     s_fn2.tick_count++;
 
+    if (s_api && s_api->struct_size >=
+        (uint32_t)(offsetof(S5CoreApi, fn2_get_owner) + sizeof(s_api->fn2_get_owner)) &&
+        s_api->fn2_get_owner && !fn2_router_active()) {
+        if (s_fn2.phase != 0u) {
+            s_fn2.phase = 0u;
+            s_fn2.ticks = 0u;
+            fn2_publish();
+        }
+        s_fn2.prev_fn2 = 0u;
+        return;
+    }
+
     uint16_t fn2_key = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_KEY;
-    if (fn2_key != 0u) {
+    if (!fn2_router_active() && fn2_key != 0u) {
         if (s_fn2.prev_fn2 == 0u) {
             s_fn2.prev_fn2 = 1u;
-            s_fn2.fn2_edges++;
-            if (s_fn2.phase != 0u) {
-                s_fn2.phase = 0u;
-                s_fn2.ticks = 0u;
-                fn2_publish();
-                return;
-            }
-            s_fn2.last_iso = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_APPLIED_ISO;
-            s_fn2.phase    = 1u;
-            s_fn2.ticks    = 0u;
-            fn2_publish();
+            fn2_toggle_preview();
             return;
         }
     } else {
@@ -1263,6 +1315,10 @@ static void flash_restore_all(int is_hot_unload) {
 
 static void flash_on_deinit(void) {
     flash_restore_all(1);
+    if (s_api && s_api->struct_size >=
+        (uint32_t)(offsetof(S5CoreApi, fn2_unregister) + sizeof(s_api->fn2_unregister)) &&
+        s_api->fn2_unregister)
+        (void)s_api->fn2_unregister(S5_FN2_OWNER_FLASH);
 }
 
 static void flash_hook_power_off(void) {
@@ -1450,12 +1506,31 @@ static void fl_set_fn2(void *ctx, int32_t v) {
     int ok = fn2_apply(en);
     if (!ok)
         *(int32_t *)ctx = prev;
+    if (ok && !en && s_api && s_api->struct_size >=
+        (uint32_t)(offsetof(S5CoreApi, fn2_set_owner) + sizeof(s_api->fn2_set_owner)) &&
+        s_api->fn2_get_owner && s_api->fn2_set_owner &&
+        s_api->fn2_get_owner() == S5_FN2_OWNER_FLASH)
+        (void)s_api->fn2_set_owner(S5_FN2_OWNER_NONE);
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
             s_api->ui_toast("Fn2 预览挂钩失败，已回滚", 2200u);
         else if (en)
             s_api->ui_toast("需设机身 Fn2=关 且 始终显示预览=开", 2200u);
     }
+}
+
+static int flash_install_fn2_handler(const S5CoreApi *api) {
+    static const S5Fn2HandlerSpec fn2_spec = {
+        .ctx = 0,
+        .on_packet = 0,
+        .on_short_press = flash_fn2_short_press,
+        .on_owner_changed = flash_fn2_owner_changed,
+    };
+    if (!api || api->struct_size <
+        (uint32_t)(offsetof(S5CoreApi, fn2_register) + sizeof(api->fn2_register)) ||
+        !api->fn2_register)
+        return 1;
+    return api->fn2_register(S5_FN2_OWNER_FLASH, &fn2_spec) == 0;
 }
 
 static void fl_action_reset_all(void *ctx) {
@@ -1807,6 +1882,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+    if (!flash_install_fn2_handler(api))
+        return -2;
 
     /* Initialize TTL & lifecycle defaults */
     s_deinited           = 0u;

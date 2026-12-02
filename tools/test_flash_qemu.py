@@ -287,7 +287,59 @@ def main() -> None:
             assert env_loaded == 0, f"Expected env->loaded==0 after warm-reboot teardown, got {env_loaded}"
             print("[PASS] QEMU Test 4 (Warm-Reboot dram_sleep): all patches, hooks, 0x0644F9BE & env->loaded=0 restored")
 
-    print(f"[DONE] ALL 4/4 flash.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s!")
+        # ------------------------------------------------------------------
+        # Run C: Shared Fn2 router ownership (no LUT plugin loaded)
+        # ------------------------------------------------------------------
+        sd_c = {
+            "A:\\S5_DK.BIN":      mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"flash.s5p\n",
+            "A:\\MODS\\flash.s5p": flash_bin.read_bytes(),
+        }
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_flash_fn2_router") as qb:
+            g = qb.gdb
+            g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
+            g.wmem(0x064C3CDE, bytes.fromhex("0120bde8f081"))
+            g.bp(RET_TRAP)
+            vq.enable_normal_mmu(g, trap=RET_TRAP)
+
+            vg = vq.OpenVGCanvas(960, 640)
+            h, _counts, _canvas = vq.make_hle(sd_c, vg)
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+                g.bp(a)
+
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            def fn2_tick(b0: int = 0, b1: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return rv
+
+            # One press/release opens Core's selector; no LUT plugin is loaded,
+            # so RIGHT skips LUT and selects the registered flash route.
+            assert fn2_tick(b0=0x00100000) == 1, "Fn2 press was not consumed by the shared router"
+            assert fn2_tick() == 1, "Fn2 release did not open the selector"
+            assert fn2_tick(b0=0x00000002) == 1, "Selector RIGHT did not choose flash"
+            fn2_tick()
+            assert fn2_tick(b1=0x00200000) == 1, "Selector SET did not activate flash"
+            for va, length, name in FN2_SITES:
+                assert g.rmem(va, length) != stock_slice(prog_bytes, va, length), (
+                    f"Fn2 route selected flash but {name} stayed stock"
+                )
+
+            # Select the explicit "关闭" entry and verify ownership teardown restores both sites.
+            assert fn2_tick(b0=0x00100000) == 1
+            assert fn2_tick() == 1
+            assert fn2_tick(b0=0x00000001) == 1, "Selector LEFT did not choose Fn2 off"
+            fn2_tick()
+            assert fn2_tick(b1=0x00200000) == 1, "Selector SET did not accept Fn2 off"
+            assert_all_stock(g, prog_bytes, "Fn2 router owner NONE")
+            print("[PASS] QEMU Test 5 (Shared Fn2 Router): selector -> flash -> off, ownership and teardown verified")
+
+    print(f"[DONE] ALL 5/5 flash.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s!")
 
 
 if __name__ == "__main__":
