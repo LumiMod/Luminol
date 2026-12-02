@@ -1753,6 +1753,17 @@ static void test_hud_key_events(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0);
     assert(legacy.calls == 0u && extended.calls == 1u);
     assert(extended.last_key == S5_UI_KEY_SHUTTER_HALF && v_commit_calls == commits);
+
+    extended.result = S5_UI_HUD_KEY_PASSTHROUGH;
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0);
+    assert(legacy.calls == 0u && extended.calls == 2u && v_commit_calls == commits);
+
+    extended.result = S5_UI_HUD_KEY_REDRAW;
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0);
+    assert(legacy.calls == 0u && extended.calls == 3u && v_commit_calls == commits + 1u);
+    extended.result = S5_UI_HUD_KEY_CONSUMED;
+
+    commits = v_commit_calls;
     assert(s5_ui_handle_key(S5_UI_KEY_Q_MENU) == 1);
     assert(legacy.last_key == S5_UI_KEY_Q_MENU && v_commit_calls == commits + 1u);
     assert(s5_ui_set_hud_visible(old_hud, 0) == 0);

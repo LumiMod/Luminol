@@ -94,7 +94,7 @@ typedef enum {
 #define S5_UI_KEY_BACK            0x80u      /* Physical Return/Delete, distinct from Q.MENU */
 #define S5_UI_KEY_OPEN_PANEL      0x100u     /* DevLink synthetic action: open Luminol panel */
 #define S5_UI_KEY_CLOSE_PANEL     0x101u     /* DevLink synthetic action: close Luminol panel */
-#define S5_UI_KEY_SHUTTER_HALF    0x102u     /* HUD notification, always passes to native AF */
+#define S5_UI_KEY_SHUTTER_HALF    0x102u     /* HUD notification; REDRAW allowed, always passes to native AF */
 
 /* Declarative UI item descriptor passed to api->ui_register_item() */
 typedef struct S5UiItemSpec {

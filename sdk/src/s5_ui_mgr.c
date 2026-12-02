@@ -99,7 +99,7 @@ static int32_t  s_loading_owner = -1;
 static uint32_t s_last_commit_ms = 0u;
 #ifndef S5_HOST_TEST
 static uint32_t s_poll_seq = 0u;
-static uint32_t s_last_consumed_seq = 0u;
+static uint32_t s_last_handled_poll_seq = 0u;
 static uint32_t s_open_guard_until_ms = 0u;
 static uint32_t s_last_hw_ms = 0u;
 static uint32_t s_last_hb_ms = 0u;
@@ -857,14 +857,15 @@ void s5_ui_reset_defaults(void) {
 }
 
 static int ui_dispatch_hud_key(uint32_t key, int physical) {
+    int redraw_half = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
         S5UiHudSlot *hud = &s_huds[h];
         if (!hud->used || !hud->visible || !hud->spec.on_key)
             continue;
         int extended = (hud->flags & S5_UI_HUD_EXTENDED_KEYS) != 0u;
         if (key == S5_UI_KEY_SHUTTER_HALF) {
-            if (extended)
-                (void)hud->spec.on_key(hud->spec.ctx, key);
+            if (extended && hud->spec.on_key(hud->spec.ctx, key) == S5_UI_HUD_KEY_REDRAW)
+                redraw_half = 1;
             continue;  /* The original autofocus path always receives the packet. */
         }
 
@@ -879,6 +880,8 @@ static int ui_dispatch_hud_key(uint32_t key, int physical) {
             return 1;
         }
     }
+    if (redraw_half)
+        ui_commit_now(1);
     return 0;
 }
 
@@ -1610,7 +1613,7 @@ static void ui_hook_online_manual(uint32_t mode, uint32_t flag) {
     (void)flag;
     s5_ui_open(S5_UI_PAGE_ROOT);
     /* Absorb any in-flight/bouncing SET/RIGHT from the native menu press that opened Luminol! */
-    s_last_consumed_seq = s_poll_seq;
+    s_last_handled_poll_seq = s_poll_seq;
     s_open_guard_until_ms = g_ui_state.now_ms + 200u;
 }
 
@@ -1744,6 +1747,19 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt, int hud_only) {
     return 0u;
 }
 
+static int ui_dispatch_phys_hud_key(uint32_t key) {
+    if (key == 0u || s_last_handled_poll_seq == s_poll_seq)
+        return 0;
+
+    /* The poll gate and native dispatchers can see the same packet, even on passthrough. */
+    s_last_handled_poll_seq = s_poll_seq;
+    if (!ui_dispatch_hud_key(key, 1))
+        return 0;
+
+    g_ui_state.blocked_phys_events++;
+    return 1;
+}
+
 /* Weak hooks for DevLink postboot5 & Photo EXIF postboot3 self-healing */
 __attribute__((weak)) void s5_devlink_poll_heal(void) {}
 __attribute__((weak)) void s5_photo_poll_heal(void) {}
@@ -1775,10 +1791,10 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
                 s_open_guard_until_ms = 0u;
             }
         }
-        if ((pkt[1] | pkt[2] | pkt[5] | pkt[9]) != 0u && s_last_consumed_seq != s_poll_seq) {
+        if ((pkt[1] | pkt[2] | pkt[5] | pkt[9]) != 0u && s_last_handled_poll_seq != s_poll_seq) {
             uint8_t zb = s_focus_zone;
             if (key != 0u) {
-                s_last_consumed_seq = s_poll_seq;
+                s_last_handled_poll_seq = s_poll_seq;
                 (void)s5_ui_handle_key(key);
             }
             uint32_t idx = (uint32_t)g_ui_diag.key_head % S5_UI_DIAG_MAX_KEYS;
@@ -1801,16 +1817,8 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
         return 1; /* 0x06642F60 (cbnz r0, 0x06642F82) skips native MAIN/REP/ALT! */
     }
 
-    if (s5_ui_has_active_huds() && pkt) {
-        uint32_t key = ui_decode_phys_pkt(pkt, 1);
-        if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-            if (ui_dispatch_hud_key(key, 1)) {
-                s_last_consumed_seq = s_poll_seq;
-                g_ui_state.blocked_phys_events++;
-                return 1;
-            }
-        }
-    }
+    if (s5_ui_has_active_huds() && ui_dispatch_phys_hud_key(ui_decode_phys_pkt(pkt, 1)))
+        return 1;
 
     return s_next_phys_gate ? s_next_phys_gate() : 0;
 }
@@ -1834,22 +1842,14 @@ static int ui_intercept_phys_pkt(const uint32_t *pkt) {
         g_ui_state.blocked_phys_events++;
         if (s_open_guard_until_ms != 0u && g_ui_state.now_ms < s_open_guard_until_ms)
             return 1;
-        if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-            s_last_consumed_seq = s_poll_seq;
+        if (key != 0u && s_last_handled_poll_seq != s_poll_seq) {
+            s_last_handled_poll_seq = s_poll_seq;
             (void)s5_ui_handle_key(key);
         }
         return 1; /* Strict anti-penetration while Control Panel or Modal Dialog is open */
     }
 
-    /* HUD-only mode: only block if HUD actively consumes the key */
-    if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-        if (ui_dispatch_hud_key(key, 1)) {
-            s_last_consumed_seq = s_poll_seq;
-            g_ui_state.blocked_phys_events++;
-            return 1;
-        }
-    }
-    return 0;
+    return ui_dispatch_phys_hud_key(key);
 }
 
 static void ui_hook_phys_main(const uint32_t *pkt) {
@@ -1940,7 +1940,7 @@ void s5_ui_init(void) {
     s_last_commit_ms = 0u;
 #ifndef S5_HOST_TEST
     s_poll_seq = 1u;
-    s_last_consumed_seq = 0u;
+    s_last_handled_poll_seq = 0u;
     s_open_guard_until_ms = 0u;
     s_last_diag_flush_ms = 0u;
     s_last_hw_ms = 0u;

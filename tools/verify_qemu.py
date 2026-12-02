@@ -1148,6 +1148,50 @@ def read_ui_state(g: GDB, ui_addr: int) -> dict:
     }
 
 
+def check_hud_physical_packets(g: GDB, h: dict, counts: dict, symbols: dict, return_trap: int) -> None:
+    stack = 0x0A002FF0
+    packet_addr = stack + 0x48
+    spec_addr, render_addr, callback_addr = 0x0A003400, 0x0A003440, 0x0A003442
+    g.wmem(render_addr, b"\x70\x47")  # bx lr, unused render callback
+    g.wmem(spec_addr, struct.pack("<IIHHIII", 0, 0, 0, 0, 0, render_addr | 1, callback_addr | 1))
+    seen = []
+
+    def record_key(cpu: GDB):
+        seen.append(cpu.rreg(1))
+        cpu.wreg(0, 0)  # S5_UI_HUD_KEY_PASSTHROUGH
+
+    h[callback_addr] = record_key
+    g.bp(callback_addr)
+    register = int(symbols["s5_ui_register_hud_ex"], 16)
+    set_visible = int(symbols["s5_ui_set_hud_visible"], 16)
+    _, hud = run_thumb(g, register, stack, {return_trap}, h, r0=spec_addr, r1=1, lr=return_trap)
+    assert hud != 0xFFFFFFFF, "Could not register the opt-in test HUD"
+    _, result = run_thumb(g, set_visible, stack, {return_trap}, h, r0=hud, r1=1, lr=return_trap)
+    assert result == 0
+
+    # Feed the same packet to all native handlers without advancing the poll sequence.
+    cases = (
+        (0x100, 0x102, True, 0x0663EB5A),    # Half-press in the main poll path
+        (0x100, 0x102, False, 0x0663FE34),   # First dispatch via the alternate handler
+        (0x2000, 15, True, 0x0663EB5A),      # Ordinary passthrough key
+    )
+    for mask, key, gate_sees_key, first_dispatch in cases:
+        stock_dispatch = (first_dispatch, 0x0663E87E, 0x0663E3A6)
+        seen.clear()
+        before = counts["orig_phys_disp"]
+        packet = struct.pack("<22I", 0, mask, 0, 1, *([0] * 18))
+        g.wmem(packet_addr, packet if gate_sees_key else bytes(len(packet)))
+        _, result = run_thumb(g, 0x06642F5C, stack, {0x06642F60}, h)
+        assert result == 0, f"HUD key 0x{key:X} did not pass the native poll gate"
+        if not gate_sees_key:
+            # Exercise the fallback path when a dispatcher is first to see the key.
+            g.wmem(packet_addr, packet)
+        for address in stock_dispatch:
+            run_thumb(g, address, stack, {return_trap}, h, r0=packet_addr, lr=return_trap)
+        assert seen == [key], f"HUD key 0x{key:X} was dispatched {len(seen)} times in one poll"
+        assert counts["orig_phys_disp"] - before == len(stock_dispatch), "HUD blocked a native dispatcher"
+
+
 def read_kv_state(g: GDB, kv_addr: int) -> dict:
     raw = g.rmem(kv_addr, 40)
     vals = struct.unpack_from("<I4B8I", raw, 0)
@@ -1571,6 +1615,10 @@ def main() -> None:
             assert "A:\\S5_UI.LOG" in sd_default and b"=== S5_UI_DIAG ===" in sd_default["A:\\S5_UI.LOG"]
             assert b"qw=1024 qh_ok=1 qh=768 used=960x640" in sd_default["A:\\S5_UI.LOG"]
             assert b"vp=960x640" in sd_default["A:\\S5_UI.LOG"]
+
+            if "s5_ui_register_hud_ex" in exp and "s5_ui_set_hud_visible" in exp:
+                check_hud_physical_packets(g, h, c, exp, RET_TRAP)
+                print("[PASS] QEMU Test 10 (HUD physical packet dispatch): one notification per poll, native passthrough")
 
         print(
             "[PASS] QEMU Test 10 (Default Shipped [lut17.s5p, v_patch.s5p] + 05_postboot1 Rename/Self-Heal + "

@@ -564,6 +564,7 @@ def main() -> None:
                 for k in (
                     "s5_devkit_main", "g_core_state", "g_plugin_ledger", "g_ui_state", "g_kv_state",
                     "core_shutdown", "s5_plugin_trace_clear", "s5_ui_on_poll_tick",
+                    "s5_ui_register_hud_ex", "s5_ui_set_hud_visible",
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
