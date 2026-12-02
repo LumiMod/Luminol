@@ -452,8 +452,9 @@ def main() -> None:
             return yp.read_bytes(), cp.read_bytes()
 
         # Helper to boot a fresh QemuBox with pristine NV16 already preloaded at Y_ADDR/C_ADDR!
-        def boot_lut17(custom_sd: dict[str, bytes] | None = None):
-            qb = vq.QemuBox(qemu_bin, "3G", loads, td_path / f"run_{time.time_ns()}")
+        def boot_lut17(custom_sd: dict[str, bytes] | None = None,
+                       extra_loads: tuple[tuple[Path, int], ...] = ()):
+            qb = vq.QemuBox(qemu_bin, "3G", [*loads, *extra_loads], td_path / f"run_{time.time_ns()}")
             qb.__enter__()
             g = qb.gdb
             g.wmem(RET_TRAP, b"\x00\xbf\x00\xbf")
@@ -1591,6 +1592,316 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 13: Fn2 quick LUT through the actual heartbeat and physical dial path ---
+        quick_sd = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\S5L.TXT": b"001.S5L\n002.S5L\n003.S5L\n004.S5L\n",
+            "A:\\LUT\\001.S5L": s5l_id,
+            "A:\\LUT\\002.S5L": s5l_to,
+            "A:\\LUT\\003.S5L": s5l_nc,
+            "A:\\LUT\\004.S5L": bytes(s5l_bad),
+        }
+        # Use a pristine buffer per shot so the same-address CDU retry cache
+        # can't mistake a rewound input for a previously processed frame.
+        preview_y, preview_c = 0x10400000, 0x10600000
+        commit_y, commit_c = 0x10800000, 0x10A00000
+        released_y, released_c = 0x10C00000, 0x10E00000
+        qb, g, h, _, canvas, key = boot_lut17(quick_sd, (
+            (y_in_path, preview_y), (c_in_path, preview_c),
+            (y_in_path, released_y), (c_in_path, released_c),
+        ))
+        try:
+            fn2_addr = 0x08AA82C2
+            shutter_addr = 0x08AA819C
+            suppress_addr = 0x08AA45B5
+            heartbeat = 0x06475E62
+            systim_addr = 0x08AB6394
+            systim_ms = 1000
+            stock_slot = 0x0E001200
+            slot_addr = 0x08A9D47C + 4
+            flash_fn2 = 0x066B1244
+            stock_flash_fn2 = g.rmem(flash_fn2, 4)
+            assert stock_flash_fn2 == bytes.fromhex("2de9fc41")
+
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(stock_slot, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(slot_addr, struct.pack("<I", stock_slot))
+            g.bp(heartbeat + 4)
+
+            def pulse(count: int = 1):
+                nonlocal systim_ms
+                for _ in range(count):
+                    systim_ms += 10
+                    g.wmem(systim_addr, struct.pack("<I", systim_ms))
+                    vq.run_thumb(g, heartbeat, 0x0A002FF0, {heartbeat + 4}, h)
+
+            def fn2_press():
+                g.wmem(fn2_addr, b"\x01\x00")
+                pulse()
+                g.wmem(fn2_addr, b"\x00\x00")
+                pulse()
+
+            def physical(*, b0: int = 0, b1: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, result = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return result
+
+            def active_slot() -> int:
+                return struct.unpack("<I", g.rmem(slot_addr, 4))[0]
+
+            preview_bytes = bake_s5l.S5L_BEEF9_SIZE
+
+            def expected_preview(s5l: bytes) -> bytes:
+                start = bake_s5l.S5L_HEADER_SIZE
+                return s5l[start:start + preview_bytes]
+
+            q_menu, back, play, shutter_half = 0x2000, 0x80, 0x20, 0x100
+
+            def back_press():
+                assert physical(b0=back, b1=0x1000) == 1
+                pulse()
+
+            wheel_right, wheel_left = 0x08000000, 0x04000000
+            key(b0=0)
+            key(b0=q_menu)
+            fn2_press()
+            assert active_slot() == stock_slot, "Quick LUT must default to off"
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(b0=0)
+            for _ in range(11):
+                key(b0=K_DOWN)
+            key(b0=K_SET)
+            key(b0=q_menu)
+            ui_addr = int(exp["g_ui_state"], 16)
+            assert vq.read_ui_state(g, ui_addr)["visible"] == 0
+            saved_config = {name: data for name, data in quick_sd.items() if "S5_UD_" in name}
+            baseline_jpeg = run_shot(qb, g, h, site=VA_CDU_B)
+
+            # A different Fn2 owner (e.g. the flash preview) takes precedence.
+            g.wmem(flash_fn2, b"\x00\x00\x00\x00")
+            fn2_press()
+            assert active_slot() == stock_slot, "Quick LUT opened alongside the flash Fn2 hook"
+            g.wmem(flash_fn2, stock_flash_fn2)
+
+            fn2_press()
+            assert active_slot() != stock_slot, "Fn2 failed to force LCD preview"
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id)
+
+            draw_fdl = h[0x072A09F0]
+            text_draws = []
+
+            def trace_fdl(g):
+                text_draws.append((canvas.fdl_paths[g.rreg(1)], tuple(canvas.matrices[0x1400]), g.rreg(2)))
+                draw_fdl(g)
+
+            h[0x072A09F0] = trace_fdl
+
+            def hud_frame():
+                # Each native swap can present a different back buffer.
+                canvas.fb[:, :, :] = (0.08, 0.08, 0.08, 1.0)
+                text_draws.clear()
+                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                return canvas.fb.copy(), tuple(text_draws)
+
+            def commit_count():
+                return vq.read_ui_state(g, ui_addr)["total_commits"]
+
+            pulse(6)
+            before_vg = canvas.snapshot_vg_state()
+            before_text = canvas.fdl_draws
+            before_frame, (before_title, before_caption) = hud_frame()
+            assert before_caption[0][1] == "半按/SET确认  返回取消  Q关闭LUT"
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_quick_hud_qemu.png")
+            assert canvas.snapshot_vg_state() == before_vg, "Quick HUD leaked OpenVG state"
+            assert canvas.fdl_draws > before_text, "Quick HUD did not render its label"
+
+            assert physical(b1=0x02) == 0, "Top dial must retain its native role"
+            before_commits = commit_count()
+            assert physical(b0=wheel_right) == 1
+            assert physical(b0=wheel_right) == 1
+            pulse()
+            assert commit_count() == before_commits, "Wheel requested a frame before publishing a LUT"
+            pending_frame, _ = hud_frame()
+            assert (pending_frame == before_frame).all(), "HUD changed while the LUT was still pending"
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id), "Rapid dial moved the ISP before settling"
+            pulse(4)
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_nc), "Dial did not preview the newest selection"
+            assert commit_count() == before_commits + 1, "Coalesced LUT should request exactly one HUD frame"
+            after_frame, (after_title, after_caption) = hud_frame()
+            # Host fonts can extend past the FDL origin. Compare the caption draw itself.
+            assert after_caption == before_caption, "LUT switch changed the fixed control hints"
+            assert after_title[0][1] != before_title[0][1], "Published LUT title did not change"
+            assert (after_frame != before_frame).any(), "Published LUT title did not change the HUD frame"
+
+            assert physical(b0=wheel_left) == 1
+            assert physical(b0=wheel_right) == 1
+            pulse(6)
+            assert commit_count() == before_commits + 1, "Unchanged LUT requested a HUD frame"
+            during_preview = run_shot(qb, g, h, site=VA_CDU_B, y_addr=preview_y, c_addr=preview_c)
+            assert during_preview == baseline_jpeg, "LUT preview changed unconfirmed JPEG"
+
+            back_press()
+            assert active_slot() == stock_slot, "Back did not restore native preview state"
+            assert physical(b0=back) == 0, "Back outside the HUD did not reach the native controls"
+            assert {name: data for name, data in quick_sd.items() if "S5_UD_" in name} == saved_config
+
+            fn2_press()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id)
+            assert physical(b0=wheel_left) == 1   # 1 wraps to corrupt slot 4
+            pulse(5)
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id), "CRC failure published a candidate"
+            _, (_, failed_caption) = hud_frame()
+            assert failed_caption == before_caption, "Load failure replaced the fixed control hints"
+            assert physical(b0=K_SET) == 1
+            pulse()
+            assert {name: data for name, data in quick_sd.items() if "S5_UD_" in name} == saved_config
+
+            assert physical(b0=wheel_left) == 1   # corrupt slot 4 -> slot 3
+            pulse(5)
+            assert physical(b1=0x4000) == 1  # Alternate physical Back bit
+            pulse()
+            assert active_slot() == stock_slot, "Alternate Back did not cancel"
+            assert physical(b0=wheel_right) == 0, "Wheel remained captured after Back"
+
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            key(b0=0)
+            for _ in range(3):
+                key(b0=K_DOWN)
+            key(b0=K_SET)  # Enable normal live preview, as on the camera
+            key(b0=q_menu)
+            saved_config = {name: data for name, data in quick_sd.items() if "S5_UD_" in name}
+
+            fn2_press()
+            assert physical(b0=wheel_right) == 1   # slot 1 -> slot 2
+            g.wmem(suppress_addr, b"\x01")
+            g.wmem(shutter_addr, b"\x01\x00")
+            pulse()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id), "Legacy shutter state confirmed a LUT without a shutter key event"
+            g.wmem(shutter_addr, b"\x00\x00")
+            assert physical(b0=shutter_half) == 0, "Half-press did not pass through to native autofocus"
+            pulse()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to), "Half-press did not commit the live LUT"
+            assert physical(b0=wheel_right) == 0, "Half-press did not close the temporary HUD"
+            assert {name: data for name, data in quick_sd.items() if "S5_UD_" in name} != saved_config
+
+            # Simulate an AF release with no photo taken and no Live View apply hook.
+            g.wmem(slot_addr, struct.pack("<I", stock_slot))
+            g.wmem(0x08CC576A, b"\x00\x00\x00")
+            pulse(5)
+            assert active_slot() == stock_slot, "Release sync ignored native View Assist suppression"
+            g.wmem(suppress_addr, b"\x00")
+            pulse(5)
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to), "Shutter release lost the confirmed live LUT"
+            after_release = run_shot(qb, g, h, site=VA_CDU_B, y_addr=released_y, c_addr=released_c)
+            assert after_release == (to100_y, to100_c), "Shooting after releasing the shutter lost the confirmed JPEG LUT"
+
+            # If the native recording view is temporarily blocked at the press,
+            # keep the user's request until the recording view is ready.
+            fn2_press()
+            assert physical(b0=wheel_left) == 1
+            pulse(5)
+            g.wmem(0x08AA0CA7, b"\x02")
+            g.wmem(suppress_addr, b"\x01")
+            assert physical(b0=shutter_half) == 0
+            pulse()
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(suppress_addr, b"\x00")
+            pulse(5)
+            assert physical(b0=wheel_right) == 0, "Deferred half-press did not close the HUD"
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id), "Release dropped a deferred confirmation"
+            fn2_press()
+            assert physical(b0=wheel_right) == 1
+            assert physical(b0=K_SET) == 1
+            pulse()
+        finally:
+            qb.__exit__(None, None, None)
+
+        next_shot = ((y_in_path, commit_y), (c_in_path, commit_c))
+        qb, g, h, _, _, key = boot_lut17(quick_sd, next_shot)
+        try:
+            photo_style_addr = 0x08CC1864
+            standard_style = b"\x00"
+            g.wmem(photo_style_addr, standard_style)
+            assert run_shot(qb, g, h, site=VA_CDU_B) == (to100_y, to100_c), "Quick selection did not persist across boot"
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(stock_slot, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(slot_addr, struct.pack("<I", stock_slot))
+            g.bp(heartbeat + 4)
+            key(b0=0)
+            key(b0=q_menu)
+            fn2_press()   # The enable setting also persisted
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to)
+            assert physical(b0=wheel_left) == 1
+            pulse(5)
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_id)
+            assert physical(b0=play) == 0, "Playback button did not pass through the HUD"
+            back_press()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to), "Back lost the previous live LUT"
+
+            fn2_press()
+            assert physical(b0=wheel_left) == 1
+            pulse(5)
+            calls_on_q = []
+            original_apply = h[VA_LV_LUT_APPLY]
+
+            def trace_q_apply(gg: vq.GDB):
+                calls_on_q.append(tuple(gg.rreg(i) for i in range(3)))
+                original_apply(gg)
+
+            h[VA_LV_LUT_APPLY] = trace_q_apply
+            assert physical(b0=q_menu) == 1
+            assert physical(b0=K_SET) == 1  # Queued Q takes precedence over SET
+            pulse()
+            assert calls_on_q == [(0, 0, 0)], "Q did not disable native view assist in one step"
+            assert g.rmem(photo_style_addr, 1) == standard_style, "Q changed the stock photo style"
+            assert active_slot() == stock_slot, "Q left a LUT in the native slot"
+            assert physical(b0=q_menu) == 0, "Q outside the HUD did not reach the native controls"
+            after_q = run_shot(qb, g, h, site=VA_CDU_B, y_addr=commit_y, c_addr=commit_c)
+            assert after_q == (orig_y, orig_c), "Q left the JPEG LUT enabled"
+            fn2_press()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to), "Fn2 forgot the committed LUT after Q"
+            back_press()
+            assert active_slot() == stock_slot, "Back did not restore passthrough after previewing the remembered LUT"
+        finally:
+            qb.__exit__(None, None, None)
+
+        # Move the remembered file from slot 2 to slot 3 during power-off.
+        quick_sd["A:\\LUT\\S5L.TXT"] = b"001.S5L\n003.S5L\n002.S5L\n004.S5L\n"
+        qb, g, h, _, _, key = boot_lut17(quick_sd, next_shot)
+        try:
+            assert run_shot(qb, g, h, site=VA_CDU_B) == (orig_y, orig_c), "Q did not persist bypass across boot"
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(stock_slot, struct.pack("<HH", 0xBEEF, 1))
+            g.wmem(slot_addr, struct.pack("<I", stock_slot))
+            g.bp(heartbeat + 4)
+            key(b0=0)
+            key(b0=back, b1=0x1000)
+            assert vq.read_ui_state(g, ui_addr)["visible"] == 0, "Back stopped dismissing the Luminol menu"
+            assert active_slot() == stock_slot, "Boot restored a disabled live LUT"
+            fn2_press()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to), "Restart or catalog reorder changed the remembered LUT"
+            assert physical(b0=K_SET) == 1
+            pulse()
+            assert g.rmem(active_slot(), preview_bytes) == expected_preview(s5l_to)
+            reenabled = run_shot(qb, g, h, site=VA_CDU_B, y_addr=commit_y, c_addr=commit_c)
+            assert reenabled == (to100_y, to100_c), "Fn2 failed to re-enable JPEG LUT after Q"
+
+            fn2_press()
+            assert physical(b0=wheel_left) == 1
+            pulse(5)
+            vq.run_thumb(g, core_shutdown_addr, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert active_slot() == stock_slot, "Unload left the preview installed"
+            assert g.rmem(heartbeat, 4) == prog_raw[heartbeat - 0x06280000:heartbeat - 0x06280000 + 4]
+            print("[PASS] QEMU Test 13 (Fn2, half-press and release, stable HUD, SET, Back, Q, recall, unload): 100% PASS!")
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -1601,7 +1912,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 12/12 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 13/13 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,21 @@
 
 #define ADDR_LIVE_CLOCK        0x08AA047Au /* Verified 0x06795EBE: u16 yr, u8 mon,day,hr,min,sec */
 
+/* V2.90 UI heartbeat is shared with Core. Fn2/shutter signals and the
+ * flash preview's dispatch fingerprint are already used by flash.s5p. */
+#define VA_QUICK_UI_HEARTBEAT  0x06475E62u
+#define ADDR_QUICK_FN2         0x08AA82C2u
+#define ADDR_QUICK_SHUTTER     0x08AA819Cu
+#define QUICK_SHUTTER_HALF     0x0001u
+#define QUICK_SHUTTER_FULL     0x0100u
+#define VA_FLASH_FN2_DISPATCH  0x066B1244u
+#define FLASH_FN2_STOCK_WORD   0x41FCE92Du
+#define QUICK_SETTLE_TICKS     3u
+#define QUICK_RELEASE_TICKS    3u
+#define QUICK_TITLE_FAILED     0x80000000u
+#define LUT_MODE_KV_KEY        "_ui.2"
+#define LUT_LAST_KV_KEY        "quick_last"
+
 #define FOURCC_LUT17           0x3731544Cu /* "LT17" */
 
 /* S5L1 binary container layout (17^3 = 22,660 B, 33^3 = 146,756 B, 32B-aligned blocks) */
@@ -175,6 +190,36 @@ static int32_t          s_lv_sync     = 0;   /* Optional Live View ISP 0xBEEF sy
 static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red Date Stamp format */
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
+static int32_t          s_quick_enabled;
+
+/* When input arrives in the same beat, exit commands take precedence. */
+enum { QUICK_NONE, QUICK_CONFIRM, QUICK_CANCEL, QUICK_OFF };
+
+/* Input callbacks queue intent. The UI heartbeat owns SD reads and LUT publication.
+ * Rendering reads the catalog and the small HUD state, never the staged buffer. */
+static struct {
+    S5UiHandle hud;
+    S5KvHandle cfg;
+    S5LLoadBuf *staged;
+    void (*next_heartbeat)(void);
+    volatile uint32_t open;
+    volatile int32_t steps;
+    volatile uint32_t action;
+    volatile uint32_t busy;
+    volatile uint32_t stopping;
+    volatile uint32_t title;
+    uint32_t selected;
+    uint32_t preview_mode;
+    uint32_t staged_mode;
+    uint8_t load_error;
+    uint8_t grid;
+    uint8_t settle;
+    uint8_t fn2_down;
+    volatile uint32_t shutter_confirm;
+    uint8_t release_ticks;
+} s_quick;
+
+static void quick_shutdown(void);
 
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
@@ -354,55 +399,65 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
     112, 221, 113, 222, 114, 223, 115, 224, 124
 };
 
-/* Pack active 9^3 0xBEEF ISP Live View table from pristine s_lut_buf->beef9 (100% or
- * fast RGB linear blend at <100% strength), falling back to YCbCr sampling if needed.
- * Keeps s_beef_act[0..1] == {0xBEEF, 1} intact throughout rebuilds and cleans D-Cache. */
+static int has_baked_beef9(const S5LLoadBuf *lut) {
+    return (lut->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
+           lut->beef9[0] == 0xBEEFu && lut->beef9[1] == 1u;
+}
+
+/* Blend a validated .S5L preview into the stable ISP table. */
+static void blend_baked_beef9(uint16_t *dst, const uint16_t *raw, int32_t pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    if (pct == 100) {
+        for (uint32_t i = 2u; i < S5L_BEEF9_WORDS; ++i)
+            dst[i] = raw[i];
+    } else {
+        uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
+        uint32_t inv   = 256u - alpha;
+        for (uint32_t i = 2u + 729u * 2u; i < S5L_BEEF9_WORDS; ++i)
+            dst[i] = 0u;
+        for (uint32_t bi = 0u; bi < 9u; ++bi) {
+            uint32_t id_b6 = (bi * 63u + 4u) >> 3;
+            for (uint32_t gi = 0u; gi < 9u; ++gi) {
+                uint32_t id_g6 = (gi * 63u + 4u) >> 3;
+                for (uint32_t ri = 0u; ri < 9u; ++ri) {
+                    uint32_t id_r6 = (ri * 63u + 4u) >> 3;
+                    uint32_t slot = BEEF9_SLOT_OFF[bi * 81u + gi * 9u + ri];
+                    uint32_t w0 = raw[2u + slot * 2u];
+                    uint32_t w1 = raw[2u + slot * 2u + 1u];
+                    uint32_t r6 = (((w0 & 0x3Fu) * alpha) + id_r6 * inv + 128u) >> 8;
+                    uint32_t b6 = ((((w0 >> 6) & 0x3Fu) * alpha) + id_b6 * inv + 128u) >> 8;
+                    uint32_t g6_raw = ((w0 >> 12) & 0x0Fu) | ((w1 & 0x03u) << 4);
+                    uint32_t g6 = ((g6_raw * alpha) + id_g6 * inv + 128u) >> 8;
+                    dst[2u + slot * 2u]      = (uint16_t)((r6 & 0x3Fu) | ((b6 & 0x3Fu) << 6) | ((g6 & 0x0Fu) << 12));
+                    dst[2u + slot * 2u + 1u] = (uint16_t)((g6 >> 4) & 0x03u);
+                }
+            }
+        }
+    }
+}
+
+static void publish_beef9(void) {
+    s_beef_act[0] = 0xBEEFu;
+    s_beef_act[1] = 1u;
+    s5_dmb_sy();
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean((uint32_t)(uintptr_t)s_beef_act, S5L_BEEF9_WORDS * 2u);
+    s_lv.pending_dirty = 1u;
+    s_beef_ready = 1u;
+}
+
+/* Rebuild the preview for the committed JPEG LUT and its strength. */
 static void rebuild_beef9_active(void) {
     if (!s_lut_ready || !s_lut_buf) {
         s_beef_ready = 0u;
         return;
     }
 
-    int32_t pct = s_strength;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-
-    if ((s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
-        s_lut_buf->beef9[0] == 0xBEEFu && s_lut_buf->beef9[1] == 1u) {
-        if (pct == 100) {
-            for (uint32_t i = 2u; i < S5L_BEEF9_WORDS; ++i)
-                s_beef_act[i] = s_lut_buf->beef9[i];
-        } else {
-            uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
-            uint32_t inv   = 256u - alpha;
-            for (uint32_t i = 2u + 729u * 2u; i < S5L_BEEF9_WORDS; ++i)
-                s_beef_act[i] = 0u;
-            for (uint32_t bi = 0u; bi < 9u; ++bi) {
-                uint32_t id_b6 = (bi * 63u + 4u) >> 3;
-                for (uint32_t gi = 0u; gi < 9u; ++gi) {
-                    uint32_t id_g6 = (gi * 63u + 4u) >> 3;
-                    for (uint32_t ri = 0u; ri < 9u; ++ri) {
-                        uint32_t id_r6 = (ri * 63u + 4u) >> 3;
-                        uint32_t slot = BEEF9_SLOT_OFF[bi * 81u + gi * 9u + ri];
-                        uint32_t w0 = s_lut_buf->beef9[2u + slot * 2u];
-                        uint32_t w1 = s_lut_buf->beef9[2u + slot * 2u + 1u];
-                        uint32_t r6 = (((w0 & 0x3Fu) * alpha) + id_r6 * inv + 128u) >> 8;
-                        uint32_t b6 = ((((w0 >> 6) & 0x3Fu) * alpha) + id_b6 * inv + 128u) >> 8;
-                        uint32_t g6_raw = ((w0 >> 12) & 0x0Fu) | ((w1 & 0x03u) << 4);
-                        uint32_t g6 = ((g6_raw * alpha) + id_g6 * inv + 128u) >> 8;
-                        s_beef_act[2u + slot * 2u]      = (uint16_t)((r6 & 0x3Fu) | ((b6 & 0x3Fu) << 6) | ((g6 & 0x0Fu) << 12));
-                        s_beef_act[2u + slot * 2u + 1u] = (uint16_t)((g6 >> 4) & 0x03u);
-                    }
-                }
-            }
-        }
-        s_beef_act[0] = 0xBEEFu;
-        s_beef_act[1] = 1u;
-        __asm__ volatile("dmb sy" ::: "memory");
-        if (s_api && s_api->dcache_clean)
-            s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef_act[0], S5L_BEEF9_WORDS * 2u);
-        s_lv.pending_dirty = 1u;
-        s_beef_ready = 1u;
+    if (has_baked_beef9(s_lut_buf)) {
+        blend_baked_beef9(s_beef_act, s_lut_buf->beef9, s_strength);
+        publish_beef9();
         return;
     }
 
@@ -467,13 +522,7 @@ static void rebuild_beef9_active(void) {
             }
         }
     }
-    s_beef_act[0] = 0xBEEFu;
-    s_beef_act[1] = 1u;
-    __asm__ volatile("dmb sy" ::: "memory");
-    if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean((uint32_t)(uintptr_t)&s_beef_act[0], S5L_BEEF9_WORDS * 2u);
-    s_lv.pending_dirty = 1u;
-    s_beef_ready = 1u;
+    publish_beef9();
 }
 
 /* Blend pristine s_lut_buf->ycbcr_raw -> active s_lut_buf->ycbcr according to s_strength (0..100%)
@@ -535,8 +584,9 @@ static void rebuild_active_lut(void) {
  * ============================================================================ */
 
 static int lv_lut_should_enable(uint32_t style) {
-    return s_lv_sync && s_enabled && s_mode != MODE_OFF &&
-           s_strength > 0 && s_beef_ready &&
+    int selected = (s_lv_sync && s_mode != MODE_OFF) ||
+                   (__atomic_load_n(&s_quick.open, __ATOMIC_ACQUIRE) != 0u);
+    return selected && s_enabled && s_strength > 0 && s_beef_ready &&
            s5_lv_lut_beef_valid(&s_lv) &&
            s5_photo_style_matches_lut((uint8_t)style, s_all_styles);
 }
@@ -1628,6 +1678,40 @@ static void __attribute__((noinline)) save_cached_s5l(const char *cache_path, ui
     s_api->file_close(wfd);
 }
 
+/* Error codes match the normal catalog loader and leave the caller's active LUT intact. */
+static uint8_t read_baked_s5l(const char *path, S5LLoadBuf *lut, uint8_t *grid) {
+    uint32_t got = 0u;
+    if (s_api->file_read_all(path, lut, S5L33_TOTAL_SIZE + 1u, &got) != 0 || got == 0u)
+        return 1u;
+    if (got < S5L_HEADER_SIZE || lut->hdr.magic != S5L_MAGIC || lut->hdr.version != S5L_VERSION)
+        return 2u;
+
+    if ((lut->hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
+        *grid = 33u;
+    else if ((lut->hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
+        *grid = 17u;
+    else
+        return 2u;
+
+    const uint8_t *body = (const uint8_t *)lut + S5L_HEADER_SIZE;
+    if (calc_crc32(body, got - S5L_HEADER_SIZE) != lut->hdr.crc32)
+        return 3u;
+
+    mem_copy_u8(lut->ycbcr_raw, lut->ycbcr, (got - S5L_HEADER_SIZE) - sizeof(lut->beef9));
+    lut->hdr.title[23] = '\0';
+    return 0u;
+}
+
+static void accept_loaded_lut(const S5LutEntry *entry, uint8_t grid) {
+    s_sd_err = 0u;
+    s_loaded_drv = entry->drv;
+    s_lut_grid = grid;
+    s_lut_buf->hdr.title[23] = '\0';
+    str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : entry->title,
+             sizeof(s_active_title));
+    s_lut_ready = 1u;
+}
+
 static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
     s_last_rebaked = 0u;
     if (idx_0based >= s_catalog_cnt || !s_api) {
@@ -1644,32 +1728,9 @@ static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
 
     uint8_t grid = 0u;
     if (e->fmt == LUT_FMT_S5L) {
-        uint32_t got = 0u;
-        uint32_t max_read = S5L33_TOTAL_SIZE + 1u;
-        if (max_read > (uint32_t)sizeof(S5LLoadBuf))
-            max_read = (uint32_t)sizeof(S5LLoadBuf);
-        if (s_api->file_read_all(path, s_lut_buf, max_read, &got) != 0 || got == 0u) {
-            s_sd_err = 1u;
+        s_sd_err = read_baked_s5l(path, s_lut_buf, &grid);
+        if (s_sd_err != 0u)
             return 0;
-        }
-        if (s_lut_buf->hdr.magic == S5L_MAGIC && s_lut_buf->hdr.version == S5L_VERSION) {
-            if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR33) != 0u && got == S5L33_TOTAL_SIZE)
-                grid = 33u;
-            else if ((s_lut_buf->hdr.flags & S5L_FLAG_YCBCR17) != 0u && got == S5L17_TOTAL_SIZE)
-                grid = 17u;
-        }
-        if (grid == 0u) {
-            s_sd_err = 2u;
-            return 0;
-        }
-        const uint8_t *body = ((const uint8_t *)s_lut_buf) + S5L_HEADER_SIZE;
-        uint32_t crc = calc_crc32(body, got - S5L_HEADER_SIZE);
-        if (crc != s_lut_buf->hdr.crc32) {
-            s_sd_err = 3u;
-            return 0;
-        }
-        uint32_t nodes = (uint32_t)grid * (uint32_t)grid * (uint32_t)grid;
-        mem_copy_u8(s_lut_buf->ycbcr_raw, s_lut_buf->ycbcr, nodes * 4u);
     } else {
         char cache_path[32];
         build_cache_path(cache_path, e->drv, e->fname, e->fmt);
@@ -1690,14 +1751,7 @@ static int __attribute__((noinline)) load_catalog_s5l(uint32_t idx_0based) {
         }
     }
 
-    s_sd_err = 0u;
-    s_loaded_drv = e->drv;
-    s_lut_grid = grid;
-    s_lut_ready = 1u;
-    /* NOTE: s_beef_ready is published ONLY by rebuild_beef9_active() AFTER s_beef_act
-     * is fully populated and D-Cache cleaned (never before!). */
-    s_lut_buf->hdr.title[23] = '\0';
-    str_copy(s_active_title, s_lut_buf->hdr.title[0] ? s_lut_buf->hdr.title : e->title, sizeof(s_active_title));
+    accept_loaded_lut(e, grid);
     return 1;
 }
 
@@ -1829,6 +1883,406 @@ static void apply_current_mode(void) {
     }
     lut17_sync_photo_state();
     sync_liveview_isp();
+}
+
+/* Quick LUT previews use the original ISP slot and a separate, validated SD buffer.
+ * SET applies to JPEG and Q switches to passthrough. Both save the selected mode. */
+static uint32_t quick_next_baked(uint32_t mode, int32_t direction) {
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+        if (direction > 0)
+            mode = (mode < s_catalog_cnt) ? mode + 1u : 1u;
+        else
+            mode = (mode > 1u) ? mode - 1u : s_catalog_cnt;
+        if (s_catalog[mode - 1u].fmt == LUT_FMT_S5L)
+            return mode;
+    }
+    return MODE_OFF;
+}
+
+static int quick_can_run(void) {
+    return s_quick_enabled && s_enabled && s_strength > 0 &&
+           !s_api->ui_is_open() && s5_lv_read_disp_mode(&s_lv) != 2u &&
+           *(const volatile uint32_t *)(uintptr_t)VA_FLASH_FN2_DISPATCH == FLASH_FN2_STOCK_WORD &&
+           s5_photo_style_matches_lut(s5_lv_read_photo_style(&s_lv), s_all_styles);
+}
+
+static void quick_close(void) {
+    if (!__atomic_exchange_n(&s_quick.open, 0u, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_store_n(&s_quick.shutter_confirm, 0u, __ATOMIC_RELAXED);
+    if (s_quick.preview_mode != (uint32_t)s_mode)
+        rebuild_beef9_active();
+    sync_liveview_isp();
+    (void)s_api->ui_set_hud_visible(s_quick.hud, 0);
+}
+
+static uint16_t quick_read_shutter(void) {
+    return *(const volatile uint16_t *)(uintptr_t)ADDR_QUICK_SHUTTER;
+}
+
+static int quick_check_context(uint16_t shutter) {
+    if (quick_can_run())
+        return 1;
+    /* A transient firmware state during a half-press must not discard the request. */
+    if (!__atomic_load_n(&s_quick.shutter_confirm, __ATOMIC_ACQUIRE) || s_api->ui_is_open() ||
+        (!(shutter & (QUICK_SHUTTER_HALF | QUICK_SHUTTER_FULL)) && !s5_lv_read_suppress(&s_lv)))
+        quick_close();
+    return 0;
+}
+
+static void quick_sync_after_release(uint16_t shutter) {
+    if (s_quick.release_ticks == 0u)
+        return;
+    if ((shutter & (QUICK_SHUTTER_HALF | QUICK_SHUTTER_FULL)) ||
+        s5_lv_read_suppress(&s_lv) || s5_lv_read_disp_mode(&s_lv) == 2u) {
+        s_quick.release_ticks = QUICK_RELEASE_TICKS;
+        return;
+    }
+
+    /* Native AF can reset View Assist during release without reaching the apply hook. */
+    if (--s_quick.release_ticks == 0u && s_lv_sync)
+        sync_liveview_isp();
+}
+
+static uint32_t quick_remembered_mode(void) {
+    char name[S5_DIR_NAME_MAX + 2u];
+    uint32_t len = 0u;
+    if (s_quick.cfg == S5_KV_INVALID_HANDLE ||
+        s_api->kv_get_str(s_quick.cfg, LUT_LAST_KV_KEY, name, sizeof(name), &len) != S5_KV_OK ||
+        len < 3u || name[1] != ':')
+        return MODE_OFF;
+
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+        const S5LutEntry *entry = &s_catalog[i];
+        if (entry->fmt == LUT_FMT_S5L && name[0] == (entry->drv == 0u ? 'A' : 'B') &&
+            str_eq_ci(name + 2u, entry->fname))
+            return i + 1u;
+    }
+    return MODE_OFF;
+}
+
+static void quick_open(void) {
+    uint32_t first = quick_next_baked(MODE_OFF, 1);
+    if (first == MODE_OFF) {
+        s_api->ui_toast("快切需要预烘焙的 S5L", 1500u);
+        return;
+    }
+
+    uint32_t current = (uint32_t)s_mode;
+    if (!s_lut_ready || current == MODE_OFF || s_catalog[current - 1u].fmt != LUT_FMT_S5L) {
+        current = quick_remembered_mode();
+        if (current == MODE_OFF)
+            current = first;
+    }
+    s_quick.selected = current;
+    s_quick.preview_mode = s_lut_ready ? (uint32_t)s_mode : MODE_OFF;
+    s_quick.staged_mode = MODE_OFF;
+    s_quick.load_error = 0u;
+    s_quick.settle = 0u;
+    __atomic_store_n(&s_quick.shutter_confirm, 0u, __ATOMIC_RELAXED);
+    s_quick.release_ticks = 0u;
+    __atomic_store_n(&s_quick.steps, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_quick.action, QUICK_NONE, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_quick.title, s_quick.preview_mode, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_quick.open, 1u, __ATOMIC_RELEASE);
+    if (s_api->ui_set_hud_visible(s_quick.hud, 1) != 0) {
+        __atomic_store_n(&s_quick.open, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    sync_liveview_isp();
+}
+
+static int quick_load(uint32_t mode) {
+    if (s_quick.staged_mode == mode)
+        return 1;
+    if (!s_quick.staged)
+        s_quick.staged = (S5LLoadBuf *)s_api->heap_alloc((uint32_t)sizeof(S5LLoadBuf), 64u);
+    if (!s_quick.staged)
+        return 0;
+
+    const S5LutEntry *entry = &s_catalog[mode - 1u];
+    char path[80];
+    build_lut_path(path, entry->drv, entry->fname);
+    s_quick.staged_mode = MODE_OFF;
+    if (read_baked_s5l(path, s_quick.staged, &s_quick.grid) != 0u ||
+        !has_baked_beef9(s_quick.staged))
+        return 0;
+    s_quick.staged_mode = mode;
+    return 1;
+}
+
+static int quick_save_last(uint32_t mode) {
+    if (mode == MODE_OFF || mode > s_catalog_cnt || s_catalog[mode - 1u].fmt != LUT_FMT_S5L)
+        return S5_KV_OK;
+    const S5LutEntry *entry = &s_catalog[mode - 1u];
+    char name[S5_DIR_NAME_MAX + 2u];
+    name[0] = entry->drv == 0u ? 'A' : 'B';
+    name[1] = ':';
+    str_copy(name + 2u, entry->fname, sizeof(name) - 2u);
+    return s_api->kv_set_str(s_quick.cfg, LUT_LAST_KV_KEY, name);
+}
+
+static void quick_save_mode(uint32_t last_mode, const char *error) {
+    s_api->ui_mark_cfg_dirty();
+    if (s_quick.cfg == S5_KV_INVALID_HANDLE ||
+        s_api->kv_set_i32(s_quick.cfg, LUT_MODE_KV_KEY, s_mode) != S5_KV_OK ||
+        quick_save_last(last_mode) != S5_KV_OK ||
+        s_api->kv_flush() != S5_KV_OK)
+        s_api->ui_toast(error, 1500u);
+}
+
+static void quick_disable(void) {
+    uint32_t last_mode = s_lut_ready ? (uint32_t)s_mode : MODE_OFF;
+    __atomic_store_n(&s_quick.open, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_quick.shutter_confirm, 0u, __ATOMIC_RELAXED);
+    s_quick.release_ticks = 0u;
+    s_mode = MODE_OFF;
+    s_prof.dim_w = 0u;
+    apply_current_mode();
+    (void)s_api->ui_set_hud_visible(s_quick.hud, 0);
+    quick_save_mode(last_mode, "LUT 已关闭，配置保存失败");
+}
+
+static void quick_commit(uint32_t mode) {
+    if (mode == (uint32_t)s_mode && s_lut_ready) {
+        quick_close();
+        return;
+    }
+
+    /* The complete file was already checked; commit without a second SD read. */
+    lut17_drain_cdu_for_reconfig();
+    s_lut_ready = 0u;
+    s5_dmb_sy();
+    S5LLoadBuf *previous = s_lut_buf;
+    s_lut_buf = s_quick.staged;
+    s_quick.staged = previous;
+    s_quick.staged_mode = MODE_OFF;
+    s_mode = (int32_t)mode;
+    s_prof.dim_w = 0u;
+    s_last_rebaked = 0u;
+    accept_loaded_lut(&s_catalog[mode - 1u], s_quick.grid);
+    rebuild_active_lut();
+    s_quick.preview_mode = mode;  /* The committed table is already in s_beef_act. */
+    lut17_sync_photo_state();
+    quick_close();
+    quick_save_mode(mode, "LUT 已应用，配置保存失败");
+}
+
+static void quick_update_title(uint32_t title) {
+    if (__atomic_load_n(&s_quick.title, __ATOMIC_RELAXED) == title)
+        return;
+    __atomic_store_n(&s_quick.title, title, __ATOMIC_RELEASE);
+    s_api->ui_invalidate();
+}
+
+static void quick_process(void) {
+    uint8_t fn2_down = *(const volatile uint16_t *)(uintptr_t)ADDR_QUICK_FN2 != 0u;
+    uint16_t shutter = quick_read_shutter();
+    int fn2_pressed = fn2_down && !s_quick.fn2_down;
+    s_quick.fn2_down = fn2_down;
+    quick_sync_after_release(shutter);
+    uint32_t action = QUICK_NONE;
+    if (s_quick.open) {
+        action = __atomic_exchange_n(&s_quick.action, QUICK_NONE, __ATOMIC_ACQ_REL);
+        if (action == QUICK_OFF) {
+            quick_disable();
+            return;
+        }
+        if (action == QUICK_CANCEL) {
+            quick_close();
+            return;
+        }
+    }
+    if (!quick_check_context(shutter))
+        return;
+    if (fn2_pressed) {
+        if (s_quick.open)
+            quick_close();
+        else if (!(shutter & (QUICK_SHUTTER_HALF | QUICK_SHUTTER_FULL)))
+            quick_open();
+        return;
+    }
+    if (!s_quick.open)
+        return;
+
+    if (__atomic_load_n(&s_quick.shutter_confirm, __ATOMIC_ACQUIRE))
+        action = QUICK_CONFIRM;
+    if (action != QUICK_CONFIRM && (shutter & QUICK_SHUTTER_FULL)) {
+        quick_close();
+        return;
+    }
+
+    int32_t steps = __atomic_exchange_n(&s_quick.steps, 0, __ATOMIC_ACQ_REL);
+    if (steps != 0) {
+        int32_t direction = (steps > 0) ? 1 : -1;
+        uint32_t mode = s_quick.selected;
+        /* Bound one UI beat even if an input source queues an extreme burst. */
+        if (steps > (int32_t)MAX_SD_LUTS) steps = (int32_t)MAX_SD_LUTS;
+        if (steps < -(int32_t)MAX_SD_LUTS) steps = -(int32_t)MAX_SD_LUTS;
+        while (steps != 0) {
+            mode = quick_next_baked(mode, direction);
+            steps -= direction;
+        }
+        if (mode != s_quick.selected) {
+            s_quick.selected = mode;
+            s_quick.load_error = 0u;
+            s_quick.settle = QUICK_SETTLE_TICKS;
+        }
+    }
+
+    uint32_t mode = s_quick.selected;
+    if (s_quick.load_error) {
+        __atomic_store_n(&s_quick.shutter_confirm, 0u, __ATOMIC_RELAXED);
+        return;
+    }
+    if (action != QUICK_CONFIRM && s_quick.preview_mode == mode) {
+        quick_update_title(mode);
+        return;
+    }
+    if (action != QUICK_CONFIRM && s_quick.settle != 0u) {
+        --s_quick.settle;
+        return;
+    }
+
+    int committed = (mode == (uint32_t)s_mode && s_lut_ready);
+    int loaded = committed || quick_load(mode);
+    if (__atomic_load_n(&s_quick.stopping, __ATOMIC_ACQUIRE)) {
+        quick_close();
+        return;
+    }
+    /* A cancel or Q queued during SD I/O takes precedence on the next beat. */
+    if (__atomic_load_n(&s_quick.action, __ATOMIC_ACQUIRE) >= QUICK_CANCEL)
+        return;
+    if (!quick_check_context(quick_read_shutter()))
+        return;
+    if (!loaded) {
+        __atomic_store_n(&s_quick.shutter_confirm, 0u, __ATOMIC_RELAXED);
+        s_quick.load_error = 1u;
+        quick_update_title(mode | QUICK_TITLE_FAILED);
+        return;
+    }
+    uint32_t shutter_confirm = __atomic_load_n(&s_quick.shutter_confirm, __ATOMIC_ACQUIRE);
+    if (shutter_confirm)
+        action = QUICK_CONFIRM;
+    /* A new dial event during SD I/O belongs to the next beat. */
+    if (action != QUICK_CONFIRM && __atomic_load_n(&s_quick.steps, __ATOMIC_ACQUIRE) != 0)
+        return;
+
+    if (action == QUICK_CONFIRM) {
+        if (shutter_confirm)
+            s_quick.release_ticks = QUICK_RELEASE_TICKS;
+        quick_commit(mode);
+        return;
+    }
+    if (committed)
+        rebuild_beef9_active();
+    else {
+        blend_baked_beef9(s_beef_act, s_quick.staged->beef9, s_strength);
+        publish_beef9();
+    }
+    s_quick.preview_mode = mode;
+    sync_liveview_isp();
+    quick_update_title(mode);
+}
+
+static void quick_heartbeat(void) {
+    if (s_quick.next_heartbeat)
+        s_quick.next_heartbeat();
+    if (__atomic_load_n(&s_quick.stopping, __ATOMIC_ACQUIRE) ||
+        (!s_quick_enabled && !s_quick.open) ||
+        __atomic_exchange_n(&s_quick.busy, 1u, __ATOMIC_ACQUIRE))
+        return;
+    if (!__atomic_load_n(&s_quick.stopping, __ATOMIC_ACQUIRE))
+        quick_process();
+    __atomic_store_n(&s_quick.busy, 0u, __ATOMIC_RELEASE);
+}
+
+static void quick_shutdown(void) {
+    __atomic_store_n(&s_quick.stopping, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&s_quick.busy, __ATOMIC_ACQUIRE))
+        s_api->yield_ms(1u);
+    if (__atomic_exchange_n(&s_quick.open, 0u, __ATOMIC_ACQ_REL))
+        (void)s_api->ui_set_hud_visible(s_quick.hud, 0);
+    if (s_quick.staged) {
+        s_api->heap_free(s_quick.staged);
+        s_quick.staged = 0;
+    }
+}
+
+static void quick_request_action(uint32_t action) {
+    uint32_t pending = __atomic_load_n(&s_quick.action, __ATOMIC_RELAXED);
+    while (pending < action &&
+           !__atomic_compare_exchange_n(&s_quick.action, &pending, action, 0,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+}
+
+static int quick_key(void *ctx, uint32_t key) {
+    (void)ctx;
+    if (!__atomic_load_n(&s_quick.open, __ATOMIC_ACQUIRE))
+        return S5_UI_HUD_KEY_PASSTHROUGH;
+    switch (key) {
+    /* Core maps the rear control wheel to UP/DOWN separately from the top dials. */
+    case S5_UI_KEY_UP:
+    case S5_UI_KEY_LEFT:
+        (void)__atomic_fetch_sub(&s_quick.steps, 1, __ATOMIC_RELAXED);
+        return S5_UI_HUD_KEY_CONSUMED;
+    case S5_UI_KEY_DOWN:
+    case S5_UI_KEY_RIGHT:
+        (void)__atomic_fetch_add(&s_quick.steps, 1, __ATOMIC_RELAXED);
+        return S5_UI_HUD_KEY_CONSUMED;
+    case S5_UI_KEY_SET:
+    case S5_UI_KEY_CENTER:
+        quick_request_action(QUICK_CONFIRM);
+        return S5_UI_HUD_KEY_CONSUMED;
+    case S5_UI_KEY_BACK:
+        quick_request_action(QUICK_CANCEL);
+        return S5_UI_HUD_KEY_CONSUMED;
+    case S5_UI_KEY_Q_MENU:
+        quick_request_action(QUICK_OFF);
+        return S5_UI_HUD_KEY_CONSUMED;
+    case S5_UI_KEY_SHUTTER_HALF:
+        __atomic_store_n(&s_quick.shutter_confirm, 1u, __ATOMIC_RELEASE);
+        return S5_UI_HUD_KEY_PASSTHROUGH;
+    default:
+        return S5_UI_HUD_KEY_PASSTHROUGH;
+    }
+}
+
+static void quick_render(void *ctx, int32_t width, int32_t height) {
+    (void)ctx;
+    if (!__atomic_load_n(&s_quick.open, __ATOMIC_ACQUIRE) || width < 400 || height < 300)
+        return;
+
+    uint32_t state = __atomic_load_n(&s_quick.title, __ATOMIC_ACQUIRE);
+    uint32_t mode = state & ~QUICK_TITLE_FAILED;
+    char title[48];
+    title[0] = '\0';
+    uint32_t pos = 0u;
+    if (mode != MODE_OFF) {
+        if (state & QUICK_TITLE_FAILED)
+            str_append(title, &pos, sizeof(title), "! ");
+        str_append_u32(title, &pos, sizeof(title), mode);
+        str_append(title, &pos, sizeof(title), "/");
+        str_append_u32(title, &pos, sizeof(title), s_catalog_cnt);
+        str_append(title, &pos, sizeof(title), "  ");
+        str_append(title, &pos, sizeof(title), s_catalog[mode - 1u].title);
+    }
+
+    int32_t x = (width - 360) / 2;
+    int32_t y = height - 122;
+    s_api->gfx_fill_rrect(x, y, 360, 65, 8, 0x141414FFu);
+    s_api->gfx_draw_text(x + 16, y + 6, 0u, S5_UI_COL_WHITE, title);
+    s_api->gfx_draw_text(x + 16, y + 35, 1u, S5_UI_COL_WHITE, "半按/SET确认  返回取消  Q关闭LUT");
+}
+
+static void set_quick_enabled(void *ctx, int32_t v) {
+    (void)ctx;
+    s_quick_enabled = v ? 1 : 0;
+    if (!s_quick_enabled)
+        return;
+    s_quick.fn2_down = *(const volatile uint16_t *)(uintptr_t)ADDR_QUICK_FN2 != 0u;
+    if (s_api->ui_is_open())
+        s_api->ui_toast("机身 Fn2 请设为关", 1500u);
 }
 
 /* ============================================================================
@@ -3289,6 +3743,7 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
 /* Hot-unload & warm-reboot cleanup: detach Photo effect (drains CDU & drops DAG refcount) ->
  * shutdown SMP workers -> restore LV Slot 1 -> free heap */
 static void lut17_on_deinit(void) {
+    quick_shutdown();
     s_enabled = 0;
     s_lv_sync = 0;
     s5_dmb_sy();
@@ -3790,6 +4245,31 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (api->ui_register_item(l1, &it_smp)   < 0) return -18;
     if (api->ui_register_item(l1, &it_stat)  < 0) return -16;
     if (api->ui_register_item(l1, &it_log)   < 0) return -17;
+
+    /* A Core without distinct HUD key events still supports the normal LUT workflow. */
+    S5HookId heartbeat_id = S5_HOOK_INVALID_ID;
+    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_register_hud_ex) + sizeof(api->ui_register_hud_ex)) &&
+        api->ui_register_hud_ex && api->ui_set_hud_visible && api->gfx_fill_rrect &&
+        api->gfx_draw_text && api->heap_alloc && api->heap_free &&
+        api->hook_bl(VA_QUICK_UI_HEARTBEAT, (void *)quick_heartbeat,
+                     &heartbeat_id, (void **)&s_quick.next_heartbeat) == S5_HOOK_OK) {
+        static const S5UiHudSpec quick_hud = {
+            .plugin_fourcc = FOURCC_LUT17, .name = "LUT快切",
+            .on_render = quick_render, .on_key = quick_key,
+        };
+        s_quick.hud = api->ui_register_hud_ex(&quick_hud, S5_UI_HUD_EXTENDED_KEYS);
+        if (s_quick.hud != S5_UI_INVALID_HANDLE) {
+            /* The KV service resolves the plugin namespace only during init. */
+            s_quick.cfg = api->kv_open_self();
+            static const S5UiItemSpec it_quick = {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 12u, .kind = S5_UI_TOGGLE,
+                .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Fn2 LUT快切",
+                .ctx = &s_quick_enabled, .get_val = get_i32, .set_val = set_quick_enabled,
+            };
+            (void)api->ui_register_item(l1, &it_quick);
+        }
+    }
 
     api->log_str("[lut17] initialized (CDU A/B + NEON + 3-Core SMP + PMU Profiler)\n");
     return 0;
