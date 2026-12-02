@@ -198,6 +198,83 @@ class MockPtpDriver:
         return rc, rpars, payload
 
 
+def verify_shake8(drv: MockPtpDriver, plugin: bytes) -> None:
+    g, handlers = drv.g, drv.hle_handlers
+    gate_call = 0x066866F8
+    highres_active = 0x08CC57C2
+    handheld_request = 0x08CC57C8
+    ibis_capability = 0x08AA1038
+    ibis_request = 0x08CC1831
+    capture_plan = 0x08CD0940
+    stock_call = g.rmem(gate_call, 8)
+    original_settings = {
+        address: g.rmem(address, size) for address, size in (
+            (highres_active, 1), (handheld_request, 1), (ibis_capability, 1),
+            (ibis_request, 1), (capture_plan, 24),
+        )
+    }
+
+    def select(requested: int = 1, capability: int = 1) -> int:
+        g.wmem(ibis_request, bytes([requested]))
+        g.wmem(ibis_capability, bytes([capability]))
+        _, selected = vq.run_thumb(
+            g, 0x066866EA, 0x0A002FF0, {RET_TRAP}, selector_handlers,
+            r0=1, r1=requested, lr=RET_TRAP,
+        )
+        return selected
+
+    def toggle() -> None:
+        for key in (0x100, s5_dev.UI_KEY_MAP["center"], 0x101):
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (key,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, handlers)
+
+    # Stub unrelated shooting restrictions and execute the original IBIS selector.
+    selector_handlers = dict(handlers)
+    camera_checks = (0x066B27DE, 0x066B1904, 0x066B232E, 0x066B2340)
+    for address in camera_checks:
+        selector_handlers[address] = lambda cpu: cpu.wreg(0, 0)
+        g.bp(address)
+    g.wmem(highres_active, b"\x01")
+    g.wmem(handheld_request, b"\x00")
+    g.wmem(capture_plan, bytes(24))
+
+    _, _, before_ping = drv.transact(s5_dev.OP_PING)
+    before = s5_dev.parse_devlink_info(before_ping)
+    assert before["plugins_loaded"] == 0
+    name = b"shake8.s5p".ljust(32, b"\x00")
+    payload = name + plugin
+    rc, params, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=payload)
+    assert rc == s5_dev.PTP_RC_OK and params[0] == 0
+    assert g.rmem(gate_call, 4) != stock_call[:4]
+
+    assert select() == 0, "The switch must default to off"
+    toggle()
+    assert select() == 1, "First high-resolution entry must work before the camera publishes its capture plan"
+    assert select(requested=0) == 0
+    assert select(capability=0xFF) == 0xFF
+    g.wmem(capture_plan, struct.pack("<6I", 0x501, 0x20000, 0, 0, 0, 8))
+    assert select() == 1
+    g.wmem(capture_plan + 20, struct.pack("<I", 16))
+    assert select() == 0
+    g.wmem(capture_plan, bytes(24))
+    toggle()
+    assert select() == 0
+
+    rc, params, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=name)
+    assert rc == s5_dev.PTP_RC_OK and params[0] == 0
+    assert g.rmem(gate_call, len(stock_call)) == stock_call
+    _, _, after_ping = drv.transact(s5_dev.OP_PING)
+    after = s5_dev.parse_devlink_info(after_ping)
+    for key in ("plugins_loaded", "hooks_active", "arena_used_bytes"):
+        assert after[key] == before[key], key
+    for address in camera_checks:
+        g.unbp(address)
+    for address, data in original_settings.items():
+        g.wmem(address, data)
+    print("[PASS] shake8: default off, cold-start entry, native 8-frame plan, and clean unload")
+
+
 def main() -> None:
     ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for DevLink"))
     args = ap.parse_args()
@@ -409,6 +486,7 @@ def main() -> None:
             rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
             assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
             print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+            verify_shake8(drv, (args.mods_dir / "shake8.s5p").read_bytes())
 
             # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
             big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)

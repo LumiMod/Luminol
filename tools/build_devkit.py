@@ -541,6 +541,7 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
+            "# shake8.s5p\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
             "# dualiso.s5p\n"
