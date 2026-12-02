@@ -1712,9 +1712,63 @@ static void test_dir_list(void) {
     assert(s5_dir_list("A:\\\\MODS", host_dir_test_cb, &c) == S5_ERR_INVAL);
 }
 
+typedef struct {
+    uint32_t last_key;
+    uint32_t calls;
+    int result;
+} HostHudKeys;
+
+static void host_hud_render(void *ctx, int32_t w, int32_t h) {
+    (void)ctx;
+    (void)w;
+    (void)h;
+}
+
+static int host_hud_key(void *ctx, uint32_t key) {
+    HostHudKeys *keys = ctx;
+    keys->last_key = key;
+    keys->calls++;
+    return keys->result;
+}
+
+static void test_hud_key_events(void) {
+    s5_ui_init();
+    HostHudKeys legacy = { .result = S5_UI_HUD_KEY_REDRAW };
+    HostHudKeys extended = { .result = S5_UI_HUD_KEY_CONSUMED };
+    S5UiHudSpec spec = {
+        .name = "HUD test",
+        .ctx = &legacy,
+        .on_render = host_hud_render,
+        .on_key = host_hud_key,
+    };
+    S5UiHandle old_hud = s5_ui_register_hud(&spec);
+    spec.ctx = &extended;
+    S5UiHandle new_hud = s5_ui_register_hud_ex(&spec, S5_UI_HUD_EXTENDED_KEYS);
+    assert(old_hud >= 0 && new_hud >= 0);
+    assert(s5_ui_register_hud_ex(&spec, 0x80000000u) == S5_UI_INVALID_HANDLE);
+    assert(s5_ui_set_hud_visible(old_hud, 1) == 0);
+    assert(s5_ui_set_hud_visible(new_hud, 1) == 0);
+
+    uint32_t commits = v_commit_calls;
+    assert(s5_ui_handle_key(S5_UI_KEY_SHUTTER_HALF) == 0);
+    assert(legacy.calls == 0u && extended.calls == 1u);
+    assert(extended.last_key == S5_UI_KEY_SHUTTER_HALF && v_commit_calls == commits);
+    assert(s5_ui_handle_key(S5_UI_KEY_Q_MENU) == 1);
+    assert(legacy.last_key == S5_UI_KEY_Q_MENU && v_commit_calls == commits + 1u);
+    assert(s5_ui_set_hud_visible(old_hud, 0) == 0);
+
+    commits = v_commit_calls;
+    assert(s5_ui_handle_key(S5_UI_KEY_BACK) == 1);
+    assert(extended.last_key == S5_UI_KEY_BACK && v_commit_calls == commits);
+    extended.result = S5_UI_HUD_KEY_REDRAW;
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);
+    assert(extended.last_key == S5_UI_KEY_SET && v_commit_calls == commits + 1u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
+    test_hud_key_events();
     test_kv_service();
     test_devlink_and_ownership();
     test_heap_service();

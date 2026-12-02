@@ -163,6 +163,8 @@ typedef struct {
     void          (*file_close)(uint32_t fd);
     /* Native Directory Enumeration (FAT32 + exFAT streaming via 0x065D3C72/0x065D3D62) */
     int           (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
+    /* Optional HUD key event extension. Check struct_size before calling. */
+    S5UiHandle    (*ui_register_hud_ex)(const S5UiHudSpec *spec, uint32_t flags);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

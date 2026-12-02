@@ -101,6 +101,7 @@ static const S5CoreApi g_core_api = {
     .file_seek                = s5_file_stream_seek,
     .file_close               = s5_file_stream_close,
     .dir_list                 = s5_dir_list,
+    .ui_register_hud_ex       = s5_ui_register_hud_ex,
 };
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;

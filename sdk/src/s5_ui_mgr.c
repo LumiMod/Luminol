@@ -72,7 +72,7 @@ typedef struct {
     uint8_t     used;
     int8_t      owner_slot;
     uint8_t     visible;
-    uint8_t     pad;
+    uint8_t     flags;
     uint32_t    last_check_ms;
     S5UiHudSpec spec;
 } S5UiHudSlot;
@@ -592,12 +592,18 @@ int s5_ui_unregister_item(S5UiHandle item) {
 }
 
 S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec) {
-    if (!spec || !spec->on_render) return S5_UI_INVALID_HANDLE;
+    return s5_ui_register_hud_ex(spec, 0u);
+}
+
+S5UiHandle s5_ui_register_hud_ex(const S5UiHudSpec *spec, uint32_t flags) {
+    if (!spec || !spec->on_render || (flags & ~S5_UI_HUD_EXTENDED_KEYS) != 0u)
+        return S5_UI_INVALID_HANDLE;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
         if (!s_huds[h].used) {
             s_huds[h].used = 1u;
             s_huds[h].owner_slot = (int8_t)s_loading_owner;
             s_huds[h].visible = 0u;
+            s_huds[h].flags = (uint8_t)flags;
             s_huds[h].last_check_ms = 0u;
             s_huds[h].spec = *spec;
             g_ui_state.hud_count++;
@@ -850,7 +856,34 @@ void s5_ui_reset_defaults(void) {
     s5_ui_toast("已恢复默认", 1200u);
 }
 
+static int ui_dispatch_hud_key(uint32_t key, int physical) {
+    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
+        S5UiHudSlot *hud = &s_huds[h];
+        if (!hud->used || !hud->visible || !hud->spec.on_key)
+            continue;
+        int extended = (hud->flags & S5_UI_HUD_EXTENDED_KEYS) != 0u;
+        if (key == S5_UI_KEY_SHUTTER_HALF) {
+            if (extended)
+                (void)hud->spec.on_key(hud->spec.ctx, key);
+            continue;  /* The original autofocus path always receives the packet. */
+        }
+
+        uint32_t delivered = key;
+        if (physical && !extended && (key == S5_UI_KEY_BACK || key == S5_UI_KEY_PLAY))
+            delivered = S5_UI_KEY_Q_MENU;
+        int result = hud->spec.on_key(hud->spec.ctx, delivered);
+        if (result != S5_UI_HUD_KEY_PASSTHROUGH) {
+            g_ui_state.key_events++;
+            if (!extended || result != S5_UI_HUD_KEY_CONSUMED)
+                ui_commit_now(1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int s5_ui_handle_key(uint32_t key) {
+    int dismiss = key == S5_UI_KEY_BACK || key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY;
     /* 0. Active Modal Dialog captures ALL keys exclusively until dismissed! */
     if (s_dialog.active) {
         g_ui_state.key_events++;
@@ -874,7 +907,7 @@ int s5_ui_handle_key(uint32_t key) {
             ui_commit_now(1);
             return 1;
         }
-        if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+        if (dismiss) {
             void (*cb)(void *, int32_t) = s_dialog_cb;
             void *ctx = s_dialog_ctx;
             s_dialog.active = 0u;
@@ -889,18 +922,8 @@ int s5_ui_handle_key(uint32_t key) {
     }
 
     /* 1. If control panel is closed, let active HUDs inspect the key first */
-    if (!g_ui_state.visible) {
-        for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
-            if (s_huds[h].used && s_huds[h].visible && s_huds[h].spec.on_key) {
-                if (s_huds[h].spec.on_key(s_huds[h].spec.ctx, key)) {
-                    g_ui_state.key_events++;
-                    ui_commit_now(1);
-                    return 1;
-                }
-            }
-        }
-        return 0;
-    }
+    if (!g_ui_state.visible)
+        return ui_dispatch_hud_key(key, 0);
 
     g_ui_state.key_events++;
     ui_sync_active_content_page(0);
@@ -929,7 +952,7 @@ int s5_ui_handle_key(uint32_t key) {
             }
         } else if (key == S5_UI_KEY_DISP) {
             s5_ui_reset_defaults();
-        } else if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+        } else if (dismiss) {
             s5_ui_close(1);
             return 1;
         }
@@ -952,7 +975,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_focus_zone = S5_UI_FOCUS_L1;
         } else if (key == S5_UI_KEY_DISP) {
             s5_ui_reset_defaults();
-        } else if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+        } else if (dismiss) {
             s5_ui_close(1);
             return 1;
         }
@@ -996,7 +1019,7 @@ int s5_ui_handle_key(uint32_t key) {
         ui_adjust_item(s_mgr_vis_ids[top->cursor], +1, 1);
     } else if (key == S5_UI_KEY_DISP) {
         s5_ui_reset_defaults();
-    } else if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+    } else if (dismiss) {
         if (g_ui_state.nav_depth > 1u) {
             g_ui_state.nav_depth--;
             ui_clamp_nav_top();
@@ -1683,14 +1706,14 @@ static int ui_try_install_postboot1_hooks(void) {
 #endif
 }
 
-static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
+static uint32_t ui_decode_phys_pkt(const uint32_t *pkt, int hud_only) {
     if (!pkt) return 0u;
     /* Official DC-S5 V2.9 bitmasks verified directly from 03_program.bin @ 0x06F10054..0x06F10278
      * and 0x0663EB5A:
      *   pkt[1] (+0x04 b0_trig) & pkt[2] (+0x08 b0_rep):
      *     bit0 (0x01)=KEY_LEFT, bit1 (0x02)=KEY_RIGHT, bit2 (0x04)=KEY_UP, bit3 (0x08)=KEY_DOWN,
      *     bit4 (0x10)=KEY_CENTER, bit5 (0x20)=KEY_PLAY, bit6 (0x40)=KEY_DISPLAY,
-     *     bit7 (0x80)=KEY_DELETE/BACK, bit13 (0x2000)=KEY_Q_MENU,
+     *     bit7 (0x80)=KEY_DELETE/BACK, bit8 (0x100)=KEY_SHUTTER_HALF, bit13 (0x2000)=KEY_Q_MENU,
      *     bit26 (0x04000000)=CONTROL_DIAL_LEFT (UP), bit27 (0x08000000)=CONTROL_DIAL_RIGHT (DOWN)
      *   pkt[5] (+0x14 b1_trig):
      *     bits 0,2,4,6 (0x55)=Front/Rear/Grip Dial CCW (DIAL_L),
@@ -1706,6 +1729,7 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     uint32_t b0_nav  = b0_trig | b0_rep;
     uint32_t b2_nav  = b2_trig | b2_rep;
 
+    if (hud_only && (b0_trig & 0x00000100u))                                         return S5_UI_KEY_SHUTTER_HALF;
     if ((b0_nav & 0x00000004u) || (b2_nav & 0x00000084u) || (b0_trig & 0x04000000u)) return S5_UI_KEY_UP;
     if ((b0_nav & 0x00000008u) || (b2_nav & 0x00000108u) || (b0_trig & 0x08000000u)) return S5_UI_KEY_DOWN;
     if ((b0_nav & 0x00000001u) || (b2_nav & 0x00000021u))                            return S5_UI_KEY_LEFT;
@@ -1714,7 +1738,9 @@ static uint32_t ui_decode_phys_pkt(const uint32_t *pkt) {
     if (b1_trig & 0x000000AAu)                                                       return S5_UI_KEY_DIAL_R;
     if ((b0_trig & 0x00000010u) || (b2_trig & 0x00000210u) || (b1_trig & 0x00200000u)) return S5_UI_KEY_CENTER;
     if (b0_trig & 0x00000040u)                                                       return S5_UI_KEY_DISP;
-    if ((b0_trig & 0x000020A0u) || (b1_trig & 0x00004000u))                          return S5_UI_KEY_Q_MENU;
+    if (b0_trig & 0x00002000u)                                                       return S5_UI_KEY_Q_MENU;
+    if ((b0_trig & 0x00000080u) || (b1_trig & 0x00004000u))                          return S5_UI_KEY_BACK;
+    if (b0_trig & 0x00000020u)                                                       return S5_UI_KEY_PLAY;
     return 0u;
 }
 
@@ -1736,7 +1762,7 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
 
     if ((g_ui_state.visible || g_ui_state.dialog_open) && pkt) {
         g_ui_state.blocked_phys_events++;
-        uint32_t key = ui_decode_phys_pkt(pkt);
+        uint32_t key = ui_decode_phys_pkt(pkt, 0);
         /* Guard against phantom/residual SET/RIGHT press right after opening Luminol */
         if (s_open_guard_until_ms != 0u) {
             if (g_ui_state.now_ms < s_open_guard_until_ms) {
@@ -1776,9 +1802,9 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(const uint
     }
 
     if (s5_ui_has_active_huds() && pkt) {
-        uint32_t key = ui_decode_phys_pkt(pkt);
+        uint32_t key = ui_decode_phys_pkt(pkt, 1);
         if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-            if (s5_ui_handle_key(key)) {
+            if (ui_dispatch_hud_key(key, 1)) {
                 s_last_consumed_seq = s_poll_seq;
                 g_ui_state.blocked_phys_events++;
                 return 1;
@@ -1803,7 +1829,7 @@ static int ui_intercept_phys_pkt(const uint32_t *pkt) {
     if (!g_ui_state.visible && !g_ui_state.dialog_open && !s5_ui_has_active_huds())
         return 0;
 
-    uint32_t key = ui_decode_phys_pkt(pkt);
+    uint32_t key = ui_decode_phys_pkt(pkt, !g_ui_state.visible && !g_ui_state.dialog_open);
     if (g_ui_state.visible || g_ui_state.dialog_open) {
         g_ui_state.blocked_phys_events++;
         if (s_open_guard_until_ms != 0u && g_ui_state.now_ms < s_open_guard_until_ms)
@@ -1817,7 +1843,7 @@ static int ui_intercept_phys_pkt(const uint32_t *pkt) {
 
     /* HUD-only mode: only block if HUD actively consumes the key */
     if (key != 0u && s_last_consumed_seq != s_poll_seq) {
-        if (s5_ui_handle_key(key)) {
+        if (ui_dispatch_hud_key(key, 1)) {
             s_last_consumed_seq = s_poll_seq;
             g_ui_state.blocked_phys_events++;
             return 1;

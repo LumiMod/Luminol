@@ -91,8 +91,10 @@ typedef enum {
 #define S5_UI_KEY_DIAL_L          16u        /* Top Front/Rear Dial CCW (step -1 in list / up in rail) */
 #define S5_UI_KEY_DIAL_R          17u        /* Top Front/Rear Dial CW  (step +1 in list / down in rail) */
 #define S5_UI_KEY_SET             58u
+#define S5_UI_KEY_BACK            0x80u      /* Physical Return/Delete, distinct from Q.MENU */
 #define S5_UI_KEY_OPEN_PANEL      0x100u     /* DevLink synthetic action: open Luminol panel */
 #define S5_UI_KEY_CLOSE_PANEL     0x101u     /* DevLink synthetic action: close Luminol panel */
+#define S5_UI_KEY_SHUTTER_HALF    0x102u     /* HUD notification, always passes to native AF */
 
 /* Declarative UI item descriptor passed to api->ui_register_item() */
 typedef struct S5UiItemSpec {
@@ -130,7 +132,13 @@ typedef struct S5UiItemSpec {
     int              (*is_visible)(void *ctx);
 } S5UiItemSpec;
 
-/* Independent viewfinder HUD overlay descriptor passed to api->ui_register_hud() */
+/* HUD input extension requested with api->ui_register_hud_ex(). */
+#define S5_UI_HUD_EXTENDED_KEYS   0x01u  /* Distinct Back/Play, half-press notification, optional redraw */
+#define S5_UI_HUD_KEY_PASSTHROUGH  0
+#define S5_UI_HUD_KEY_REDRAW       1
+#define S5_UI_HUD_KEY_CONSUMED     2  /* HUD controls its own invalidation */
+
+/* Independent viewfinder HUD overlay descriptor. */
 typedef struct S5UiHudSpec {
     uint32_t    plugin_fourcc;
     const char *name;
@@ -138,7 +146,7 @@ typedef struct S5UiHudSpec {
     uint16_t    reserved;
     void       *ctx;
     void      (*on_render)(void *ctx, int32_t surf_w, int32_t surf_h);
-    int       (*on_key)(void *ctx, uint32_t key); /* return 1=consumed, 0=passthrough */
+    int       (*on_key)(void *ctx, uint32_t key); /* S5_UI_HUD_KEY_* */
 } S5UiHudSpec;
 
 /* Modal dialog / popup descriptor passed to api->ui_show_dialog() */
@@ -342,6 +350,7 @@ S5UiHandle s5_ui_create_page(const char *title, uint32_t plugin_fourcc);
 S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec);
 int        s5_ui_unregister_item(S5UiHandle item);
 S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec);
+S5UiHandle s5_ui_register_hud_ex(const S5UiHudSpec *spec, uint32_t flags);
 int        s5_ui_set_hud_visible(S5UiHandle hud, int visible);
 
 void       s5_ui_invalidate(void);
