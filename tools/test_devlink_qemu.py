@@ -214,12 +214,12 @@ def verify_shake8(drv: MockPtpDriver, plugin: bytes) -> None:
         )
     }
 
-    def select(requested: int = 1, capability: int = 1) -> int:
+    def select(requested: int = 1, capability: int = 1, resolved: int = 1) -> int:
         g.wmem(ibis_request, bytes([requested]))
         g.wmem(ibis_capability, bytes([capability]))
         _, selected = vq.run_thumb(
             g, 0x066866EA, 0x0A002FF0, {RET_TRAP}, selector_handlers,
-            r0=1, r1=requested, lr=RET_TRAP,
+            r0=resolved, r1=requested, lr=RET_TRAP,
         )
         return selected
 
@@ -251,8 +251,16 @@ def verify_shake8(drv: MockPtpDriver, plugin: bytes) -> None:
     assert select() == 0, "The switch must default to off"
     toggle()
     assert select() == 1, "First high-resolution entry must work before the camera publishes its capture plan"
+    # Match the stock single-shot selector across its valid requests and modes.
+    for requested in (0, 1, 2, 0xFF):
+        for resolved in range(9):
+            g.wmem(highres_active, b"\x00")
+            native = select(requested=requested, resolved=resolved)
+            g.wmem(highres_active, b"\x01")
+            assert select(requested=requested, resolved=resolved) == native, (requested, resolved, native)
     assert select(requested=0) == 0
-    assert select(capability=0xFF) == 0xFF
+    assert select(requested=3, resolved=8) == 0
+    assert select(requested=0xFF, capability=0xFF, resolved=8) == 0xFF
     g.wmem(capture_plan, struct.pack("<6I", 0x501, 0x20000, 0, 0, 0, 8))
     assert select() == 1
     g.wmem(capture_plan + 20, struct.pack("<I", 16))

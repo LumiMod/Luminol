@@ -29,8 +29,12 @@ static uint32_t stabilizer_gate(void)
 {
     uint32_t blocked = s_stock_gate ? s_stock_gate() : 1u;
     if (blocked != 1u || !__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE) ||
-        stock_setting(HIGHRES_ACTIVE) != 1u || stock_setting(HANDHELD_REQUEST) != 0u ||
-        stock_setting(STABILIZER_REQUEST) != 1u)
+        stock_setting(HIGHRES_ACTIVE) != 1u || stock_setting(HANDHELD_REQUEST) != 0u)
+        return blocked;
+
+    /* For the stock enabled requests, let the selector use its lens-dependent mode. */
+    uint8_t requested = stock_setting(STABILIZER_REQUEST);
+    if (requested != 1u && requested != 2u && requested != 0xffu)
         return blocked;
 
     const volatile uint32_t *setup = (const volatile uint32_t *)(uintptr_t)CAPTURE_SETUP;
