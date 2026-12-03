@@ -534,12 +534,13 @@ def main() -> None:
             for psrc in plugin_srcs
         ]
 
-        # Write default explicit A:\MODS\LIST.TXT (strict FAT32 8.3; lut17 + v_patch enabled by default!)
+        # Write the default plugin list with strict FAT32 8.3 names.
         default_list = (
             "# Lumix DC-S5 Explicit Mod Startup & Chained Hook Order (FAT32 8.3)\n"
             "# ONLY plugins explicitly listed below are loaded (top -> bottom = 1st -> last in hook chain)\n"
             "lut17.s5p\n"
             "v_patch.s5p\n"
+            "hrexp.s5p\n"
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
