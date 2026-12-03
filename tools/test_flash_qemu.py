@@ -67,6 +67,7 @@ TTL_ADAPTIVE_CHANGED = (
 
 FPS_SITES = (
     (0x06805A5E, 4,  "FLASH120_HOOK"),
+    (0x06664348, 4,  "F120_DFD_EXIT_BL"),
     (0x06FAF7F8, 20, "TBL0"),
     (0x06FAF8E8, 20, "TBL18"),
 )
@@ -171,6 +172,9 @@ def assert_all_active(g: vq.GDB, prog_bytes: bytes) -> None:
     assert g.rmem(0x06805A5E, 4) != stock_slice(prog_bytes, 0x06805A5E, 4), (
         "FLASH120 hook @ 0x06805A5E did not activate!"
     )
+    assert g.rmem(0x06664348, 4) != stock_slice(prog_bytes, 0x06664348, 4), (
+        "FLASH120 DFD exit guard BL hook @ 0x06664348 did not activate!"
+    )
     tbl0 = struct.unpack("<5I", g.rmem(0x06FAF7F8, 20))
     tbl18 = struct.unpack("<5I", g.rmem(0x06FAF8E8, 20))
     assert tbl0 == (0, 0, 2, 120, 0x08AAC04C), f"TBL0 EVF120 mismatch: {tbl0}"
@@ -185,6 +189,112 @@ def assert_all_active(g: vq.GDB, prog_bytes: bytes) -> None:
         assert g.rmem(va, length) != stock_slice(prog_bytes, va, length), (
             f"Fn2 patch {name} @ 0x{va:08X} did not activate!"
         )
+
+
+def verify_dfd_exit_guard_and_af_only(g: vq.GDB, h: dict, prog_bytes: bytes) -> None:
+    """Exercise REAL firmware 0x06664348 -> 0x066642CC -> 0x065A254E in Cortex-A7 QEMU
+    plus UI switching to the new '仅AF时升至120fps' (AF-only 120fps) policy."""
+    # HLE stub for 0x0649E0D6(slot_fps_token): r0 already holds live fps value (60 or 120)
+    def hle_get_fps(gdb: vq.GDB) -> None:
+        gdb.wreg(0, gdb.rreg(0))
+
+    h_local = dict(h)
+    h_local[0x0649E0D6] = hle_get_fps
+    g.bp(0x0649E0D6)
+
+    tgt_desc  = SCRATCH + 0x400
+    prev_desc = SCRATCH + 0x420
+
+    def call_6664348(prev_slot: int, tgt_slot: int, tgt_fps: int,
+                     cur_fps_code: int, is_dfd: int, dfd_state: int) -> tuple[int, int, int]:
+        g.wmem(prev_desc, struct.pack("<II", 120, prev_slot))
+        g.wmem(tgt_desc,  struct.pack("<II", tgt_fps, tgt_slot))
+        g.wmem(0x08AABA20 + 0x18, struct.pack("<II", tgt_desc, prev_desc))
+        g.wmem(0x08AB1708, struct.pack("<I", cur_fps_code))
+        dfd_blk = bytearray(0x20)
+        dfd_blk[0x02] = 0
+        dfd_blk[0x03] = is_dfd
+        struct.pack_into("<I", dfd_blk, 0x10, 0)         # req = 0
+        struct.pack_into("<I", dfd_blk, 0x18, dfd_state) # dfd_state
+        g.wmem(0x08AB17A4, bytes(dfd_blk))
+        # Call the hooked BL site directly by placing a 1-instruction trampoline? No:
+        # start at 0x06664348 with lr=RET_TRAP, stop at 0x0666434C (instruction right after BL)!
+        g.bp(0x0666434C)
+        _, rv = vq.run_thumb(g, 0x06664348, 0x0A002FF0, {0x0666434C}, h_local, lr=RET_TRAP)
+        post = g.rmem(0x08AB17A4, 0x20)
+        return rv, post[0x03], struct.unpack_from("<I", post, 0x10)[0]
+
+    # Case A: AF-C DFD 120fps (slot 5) -> EVF120 LCD (slot 0, 120fps) MUST NOT short-circuit!
+    rv, post_dfd, post_req = call_6664348(prev_slot=5, tgt_slot=0, tgt_fps=120,
+                                          cur_fps_code=0x0A, is_dfd=1, dfd_state=4)
+    assert rv == 0 and post_dfd == 0 and post_req == 6, (
+        f"Case A (DFD 120 -> slot 0 120) failed: rv={rv}, is_dfd={post_dfd}, req={post_req}"
+    )
+
+    # Case B: Normal non-DFD 120fps -> slot 0 (120fps) MUST preserve stock short-circuit (rv=1, req=0)
+    rv, post_dfd, post_req = call_6664348(prev_slot=18, tgt_slot=0, tgt_fps=120,
+                                          cur_fps_code=0x0A, is_dfd=0, dfd_state=0)
+    assert rv == 1 and post_dfd == 0 and post_req == 0, (
+        f"Case B (non-DFD 120 -> slot 0 120) failed: rv={rv}, is_dfd={post_dfd}, req={post_req}"
+    )
+
+    # Case C: DFD 120fps -> DFD slot 5 (120fps) MUST pass through stock with is_dfd=1
+    rv, post_dfd, post_req = call_6664348(prev_slot=5, tgt_slot=5, tgt_fps=120,
+                                          cur_fps_code=0x0A, is_dfd=1, dfd_state=4)
+    assert rv == 0 and post_dfd == 1 and post_req == 6, (
+        f"Case C (DFD 120 -> slot 5 120) failed: rv={rv}, is_dfd={post_dfd}, req={post_req}"
+    )
+
+    # Case D: Switch UI Row 4 ('帧率策略') from 插灯120(EVF) -> 锁120(EVF) -> 仅AF时升至120fps
+    def key(b0: int = 0) -> None:
+        pkt = bytearray(0x58)
+        struct.pack_into("<I", pkt, 4, b0)
+        g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+        _, r = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+        assert r == 1
+
+    # Currently in L2 '使用帮助' LIST; return to L2 '功能开关' Row 4 ('帧率策略')
+    key(K_LEFT)    # LIST -> L2 rail (index 3: 使用帮助)
+    key(0)
+    key(K_DOWN)    # Wrap to L2 index 0: 功能开关
+    key(0)
+    key(K_RIGHT)   # L2 -> LIST (Row 0)
+    key(0)
+    for _ in range(4):
+        key(K_DOWN)
+        key(0)
+    key(K_CENTER)  # 插灯120(EVF) -> 锁120(EVF)
+    key(0)
+    key(K_CENTER)  # 锁120(EVF) -> 仅AF时升至120fps
+    key(0)
+
+    tbl0 = struct.unpack("<5I", g.rmem(0x06FAF7F8, 20))
+    tbl18 = struct.unpack("<5I", g.rmem(0x06FAF8E8, 20))
+    assert tbl0 == (0, 0, 0, 60, 0x08AAC02B), f"AF-only mode must keep TBL0 stock 60fps: {tbl0}"
+    assert tbl18 == (18, 0, 2, 120, 0x08AAC1D8), f"AF-only mode TBL18 mismatch: {tbl18}"
+    assert g.rmem(0x06805A5E, 4) == stock_slice(prog_bytes, 0x06805A5E, 4), (
+        "AF-only mode should unhook FLASH120 auto-detector @ 0x06805A5E!"
+    )
+    assert g.rmem(0x06664348, 4) != stock_slice(prog_bytes, 0x06664348, 4), (
+        "AF-only mode must keep DFD exit guard @ 0x06664348 active for slot 5 -> slot 18!"
+    )
+
+    # Verify slot 5 (DFD 120) -> slot 18 (AF-only 120) is also protected!
+    rv, post_dfd, post_req = call_6664348(prev_slot=5, tgt_slot=18, tgt_fps=120,
+                                          cur_fps_code=0x0A, is_dfd=1, dfd_state=4)
+    assert rv == 0 and post_dfd == 0 and post_req == 6, (
+        f"Case D (AF-only DFD 120 -> slot 18 120) failed: rv={rv}, is_dfd={post_dfd}, req={post_req}"
+    )
+
+    # Cycle back to 插灯120(EVF) (仅AF时升至120fps -> 原厂 60fps -> 插灯120(EVF)) for teardown tests
+    key(K_CENTER)  # -> 原厂 60fps
+    key(0)
+    assert g.rmem(0x06664348, 4) == stock_slice(prog_bytes, 0x06664348, 4), (
+        "Stock 60fps mode must remove DFD exit guard @ 0x06664348!"
+    )
+    key(K_CENTER)  # -> 插灯120(EVF)
+    key(0)
+    assert_all_active(g, prog_bytes)
 
 
 def main() -> None:
@@ -256,7 +366,11 @@ def main() -> None:
             # Test 2: Enable all 4 modules via Luminol UI
             enable_all_4_modules_via_ui(g, h)
             assert_all_active(g, prog_bytes)
-            print("[PASS] QEMU Test 2 (UI Enable All Modules): TTL Adaptive + FLASH120 + 9x MBURST/TTL-Burst + Fn2 active")
+            print("[PASS] QEMU Test 2 (UI Enable All Modules): TTL Adaptive + FLASH120 + DFD guard + 9x MBURST/TTL-Burst + Fn2 active")
+
+            # Test 2b: Verify DFD 120fps exit guard & AF-only 120fps UI mode
+            verify_dfd_exit_guard_and_af_only(g, h, prog_bytes)
+            print("[PASS] QEMU Test 2b (DFD Exit Guard + AF-Only 120fps): 0x06664348 guard & TBL0=60/TBL18=120 verified")
 
             # Test 3: DevLink Hot-Unload (`s5_plugin_unload("flash.s5p")` -> `flash_on_deinit`)
             name_va = SCRATCH + 0x300
@@ -264,7 +378,7 @@ def main() -> None:
             _, rc_un = vq.run_thumb(g, unload_fn, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('flash.s5p') failed: rc={rc_un}"
             assert_all_stock(g, prog_bytes, "Hot-Unload deinit")
-            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 11 hooks restored byte-for-byte")
+            print("[PASS] QEMU Test 3 (Hot-Unload deinit): all raw patches, TBL0/18, and 12 hooks restored byte-for-byte")
 
         # ------------------------------------------------------------------
         # Run B: Boot -> Enable all 4 modules -> Warm-Reboot dram_sleep (0x0644F9BE)
@@ -301,7 +415,7 @@ def main() -> None:
             assert env_loaded == 0, f"Expected env->loaded==0 after warm-reboot teardown, got {env_loaded}"
             print("[PASS] QEMU Test 4 (Warm-Reboot dram_sleep): all patches, hooks, 0x0644F9BE & env->loaded=0 restored")
 
-    print(f"[DONE] ALL 4/4 flash.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s!")
+    print(f"[DONE] ALL 5/5 flash.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s!")
 
 
 if __name__ == "__main__":
