@@ -207,6 +207,8 @@ def verify_highres(drv: MockPtpDriver, plugin: bytes) -> None:
     ibis_request = 0x08CC1831
     capture_plan = 0x08CD0940
     stock_call = g.rmem(gate_call, 8)
+    mode_sites = (0x065DBF18, 0x068AB4FE, 0x067C37EA, 0x0679E712)
+    stock_mode_sites = {address: g.rmem(address, 4) for address in mode_sites}
     exposure_sites = (0x064AE3BC, 0x067843D0)
     stock_limits = {address: g.rmem(address, 4) for address in exposure_sites}
     stock_iso_limit = g.rmem(0x06453076, 2)
@@ -253,19 +255,23 @@ def verify_highres(drv: MockPtpDriver, plugin: bytes) -> None:
     rc, params, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=payload)
     assert rc != s5_dev.PTP_RC_OK or (params and params[0] != 0)
     assert g.rmem(gate_call, len(stock_call)) == stock_call
+    assert all(g.rmem(address, 4) == original for address, original in stock_mode_sites.items())
     assert all(g.rmem(address, 4) == original for address, original in stock_limits.items())
     g.wmem(highres_active, b"\x00")
 
     rc, params, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=payload)
     assert rc == s5_dev.PTP_RC_OK and params[0] == 0
     assert g.rmem(gate_call, 4) != stock_call[:4]
+    assert all(g.rmem(address, 4) != original for address, original in stock_mode_sites.items())
     assert all(g.rmem(address, 4) == struct.pack("<i", -1536) for address in exposure_sites)
     assert g.rmem(0x06453076, 2) == bytes.fromhex("2a2c")
 
     g.wmem(highres_active, b"\x01")
-    assert select() == 0, "The stabilizer switch must default to off"
+    assert select() == 1, "The default-on switch must work before the camera publishes its capture plan"
     toggle()
-    assert select() == 1, "First high-resolution entry must work before the camera publishes its capture plan"
+    assert select() == 0, "The off choice must restore the stock stabilizer restriction"
+    toggle()
+    assert select() == 1, "Switching back on must restore the cold-entry behavior"
     # Match the stock single-shot selector across its valid requests and modes.
     for requested in (0, 1, 2, 0xFF):
         for resolved in range(9):
@@ -287,6 +293,7 @@ def verify_highres(drv: MockPtpDriver, plugin: bytes) -> None:
     rc, params, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=name)
     assert rc == s5_dev.PTP_RC_OK and params[0] == 0
     assert g.rmem(gate_call, len(stock_call)) == stock_call
+    assert all(g.rmem(address, 4) == original for address, original in stock_mode_sites.items())
     assert all(g.rmem(address, 4) == before for address, before in stock_limits.items())
     assert g.rmem(0x06453076, 2) == stock_iso_limit
     _, _, after_ping = drv.transact(s5_dev.OP_PING)
@@ -297,7 +304,7 @@ def verify_highres(drv: MockPtpDriver, plugin: bytes) -> None:
         g.unbp(address)
     for address, data in original_settings.items():
         g.wmem(address, data)
-    print("[PASS] highres: default exposure unlock, optional stabilization, and clean unload")
+    print("[PASS] highres: exposure unlock, default-on stabilization, and MODE2 hook cleanup")
 
 
 def main() -> None:

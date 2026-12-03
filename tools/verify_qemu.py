@@ -1503,12 +1503,78 @@ def main() -> None:
             # 10.0: Verify the shipped list loads the exposure plugin and applies both limits.
             led_d = read_ledger(g, ledger_addr)
             names = ["lut17.s5p", "v_patch.s5p", "highres.s5p"]
-            assert led_d["loaded_count"] == led_d["listed_count"] == len(names)
+            assert led_d["loaded_count"] == led_d["listed_count"] == len(names), led_d["records"][:len(names)]
             assert [record["name"] for record in led_d["records"][:len(names)]] == names
             assert g.rmem(0x067843D0, 4) == struct.pack("<i", -1536)  # 60 s selection limit.
             assert g.rmem(0x064AE3BC, 4) == struct.pack("<i", -1536)  # 60 s exposure limit.
             assert g.rmem(0x06453076, 2) == bytes.fromhex("2a2c")  # Extended manual ISO 204800 limit.
             assert g.rmem(0x06457AA4, 2) == bytes.fromhex("242c")  # Auto ISO 51200 ceiling.
+
+            # Run the actual camera setting and command code. Stub only the
+            # downstream refresh and RTOS queue at their normal boundaries.
+            highres_active = 0x08CC57C2
+            motion_choice = 0x08CC57C7
+            saved_motion = 0x062AFD47
+            command, command_buffer = 0x0A007000, 0x0A007040
+            fusion, descriptor = 0x0A007100, 0x0A007140
+            motion_services = dict.fromkeys((0x066B16D6, 0x0645CED6, 0x06665684), lambda cpu: cpu.wreg(0, 0))
+            for service in motion_services:
+                g.bp(service)
+
+            def highres_call(site: int, **regs):
+                stop = site + 4
+                g.bp(stop)
+                try:
+                    return run_thumb(g, site, 0x0A002FF0, {stop}, {**h, **motion_services}, lr=RET_TRAP, **regs)[1]
+                finally:
+                    g.unbp(stop)
+
+            def check_motion_requests(expected: int):
+                g.wmem(highres_active, b"\x01")
+                g.wmem(0x08CC1831, b"\x01")
+                assert highres_call(0x066866F8) == 1 - expected
+                g.wmem(0x08CC1831, b"\x00")
+                assert highres_call(0x066866F8) == 1  # Respect stabilization disabled on the camera.
+                g.wmem(command, struct.pack("<IH", command_buffer, 0))
+                highres_call(0x067C37EA, r0=command, r1=0x13C, r2=1)
+                assert struct.unpack("<H", g.rmem(command + 4, 2))[0] == 2 - expected
+                g.wmem(fusion, struct.pack("<IIII", descriptor, 7, 0, 0))
+                g.wmem(descriptor, struct.pack("<I", 0x501))
+                highres_call(0x0679E712, r0=0, r1=0x0679DFEB, r2=fusion)
+                assert g.rmem(fusion + 0xC, 1) == bytes([expected])
+                assert g.rmem(0x08CC57C8, 1) == b"\x00"  # Stock eight-frame route.
+                g.wmem(highres_active, b"\x00")
+
+            g.wmem(saved_motion, b"\x00")
+            g.wmem(motion_choice, b"\x00")
+            assert highres_call(0x065DBF18) == 1
+            highres_call(0x068AB4FE, r0=1)
+            assert g.rmem(saved_motion, 1) == g.rmem(motion_choice, 1) == b"\x00"
+            check_motion_requests(1)
+
+            # The tripod notice is a one-shot HUD on the shooting screen.
+            for addr, value in ((0x08A928B4, 1), (0x08AA1110, 1), (0x08AA1120, 0), (0x08AA0FF8, 0)):
+                g.wmem(addr, struct.pack("<I", value))
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08AA0F96, b"\x01")
+            g.wmem(0x08AA0CA7, b"\x00")
+            g.wmem(highres_active, b"\x01")
+            g.wmem(0x08AB6394, struct.pack("<I", 100))
+            highres_call(0x06475E62)
+            draws_before = canvas.fdl_draws
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.fdl_draws > draws_before, "Expected the tripod notice on entry"
+            canvas.save_png(out_png_dir / "highres_tripod_tip.png", crop=(960, 640))
+            draws_after = canvas.fdl_draws
+            for now in (3100, 4100):
+                g.wmem(0x08AB6394, struct.pack("<I", now))
+                highres_call(0x06475E62)
+                run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                assert canvas.fdl_draws == draws_after, "Tripod notice expired or appeared twice"
+            g.wmem(highres_active, b"\x00")
+            g.wmem(0x08AB6394, bytes(4))
+            highres_call(0x06475E62)
+            canvas.fb.fill(0)
 
             # 10.1: Verify REAL 05_postboot1.bin Dynamic Menu Rename Hooks (0x073636F2 & 0x073636AC) + Self-Heal!
             def read_utf16(ptr: int) -> str:
@@ -1575,6 +1641,22 @@ def main() -> None:
             assert canvas.snapshot_vg_state() == vg_def_pre
             canvas.save_png(out_png_dir / "highres_ui.png", crop=(960, 640))
 
+            # The tripod setting restores the stock choice when switched off.
+            g.wmem(0x08AA7A74, b"\x01")
+            def_gate(0x10)
+            def_gate(0x00)
+            assert highres_call(0x065DBF18) == 1, "The setting changed during capture"
+            g.wmem(0x08AA7A74, b"\x00")
+            def_gate(0x10)
+            def_gate(0x00)
+            assert highres_call(0x065DBF18) == 0
+            highres_call(0x068AB4FE, r0=1)
+            assert g.rmem(saved_motion, 1) == g.rmem(motion_choice, 1) == b"\x01"
+            highres_call(0x068AB4FE, r0=0)
+            check_motion_requests(0)
+            for service in motion_services:
+                g.unbp(service)
+
             # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
             def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
@@ -1594,9 +1676,22 @@ def main() -> None:
             assert "A:\\S5_UI.LOG" in sd_default and b"=== S5_UI_DIAG ===" in sd_default["A:\\S5_UI.LOG"]
             assert b"qw=1024 qh_ok=1 qh=768 used=960x640" in sd_default["A:\\S5_UI.LOG"]
             assert b"vp=960x640" in sd_default["A:\\S5_UI.LOG"]
+            user_data = sd_default.get("A:\\S5_UD_A.BIN", b"") + sd_default.get("A:\\S5_UD_B.BIN", b"")
+            assert b"highres" in user_data
+
+        # A fresh load honors the tripod user's saved Off choice.
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t10saved") as qb:
+            g, h, _, _ = init_box(qb, sd_default)
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert read_ledger(g, ledger_addr)["loaded_count"] == 3
+            g.wmem(saved_motion, b"\x00")
+            get_mode_stop = 0x065DBF1C
+            g.bp(get_mode_stop)
+            assert run_thumb(g, 0x065DBF18, 0x0A002FF0, {get_mode_stop}, h, lr=RET_TRAP)[1] == 0
 
         print(
-            "[PASS] QEMU Test 10 (Default Shipped Plugins + Exposure Limits + 05_postboot1 Rename/Self-Heal + "
+            "[PASS] QEMU Test 10 (Default Shipped Plugins + Exposure Limits + MODE2 and Tripod Notice + 05_postboot1 Rename/Self-Heal + "
             "960x640 LCD Scanout + Modal Dialog + OpenVG Invariance): 20_osdover=0B diff, 0 GPU leaks!"
         )
 
@@ -1832,7 +1927,9 @@ def main() -> None:
             g, h, c, _ = init_box(qb, sd_14)
 
             # Boot #1: Stage-1 loads the shipped plugins via phys key poll (0x06642F5C).
-            highres_sites = {0x064AE3BC: 4, 0x067843D0: 4, 0x06782F7E: 4, 0x066866F8: 4}
+            highres_sites = dict.fromkeys(
+                (0x064AE3BC, 0x067843D0, 0x06782F7E, 0x066866F8, 0x065DBF18, 0x068AB4FE, 0x067C37EA, 0x0679E712), 4,
+            )
             highres_sites.update(dict.fromkeys(
                 (0x06453076, 0x06453264, 0x06453268, 0x0645334E,
                  0x06453352, 0x06457AA4, 0x06457AAC, 0x0645ED10), 2))
