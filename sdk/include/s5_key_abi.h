@@ -361,6 +361,17 @@ int              s5_key_learn_is_active(void);
 int              s5_key_learn_try_capture(uint32_t *pkt);
 int              s5_key_get_last_capture(S5KeyCaptureInfo *out_cap);
 
+/* Remote physical key presses (DevLink PHYS_KEY): queued, then delivered from the uiTSK heartbeat
+ * by calling the stock key-message handler (0x06642D22) with the last latched packet + synthesized
+ * bits, one step per 20 ms: trig+held edge -> held for hold_polls -> rel edge -> 3-step gap.
+ * bank = S5_KEY_BANK_B0..B2, mask = bits of that bank (several bits = chord, e.g. half+full shutter).
+ * Dial bits (B0 0x0C000000, B1 0x0000000F) also set the one-step detent count byte. */
+#define S5_KEY_REMOTE_QUEUE      16u
+#define S5_KEY_REMOTE_MAX_POLLS  15000u  /* ~5 min at ~20 ms/poll */
+int              s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls);
+uint32_t         s5_key_remote_pending(void);
+void             s5_key_remote_tick(uint32_t now_ms);   /* uiTSK heartbeat only */
+
 #ifdef S5_HOST_TEST
 void s5_key_test_set_screen(uint16_t screen_id, uint32_t rec, uint32_t busy,
                             uint32_t lv_act, uint8_t disp_en, uint32_t disp_supp,

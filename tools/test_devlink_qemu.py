@@ -410,6 +410,50 @@ def main() -> None:
             assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
             print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
 
+            # --- Test 7b: 0x9D0C PHYS_KEY -> uiTSK heartbeat calls the REAL stock key-message handler 0x06642D22 ---
+            sent: list[bytes] = []
+
+            def cap_key_msg(gg) -> None:
+                assert gg.rreg(0) == 0, "handler must be called as a fresh key message (r0=0)"
+                sent.append(gg.rmem(gg.rreg(1), 0x58))
+                gg.wreg(0, 0)
+
+            h[0x06642D22] = cap_key_msg
+            g.bp(0x06642D22)
+            latched = bytearray(0x58)
+            latched[0x30] = 0x53                                  # mode/drive nibbles must be kept
+            struct.pack_into("<I", latched, 0x04, 0x00000080)     # stale trig edge must be dropped
+            g.wmem(0x08CA967C, bytes(latched))
+            now = [0x00100000]
+
+            def hb_tick() -> None:
+                now[0] += 20
+                g.wmem(0x08AB6394, struct.pack("<I", now[0]))
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+
+            hb_tick()
+            assert not sent, "heartbeat sent a key message with an empty queue"
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x10, 40))          # MENU/SET, 40 ms = 2 steps
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 1, f"PHYS_KEY rc=0x{rc:04X} par={par}"
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (1, 0x00000002, 0))     # front dial right, 1 detent
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 2
+            rc, _, _ = drv.transact(s5_dev.OP_PHYS_KEY, (3, 0x10, 0))
+            assert rc == 0x201D, "invalid bank accepted"
+            for _ in range(14):
+                hb_tick()
+            ws = [struct.unpack_from("<12I", t) + (t[0x41], t[0x30]) for t in sent]
+            assert all(w[13] == 0x53 for w in ws), "latched dial nibbles not preserved"
+            assert all((w[1] & 0x80) == 0 for w in ws), "stale latched edge leaked"
+            menu = [w for w in ws if (w[0] | w[1] | w[3]) & 0x10]
+            assert [(w[0] & 0x10, w[1] & 0x10, w[3] & 0x10) for w in menu] == [
+                (0x10, 0x10, 0), (0x10, 0, 0), (0x10, 0, 0), (0, 0, 0x10)], f"MENU/SET shape: {menu}"
+            dial = [w for w in ws if (w[5] | w[7]) & 0x2]
+            assert len(dial) == 2 and dial[0][5] & 0x2 and dial[0][12] == 1 and dial[1][7] & 0x2, f"dial shape: {dial}"
+            assert len(sent) == 6, f"expected 6 key messages (4 MENU + 2 dial), got {len(sent)}"
+            del h[0x06642D22]
+            print("[PASS] DevLink Test 7b (0x9D0C PHYS_KEY via heartbeat -> stock 0x06642D22: MENU/SET edge/hold x2/release, "
+                  "dial detent, latched levels kept, bad bank rejected): PASS!")
+
             # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
             big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)
             big_src = bytes(((i * 73 + 19) & 0xFF) for i in range(big_size))

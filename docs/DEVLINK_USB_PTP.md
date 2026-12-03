@@ -12,7 +12,7 @@ DevLink 完全运行在 SD 卡 Stage-2 核心运行时 `A:\S5_DK.BIN` 内部，*
 
 | 组件 / 区域 | 地址 / 位置 | 说明 |
 | :--- | :--- | :--- |
-| **USB PTP 拦截点** | `0x07F6943E`（`09_postboot5.bin`） | 单条 4 字节 Thumb-2 `BL 0x07F81578`（原码 `0xF89BF018`）动态 Hook；所有非 `0x9D01..0x9D0B` 操作码原封不动透传给原厂 `0x07F81578` |
+| **USB PTP 拦截点** | `0x07F6943E`（`09_postboot5.bin`） | 单条 4 字节 Thumb-2 `BL 0x07F81578`（原码 `0xF89BF018`）动态 Hook；所有非 `0x9D01..0x9D0C` 操作码原封不动透传给原厂 `0x07F81578` |
 | **256 KiB 暂存区** | `0x071C0000..0x071FFFFF` | 由原 768 KiB `plugin_arena_1` 尾部独立划出的专用 `devlink_stage`（详见 [`registry/s5_v29.json`](../registry/s5_v29.json)），剩余 3 段插件竞技场合计 `1,012 KiB` RWX |
 | **自愈与线程安全心跳** | `0x06475E62`（`uiTSK`） | 挂载在原生 `uiTSK` 主循环 `BL 0x06832C1C`（约 100 Hz，即使菜单空闲零按键也会持续运行）：① 定期自愈异步 DMA 加载的 `09_postboot5.bin` Hook；② 在原生 `uiTSK` 线程内以 `<= 10 ms` 延迟安全消费 `KEY_INJECT`；③ 驱动实机 1 ms `SYSTIM`（`0x08AB6394`）Toast 自动消失 |
 | **持久环形日志** | `0x07202040`（`4 KiB`, `"S5LG"`） | 位于热重启保留区，记录热加载/卸载/自愈事件，可通过 `s5_dev.py log --follow` 实时追踪 |
@@ -37,7 +37,8 @@ pip install pyusb Pillow
 ```
 
 - **Linux**：需确保系统已安装 `libusb-1.0`（Debian/Ubuntu：`sudo apt install libusb-1.0-0`）。
-- **macOS**：`brew install libusb`。
+- **macOS**：`brew install libusb`。系统的 `ptpcamerad`（图像捕捉）会抢占相机 PTP 接口并自动重启，
+  `s5_dev.py` 遇到 `Access denied` 时会自动结束它并重试。
 - **Windows**：如原生驱动未暴露 libusb 接口，可使用 Zadig 为 `04DA:2382` 安装 `WinUSB` 驱动。
 
 ### 2.3 Linux 免 `sudo` 配置（udev 规则 & 避免 gvfs 抢占）
@@ -126,6 +127,12 @@ python3 tools/s5_dev.py key open
 python3 tools/s5_dev.py key down
 python3 tools/s5_dev.py key close
 
+# 远程按原厂实体键（0x9D0C PHYS_KEY，需要含此命令的新版 S5_DK.BIN）：name[:按住ms]，按顺序执行
+# 支持：menu/set up down left right back play disp q fn1..fn5 iso wb ev half shutter afon rec lvf
+#       fdial_l/r rdial_l/r cdial_l/r（拨轮一格） joy joy_l/r/u/d；或 bank:mask[:ms]
+python3 tools/s5_dev.py press menu down down set
+python3 tools/s5_dev.py press shutter:300          # 半按+全按 300 ms
+
 # 读取 4 KiB 持久环形日志或 SD 诊断日志（--src ring|dk|ui|cave）
 python3 tools/s5_dev.py log --src ring
 python3 tools/s5_dev.py log --follow        # 持续实时追踪环形日志
@@ -139,9 +146,40 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 
 ---
 
-## 4. USB PTP 厂商协议规范（`0x9D01..0x9D0B`）
+### 3.5 Agent / 脚本驱动的真机自动化调试闭环
 
-所有 DevLink 指令均位于非冲突的厂商操作码段 `0x9D01..0x9D0B`（避开标准 PTP `0x10xx` 与松下原厂 `0x91xx..0x98xx`）：
+`press`（原厂实体键）+ `screen`（OSD 截屏）+ `mem`（只读 DRAM）+ `get`（取 SD 文件）组成一个**不用人碰相机**的闭环，
+适合 AI agent 或脚本做真机实验：操作相机 → 看界面 → 抓内存 → 对比 → 决定下一步。
+
+> **实测环境：** 真机 **DC-S5D**（V2.90 固件）；macOS（Apple Silicon，`brew install libusb` + `pyusb`），相机直连 Mac，
+> 使用**苹果原装普通 USB 2.0 USB-C 对 USB-C 线**（充电线即可，不需要雷雳 / USB 3 线），相机 USB 模式 `PC (Tether)`。
+> 一次 `press` / `screen` / 64 B `mem` 往返都在百毫秒以内；`get` 实测约 3.7 MiB/s。Windows / Linux 尚未用这套流程实测。
+
+```bash
+# 1. 操作：走原厂菜单、按快门（与人手按键走同一条原厂按键处理路径）
+python3 tools/s5_dev.py press menu
+python3 tools/s5_dev.py press down down set
+python3 tools/s5_dev.py press shutter:300
+# 2. 观察：截取原厂 OSD（菜单、弹窗、参数）确认相机处在预期状态
+python3 tools/s5_dev.py screen /tmp/step.png
+# 3. 取证：在每个状态下抓同一段内存，前后对比定位变量（RAM 差分）
+python3 tools/s5_dev.py mem 0x08F80C30 0x40 --out /tmp/before.bin
+```
+
+**RAM 差分做法：** 对同一组地址区间，在「设置 A / 设置 B / 运行中」等状态各抓 2 份（同状态两份用来排除自己会变的计数器），
+只保留「同状态两份相同、不同状态不同」的字节，再回到固件反汇编里找读写这些地址的代码。
+
+**注意事项：**
+- 每次 `press` 之后给相机留出反应时间（菜单切换约 1 s，拍照要加上曝光和处理时间），再 `screen` 确认，不要盲按一长串；
+- `screen` 只有 OSD 层，没有实时取景画面；
+- `mem` 只读，不能写；
+- `get` 需要完整的 8.3 路径（DevLink 没有列目录命令）；
+- 相机自动关机或重启后 USB 会掉线，可能需要重新插线；
+- macOS 的 `ptpcamerad` 会反复抢占接口，`s5_dev.py` 遇到 “Access denied” 会自动结束它并重试。
+
+## 4. USB PTP 厂商协议规范（`0x9D01..0x9D0C`）
+
+所有 DevLink 指令均位于非冲突的厂商操作码段 `0x9D01..0x9D0C`（避开标准 PTP `0x10xx` 与松下原厂 `0x91xx..0x98xx`）：
 
 | Opcode | 名称 | 数据方向 | 命令参数 (`p0..p2`) | 载荷 / 响应参数 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -156,6 +194,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | `0x9D09` | `FILE_WRITE` | Data-OUT | `p0=chunk_len`, `p1=stream_flags` | `p1=0` 兼容单次写入；流式标志：`1=OPEN`, `2=CONT`, `4=CLOSE`, `8=MKDIR`。`OPEN` 块载荷为 `[path[64] \| data]`，`CONT`/`CLOSE` 块为 `[data]`；响应 `p0=err, p1=written` |
 | `0x9D0A` | `SET_PATH` | Data-OUT | 无 | `[path[64]]`，为后续 `FILE_READ` 设定目标 SD 路径 |
 | `0x9D0B` | `FILE_READ` | Data-IN | `p0=offset`, `p1=len` (`<= 256 KiB`) | 基于 `FS_SEEK(fd, offset, 0)` 分块读取；响应 `p0=got_bytes, p1=eof(0/1)` |
+| `0x9D0C` | `PHYS_KEY` | 无数据 | `p0=bank(0..2)`, `p1=mask`, `p2=hold_ms` | 原厂实体按键远程按下：写入 16 项队列，由 `uiTSK` 心跳每 20 ms 一步，用最后锁存的按键包（`0x08CA967C`）加合成位调用原厂按键消息处理 `0x06642D22(0, pkt)`，产生「按下沿 → 按住 → 松开沿」（拨轮位同时写 1 格步数）；相机空闲时也能生效；响应 `p0=队列中待处理数`，队列满或参数非法返回 `0x201D` |
 
 常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x201D` (`InvalidParameter`)。
 

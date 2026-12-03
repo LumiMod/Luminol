@@ -10,6 +10,7 @@
  *   - PUSH_PLUGIN validates S5P1 header + CRC32 BEFORE unloading any live plugin
  */
 #include "s5_devlink.h"
+#include "s5_key_abi.h"
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
@@ -560,6 +561,13 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
             s5_ui_inject_key(s_cmd_snap.param[0]);
             dl_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
+        case S5_PTP_OP_PHYS_KEY: {
+            uint32_t ms = s_cmd_snap.param[2];
+            int rc = s5_key_remote_press(s_cmd_snap.param[0], s_cmd_snap.param[1], (ms + 19u) / 20u);
+            uint32_t pend = s5_key_remote_pending();
+            dl_reply_now((uint16_t)(rc == S5_OK ? S5_PTP_RC_OK : S5_PTP_RC_INVALID_PARAM), &pend, 1u);
+            return;
+        }
         case S5_PTP_OP_SCREEN_GRAB:
             dl_exec_screen_grab(s_cmd_snap.param[0], s_cmd_snap.param[1], s_cmd_snap.param[2]);
             return;

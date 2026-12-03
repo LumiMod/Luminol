@@ -30,7 +30,8 @@
 #define S5_PTP_OP_FILE_WRITE          0x9D09u /* Data-OUT: p0=len, p1=stream_flags (0=single, OPEN/CONT/CLOSE/MKDIR), [path[64]|data] or [data] */
 #define S5_PTP_OP_SET_PATH            0x9D0Au /* Data-OUT: [path[64]] for subsequent FILE_READ */
 #define S5_PTP_OP_FILE_READ           0x9D0Bu /* Data-IN:  p0=offset, p1=len from staged path (unlimited size via FS_SEEK) */
-#define S5_PTP_OP_DEVLINK_MAX         0x9D0Bu
+#define S5_PTP_OP_PHYS_KEY            0x9D0Cu /* Cmd-only: p0=bank(0..2), p1=mask, p2=hold_ms -> queued stock key press; resp p0=pending */
+#define S5_PTP_OP_DEVLINK_MAX         0x9D0Cu
 
 /* Standard PTP Response Codes */
 #define S5_PTP_RC_OK                  0x2001u

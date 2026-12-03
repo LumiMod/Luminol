@@ -48,6 +48,14 @@ typedef struct {
 static S5KeySlot       s_slots[S5_KEY_MAX_HOOKS];
 static S5KeyActionSlot s_actions[S5_KEY_MAX_ACTIONS];
 static int32_t         s_loading_owner = -1;
+typedef struct { uint8_t bank; uint8_t rsv; uint16_t hold; uint32_t mask; } S5KeyRemote;
+static S5KeyRemote       s_rk_q[S5_KEY_REMOTE_QUEUE];
+static volatile uint32_t s_rk_head;   /* producer */
+static volatile uint32_t s_rk_tail;   /* consumer */
+static S5KeyRemote       s_rk_cur;
+static uint32_t          s_rk_phase;  /* 0 idle, 1 holding, 2 gap */
+static uint32_t          s_rk_cnt;
+static uint32_t          s_rk_last_ms;
 static uint32_t        s_next_order    = 1u;
 static uint32_t        s_fb_ms         = 0u;
 
@@ -255,6 +263,9 @@ void s5_key_init(void) {
     key_zero_bytes(s_actions, sizeof(s_actions));
     key_zero_bytes(&s_last_cap, sizeof(s_last_cap));
     s_loading_owner        = -1;
+    s_rk_head = s_rk_tail = 0u;
+    s_rk_phase = s_rk_cnt = 0u;
+    s_rk_last_ms = 0u;
     s_next_order           = 1u;
     s_fb_ms                = 0u;
     s_prev_switch_init     = 0u;
@@ -1043,4 +1054,95 @@ int s5_key_get_last_capture(S5KeyCaptureInfo *out_cap) {
         return S5_ERR_INVAL;
     *out_cap = s_last_cap;
     return S5_OK;
+}
+
+/* ---- Remote physical key presses (single producer: DevLink; single consumer: uiTSK heartbeat) ---- */
+
+int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_polls) {
+    if (bank > S5_KEY_BANK_B2 || mask == 0u)
+        return S5_ERR_INVAL;
+    uint32_t h = s_rk_head;
+    if (h - s_rk_tail >= S5_KEY_REMOTE_QUEUE)
+        return S5_ERR_INVAL;
+    S5KeyRemote *e = &s_rk_q[h % S5_KEY_REMOTE_QUEUE];
+    e->bank = (uint8_t)bank;
+    e->rsv  = 0u;
+    e->hold = (uint16_t)(hold_polls > S5_KEY_REMOTE_MAX_POLLS ? S5_KEY_REMOTE_MAX_POLLS : hold_polls);
+    e->mask = mask;
+    __asm__ volatile("dmb ish" ::: "memory");
+    s_rk_head = h + 1u;
+    return S5_OK;
+}
+
+uint32_t s5_key_remote_pending(void) {
+    return (s_rk_head - s_rk_tail) + (s_rk_phase != 0u ? 1u : 0u);
+}
+
+/* Stock key-message handler (uiTSK case 0x064759BA: handler(0, pkt)); the 0x06642F5C gate runs
+ * inside it. Idle cameras never call it, so remote presses are delivered by
+ * calling it from the uiTSK heartbeat with the last latched packet + synthesized bits. */
+#define VA_KEY_MSG_HANDLER   0x06642D22u
+#define VA_KEY_LATCHED_PKT   0x08CA967Cu
+#define S5_KEY_PKT_BYTES     0x58u
+#define S5_KEY_REMOTE_STEP_MS 20u
+typedef void (*key_msg_handler_fn)(uint32_t from_latch, void *pkt);
+
+static void key_remote_send(uint32_t held, uint32_t trig, uint32_t rel) {
+    uint32_t pkt[S5_KEY_PKT_BYTES / 4u];
+    const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)VA_KEY_LATCHED_PKT;
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES / 4u; ++i)
+        pkt[i] = src[i];
+    for (uint32_t b = 0u; b < 3u; ++b) {         /* keep levels (held + switches), drop stale edges */
+        pkt[b * 4u + 1u] = 0u;
+        pkt[b * 4u + 2u] = 0u;
+        pkt[b * 4u + 3u] = 0u;
+    }
+    pkt[19] = 0u;
+    uint8_t *pb = (uint8_t *)pkt;
+    pb[0x3Fu] = 0u; pb[0x41u] = 0u; pb[0x42u] = 0u;
+    uint32_t b = s_rk_cur.bank * 4u, m = s_rk_cur.mask;
+    if (held) pkt[b] |= m; else pkt[b] &= ~m;
+    if (trig) {
+        pkt[b + 1u] |= m;
+        if (s_rk_cur.bank == S5_KEY_BANK_B0 && (m & 0x0C000000u)) pb[0x3Fu] = 1u;
+        if (s_rk_cur.bank == S5_KEY_BANK_B1 && (m & 0x00000003u)) pb[0x41u] = 1u;
+        if (s_rk_cur.bank == S5_KEY_BANK_B1 && (m & 0x0000000Cu)) pb[0x42u] = 1u;
+    }
+    if (rel) pkt[b + 3u] |= m;
+#ifndef S5_HOST_TEST
+    ((key_msg_handler_fn)(uintptr_t)(VA_KEY_MSG_HANDLER | 1u))(0u, pkt);
+#endif
+}
+
+void s5_key_remote_tick(uint32_t now_ms) {
+    if (s_rk_phase == 0u && s_rk_tail == s_rk_head)
+        return;
+    if ((uint32_t)(now_ms - s_rk_last_ms) < S5_KEY_REMOTE_STEP_MS)
+        return;
+    s_rk_last_ms = now_ms;
+    if (s_rk_phase == 0u) {
+        uint32_t t = s_rk_tail;
+        __asm__ volatile("dmb ish" ::: "memory");
+        s_rk_cur = s_rk_q[t % S5_KEY_REMOTE_QUEUE];
+        s_rk_tail = t + 1u;
+        s_rk_cnt = s_rk_cur.hold;
+        s_rk_phase = 1u;
+        key_remote_send(1u, 1u, 0u);
+        return;
+    }
+    if (s_rk_phase == 1u) {
+        if (s_rk_cnt > 0u) {
+            --s_rk_cnt;
+            key_remote_send(1u, 0u, 0u);
+        } else {
+            key_remote_send(0u, 0u, 1u);
+            s_rk_cnt = 3u;
+            s_rk_phase = 2u;
+        }
+        return;
+    }
+    if (s_rk_cnt > 0u)
+        --s_rk_cnt;
+    if (s_rk_cnt == 0u)
+        s_rk_phase = 0u;
 }
