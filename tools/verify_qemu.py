@@ -14,7 +14,7 @@ the 3 production plugins (lut17.s5p, v_patch.s5p, neontst.s5p):
   Test 7 : Reversed Order Proof (LIST.TXT = [v_patch, lut17]) -> exact reversed ledger order
   Test 8 : Fault Isolation inside LIST.TXT (corrupt lut17 skipped with CRC err=3, v_patch loads cleanly)
   Test 9 : LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000): Valid PASS / 1-bit Ch4 ABORT
-  Test 10: Default Shipped LIST.TXT (lut17 + v_patch) + 05_postboot1 Dynamic Rename ("Luminol") + Self-Heal
+  Test 10: Default Shipped LIST.TXT + High Resolution Exposure + 05_postboot1 Rename and Self-Heal
            + Real 1024x768 EGL Surface / 960x640 LCD Scanout + OpenVG Context Invariance + Modal Dialog + S5_UI.LOG
   Test 11: Unified A/B KV User Data Service (lut17 + v_patch) + Power-Loss Fallback + Strategy A Prune + Corrupt Retention
   Test 12: Sleep/Wake EGL Context Teardown + Same-Addr Ctx Reuse + Wrong-API Skip + Strict Handle Safety
@@ -1226,6 +1226,7 @@ def main() -> None:
     mod_bytes = args.mod_bin.read_bytes()
     lut17_bytes = (args.mods_dir / "lut17.s5p").read_bytes()
     vpatch_bytes = (args.mods_dir / "v_patch.s5p").read_bytes()
+    highres_bytes = (args.mods_dir / "highres.s5p").read_bytes()
     neontst_bytes = (args.mods_dir / "neontst.s5p").read_bytes()
 
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
@@ -1459,7 +1460,7 @@ def main() -> None:
         # Test 9: LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000)
         t9_res = test_in_camera_safe_gate(args.qemu, args.firmware, prog_bin, tbl_bin, td_path)
 
-        # Test 10: Default Shipped LIST.TXT (lut17.s5p + v_patch.s5p) + 05_postboot1 Dynamic Rename & Self-Heal
+        # Test 10: Default Shipped LIST.TXT and exposure limits + 05_postboot1 Dynamic Rename & Self-Heal
         #          + Real DC-S5 1024x768 EGL Surface / Mode-0 960x640 Rear LCD Scanout + OpenVG Invariance + Modal Dialog!
         out_png_dir = DEVKIT_ROOT / "out"
         sd_default = {
@@ -1467,6 +1468,7 @@ def main() -> None:
             "A:\\MODS\\LIST.TXT": (args.mods_dir / "LIST.TXT").read_bytes(),
             "A:\\MODS\\lut17.s5p": lut17_bytes,
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+            "A:\\MODS\\highres.s5p": highres_bytes,
             "A:\\MODS\\neontst.s5p": neontst_bytes,
         }
         vg_def = OpenVGCanvas(1024, 768)
@@ -1498,10 +1500,15 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
-            # 10.0: Verify default LIST.TXT loads ONLY [lut17.s5p, v_patch.s5p] (neontst.s5p commented out!)
+            # 10.0: Verify the shipped list loads the exposure plugin and applies both limits.
             led_d = read_ledger(g, ledger_addr)
-            assert led_d["loaded_count"] == 2 and led_d["listed_count"] == 2
-            assert led_d["records"][0]["name"] == "lut17.s5p" and led_d["records"][1]["name"] == "v_patch.s5p"
+            names = ["lut17.s5p", "v_patch.s5p", "highres.s5p"]
+            assert led_d["loaded_count"] == led_d["listed_count"] == len(names)
+            assert [record["name"] for record in led_d["records"][:len(names)]] == names
+            assert g.rmem(0x067843D0, 4) == struct.pack("<i", -1536)  # 60 s selection limit.
+            assert g.rmem(0x064AE3BC, 4) == struct.pack("<i", -1536)  # 60 s exposure limit.
+            assert g.rmem(0x06453076, 2) == bytes.fromhex("2a2c")  # Extended manual ISO 204800 limit.
+            assert g.rmem(0x06457AA4, 2) == bytes.fromhex("242c")  # Auto ISO 51200 ceiling.
 
             # 10.1: Verify REAL 05_postboot1.bin Dynamic Menu Rename Hooks (0x073636F2 & 0x073636AC) + Self-Heal!
             def read_utf16(ptr: int) -> str:
@@ -1553,7 +1560,7 @@ def main() -> None:
 
             # Phantom SET guard check + release tick
             def_gate(0x10); def_gate(0x00)
-            # L1 tabs: ["LUT", "视频解锁", "全局设置"] -> render v_patch UI tab first!
+            # Move from LUT to 视频解锁.
             def_gate(0x01); def_gate(0x08); def_gate(0x02)
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
@@ -1561,6 +1568,12 @@ def main() -> None:
             assert len(canvas.paints) == paints_f1 and len(canvas.images) == imgs_f1 and len(canvas.fdl_paths) == 0, "GPU handle leak!"
             assert_inside_lcd_960x640("default_vpatch")
             canvas.save_png(out_png_dir / "vpatch_ui.png", crop=(960, 640))
+
+            # Render the high resolution tab before advancing to global settings.
+            def_gate(0x01); def_gate(0x08); def_gate(0x02)
+            run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            assert canvas.snapshot_vg_state() == vg_def_pre
+            canvas.save_png(out_png_dir / "highres_ui.png", crop=(960, 640))
 
             # Navigate L1 -> "全局设置" -> L2 "插件列表" -> SET on row 0 (lut17.s5p) opens Plugin Detail Modal Dialog!
             def_gate(0x01); def_gate(0x08); def_gate(0x02); def_gate(0x02)
@@ -1583,7 +1596,7 @@ def main() -> None:
             assert b"vp=960x640" in sd_default["A:\\S5_UI.LOG"]
 
         print(
-            "[PASS] QEMU Test 10 (Default Shipped [lut17.s5p, v_patch.s5p] + 05_postboot1 Rename/Self-Heal + "
+            "[PASS] QEMU Test 10 (Default Shipped Plugins + Exposure Limits + 05_postboot1 Rename/Self-Heal + "
             "960x640 LCD Scanout + Modal Dialog + OpenVG Invariance): 20_osdover=0B diff, 0 GPU leaks!"
         )
 
@@ -1810,14 +1823,20 @@ def main() -> None:
         # Test 14: Warm-Reboot (dram_sleep Self-Refresh, Battery Inserted) Automatic Core & Plugin Reload!
         sd_14: dict[str, bytes] = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\nhighres.s5p\n",
             "A:\\MODS\\lut17.s5p": lut17_bytes,
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+            "A:\\MODS\\highres.s5p": highres_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t14_warm") as qb:
             g, h, c, _ = init_box(qb, sd_14)
 
-            # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
+            # Boot #1: Stage-1 loads the shipped plugins via phys key poll (0x06642F5C).
+            highres_sites = {0x064AE3BC: 4, 0x067843D0: 4, 0x06782F7E: 4, 0x066866F8: 4}
+            highres_sites.update(dict.fromkeys(
+                (0x06453076, 0x06453264, 0x06453268, 0x0645334E,
+                 0x06453352, 0x06457AA4, 0x06457AAC, 0x0645ED10), 2))
+            stock_highres_sites = {va: g.rmem(va, size) for va, size in highres_sites.items()}
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             for va, exp_b in stock_vpatch_sites.items():
@@ -1836,6 +1855,8 @@ def main() -> None:
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
             led14a = read_ledger(g, ledger_addr)
             assert led14a["records"][0]["name"] == "lut17.s5p" and led14a["records"][1]["name"] == "v_patch.s5p"
+            assert led14a["loaded_count"] == 3 and led14a["records"][2]["name"] == "highres.s5p"
+            assert all(g.rmem(va, len(old)) != old for va, old in stock_highres_sites.items())
 
             # Power Switch OFF -> camera invokes 0x0644F9BE (v_patch restores 6 hooks + 0x067E6DD8, then core restores hooks!)
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
@@ -1853,6 +1874,7 @@ def main() -> None:
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
             for va, exp_b in {**stock_lut17_sites, **stock_vpatch_sites}.items():
                 assert g.rmem(va, 4) == exp_b, f"power_off failed to restore 0x{va:08X}!"
+            assert all(g.rmem(va, len(old)) == old for va, old in stock_highres_sites.items())
 
             # Update SD card while camera is in dram_sleep (NO DRAM wipe! Battery stays inserted!)
             sd_14["A:\\MODS\\LIST.TXT"] = b"v_patch.s5p\nlut17.s5p\n"
@@ -1866,7 +1888,9 @@ def main() -> None:
             log2 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000002 po=1" in log2, f"Warm-boot S5_DK.LOG not refreshed: {log2!r}"
             led14b = read_ledger(g, ledger_addr)
+            assert led14b["loaded_count"] == led14b["listed_count"] == 2
             assert led14b["records"][0]["name"] == "v_patch.s5p" and led14b["records"][1]["name"] == "lut17.s5p"
+            assert all(g.rmem(va, len(old)) == old for va, old in stock_highres_sites.items())
 
         print(
             "[PASS] QEMU Test 14 (Warm-Reboot / dram_sleep Automatic Plugin & Core Reload Without Pulling Battery): "
