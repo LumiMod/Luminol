@@ -198,6 +198,115 @@ class MockPtpDriver:
         return rc, rpars, payload
 
 
+def verify_highres(drv: MockPtpDriver, plugin: bytes) -> None:
+    g, handlers = drv.g, drv.hle_handlers
+    gate_call = 0x066866F8
+    highres_active = 0x08CC57C2
+    handheld_request = 0x08CC57C8
+    ibis_capability = 0x08AA1038
+    ibis_request = 0x08CC1831
+    capture_plan = 0x08CD0940
+    stock_call = g.rmem(gate_call, 8)
+    mode_sites = (0x065DBF18, 0x068AB4FE, 0x067C37EA, 0x0679E712)
+    stock_mode_sites = {address: g.rmem(address, 4) for address in mode_sites}
+    exposure_sites = (0x064AE3BC, 0x067843D0)
+    stock_limits = {address: g.rmem(address, 4) for address in exposure_sites}
+    stock_iso_limit = g.rmem(0x06453076, 2)
+    original_settings = {
+        address: g.rmem(address, size) for address, size in (
+            (highres_active, 1), (handheld_request, 1), (ibis_capability, 1),
+            (ibis_request, 1), (capture_plan, 24),
+        )
+    }
+
+    def select(requested: int = 1, capability: int = 1, resolved: int = 1) -> int:
+        g.wmem(ibis_request, bytes([requested]))
+        g.wmem(ibis_capability, bytes([capability]))
+        _, selected = vq.run_thumb(
+            g, 0x066866EA, 0x0A002FF0, {RET_TRAP}, selector_handlers,
+            r0=resolved, r1=requested, lr=RET_TRAP,
+        )
+        return selected
+
+    def toggle() -> None:
+        for key in (0x100, s5_dev.UI_KEY_MAP["center"], 0x101):
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (key,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, handlers)
+
+    # Stub unrelated shooting restrictions and execute the original IBIS selector.
+    selector_handlers = dict(handlers)
+    camera_checks = (0x066B27DE, 0x066B1904, 0x066B232E, 0x066B2340)
+    for address in camera_checks:
+        selector_handlers[address] = lambda cpu: cpu.wreg(0, 0)
+        g.bp(address)
+    g.wmem(highres_active, b"\x00")
+    g.wmem(handheld_request, b"\x00")
+    g.wmem(capture_plan, bytes(24))
+
+    _, _, before_ping = drv.transact(s5_dev.OP_PING)
+    before = s5_dev.parse_devlink_info(before_ping)
+    assert before["plugins_loaded"] == 0
+    name = b"highres.s5p".ljust(32, b"\x00")
+    payload = name + plugin
+
+    # Refusing a load in high resolution must leave both features untouched.
+    g.wmem(highres_active, b"\x01")
+    rc, params, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=payload)
+    assert rc != s5_dev.PTP_RC_OK or (params and params[0] != 0)
+    assert g.rmem(gate_call, len(stock_call)) == stock_call
+    assert all(g.rmem(address, 4) == original for address, original in stock_mode_sites.items())
+    assert all(g.rmem(address, 4) == original for address, original in stock_limits.items())
+    g.wmem(highres_active, b"\x00")
+
+    rc, params, _ = drv.transact(s5_dev.OP_PUSH_PLUGIN, (0,), data_out=payload)
+    assert rc == s5_dev.PTP_RC_OK and params[0] == 0
+    assert g.rmem(gate_call, 4) != stock_call[:4]
+    assert all(g.rmem(address, 4) != original for address, original in stock_mode_sites.items())
+    assert all(g.rmem(address, 4) == struct.pack("<i", -1536) for address in exposure_sites)
+    assert g.rmem(0x06453076, 2) == bytes.fromhex("2a2c")
+
+    g.wmem(highres_active, b"\x01")
+    assert select() == 1, "The default-on switch must work before the camera publishes its capture plan"
+    toggle()
+    assert select() == 0, "The off choice must restore the stock stabilizer restriction"
+    toggle()
+    assert select() == 1, "Switching back on must restore the cold-entry behavior"
+    # Match the stock single-shot selector across its valid requests and modes.
+    for requested in (0, 1, 2, 0xFF):
+        for resolved in range(9):
+            g.wmem(highres_active, b"\x00")
+            native = select(requested=requested, resolved=resolved)
+            g.wmem(highres_active, b"\x01")
+            assert select(requested=requested, resolved=resolved) == native, (requested, resolved, native)
+    assert select(requested=0) == 0
+    assert select(requested=3, resolved=8) == 0
+    assert select(requested=0xFF, capability=0xFF, resolved=8) == 0xFF
+    g.wmem(capture_plan, struct.pack("<6I", 0x501, 0x20000, 0, 0, 0, 8))
+    assert select() == 1
+    g.wmem(capture_plan + 20, struct.pack("<I", 16))
+    assert select() == 0
+    g.wmem(capture_plan, bytes(24))
+    toggle()
+    assert select() == 0
+
+    rc, params, _ = drv.transact(s5_dev.OP_UNLOAD_PLUGIN, (), data_out=name)
+    assert rc == s5_dev.PTP_RC_OK and params[0] == 0
+    assert g.rmem(gate_call, len(stock_call)) == stock_call
+    assert all(g.rmem(address, 4) == original for address, original in stock_mode_sites.items())
+    assert all(g.rmem(address, 4) == before for address, before in stock_limits.items())
+    assert g.rmem(0x06453076, 2) == stock_iso_limit
+    _, _, after_ping = drv.transact(s5_dev.OP_PING)
+    after = s5_dev.parse_devlink_info(after_ping)
+    for key in ("plugins_loaded", "hooks_active", "arena_used_bytes"):
+        assert after[key] == before[key], key
+    for address in camera_checks:
+        g.unbp(address)
+    for address, data in original_settings.items():
+        g.wmem(address, data)
+    print("[PASS] highres: exposure unlock, default-on stabilization, and MODE2 hook cleanup")
+
+
 def main() -> None:
     ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for DevLink"))
     args = ap.parse_args()
@@ -409,6 +518,7 @@ def main() -> None:
             rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
             assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
             print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+            verify_highres(drv, (args.mods_dir / "highres.s5p").read_bytes())
 
             # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
             big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)

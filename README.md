@@ -72,6 +72,7 @@ Luminol 在 PC 端与相机机内均内置了 **Safe-Updater 防变砖硬门禁*
 - **🌐 跨核网络、蓝牙与 Wi-Fi AP 桥接（`s5_net` / `s5_bt` / `s5netd`）**：[`docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md`](docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md) — CPU0–2 RTOS ↔ CPU3 Linux ICC/SHM 零拷贝网络层、MT6630 直通蓝牙 HCI、独立 Wi-Fi AP 控制与 Wire v2.0 无线调试架构
 - **🛠️ 核心工程、铁律与领域剧本**：[`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) — 权威内存地图、15 条硬件铁律、Hook/OpenVG/FDL/休眠与关机生命周期、视频/LUT/CDU/NEON 实战与 16 条历史踩坑录
 - **📸 照片处理管线与公共 SDK 指南**：[`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) — Still DAG 串行化、CDU 8 槽 LRU 精确一次切片、Live View/回放 AVIO 状态机与 3 核 SMP 零开销 SDK 规范
+- **[高分辨率模式增强维护指南](docs/HIGHRES_ENHANCEMENT_GUIDE.md)** — 手持摇摇乐、MODE2、曝光解锁和实机验证
 - **🎬 6K Open Gate 与 400M ALL-I 视频解锁踩坑总录**：[`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) — 原地直接写内存架构、6 大实机踩坑根因、4K ALL-I vs 6K HEVC 编码器/VCL 池对比与开发红线
 - **📐 ABI 线格式与系统接口参考**：[`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) — `S5DK`/`S5P1` 二进制头、`S5CoreApi` 全量 vtable、状态/错误码与内置插件规格
 - **🧪 自动化测试与双层 QEMU 仿真**：[`docs/TESTING_AND_QEMU_GUIDE.md`](docs/TESTING_AND_QEMU_GUIDE.md) · [`qemu/README.md`](qemu/README.md) — L0–L3 验证金字塔、16 大 QEMU 套件与 `pvc03v` 全启动链模型

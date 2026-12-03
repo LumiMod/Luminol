@@ -87,6 +87,7 @@ python3 tools/check_docs.py
 | Cross-CPU Wi-Fi/BT/AP (`s5_net`/`s5_bt`/`s5netd`/`s5_sae.ko`), generic BLE GATT, or Wire v2.0 debug (`netssh.s5p`) | [`docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md`](docs/NET_SSH_ARCHITECTURE_AND_SECURITY.md) |
 | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, `v_patch`, `lut17`, or checking hardware iron rules & pitfalls | [`docs/DEVKIT_ENGINEERING_GUIDE.md`](docs/DEVKIT_ENGINEERING_GUIDE.md) |
 | Building or debugging still-photo CDU/DAG, Live View 9³ LUT, or 3-core SMP photo plugins (`s5_photo_cdu.h` / `s5_lv_lut.h` / `s5_smp_pool.h`) | [`docs/PHOTO_PIPELINE_GUIDE.md`](docs/PHOTO_PIPELINE_GUIDE.md) |
+| Maintaining `highres.s5p`, handheld stabilization, MODE2, or High Resolution exposure limits | [`docs/HIGHRES_ENHANCEMENT_GUIDE.md`](docs/HIGHRES_ENHANCEMENT_GUIDE.md) |
 | Extending or debugging `v_patch.s5p` (6K Open Gate, 400M ALL-I, video tables & VCL rate-control limits) | [`docs/VPATCH_OPENGATE_PITFALLS.md`](docs/VPATCH_OPENGATE_PITFALLS.md) |
 | Using, tuning, or extending `flash.s5p` (TTL delay fix, FLASH120, MBURST v1.4, Fn2 preview) | [`docs/FLASH_PLUGIN_GUIDE.md`](docs/FLASH_PLUGIN_GUIDE.md) |
 | Checking exact `S5DK` / `S5P1` / `S5CoreApi` ABI structs, error codes, or built-in plugin specs | [`FIRMWARE_FEATURES.md`](FIRMWARE_FEATURES.md) |

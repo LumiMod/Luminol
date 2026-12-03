@@ -301,7 +301,7 @@ def build_list_txt(
         "# Luminol explicit plugin load list (strict FAT32 8.3, top-to-bottom Hook & UI order)",
         "# Lines starting with # are disabled. Only listed .s5p files are loaded.",
     ]
-    preferred_enabled = ["lut17.s5p", "v_patch.s5p"]
+    preferred_enabled = ["lut17.s5p", "v_patch.s5p", "highres.s5p"]
     if enable_sfx:
         preferred_enabled.append("sfx.s5p")
     if enable_wfm:
