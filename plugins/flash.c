@@ -5,9 +5,10 @@
  *   1. TTL Flash Shutter-Lag Optimizer (huaimin233/DC-S5-Flash-Delay-Fix ADAPTIVE v4.5):
  *      - Stock OFF / ADAPTIVE v4.5 (~19-35ms) / SAFE-SINGLE (~45-59ms) / STOCK-OPT (~80-95ms)
  *      - Decoupled bounce-flag detection toggle and lens focus-distance Dv toggle
- *   2. Sensor Frame-Rate Policy (FLASH120, EVF120-only):
- *      - Stock 60fps / Auto 120fps on flash (EVF120) / Always 120fps (EVF120)
+ *   2. Sensor Frame-Rate Policy (FLASH120, EVF120 + AF-only 120fps):
+ *      - Stock 60fps / Auto 120fps on flash (EVF120) / Always 120fps (EVF120) / AF-only 120fps
  *      - Tear-free 3-step 0xE000 staged hook @ 0x06805A5E + atomic TBL0/TBL18 updates
+ *      - Chained api->hook_bl() @ 0x06664348 to prevent 120fps DFD -> 120fps non-DFD short-circuit lockup
  *   3. Manual-Flash Mechanical H-Burst Speed Fix (MBURST v1.4):
  *      - Unlocks AF-S 3.55 -> ~6.66 fps & AF-C -> ~5 fps via 8 chained api->hook_bl() sites
  *      - 5-condition hardware guard: 100% stock pass-through in TTL or flash OFF
@@ -62,16 +63,29 @@
 
 /* Module 2: FLASH120 / Sensor Frame-Rate Policy */
 #define VA_FLASH120_HOOK            0x06805A5Eu /* orig: 84 f8 a2 01 (strb.w r0, [r4, #0x1a2]) */
+#define VA_F120_DFD_EXIT_BL         0x06664348u /* orig: ff f7 c0 ff (bl 0x066642cc, sole caller in FW) */
 #define VA_TBL0                     0x06FAF7F8u /* slot 0x00 LCD LiveView: 5 x u32 */
 #define VA_TBL18                    0x06FAF8E8u /* slot 0x12 AF/pre-shutter: 5 x u32 */
 #define ADDR_UI_FLASH_CMD           0x08CC1824u /* u16: low byte > 4 when external flash mounted & ON */
+#define ADDR_ARB_CTX                0x08AABA20u /* +0x18 target slot desc ptr, +0x1C prev slot desc ptr */
 #define ADDR_ARB_STATE              0x08AABA34u /* u32: 0 = arbitrator idle */
 #define ADDR_REQ_SLOTS              0x08AABA48u /* u32[20] sensor arbitration slots */
 #define ADDR_LIVE_FPS               0x08B44240u /* u32: 60 or 120 */
+#define ADDR_TTL_PREFLASH_REQ       0x08B44210u /* u32: non-zero while TTL pre-flash metering active */
+#define ADDR_CUR_FPS_CODE           0x08AB1708u /* u32: 0x0A = 120fps, 0x08 = 60fps */
+#define ADDR_DFD_CTRL               0x08AB17A4u /* +0x02 flag2(u8), +0x03 is_dfd(u8), +0x10 req(u32), +0x18 dfd_state(u32) */
 
 #define FPS_MODE_STOCK60            0
 #define FPS_MODE_AUTO_EVF120        1
 #define FPS_MODE_LOCK_EVF120        2
+#define FPS_MODE_AF_ONLY_120        3
+
+#define F120_KEY_AF_ON_MASK         0x00000400u /* pkt[0]/pkt[1] bit 10: KEY_AF_ON */
+#define F120_KEY_S1_MASK            0x00000100u /* pkt[0]/pkt[1] bit 8:  KEY_SHUTTER_HALF */
+#define F120_KEY_S2_MASK            0x00000200u /* pkt[0]/pkt[1] bit 9:  KEY_SHUTTER_FULL */
+#define F120_AF_HOLD_TICKS          20u         /* ~270 ms post-AF/shutter hold before returning to 60fps */
+#define F120_MF_NUDGE_DELAY_TICKS   8u          /* ~110 ms steady S1/AF-ON hold before nudging 60->120 (prevents S1->S2 mid-preflash blowout!) */
+#define F120_NUDGE_COOLDOWN_TICKS   12u         /* ~160 ms spacing between req[0]=2 nudges */
 
 /* Module 3: MBURST v1.4 (Manual-Flash H-Burst) + TTL Fast Burst (1st-shot metering reuse) */
 #define VA_MB_CAPMODE_1             0x06819028u /* bl 0x06844256 */
@@ -123,6 +137,7 @@
 #define FN2_KEY_SHUTTER_MASK        0x00000300u /* pkt[0]/pkt[1] bits 8..9: KEY_SHUTTER_HALF|FULL */
 
 typedef uint32_t (*mb_fn4_t)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+typedef uint32_t (*f120_dfd_fn_t)(void);
 typedef void     (*pwr_off_fn_t)(void);
 typedef void     (*fn2_phys_fn_t)(const uint32_t *pkt);
 
@@ -155,10 +170,15 @@ typedef struct {
     uint32_t hits;
     uint32_t last_ui_cmd;
     uint32_t switches;
-    uint8_t  active;          /* 0=60fps, 1=120fps, 0xFF=init */
-    uint8_t  pad;
+    uint32_t dfd_exits;       /* count of 120fps DFD -> non-DFD short-circuits guarded */
+    uint8_t  active;          /* 0=60fps, 1=120fps, 2=AF-only idle 60fps, 0xFF=init */
+    uint8_t  dfd_hooked;
     uint8_t  pending_nudge;
     uint8_t  hook_installed;
+    uint8_t  af_key_held;     /* 1 while AF-ON held (via Core key_register PRESS|RELEASE) */
+    uint8_t  af_hold_ticks;   /* post-AF/shutter 120fps hold countdown (~270ms) */
+    uint8_t  nudge_cd;        /* req[0]=2 cooldown ticks (~160ms) */
+    uint8_t  af_press_ticks;  /* steady S1/AF-ON hold ticks before MF 60->120 nudge */
 } Flash120State;
 
 typedef struct {
@@ -249,8 +269,12 @@ static int32_t s_ttl_burst_en = 0; /* 0 = stock TTL per-shot metering, 1 = fast 
 static int32_t s_fn2_en       = 0;
 
 /* Hook handles */
-static S5HookId     s_id_pwr_off   = S5_HOOK_INVALID_ID;
-static pwr_off_fn_t s_next_pwr_off = 0;
+static S5HookId      s_id_pwr_off    = S5_HOOK_INVALID_ID;
+static pwr_off_fn_t  s_next_pwr_off  = 0;
+
+static S5HookId      s_id_f120_dfd   = S5_HOOK_INVALID_ID;
+static f120_dfd_fn_t s_next_f120_dfd = 0;
+static S5KeyHandle   s_id_f120_afon  = S5_KEY_INVALID_HANDLE;
 
 static S5HookId      s_id_fn2_disp   = S5_HOOK_INVALID_ID;
 static S5HookId      s_id_fn2_phys   = S5_HOOK_INVALID_ID;
@@ -781,12 +805,115 @@ static void sensor_tables_write_120(void) {
     mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
 }
 
+static void sensor_tables_write_af120(void) {
+    /* AF-only 120fps: keep TBL0 (idle LCD LiveView) at 100% stock 60fps,
+     * only elevate TBL18 (AF / pre-shutter) to 120fps while preserving stock slot-18 cfg. */
+    mem_write_u32_dual(VA_TBL0  + 0x04u, 0u);
+    mem_write_u32_dual(VA_TBL0  + 0x08u, 0u);
+    mem_write_u32_dual(VA_TBL0  + 0x0Cu, 60u);
+    mem_write_u32_dual(VA_TBL0  + 0x10u, 0x08AAC02Bu);
+    mem_write_u32_dual(VA_TBL18 + 0x04u, 0u);
+    mem_write_u32_dual(VA_TBL18 + 0x08u, 2u);
+    mem_write_u32_dual(VA_TBL18 + 0x0Cu, 120u);
+    mem_write_u32_dual(VA_TBL18 + 0x10u, 0x08AAC1D8u);
+}
+
+/* Chained BL hook @ 0x06664348 (sole caller of 0x066642CC -> b.w 0x065A254E).
+ * Stock 0x065A2558 (`cbz r2, #0x65a25ae`) short-circuits and returns 1 when target fps_code ==
+ * cur_fps_code (both 0x0A = 120fps) and target is_dfd == 0, assuming stock TBL0/TBL18 are 60fps.
+ * Exiting AF-C DFD tracking (slot 5) via Playback/LiveView return to 120fps TBL0 (or slot 18/15)
+ * leaves is_dfd=1 / dfd_state=4 stuck, locking AE and blocking shutter release.
+ * Replicating the skipped 0x065A255A..0x065A25AC path hands control straight to stock
+ * 0x0671859C -> 0x065A21CE (req=6, dfd_state=4/2) -> 0x065A29B8 -> 0x0671909C native DFD exit. */
+static uint32_t flash120_hook_dfd_exit(void) {
+    uint32_t ret = s_next_f120_dfd ? s_next_f120_dfd() : 1u;
+    if (ret == 0u)
+        return 0u;
+
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_CUR_FPS_CODE != 0x0Au)
+        return ret;
+
+    volatile uint8_t  *dfd_u8  = (volatile uint8_t  *)(uintptr_t)ADDR_DFD_CTRL;
+    volatile uint32_t *dfd_u32 = (volatile uint32_t *)(uintptr_t)ADDR_DFD_CTRL;
+    if (dfd_u8[0x03u] == 0u && dfd_u32[0x18u / 4u] == 0u)
+        return ret;
+
+    uint32_t tgt_desc  = *(const volatile uint32_t *)(uintptr_t)(ADDR_ARB_CTX + 0x18u);
+    uint32_t prev_desc = *(const volatile uint32_t *)(uintptr_t)(ADDR_ARB_CTX + 0x1Cu);
+    if (tgt_desc == 0u || prev_desc == 0u)
+        return ret;
+
+    uint32_t tgt_slot  = *(const volatile uint32_t *)(uintptr_t)(tgt_desc  + 4u);
+    uint32_t prev_slot = *(const volatile uint32_t *)(uintptr_t)(prev_desc + 4u);
+    if (prev_slot == 8u || prev_slot == 17u)
+        return ret;
+
+    int tgt_is_non_dfd_120 =
+        ((tgt_slot == 0u  && mem_read_u32(VA_TBL0  + 0x0Cu) == 120u) ||
+         (tgt_slot == 18u && mem_read_u32(VA_TBL18 + 0x0Cu) == 120u) ||
+         (tgt_slot == 15u));
+    if (!tgt_is_non_dfd_120)
+        return ret;
+
+    dfd_u8[0x03u] = 0u; /* is_dfd = 0 */
+    dfd_u8[0x02u] = 0u; /* flag2  = 0 */
+    if (dfd_u32[0x10u / 4u] == 0u)
+        dfd_u32[0x10u / 4u] = 6u; /* req = 6 (120fps non-DFD) */
+    s_f120.dfd_exits++;
+    return 0u;
+}
+
+static int flash120_dfd_hook_sync(int enable) {
+    if (!enable) {
+        if (s_api && s_id_f120_dfd != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_id_f120_dfd);
+            s_id_f120_dfd   = S5_HOOK_INVALID_ID;
+            s_next_f120_dfd = 0;
+        }
+        s_f120.dfd_hooked = 0u;
+        return 1;
+    }
+    if (!s_api)
+        return 0;
+    if (s_id_f120_dfd == S5_HOOK_INVALID_ID) {
+        if (s_api->hook_bl(VA_F120_DFD_EXIT_BL, (void *)flash120_hook_dfd_exit,
+                           &s_id_f120_dfd, (void **)&s_next_f120_dfd) != S5_HOOK_OK) {
+            s_guard_err_mask |= 2u;
+            return 0;
+        }
+    }
+    s_f120.dfd_hooked = 1u;
+    return 1;
+}
+
+static int shared_input_hooks_sync(uint32_t err_bit);
+
+static int flash120_capture_busy(void) {
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_TTL_PREFLASH_REQ != 0u)
+        return 1;
+    if ((*(const volatile uint16_t *)(uintptr_t)ADDR_FN2_SHUTTER & 0x0100u) != 0u)
+        return 1;
+    if (*(const volatile uint8_t *)(uintptr_t)ADDR_TB_BURST_ACTIVE != 0u)
+        return 1;
+    uint32_t seq = *(const volatile uint32_t *)(uintptr_t)ADDR_TB_CAP_SEQ_STATE;
+    if (seq != 0u && seq != 3u)
+        return 1;
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_TB_BURST_LV_MODE == 2u)
+        return 1;
+    return 0;
+}
+
 static void sensor_try_nudge_req0(uint32_t target_fps) {
     uint32_t live_fps = *(const volatile uint32_t *)(uintptr_t)ADDR_LIVE_FPS;
     if (live_fps == target_fps) {
         s_f120.pending_nudge = 0u;
+        s_f120.nudge_cd      = 0u;
         return;
     }
+    /* Never interrupt in-flight TTL pre-flash, S2 shutter press, or still/burst capture:
+     * switching 60<->120 mid-preflash blanks PF1 (dmax=0, ae_err=0x18 full-power blowout!). */
+    if (flash120_capture_busy())
+        return;
     if (*(const volatile uint32_t *)(uintptr_t)ADDR_ARB_STATE != 0u)
         return;
     volatile uint32_t *req = (volatile uint32_t *)(uintptr_t)ADDR_REQ_SLOTS;
@@ -797,7 +924,137 @@ static void sensor_try_nudge_req0(uint32_t target_fps) {
     if (req[0] != 1u)
         return;
     req[0] = 2u;
+    s_f120.nudge_cd = F120_NUDGE_COOLDOWN_TICKS;
     s_f120.switches++;
+}
+
+static void flash120_af_arm_tables(void);
+
+static int flash120_afon_key_cb(void *ctx, const S5KeyEvent *ev) {
+    (void)ctx;
+    if (!ev || s_fps_mode != FPS_MODE_AF_ONLY_120)
+        return S5_KEY_PASS;
+    if (ev->ev_flags & S5_KEY_EV_RELEASE) {
+        s_f120.af_key_held = 0u;
+    } else if (ev->ev_flags & S5_KEY_EV_PRESS) {
+        s_f120.af_key_held = 1u;
+        flash120_af_arm_tables();
+    }
+    return S5_KEY_PASS;
+}
+
+static void flash120_afon_key_sync(int enable) {
+    if (!s_api ||
+        s_api->struct_size < (uint32_t)(offsetof(S5CoreApi, key_unregister) + sizeof(s_api->key_unregister)) ||
+        !s_api->key_register || !s_api->key_unregister)
+        return;
+
+    if (!enable) {
+        if (s_id_f120_afon != S5_KEY_INVALID_HANDLE) {
+            (void)s_api->key_unregister(s_id_f120_afon);
+            s_id_f120_afon = S5_KEY_INVALID_HANDLE;
+        }
+        s_f120.af_key_held = 0u;
+        return;
+    }
+
+    if (s_id_f120_afon == S5_KEY_INVALID_HANDLE) {
+        S5KeyHookSpec spec;
+        uint8_t *p = (uint8_t *)&spec;
+        for (uint32_t i = 0u; i < sizeof(spec); ++i) p[i] = 0u;
+        spec.plugin_fourcc = FOURCC_FLSH;
+        spec.key_id        = S5_KEY_ID_AF_ON;
+        spec.ev_mask       = S5_KEY_EV_PRESS | S5_KEY_EV_RELEASE;
+        spec.scope_mask    = S5_KEY_SCOPE_ALL;
+        spec.on_key        = flash120_afon_key_cb;
+        s_id_f120_afon = s_api->key_register(&spec);
+    }
+}
+
+static int flash120_af_is_engaged(void) {
+    if ((*(const volatile uint16_t *)(uintptr_t)ADDR_FN2_SHUTTER & 0x0001u) != 0u)
+        return 1;
+    if (s_f120.af_key_held != 0u)
+        return 1;
+    const volatile uint32_t *req = (const volatile uint32_t *)(uintptr_t)ADDR_REQ_SLOTS;
+    if (req[4] != 0u || req[5] != 0u || req[6] != 0u || req[7] != 0u)
+        return 1;
+    if (*(const volatile uint8_t *)(uintptr_t)(ADDR_DFD_CTRL + 0x03u) != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)(ADDR_DFD_CTRL + 0x18u) != 0u)
+        return 1;
+    return 0;
+}
+
+static int sensor_arbiter_idle_slot0(void) {
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_ARB_STATE != 0u)
+        return 0;
+    const volatile uint32_t *req = (const volatile uint32_t *)(uintptr_t)ADDR_REQ_SLOTS;
+    for (uint32_t i = 1u; i < 20u; ++i) {
+        if (req[i] != 0u)
+            return 0;
+    }
+    return 1;
+}
+
+/* Arm TBL0+TBL18 to 120fps without forcing an immediate req[0]=2 sensor interruption!
+ * In AF-S/AF-C, Panasonic's own DFD exit natively lands on TBL0 (120fps) with zero extra nudge.
+ * In MF / locked-AF, flash120_af_tick_c() nudges req[0]=2 only after steady S1/AF-ON hold
+ * (~110ms) with S2 & TTL pre-flash confirmed idle — eliminating S1->S2 mid-preflash blowout! */
+static void flash120_af_arm_tables(void) {
+    s_f120.af_hold_ticks = F120_AF_HOLD_TICKS;
+    if (flash120_capture_busy())
+        return;
+    if (*(const volatile uint32_t *)(uintptr_t)ADDR_ARB_STATE != 0u)
+        return;
+    if (mem_read_u32(VA_TBL0 + 0x0Cu) != 120u || mem_read_u32(VA_TBL18 + 0x0Cu) != 120u) {
+        sensor_tables_write_120();
+        s_f120.pending_nudge = 1u;
+        s_f120.nudge_cd      = 0u;
+    }
+    s_f120.active = 1u;
+}
+
+static void flash120_af_tick_c(void) {
+    if (s_f120.nudge_cd > 0u)
+        s_f120.nudge_cd--;
+
+    if (flash120_capture_busy()) {
+        /* Capture/TTL pre-flash or S2 in flight: keep hold alive, NEVER touch TBL0 or nudge! */
+        s_f120.af_hold_ticks  = F120_AF_HOLD_TICKS;
+        s_f120.af_press_ticks = 0u;
+        return;
+    }
+
+    if (flash120_af_is_engaged()) {
+        flash120_af_arm_tables();
+        if (s_f120.af_press_ticks < F120_MF_NUDGE_DELAY_TICKS)
+            s_f120.af_press_ticks++;
+        if (s_f120.af_press_ticks >= F120_MF_NUDGE_DELAY_TICKS &&
+            s_f120.pending_nudge && s_f120.nudge_cd == 0u) {
+            sensor_try_nudge_req0(120u);
+        }
+        return;
+    }
+
+    s_f120.af_press_ticks = 0u;
+
+    if (s_f120.af_hold_ticks > 0u) {
+        s_f120.af_hold_ticks--;
+        return;
+    }
+
+    /* Idle & hold grace expired: only rewrite TBL0 back to stock 60fps once arbiter is 100% idle
+     * on slot 0 (zero torn-table reads across Core 0/1/2 during sensor mode transitions!). */
+    if (!sensor_arbiter_idle_slot0())
+        return;
+    if (mem_read_u32(VA_TBL0 + 0x0Cu) != 60u || mem_read_u32(VA_TBL18 + 0x0Cu) != 120u) {
+        sensor_tables_write_af120();
+        s_f120.pending_nudge = 1u;
+        s_f120.nudge_cd      = 0u;
+    }
+    s_f120.active = 2u;
+    if (s_f120.pending_nudge && s_f120.nudge_cd == 0u)
+        sensor_try_nudge_req0(60u);
 }
 
 static void flash120_on_packet_c(void) __asm__("flash120_on_packet_c_sym") __attribute__((used));
@@ -808,14 +1065,14 @@ static void flash120_on_packet_c(void) {
 
     uint32_t target_fps;
     if ((ui_cmd & 0xFFu) > 4u) {
-        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 120u) {
+        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 120u || mem_read_u32(VA_TBL18 + 0x0Cu) != 120u) {
             sensor_tables_write_120();
             s_f120.pending_nudge = 1u;
         }
         s_f120.active = 1u;
         target_fps = 120u;
     } else {
-        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 60u) {
+        if (mem_read_u32(VA_TBL0 + 0x0Cu) != 60u || mem_read_u32(VA_TBL18 + 0x0Cu) != 60u) {
             sensor_tables_write_60();
             s_f120.pending_nudge = 1u;
         }
@@ -842,7 +1099,7 @@ static void flash120_tramp(void) {
 }
 
 static int fps_policy_apply(int32_t mode) {
-    if (mode < FPS_MODE_STOCK60 || mode > FPS_MODE_LOCK_EVF120)
+    if (mode < FPS_MODE_STOCK60 || mode > FPS_MODE_AF_ONLY_120)
         return 0;
 
     uint32_t bl_f120 = encode_thumb_branch(VA_FLASH120_HOOK, (uint32_t)(uintptr_t)flash120_tramp, 1);
@@ -855,6 +1112,13 @@ static int fps_policy_apply(int32_t mode) {
     uint16_t o_hw1 = 0xF884u, o_hw2 = 0x01A2u; /* strb.w r0, [r4, #0x1a2] */
 
     if (mode == FPS_MODE_STOCK60) {
+        s_f120.af_key_held    = 0u;
+        s_f120.af_hold_ticks  = 0u;
+        s_f120.af_press_ticks = 0u;
+        s_f120.nudge_cd       = 0u;
+        flash120_afon_key_sync(0);
+        (void)flash120_dfd_hook_sync(0);
+        (void)shared_input_hooks_sync(2u);
         if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
             s_guard_err_mask |= 2u;
             return 0;
@@ -866,12 +1130,23 @@ static int fps_policy_apply(int32_t mode) {
         return 1;
     }
 
+    int had_dfd_hook = (s_id_f120_dfd != S5_HOOK_INVALID_ID);
+    if (!flash120_dfd_hook_sync(1))
+        return 0;
+
     if (mode == FPS_MODE_LOCK_EVF120) {
-        /* Unhook auto-detector if previously active, then lock EVF120 tables */
+        /* Unhook auto-detector & AF-only input hooks (if Fn2 off), then lock EVF120 tables */
         if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
+            if (!had_dfd_hook)
+                (void)flash120_dfd_hook_sync(0);
             s_guard_err_mask |= 2u;
             return 0;
         }
+        s_f120.af_key_held    = 0u;
+        s_f120.af_hold_ticks  = 0u;
+        s_f120.nudge_cd       = 0u;
+        flash120_afon_key_sync(0);
+        (void)shared_input_hooks_sync(2u);
         s_f120.hook_installed = 0u;
         s_f120.active         = 1u;
         sensor_tables_write_120();
@@ -880,13 +1155,47 @@ static int fps_policy_apply(int32_t mode) {
         return 1;
     }
 
+    if (mode == FPS_MODE_AF_ONLY_120) {
+        /* Dynamic AF-only 120fps: idle TBL0 stays at stock 60fps; half-press/AF-ON/DFD
+         * elevates TBL0+TBL18 to 120fps through shutter capture, then returns to 60fps. */
+        if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
+            if (!had_dfd_hook)
+                (void)flash120_dfd_hook_sync(0);
+            s_guard_err_mask |= 2u;
+            return 0;
+        }
+        if (!shared_input_hooks_sync(2u)) {
+            if (!had_dfd_hook)
+                (void)flash120_dfd_hook_sync(0);
+            return 0;
+        }
+        flash120_afon_key_sync(1);
+        s_f120.hook_installed = 0u;
+        s_f120.af_key_held    = 0u;
+        s_f120.af_hold_ticks  = 0u;
+        s_f120.af_press_ticks = 0u;
+        s_f120.nudge_cd       = 0u;
+        s_f120.active         = 2u;
+        sensor_tables_write_af120();
+        s_f120.pending_nudge  = 1u;
+        sensor_try_nudge_req0(60u);
+        return 1;
+    }
+
     /* Auto 120fps on flash (EVF120) */
     s_f120.active        = 0xFFu;
     s_f120.pending_nudge = 0u;
+    s_f120.af_key_held   = 0u;
+    s_f120.af_hold_ticks = 0u;
+    s_f120.nudge_cd      = 0u;
     if (!patch_staged_u32(VA_FLASH120_HOOK, 0xE000u, o_hw1, o_hw2, p_hw1, p_hw2, p_hw1, p_hw2)) {
+        if (!had_dfd_hook)
+            (void)flash120_dfd_hook_sync(0);
         s_guard_err_mask |= 2u;
         return 0;
     }
+    flash120_afon_key_sync(0);
+    (void)shared_input_hooks_sync(2u);
     s_f120.hook_installed = 1u;
     /* Evaluate current flash mount state immediately */
     flash120_on_packet_c();
@@ -1244,6 +1553,11 @@ static void fn2_publish(void) {
 
 static void fn2_dispatch_tick_c(void) __asm__("fn2_dispatch_tick_c_sym") __attribute__((used));
 static void fn2_dispatch_tick_c(void) {
+    if (s_fps_mode == FPS_MODE_AF_ONLY_120)
+        flash120_af_tick_c();
+    if (!s_fn2_en)
+        return;
+
     s_fn2.tick_count++;
 
     uint16_t fn2_key = *(const volatile uint16_t *)(uintptr_t)ADDR_FN2_KEY;
@@ -1338,7 +1652,15 @@ static void fn2_dispatch_tick_c(void) {
 }
 
 static void fn2_phys_main_hook(const uint32_t *pkt) {
-    if (pkt && s_fn2.phase != 0u) {
+    if (pkt && s_fps_mode == FPS_MODE_AF_ONLY_120) {
+        /* Arm TBL0+TBL18=120fps on S1 / AF-ON press ONLY when S2 (full-press) is NOT active.
+         * Never force req[0]=2 here — prevents 60->120 mid-preflash switch (ae_err=0x18 blowout)! */
+        if (((pkt[0] | pkt[1]) & F120_KEY_S2_MASK) == 0u &&
+            (pkt[1] & (F120_KEY_S1_MASK | F120_KEY_AF_ON_MASK)) != 0u) {
+            flash120_af_arm_tables();
+        }
+    }
+    if (pkt && s_fn2_en && s_fn2.phase != 0u) {
         /* Immediate shutter priority: never let ISO-key/screen window override a shutter packet! */
         if (((pkt[0] | pkt[1]) & FN2_KEY_SHUTTER_MASK) != 0u) {
             s_fn2.shutter_abort = 1u;
@@ -1459,6 +1781,53 @@ static void fn2_reset_state(void) {
     s_fn2.shutter_abort  = 0u;
 }
 
+static int shared_input_hooks_sync(uint32_t err_bit) {
+    if (!s_api)
+        return 0;
+    int need = (s_fn2_en != 0 || s_fps_mode == FPS_MODE_AF_ONLY_120);
+    if (!need) {
+        if (s_id_fn2_phys != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_id_fn2_phys);
+            s_id_fn2_phys   = S5_HOOK_INVALID_ID;
+            s_next_fn2_phys = 0;
+        }
+        s_fn2.phys_hooked = 0u;
+        if (s_id_fn2_disp != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_id_fn2_disp);
+            s_id_fn2_disp   = S5_HOOK_INVALID_ID;
+            s_next_fn2_disp = 0;
+        }
+        s_fn2.disp_hooked = 0u;
+        return 1;
+    }
+
+    int had_disp = (s_id_fn2_disp != S5_HOOK_INVALID_ID);
+    if (!had_disp) {
+        if (s_api->hook_inline(VA_FN2_DISPATCH_HOOK, (void *)fn2_dispatch_tramp,
+                               &s_id_fn2_disp, &s_next_fn2_disp) != S5_HOOK_OK) {
+            s_guard_err_mask |= err_bit;
+            return 0;
+        }
+    }
+    s_fn2.disp_hooked = 1u;
+
+    if (s_id_fn2_phys == S5_HOOK_INVALID_ID) {
+        if (s_api->hook_inline(VA_FN2_PHYS_DISP_MAIN, (void *)fn2_phys_main_hook,
+                               &s_id_fn2_phys, (void **)&s_next_fn2_phys) != S5_HOOK_OK) {
+            if (!had_disp) {
+                (void)s_api->hook_remove(s_id_fn2_disp);
+                s_id_fn2_disp   = S5_HOOK_INVALID_ID;
+                s_next_fn2_disp = 0;
+                s_fn2.disp_hooked = 0u;
+            }
+            s_guard_err_mask |= err_bit;
+            return 0;
+        }
+    }
+    s_fn2.phys_hooked = 1u;
+    return 1;
+}
+
 static int fn2_apply(int32_t enable) {
     if (!s_api)
         return 0;
@@ -1477,18 +1846,7 @@ static int fn2_apply(int32_t enable) {
     uint16_t p_hw2 = (uint16_t)(bw_set >> 16);
 
     if (!enable) {
-        if (s_id_fn2_phys != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_id_fn2_phys);
-            s_id_fn2_phys   = S5_HOOK_INVALID_ID;
-            s_next_fn2_phys = 0;
-        }
-        s_fn2.phys_hooked = 0u;
-        if (s_id_fn2_disp != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_id_fn2_disp);
-            s_id_fn2_disp   = S5_HOOK_INVALID_ID;
-            s_next_fn2_disp = 0;
-        }
-        s_fn2.disp_hooked = 0u;
+        (void)shared_input_hooks_sync(8u);
         if (!patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2)) {
             s_guard_err_mask |= 8u;
             return 0;
@@ -1505,31 +1863,11 @@ static int fn2_apply(int32_t enable) {
     }
     s_fn2.settings_hooked = 1u;
 
-    if (s_id_fn2_disp == S5_HOOK_INVALID_ID) {
-        if (s_api->hook_inline(VA_FN2_DISPATCH_HOOK, (void *)fn2_dispatch_tramp,
-                               &s_id_fn2_disp, &s_next_fn2_disp) != S5_HOOK_OK) {
-            (void)patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2);
-            s_fn2.settings_hooked = 0u;
-            s_guard_err_mask |= 8u;
-            return 0;
-        }
+    if (!shared_input_hooks_sync(8u)) {
+        (void)patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2);
+        s_fn2.settings_hooked = 0u;
+        return 0;
     }
-    s_fn2.disp_hooked = 1u;
-
-    if (s_id_fn2_phys == S5_HOOK_INVALID_ID) {
-        if (s_api->hook_inline(VA_FN2_PHYS_DISP_MAIN, (void *)fn2_phys_main_hook,
-                               &s_id_fn2_phys, (void **)&s_next_fn2_phys) != S5_HOOK_OK) {
-            (void)s_api->hook_remove(s_id_fn2_disp);
-            s_id_fn2_disp   = S5_HOOK_INVALID_ID;
-            s_next_fn2_disp = 0;
-            s_fn2.disp_hooked = 0u;
-            (void)patch_staged_u32(VA_FN2_SETTINGS_HOOK, 0xE001u, o_hw1, o_hw2, p_hw1, p_hw2, o_hw1, o_hw2);
-            s_fn2.settings_hooked = 0u;
-            s_guard_err_mask |= 8u;
-            return 0;
-        }
-    }
-    s_fn2.phys_hooked = 1u;
     return 1;
 }
 
@@ -1727,12 +2065,14 @@ static void fl_action_reset_params(void *ctx) {
 }
 
 static void fl_set_fps_mode(void *ctx, int32_t v) {
-    if (v < FPS_MODE_STOCK60 || v > FPS_MODE_LOCK_EVF120) v = FPS_MODE_STOCK60;
+    if (v < FPS_MODE_STOCK60 || v > FPS_MODE_AF_ONLY_120) v = FPS_MODE_STOCK60;
     int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
     int ok = fps_policy_apply(v);
-    if (!ok)
+    if (!ok) {
         *(int32_t *)ctx = prev;
+        (void)shared_input_hooks_sync(2u);
+    }
     if (s_api && s_api->ui_is_open() && !ok)
         s_api->ui_toast("帧率钩子校验失败，已中止", 2200u);
 }
@@ -1778,8 +2118,10 @@ static void fl_set_fn2(void *ctx, int32_t v) {
     int32_t en = v ? 1 : 0;
     *(int32_t *)ctx = en;
     int ok = fn2_apply(en);
-    if (!ok)
+    if (!ok) {
         *(int32_t *)ctx = prev;
+        (void)shared_input_hooks_sync(8u);
+    }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
             s_api->ui_toast("Fn2 预览挂钩失败，已回滚", 2200u);
@@ -1817,6 +2159,10 @@ static void fl_fmt_fps(void *ctx, char *buf, uint32_t cap) {
     str_append(buf, &pos, cap, "fps / 切");
     str_append_u32(buf, &pos, cap, s_f120.switches);
     str_append(buf, &pos, cap, "次");
+    if (s_f120.dfd_exits > 0u) {
+        str_append(buf, &pos, cap, " 护");
+        str_append_u32(buf, &pos, cap, s_f120.dfd_exits);
+    }
 }
 
 static void fl_fmt_ttl_stat(void *ctx, char *buf, uint32_t cap) {
@@ -1934,7 +2280,7 @@ static void fl_fmt_guards(void *ctx, char *buf, uint32_t cap) {
 
 static void fl_fmt_version(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    str_copy(buf, "V0.9.7", cap);
+    str_copy(buf, "V0.9.8", cap);
 }
 
 /* ============================================================================
@@ -2041,9 +2387,9 @@ static const FlashHelpPage s_help_pages[17] = {
     /* 11: 帧率策略 */
     {
         "帧率策略说明",
-        "插灯120(EVF)(推荐):插灯120fps,拔灯回60\n"
+        "插灯120(EVF):挂灯120拔灯60,含DFD防卡死\n"
         "锁120(EVF):全程锁定120fps高刷取景\n"
-        "120fps将帧周期减半至8.3ms,是降延迟关键",
+        "仅AF时升至120fps:不够稳定,偶尔掉到60fps",
         -1, -1,
     },
     /* 12: M档连拍修复 */
@@ -2201,8 +2547,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     static const char *const TTL_LABELS[4] = {
         "原厂关闭", "自适应 v4.5", "稳妥单闪", "双闪提速",
     };
-    static const char *const FPS_LABELS[3] = {
-        "原厂 60fps", "插灯120(EVF)", "锁120(EVF)",
+    static const char *const FPS_LABELS[4] = {
+        "原厂 60fps", "插灯120(EVF)", "锁120(EVF)", "仅AF时升至120fps",
     };
     static const char *const TB_LABELS[2] = {
         "原厂逐张", "快速(首张测光)",
@@ -2238,7 +2584,7 @@ int s5_plugin_init(const S5CoreApi *api) {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 10u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "帧率策略",
-            .enum_labels = FPS_LABELS, .enum_count = 3u,
+            .enum_labels = FPS_LABELS, .enum_count = 4u,
             .ctx = &s_fps_mode, .get_val = fl_get_i32, .set_val = fl_set_fps_mode,
         },
         {
