@@ -146,6 +146,7 @@ def main() -> None:
                 assert rv == 1
 
             key(0x00)  # Release SET after opening panel (clears 200ms open_guard)
+            key(0x10)  # S5 Sub-Page root -> enter Row 0 ("NEON Self-Test")
             key(0x10)  # SET on Row 0: Run all 15 NEON tests!
 
             assert "A:\\NEON.LOG" in sd, "A:\\NEON.LOG was not written!"
@@ -164,10 +165,12 @@ def main() -> None:
             assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
             canvas.save_png(DEVKIT_ROOT / "out" / "neontst_ui.png")
 
-            # 4. Arm Row 4 ("拍照任务中测试": DOWN x4 -> SET) and fire 0x877537A2 (07_postboot3)!
+            # 4. Arm Row 4 ("拍照任务中测试": DOWN x4 -> SET opens ON/OFF drawer -> UP -> SET) and fire 0x877537A2!
             for _ in range(4):
                 key(0x08)  # DOWN
-            key(0x10)  # SET -> arm PB3 test
+            key(0x10)  # Open ON/OFF drawer
+            key(0x04)  # UP -> ON
+            key(0x10)  # SET -> confirm arm PB3 test
             g.wmem(0x8E000000, bytes(0x38))
             g.bp(0x077537A6)
             vq.run_thumb(g, 0x077537A2, 0x0A002FF0, {0x077537A6}, h, r0=1, r1=0x8E000000)

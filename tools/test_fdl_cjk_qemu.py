@@ -26,9 +26,10 @@ Scenarios verified:
   5. Stock CN Camera (bank=2) Zero-Overhead & dram_sleep Pure-RAM Teardown:
      bank=2 performs 0 NAND reads & 0 heap allocs; s5_ui_shutdown() performs 0 sem /
      0 NAND / 0 FDL calls.
-  6. Concurrent 0x0B14BF4C Mutation During ui_draw_fdl_str(): LDREX/STREX CAS restore
-     MUST NOT clobber a concurrent FDL_SelectFontBank(new_ctx) or FDL_Deinit(0) back to
-     stale orig_ctx, and orig_ctx==0 is never swapped/revived.
+  6. In-Sem SC Ctx Swap (0x072A066E / 0x072A09A6 create_path sem-bracket hooks): exactly
+     one sem cycle per Chinese draw, stock ctx back in 0x0B14BF4C before the sem is
+     released, concurrent FDL_SelectFontBank never overwritten, a non-Luminol create_path
+     never swapped, and a re-DMA'd sig callsite still restored by the draw fallback.
   7. wai_sem() Failure Safety: non-zero return (-25 E_CTX) in close, reopen, and ensure
      paths aborts cleanly with ZERO sig_sem() over-signaling and zero 1 MiB leak.
   8. Core Heap Ownership (-1) for 1 MiB SC Font Buffer: s_sc_font_buf survives another
@@ -89,6 +90,7 @@ VA_TEXT_DRAW_PATH = 0x072A09F0
 VA_FDL_ENGINE_PTR = 0x0B14BF44
 VA_FDL_CTX_MODE8 = 0x0B14BF48
 VA_FDL_CTX_MODE1 = 0x0B14BF4C
+VA_FDL_CP_SIG_CALL = 0x072A09A6  # text_create_path: BL sig_sem (Luminol sem-bracket hook site)
 VA_FDL_BANK_ID = 0x0B14BF50
 VA_FDL_SEM_ID = 0x06F4968C
 VA_OSD_STAGING = 0x0D180800
@@ -504,6 +506,10 @@ def main() -> None:
     va_sc_init_busy = syms["s_sc_init_busy"]
     va_render_busy = syms["s_render_busy"]
     va_sc_reopen_fail_cnt = syms["s_sc_reopen_fail_cnt"]
+    va_fdl_req_ctx = syms["s_fdl_req_ctx"]
+    va_fdl_req_eng = syms["s_fdl_req_eng"]
+    va_fdl_req_sp = syms["s_fdl_req_sp"]
+    va_fdl_swap_orig = syms["s_fdl_swap_orig"]
 
     with tempfile.TemporaryDirectory(prefix="s5-fdl-cjk-qemu-") as td:
         td_path = Path(td)
@@ -695,153 +701,82 @@ def main() -> None:
             cur_sc_ctx = rd_u32(g, va_fdl_sc_ctx)
             assert cur_stock_ctx != 0 and cur_sc_ctx != 0 and cur_stock_ctx != cur_sc_ctx
 
-            # 6A (Non-ABA): Simulate concurrent FDL_SelectFontBank changing 0x0B14BF4C to 0x0ABC9999
-            # right after stock text_create_path releases sem 0x138 (sig_sem #2: #1=swap, #2=text_create_path, #3=restore!).
-            # MUST serialize restore under sem 0x138, NOT clobber 0x0ABC9999, AND invalidate s_fdl_sc_ctx -> 0!
-            observed_sc_at_sig = []
-            sig_seq = [0]
+            # 6A: Exactly ONE FDL sem cycle per Chinese draw (create_path's own), and the SC ctx is
+            # swapped in only between create_path's own wai_sem/sig_sem: by the time the sem is released
+            # (sig_sem stub fires), 0x0B14BF4C already holds the stock ctx again -> no other task can ever
+            # observe sc_ctx in the stock slot.
+            observed_at_sig: list[int] = []
 
+            def obs_sig(gg: vq.GDB) -> None:
+                observed_at_sig.append(rd_u32(gg, VA_FDL_CTX_MODE1))
+
+            wai_6a, sig_6a = stats["sem_wai"], stats["sem_sig"]
+            stats["on_sig_sem"] = obs_sig
+            f_6a = draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
+            stats["on_sig_sem"] = None
+            assert stats["sem_wai"] == wai_6a + 1 and stats["sem_sig"] == sig_6a + 1, (
+                f"6A expected exactly 1 sem cycle (inside text_create_path), "
+                f"got wai={stats['sem_wai'] - wai_6a} sig={stats['sem_sig'] - sig_6a}"
+            )
+            assert observed_at_sig == [cur_stock_ctx], (
+                f"6A sc_ctx still in 0x0B14BF4C when FDL sem was released! saw {[hex(v) for v in observed_at_sig]}"
+            )
+            assert f_6a == f_wfm, f"6A in-sem swap rendered wrong glyphs: {f_6a} != {f_wfm}"
+            assert rd_u32(g, VA_FDL_CTX_MODE1) == cur_stock_ctx and rd_u32(g, va_fdl_sc_ctx) == cur_sc_ctx
+            assert rd_u32(g, va_fdl_swap_orig) == 0 and rd_u32(g, va_fdl_req_ctx) == 0
+
+            # 6B: Concurrent stock FDL_SelectFontBank right after create_path releases the sem.
+            # Luminol MUST NOT touch 0x0B14BF4C afterwards (no post-draw restore exists any more) and the
+            # SC ctx stays valid, because stock never saw it and therefore can never have closed it.
             def mut_select_bank(gg: vq.GDB) -> None:
-                sig_seq[0] += 1
-                if sig_seq[0] == 2:
-                    observed_sc_at_sig.append(rd_u32(gg, VA_FDL_CTX_MODE1))
-                    wr_u32(gg, VA_FDL_CTX_MODE1, 0x0ABC9999)
+                wr_u32(gg, VA_FDL_CTX_MODE1, 0x0ABC9999)
 
-            wai_6a = stats["sem_wai"]
             stats["on_sig_sem"] = mut_select_bank
-            f_cas_a = draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
+            f_6b = draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
             stats["on_sig_sem"] = None
-            assert sig_seq[0] == 3 and stats["sem_wai"] == wai_6a + 3, (
-                f"6A expected 3 sem lock/unlock cycles (swap + text_create_path + restore), got sig={sig_seq[0]} wai={stats['sem_wai'] - wai_6a}"
-            )
-            assert observed_sc_at_sig == [cur_sc_ctx], f"Expected sc_ctx during draw, got {observed_sc_at_sig}"
-            assert f_cas_a == f_wfm
-            after_cas_a = rd_u32(g, VA_FDL_CTX_MODE1)
-            assert after_cas_a == 0x0ABC9999, (
-                f"CAS restore clobbered concurrent FDL_SelectFontBank ctx! got 0x{after_cas_a:08X} (stale orig=0x{cur_stock_ctx:08X})"
-            )
-            assert rd_u32(g, va_fdl_sc_ctx) == 0 and rd_u32(g, va_fdl_sc_engine) == 0, (
-                "6A failed to invalidate s_fdl_sc_ctx after concurrent stock 0x0B14BF4C mutation (UAF risk)!"
-            )
-
-            # 6B (ABA!): Restore cur_stock_ctx and actually close cur_sc_ctx (simulating stock FDL_SelectFontBank
-            # closing substituted cur_sc_ctx and reallocating the EXACT SAME address cur_sc_ctx into 0x0B14BF4C while
-            # changing bank 0 -> 1!). Sem-serialized stock_changed MUST detect ABA, leave *0x0B14BF4C intact, and invalidate s_fdl_sc_ctx!
+            after_6b = rd_u32(g, VA_FDL_CTX_MODE1)
+            assert after_6b == 0x0ABC9999, f"6B Luminol wrote 0x0B14BF4C after the sem was released: 0x{after_6b:08X}"
+            assert f_6b == f_wfm and rd_u32(g, va_fdl_sc_ctx) == cur_sc_ctx, "6B SC ctx wrongly invalidated"
             wr_u32(g, VA_FDL_CTX_MODE1, cur_stock_ctx)
-            # Re-close cur_sc_ctx cleanly via real stock fdl_close_font (since 6A only simulated the pointer change)
-            # and reopen a fresh SC ctx for 6B
-            vq.run_thumb(g, VA_FDL_CLOSE_FONT, SP_INIT, {RET_TRAP}, h, r0=cur_sc_ctx, lr=RET_TRAP, max_stops=30000)
-            vq.run_thumb(g, va_ensure_cjk, SP_INIT, {RET_TRAP}, h, lr=RET_TRAP, max_stops=30000)
-            sc_ctx_6b = rd_u32(g, va_fdl_sc_ctx)
-            assert sc_ctx_6b != 0
-            observed_sc_at_sig.clear()
-            sig_seq[0] = 0
 
-            def mut_aba_same_addr(gg: vq.GDB) -> None:
-                sig_seq[0] += 1
-                if sig_seq[0] == 2:
-                    # 0x0B14BF4C STILL equals sc_ctx_6b (ABA!), while stock changed bank 0 -> 1!
-                    observed_sc_at_sig.append(rd_u32(gg, VA_FDL_CTX_MODE1))
-                    wr_u32(gg, VA_FDL_BANK_ID, 1)
+            # 6C: Ownership guard. A NON-Luminol create_path (return address outside S5_DK.BIN) issued while a
+            # Luminol request is armed at a matching stack depth MUST NOT swap: stock text keeps the stock font.
+            wr_u32(g, va_fdl_req_eng, rd_u32(g, VA_FDL_ENGINE_PTR))
+            wr_u32(g, va_fdl_req_sp, SP_INIT)
+            wr_u32(g, va_fdl_req_ctx, cur_sc_ctx)
+            s6c = draw_via_stock_fdl(g, h, rec, "波")
+            wr_u32(g, va_fdl_req_ctx, 0)
+            wr_u32(g, va_fdl_req_sp, 0)
+            wr_u32(g, va_fdl_req_eng, 0)
+            assert s6c == tofu_sig, f"6C stock create_path picked up Luminol's SC ctx: {s6c} (expected stock tofu {tofu_sig})"
+            assert rd_u32(g, VA_FDL_CTX_MODE1) == cur_stock_ctx and rd_u32(g, va_fdl_swap_orig) == 0
+            assert stats["sem_depth"] == 0
 
-            stats["on_sig_sem"] = mut_aba_same_addr
-            draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
-            stats["on_sig_sem"] = None
-            assert sig_seq[0] == 3 and observed_sc_at_sig == [sc_ctx_6b]
-            after_cas_aba = rd_u32(g, VA_FDL_CTX_MODE1)
-            assert after_cas_aba == sc_ctx_6b, (
-                f"6B ABA clobbered stock's reused addr 0x{sc_ctx_6b:08X} back to stale orig_ctx 0x{cur_stock_ctx:08X}!"
+            # 6D: sig_sem callsite reverted to stock bytes mid-flight (05_postboot1 re-DMA): the sig shim never
+            # runs, so ui_draw_fdl_text() MUST restore 0x0B14BF4C itself under the FDL sem.
+            sig_site_off = VA_FDL_CP_SIG_CALL - 0x07267000
+            hooked_sig_bytes = g.rmem(VA_FDL_CP_SIG_CALL, 4)
+            g.wmem(VA_FDL_CP_SIG_CALL, pb1_bytes[sig_site_off:sig_site_off + 4])
+            wai_6d, sig_6d = stats["sem_wai"], stats["sem_sig"]
+            f_6d = draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
+            g.wmem(VA_FDL_CP_SIG_CALL, hooked_sig_bytes)
+            assert f_6d == f_wfm, f"6D glyphs mismatch: {f_6d} != {f_wfm}"
+            assert stats["sem_wai"] == wai_6d + 2 and stats["sem_sig"] == sig_6d + 2, (
+                f"6D expected create_path + fallback restore sem cycles, "
+                f"got wai={stats['sem_wai'] - wai_6d} sig={stats['sem_sig'] - sig_6d}"
             )
-            assert rd_u32(g, va_fdl_sc_ctx) == 0 and rd_u32(g, va_fdl_sc_engine) == 0, (
-                "6B ABA failed to invalidate s_fdl_sc_ctx after concurrent bank switch!"
-            )
-            # Cleanly restore simulated bank=0 & cur_stock_ctx, close sc_ctx_6b, and reopen for 6C
-            wr_u32(g, VA_FDL_BANK_ID, 0)
-            wr_u32(g, VA_FDL_CTX_MODE1, cur_stock_ctx)
-            vq.run_thumb(g, VA_FDL_CLOSE_FONT, SP_INIT, {RET_TRAP}, h, r0=sc_ctx_6b, lr=RET_TRAP, max_stops=30000)
-            vq.run_thumb(g, va_ensure_cjk, SP_INIT, {RET_TRAP}, h, lr=RET_TRAP, max_stops=30000)
-            sc_ctx_6c = rd_u32(g, va_fdl_sc_ctx)
-            assert sc_ctx_6c != 0
-
-            # 6C: Simulate concurrent FDL_Deinit zeroing 0x0B14BF4C right after text_create_path releases sem 0x138
-            observed_sc_at_sig.clear()
-            sig_seq[0] = 0
-
-            def mut_deinit_zero(gg: vq.GDB) -> None:
-                sig_seq[0] += 1
-                if sig_seq[0] == 2:
-                    observed_sc_at_sig.append(rd_u32(gg, VA_FDL_CTX_MODE1))
-                    wr_u32(gg, VA_FDL_CTX_MODE1, 0)
-
-            stats["on_sig_sem"] = mut_deinit_zero
-            draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
-            stats["on_sig_sem"] = None
-            assert sig_seq[0] == 3 and observed_sc_at_sig == [sc_ctx_6c]
-            after_cas_b = rd_u32(g, VA_FDL_CTX_MODE1)
-            assert after_cas_b == 0, (
-                f"CAS restore revived stale orig_ctx=0x{cur_stock_ctx:08X} over FDL_Deinit zero! got 0x{after_cas_b:08X}"
-            )
-            assert rd_u32(g, va_fdl_sc_ctx) == 0 and rd_u32(g, va_fdl_sc_engine) == 0, (
-                "6C failed to invalidate s_fdl_sc_ctx after concurrent FDL_Deinit zero!"
-            )
-
-            # 6D: orig_ctx == 0 guard: calling draw while 0x0B14BF4C == 0 must leave it 0 and not crash
-            draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图", require_draw=False)
-            assert rd_u32(g, VA_FDL_CTX_MODE1) == 0
-            wr_u32(g, VA_FDL_CTX_MODE1, cur_stock_ctx)
-            # Cleanly close simulated sc_ctx_6c and reopen fresh SC ctx for 6E
-            vq.run_thumb(g, VA_FDL_CLOSE_FONT, SP_INIT, {RET_TRAP}, h, r0=sc_ctx_6c, lr=RET_TRAP, max_stops=30000)
-            vq.run_thumb(g, va_ensure_cjk, SP_INIT, {RET_TRAP}, h, lr=RET_TRAP, max_stops=30000)
-            sc_ctx_6e = rd_u32(g, va_fdl_sc_ctx)
-            assert sc_ctx_6e != 0 and stats["sem_depth"] == 0
-
-            # 6E (Codex #36): Post-draw restore wai_sem() fails (-25 E_CTX):
-            # MUST NOT run unlocked CAS restore on 0x0B14BF4C, MUST NOT call sig_sem(),
-            # AND MUST invalidate s_fdl_sc_ctx + record s_fdl_invalidated_ctx == sc_ctx_6e!
-            sig_seq[0] = 0
-
-            def fail_restore_sem(gg: vq.GDB) -> None:
-                sig_seq[0] += 1
-                if sig_seq[0] == 2:
-                    # Next wai_sem() (post-draw restore) fails with -25 (E_CTX)
-                    stats["wai_sem_fail_rc"] = -25
-                    stats["wai_sem_fail_once"] = True
-
-            wai_6e = stats["sem_wai"]
-            sig_6e = stats["sem_sig"]
-            stats["on_sig_sem"] = fail_restore_sem
-            draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
-            stats["on_sig_sem"] = None
-            stats["wai_sem_fail_rc"] = 0
-            stats["wai_sem_fail_once"] = False
-            assert stats["sem_wai"] == wai_6e + 3 and stats["sem_sig"] == sig_6e + 2, (
-                f"6E expected 3 wai_sem & 2 sig_sem (0 sig on failed restore), got wai={stats['sem_wai']-wai_6e} sig={stats['sem_sig']-sig_6e}"
-            )
-            after_6e = rd_u32(g, VA_FDL_CTX_MODE1)
-            assert after_6e == sc_ctx_6e, (
-                f"6E ran UNLOCKED CAS restore on wai_sem() failure! 0x0B14BF4C=0x{after_6e:08X} (expected untouched 0x{sc_ctx_6e:08X})"
-            )
-            assert rd_u32(g, va_fdl_sc_ctx) == 0 and rd_u32(g, va_fdl_sc_engine) == 0, (
-                "6E failed to invalidate s_fdl_sc_ctx after restore wai_sem() failure!"
-            )
-            assert rd_u32(g, va_fdl_invalidated_ctx) == sc_ctx_6e, (
-                f"6E did not record s_fdl_invalidated_ctx=0x{sc_ctx_6e:08X}! got 0x{rd_u32(g, va_fdl_invalidated_ctx):08X}"
-            )
-            # Restore stock ctx, close simulated sc_ctx_6e, and reopen fresh SC ctx so Scenario 10 starts cleanly
-            wr_u32(g, VA_FDL_CTX_MODE1, cur_stock_ctx)
-            vq.run_thumb(g, VA_FDL_CLOSE_FONT, SP_INIT, {RET_TRAP}, h, r0=sc_ctx_6e, lr=RET_TRAP, max_stops=30000)
-            vq.run_thumb(g, va_ensure_cjk, SP_INIT, {RET_TRAP}, h, lr=RET_TRAP, max_stops=30000)
-            assert rd_u32(g, va_fdl_sc_ctx) != 0 and stats["sem_depth"] == 0
+            assert rd_u32(g, VA_FDL_CTX_MODE1) == cur_stock_ctx, "6D fallback failed to restore 0x0B14BF4C"
+            assert rd_u32(g, va_fdl_swap_orig) == 0 and rd_u32(g, va_fdl_sc_ctx) == cur_sc_ctx
+            assert stats["sem_depth"] == 0
             print(
-                "[PASS] Scenario 6 (Concurrent 0x0B14BF4C CAS Restore + UAF/ABA/Sem-Fail Invalidation): "
-                "preserved concurrent 0x0ABC9999, ABA same-addr bank switch, FDL_Deinit 0, & skipped unlocked CAS on restore wai_sem fail!"
+                "[PASS] Scenario 6 (In-Sem SC Ctx Swap): 1 sem cycle/draw, stock ctx back before sem release, "
+                "concurrent 0x0ABC9999 untouched, non-Luminol create_path never swapped, re-DMA'd sig callsite restored!"
             )
-            report["scenario6_cas_restore"] = {
-                "select_bank_preserved": hex(after_cas_a),
-                "aba_preserved": hex(after_cas_aba),
-                "deinit_zero_preserved": after_cas_b == 0,
-                "restore_sem_fail_no_unlocked_cas": after_6e == sc_ctx_6e,
-                "invalidated_on_mismatch": True,
+            report["scenario6_in_sem_swap"] = {
+                "ctx_at_sem_release": hex(observed_at_sig[0]),
+                "concurrent_select_bank_preserved": hex(after_6b),
+                "foreign_create_path_stock_font": s6c == tofu_sig,
+                "sig_miss_fallback_restored": True,
             }
 
             # --- Scenario 10: Language switch back to SC (bank=2) closes extra s_fdl_sc_ctx ---

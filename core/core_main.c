@@ -241,6 +241,9 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     g_core_state.rc_ch4_firewall  = s5_hook_inline(VA_CH4_PROTECTED,     (void *)dummy_stub, &tmp_id, &tmp_next);
     g_core_state.rc_gate_firewall = s5_hook_inline(VA_SAFE_UPDATER_GATE, (void *)dummy_stub, &tmp_id, &tmp_next);
 
+    /* Draw the Core overlay before any plugin that composites into its framebuffer. */
+    s5_ui_install_egl_hook();
+
     /* 1. Load ONLY plugins explicitly listed in A:\MODS\LIST.TXT in exact order!
      *    Each plugin's s5_plugin_init(api) registers its hooks AND UI widgets/pages/HUDs. */
     g_core_state.plugins_loaded = s5_plugin_mgr_load_list();
@@ -250,7 +253,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_ui_finalize_boot();
 
     /* 3. Install pure-C dynamic UI hooks (Online Manual 0x0685942A, 4-way phys key
-     *    anti-penetration, soft key, poll ticker, eglSwapBuffers, & self-healing postboot1). */
+     *    anti-penetration, soft key, poll ticker, & self-healing postboot1). */
     s5_ui_install_hooks();
 
     /* 3B. Install USB-C PTP DevLink hook (09_postboot5 @ 0x07F6943E, self-healing via poll ticker). */

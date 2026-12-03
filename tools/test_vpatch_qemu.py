@@ -274,6 +274,7 @@ def main() -> None:
     vpatch_bytes = (args.mods_dir / "v_patch.s5p").read_bytes()
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     ledger_addr = int(mod_man["exported_symbols"]["g_plugin_ledger"], 16)
+    set_theme_fn = int(mod_man["exported_symbols"]["s5_ui_set_theme"], 16) | 1
 
     # Resolve public core UI/plugin accessors & plugin ELF symbol offsets for strict assertions
     core_map = args.mod_manifest.parent / "s5_devkit_core.map"
@@ -555,6 +556,7 @@ def main() -> None:
             print("[PASS] QEMU Test 3 (ALL 6 Stock Pre-Whitelist Hardware/Mode Guards + HDMI RAW Gate): PASS!")
 
             # Test 4: UI Bitrate Switching (200M -> 250M -> 265M) + 0x1058/0x1059 91 MiB Safety + 12-Slot Prefill Immutability
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
 
             def key(b0: int) -> None:
@@ -833,6 +835,7 @@ def main() -> None:
             )
 
             # Open UI and press Row 0 toggle -> Toast must report Hook failure, NOT anchor mismatch!
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             pkt = bytearray(0x58)
             g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
@@ -873,6 +876,7 @@ def main() -> None:
             plg_base_e = led_e["records"][0]["load_base"]
             boot_guard_before = g.rmem(0x07202000, 16)
 
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             for k in (0x00, K_DOWN, 0x00, K_CENTER, 0x00, K_CENTER, 0x00, 0x2000):
                 pkt = bytearray(0x58)

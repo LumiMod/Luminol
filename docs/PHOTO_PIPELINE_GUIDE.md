@@ -65,8 +65,8 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
 - 当 `[0x08AA45B5] != 0`（`0x066B40B6` 抑制 AVIO 更新）时，`s5_lv_lut.h` 通过 `pending_dirty` / `pending_disable` 状态机延迟推送，绝不把 `0x08A9D471` 卡在 1，并在关闭路径绝不预先清零 `ADDR_LCD_VA_TYPE` / `ADDR_HDMI_VA_TYPE`。
 
 ### 7. 回放 / 拍后回顾双层 LUT 与缩放 AVIO 卡顿 `[实机][反汇编]`
-- 在回放 / Auto Review HOLD（`[0x08AA0CA7] == 2`）下，若 Slot 1 残留自定义 `0xBEEF` 或放任原厂 AVIO V-Log View Assist 开启，会对已经直出烘焙的 JPEG 再叠一层硬件 LUT，且在回放放大/缩小时触发 AVIO 3D-LUT 反复 ON/OFF 抖动。
-- `s5_lv_lut_on_apply()` 在 `disp_mode == 2` 时强制恢复原厂 Slot 1 指针；当插件启用了直出烘焙（`suppress_playback_va != 0`）时，将回放调用参数压制为 `(0, 0, 0)`。
+- 在回放 / Auto Review HOLD（`[0x08AA0CA7] == 2`）下，若 Slot 1 残留自定义 `0xBEEF` 或放任原厂 AVIO V-Log View Assist 开启，会对已经直出烘焙的 JPEG 再叠一层硬件 LUT，且在回放放大/缩小时触发 AVIO 3D-LUT 反复 ON/OFF 抖动；此外在非 V-Log 格调下，原厂进入回放时传入 `(1, 0, 0)`，若不置 `force_dirty` 也会导致残留的硬件 9³ LUT 叠在已烘焙的预览图上。
+- `s5_lv_lut_on_apply()` 在 `disp_mode == 2` 时强制恢复原厂 Slot 1 指针；只要进入回放前硬件 LUT 曾处于开启状态（`was_applied != 0`）或插件启用了直出烘焙（`suppress_playback_va != 0`），均强制置 `force_dirty` 并将回放调用压制为 `(0, 0, 0)`，彻底杜绝回放与拍后预览双层 LUT。
 
 ### 8. SMP 多核工作线程优先级避让 `[实机]`
 - 连拍后 Core 1/2 后台烘焙若与主拍照任务同优先级，会抢占 GUI 刷新与回放缩放任务。

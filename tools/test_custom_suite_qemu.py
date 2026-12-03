@@ -138,6 +138,7 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    set_theme_fn = int(exp["s5_ui_set_theme"], 16) | 1
 
     plugins = ["lut17.s5p", "v_patch.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p"]
 
@@ -255,6 +256,7 @@ def main() -> None:
                 assert rv == 1
 
             def open_tab(tab_idx: int) -> None:
+                vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
                 vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
                 key(0)
                 key(K_LEFT); key(0)

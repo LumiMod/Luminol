@@ -202,6 +202,7 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    set_theme_fn = int(exp["s5_ui_set_theme"], 16) | 1
 
     with tempfile.TemporaryDirectory(prefix="s5-flash-qemu-") as td:
         td_path = Path(td)
@@ -254,6 +255,7 @@ def main() -> None:
             print(f"[PASS] QEMU Test 1 (Boot flash.s5p): trace='F', arena={arena_sz} B, all modules default OFF")
 
             # Test 2: Enable all 4 modules via Luminol UI
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             enable_all_4_modules_via_ui(g, h)
             assert_all_active(g, prog_bytes)
             print("[PASS] QEMU Test 2 (UI Enable All Modules): TTL Adaptive + FLASH120 + 9x MBURST/TTL-Burst + Fn2 active")
@@ -288,6 +290,7 @@ def main() -> None:
 
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             enable_all_4_modules_via_ui(g, h)
             assert_all_active(g, prog_bytes)
 

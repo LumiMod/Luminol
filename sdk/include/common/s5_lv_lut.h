@@ -317,13 +317,21 @@ static inline void s5_lv_lut_on_apply(S5LvLutState *st,
         return;
     }
 
+    int was_applied = 0;
     if (st) {
-        if (st->applied)
+        if (st->applied) {
+            was_applied = 1;
             st->pending_dirty = 1u;
+        }
         s5_lv_lut_restore_slot1(st);
         st->applied = 0u;
     }
-    if (suppress_playback_va && (lcd_en != 0u || hdmi_en != 0u)) {
+    if (was_applied || (suppress_playback_va && (lcd_en != 0u || hdmi_en != 0u))) {
+        /* Force-flush AVIO 3D-LUT OFF when entering Playback / Auto Review so non-V-Log
+         * styles (where stock firmware passes lcd_en=0, hdmi_en=0) never leave a stale
+         * hardware 9^3 LUT active over an already-baked JPEG preview (double-LUT)! */
+        if (st)
+            s5_lv_lut_mark_force_dirty(st);
         if (next_apply)
             next_apply(0u, 0u, 0u);
         return;

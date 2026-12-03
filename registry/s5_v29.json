@@ -170,6 +170,7 @@
     { "name": "s5_fw_osd_get_lang",         "domain": "postboot1", "addr": "0x073636A6", "isa": "thumb", "kind": "func", "ret": "uint8_t",          "args": "void", "group": "ui" },
     { "name": "s5_fw_osd_get_char",         "domain": "postboot1", "addr": "0x073636AC", "isa": "thumb", "kind": "func", "ret": "uint16_t",         "args": "uint32_t str_id, uint32_t char_idx", "group": "ui" },
     { "name": "s5_fw_osd_get_str",          "domain": "postboot1", "addr": "0x073636F2", "isa": "thumb", "kind": "func", "ret": "const uint16_t *", "args": "uint32_t str_id", "group": "ui" },
+    { "name": "s5_fw_ui_release_message",   "domain": "program",   "addr": "0x067F0DD0", "isa": "thumb", "kind": "func", "ret": "void",             "args": "void *message", "group": "ui", "note": "Return UI message payload to the stock RTOS pool" },
     { "name": "s5_fw_avio_set_wfm",         "domain": "program",   "addr": "0x0678DA82", "isa": "thumb", "kind": "func", "ret": "void",             "args": "uint32_t type, uint32_t h_pos, uint32_t v_pos, uint32_t h_size, uint32_t v_size", "group": "osd" },
     { "name": "s5_fw_pb1_wfm_update",       "domain": "postboot1", "addr": "0x0733E5C8", "isa": "thumb", "kind": "func", "ret": "void",             "args": "void", "group": "osd" },
 
@@ -199,6 +200,7 @@
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
     { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
+    { "id": "ui_touch_message_call", "domain": "program",  "addr": "0x06475BCC", "kind": "bl_callsite",     "expected_target": "0x0686697C", "note": "uiTSK001 message 0x11F410, rear touch packet before native dispatch" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },
     { "id": "fn_lut_select_call",         "domain": "program",   "addr": "0x0686A074", "kind": "bl_callsite",     "expected_target": "0x06465A02" },
@@ -224,6 +226,8 @@
     { "id": "pb1_page_compose_1",         "domain": "postboot1", "addr": "0x0728962E", "kind": "bl_callsite",     "expected_target": "0x072890D8" },
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "osd_get_str_prologue",       "domain": "postboot1", "addr": "0x073636F2", "kind": "inline_prologue", "expected_hex": "70b50446" },
+    { "id": "fdl_create_path_wai_call",   "domain": "postboot1", "addr": "0x072A066E", "kind": "bl_callsite",     "expected_target": "0x066C23AC", "note": "text_create_path 0x072A061C: wai_sem(FDL sem 0x138) before first 0x0B14BF4C read" },
+    { "id": "fdl_create_path_sig_call",   "domain": "postboot1", "addr": "0x072A09A6", "kind": "bl_callsite",     "expected_target": "0x066C2558", "note": "text_create_path 0x072A061C: sig_sem(FDL sem 0x138) after last 0x0B14BF4C read" },
     { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" },
     { "id": "pb3_exif_sw_call",           "domain": "postboot3", "addr": "0x078B25EA", "kind": "bl_callsite",     "expected_target": "0x078B043E", "note": "07_postboot3 IFD0 Software (0x0131) handler 0x078B25D8 string getter BL (stock bytes fd f7 28 ff)" }
   ]

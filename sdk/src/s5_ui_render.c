@@ -15,8 +15,10 @@
  */
 #include "s5_ui_abi.h"
 #include "s5_heap_abi.h"
+#include "s5_hook.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
+#include "s5_ui_i18n.h"
 
 /* Khronos OpenVG 1.1 / EGL 1.4 hardware-verified constants (0x064DC988 / 0x064C3952) */
 #define EGL_SUCCESS            0x3000u
@@ -71,39 +73,74 @@
 #define F32_2_0                0x40000000u
 
 /* Official Panasonic V2.90 FDL Vector Font Engine (05_postboot1)
- * Verified from 05_postboot1.bin @ 0x07281F14..0x072822F2 & 0x072F52D6:
- *   - 0x0B14BF44: FDL engine handle (0x072A9522), 10 font slots, 384 KiB pool @ 0x0ABC366C
+ * Ground-truth calibrated via live pvc03v GDB trace on 0x07296AF0 / 0x07296B1C / 0x072A09F0:
+ *   Panasonic's official OSD draws in 720x480 logical space with VG_MATRIX_PATH_U2S scale=4/3 (1.3333x)
+ *   on the 960x640 LCD. Because Luminol renders in 1:1 physical LCD pixels (scale=1.0), every official
+ *   desc=[w,h] is multiplied by 4/3:
+ *     - Main / Subpage rows, Subpage title, Drawer options, DISP. body, Dialog: 36 * 4/3 = 48 (cap ~33px)
+ *     - Main Menu top category header & Gauge unit:                             30 * 4/3 = 40 (cap ~27px)
+ *     - Gauge numeric readout (Headphone Volume):                               95           (cap ~64px)
+ *     - Gauge LEVEL label / page counter / toast:                               32           (cap ~22px)
+ *     - Gauge scale ticks (100 * 0.2 subpixel * 4/3) & [DISP. X] badge:         27           (cap ~18px) */
+/* Dedicated Simplified-Chinese FDL context (adapted from LumiMod/Luminol PR #13):
+ *   - 0x0B14BF44: FDL engine handle, 10 font slots
  *   - 0x0B14BF4C: Active mode-1 FDL font context used by 0x072A061C (text_create_path)
  *   - 0x0B14BF50: Active stock font bank ID (0=Base/EN/EU, 1=JA, 2=SC, 3=TC, 4=KR, 5..7=other)
  *   - 0x06F4968C: Stock FDL RTOS semaphore ID (0x00000138)
  *   - Base font (Bank 0): 0x073D7BA4 (0x0005AB81 B, 2,411 glyphs: ASCII + symbols)
- *   - SC font   (Bank 2): [20] osdover NAND 0x4138B4EC (= 0x0F12B4EC + 0x32260000),
- *                         0x000FDAE4 B (21,107 glyphs: 100% Unicode CJK U+4E00..U+9FA5).
- *     Read 512B-sector-aligned from 0x4138B400 (len 0x000FDC00, hdr @ +0xEC) so 0x068098B2
- *     takes its pure aligned multi-sector DMA path with zero unaligned CPU head/tail copies! */
-#define S5_FDL_ENGINE_PTR_VA   0x0B14BF44u
-#define S5_FDL_CTX8_PTR_VA     0x0B14BF48u
-#define S5_FDL_CTX_PTR_VA      0x0B14BF4Cu
-#define S5_FDL_BANK_ID_VA      0x0B14BF50u
-#define S5_FDL_SEM_ID_VA       0x06F4968Cu
-#define S5_FDL_ENTRY_VA        0x072A09B6u
-#define S5_FDL_OPEN_ENTRY_VA   0x072A50BAu
-#define S5_FDL_CLOSE_ENTRY_VA  0x072A5206u
-#define S5_FDL_BANK_SC         2u
-#define S5_FDL_BASE_FONT_VA    0x073D7BA4u
-#define S5_FDL_BASE_FONT_SIZE  0x0005AB81u
-#define S5_FDL_SC_NAND_ALIGN   0x4138B400u
-#define S5_FDL_SC_HDR_OFF      0x000000ECu
-#define S5_FDL_SC_FONT_SIZE    0x000FDAE4u
+ *   - SC font   (Bank 2): [20] osdover NAND 0x4138B4EC (512B-aligned @ 0x4138B400, len 0x000FDC00) */
+#define S5_FDL_ENGINE_PTR_VA         0x0B14BF44u
+#define S5_FDL_CTX8_PTR_VA           0x0B14BF48u
+#define S5_FDL_CTX_PTR_VA            0x0B14BF4Cu
+#define S5_FDL_BANK_ID_VA            0x0B14BF50u
+#define S5_FDL_SEM_ID_VA             0x06F4968Cu
+#define S5_FDL_ENTRY_VA              0x072A09B6u
+#define S5_FDL_OPEN_ENTRY_VA         0x072A50BAu
+#define S5_FDL_CLOSE_ENTRY_VA        0x072A5206u
+#define S5_FDL_BANK_SC               2u
+#define S5_FDL_BASE_FONT_VA          0x073D7BA4u
+#define S5_FDL_BASE_FONT_SIZE        0x0005AB81u
+#define S5_FDL_SC_NAND_ALIGN         0x4138B400u
+#define S5_FDL_SC_HDR_OFF            0x000000ECu
+#define S5_FDL_SC_FONT_SIZE          0x000FDAE4u
 #define S5_FDL_SC_READ_SIZE          0x000FDC00u
-#define S5_FDL_RTOS_SYSTIM_VA        0x08AB6394u /* Real-HW 1,000 Hz 1 ms monotonic SYSTIM counter */
+#define S5_FDL_RTOS_SYSTIM_VA        0x08AB6394u
 #define S5_FDL_CLOSE_WAIT_STEP_MS    2u
-#define S5_FDL_CLOSE_WAIT_MAX_ITERS  100u        /* 200 ms bounded quiescence wait against init/render */
-#define S5_FDL_REOPEN_MAX_FAILS      6u          /* Exponential backoff cap (250ms..8000ms) */
-#define S5_FDL_SIZE_MAIN             26u         /* Style 0: Header / list labels & values */
-#define S5_FDL_SIZE_SUB              20u         /* Style 1: Sub-captions / toast / hints */
+#define S5_FDL_CLOSE_WAIT_MAX_ITERS  100u
+#define S5_FDL_REOPEN_MAX_FAILS      6u
+/* text_create_path internal (0x072A061C, reached via 0x072A09B6 "movs r2,#0; b") brackets ALL of its
+ * 0x0B14BF4C reads between these two BLs. We hook both so the SC ctx is swapped in only while the
+ * FDL sem is held by OUR create_path call (05_postboot1 V2.90 disassembly):
+ *   0x072A066E: bl 0x066C23AC (wai_sem)   0x072A09A6: bl 0x066C2558 (sig_sem)
+ * Frame at both BLs: push.w {r0-r2,r4-r11,lr} (48) + vpush {d8} (8) + sub sp,#0xA0 (160) = 216 B,
+ * so the saved LR (create_path's return address) sits at caller_sp + 212. */
+#define S5_FDL_CP_WAI_CALL_VA        0x072A066Eu
+#define S5_FDL_CP_SIG_CALL_VA        0x072A09A6u
+#define S5_FDL_CP_WAI_TARGET_VA      0x066C23ACu
+#define S5_FDL_CP_SIG_TARGET_VA      0x066C2558u
+#define S5_FDL_CP_FRAME_BYTES        216u
+#define S5_FDL_CP_SAVED_LR_OFF       212u
+#define S5_FDL_CP_MAX_SP_DEPTH       512u
+#define S5_CORE_CODE_VA              0x07100000u
+#define S5_FDL_SIZE_MAIN       26u  /* Minimal theme Style 0: Header / list labels & values */
+#define S5_FDL_SIZE_SUB        20u  /* Minimal theme Style 1: Sub-captions / toast / hints */
+#define S5_FDL_SIZE_S5_MAIN    48u  /* S5-Native Style 0: Official 36 * 4/3 = 48 (~33px cap height) */
+#define S5_FDL_SIZE_S5_HDR     40u  /* S5-Native Style 2: Official 30 * 4/3 = 40 (Main Menu header & gauge unit) */
+#define S5_FDL_SIZE_S5_TITLE   48u  /* S5-Native Style 3: Official 36 * 4/3 = 48 (Power Save Mode blue title) */
+#define S5_FDL_SIZE_S5_SUB     32u  /* S5-Native Style 1: Page counter / toast / Gauge LEVEL (~22px cap) */
+#define S5_FDL_SIZE_S5_BIG     95u  /* S5-Native Style 5: Headphone Volume large numeric readout (~64px cap) */
+#define S5_FDL_SIZE_S5_TICK    27u  /* S5-Native Style 6: Official 100*0.2*4/3 = 27 (ticks & [DISP. X] badge) */
 
-/* Design Tokens (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
+#define S5_UI_STYLE_MAIN         0u
+#define S5_UI_STYLE_SUB          1u
+#define S5_UI_STYLE_S5_HDR       2u
+#define S5_UI_STYLE_S5_TITLE     3u
+#define S5_UI_STYLE_S5_VAL       4u
+#define S5_UI_STYLE_S5_GAUGE_NUM 5u
+#define S5_UI_STYLE_S5_TICK      6u
+#define S5_UI_STYLE_S5_BADGE     7u /* Condensed tall [DISP. X] badge text (desc=[29,40] -> 27px cap, 70px width) */
+
+/* Design Tokens — Luminol Minimal Theme (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
 static const uint32_t C_BLACK[4]        = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };
 static const uint32_t C_DIALOG_SCRIM[4] = { F32_0_0,     F32_0_0,     F32_0_0,     0x3F3851ECu }; /* 72% black scrim */
 static const uint32_t C_DIALOG_BG[4]    = { 0x3D9E9E9Fu, 0x3DAEB0B1u, 0x3DC8C8C9u, F32_1_0 };     /* #14161A card */
@@ -120,7 +157,74 @@ static const uint32_t C_KEYCAP_BG[4]    = { 0x3E088889u, 0x3E0E0E0Fu, 0x3E161617
 static const uint32_t C_KEYCAP_BD[4]    = { 0x3EC0C0C1u, 0x3EC8C8C9u, 0x3ED4D4D5u, F32_1_0 };
 static const uint32_t C_TOAST_BG[4]     = { 0x3DF0F0F1u, 0x3E000000u, 0x3E141415u, 0x3F733333u };
 
+/* Design Tokens — Authentic Panasonic LUMIX S5D V2.90 Palette (pixel-measured from real firmware FB) */
+static const uint32_t C_S5_BG[4]          = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };     /* #000000 */
+static const uint32_t C_S5_ZEBRA[4]       = { 0x3D888889u, 0x3D888889u, 0x3D888889u, F32_1_0 };     /* #111111 */
+static const uint32_t C_S5_AMBER[4]       = { 0x3F800000u, 0x3F33B3B4u, 0x3DB0B0B1u, F32_1_0 };     /* #FFB316 */
+static const uint32_t C_S5_BLUE[4]        = { 0x00000000u, 0x3EDCDCDDu, 0x3F800000u, F32_1_0 };     /* #006EFF */
+static const uint32_t C_S5_ICON_MUTED[4]  = { 0x3EC8C8C9u, 0x3EC8C8C9u, 0x3EC8C8C9u, F32_1_0 };     /* #646464 */
+static const uint32_t C_S5_FRAME[4]       = { 0x3E70F0F1u, 0x3E70F0F1u, 0x3E70F0F1u, F32_1_0 };     /* #3C3C3C */
+static const uint32_t C_S5_SCROLL_TRK[4]  = { 0x3E109091u, 0x3E109091u, 0x3E109091u, F32_1_0 };     /* #242424 */
+static const uint32_t C_S5_SCROLL_THM[4]  = { 0x3F0C8C8Du, 0x3F0C8C8Du, 0x3F0C8C8Du, F32_1_0 };     /* #8C8C8C */
+static const uint32_t C_S5_SCRIM_80[4]    = { 0x00000000u, 0x00000000u, 0x00000000u, 0x3F4CCCCDu }; /* 80% black scrim */
+static const uint32_t C_S5_DRAWER_DIV[4]  = { 0x3E48C8C9u, 0x3E48C8C9u, 0x3E48C8C9u, F32_1_0 };     /* #323232 */
+static const uint32_t C_S5_WHITE_FG[4]    = { 0x3F5CDCDDu, 0x3F5CDCDDu, 0x3F5CDCDDu, F32_1_0 };     /* #DCDCDC */
+static const uint32_t C_S5_DLG_PANEL[4]   = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };     /* #000000 pure black dialog */
+static const uint32_t C_S5_DLG_BTN_BG[4]  = { 0x3DA0A0A1u, 0x3DA0A0A1u, 0x3DA0A0A1u, F32_1_0 };     /* #141414 (RGB 20,20,20) inactive btn */
+static const uint32_t C_S5_GAUGE_OFF[4]   = { 0x3E20A0A1u, 0x3E20A0A1u, 0x3E20A0A1u, F32_1_0 };     /* #282828 unlit gauge bar */
+static const uint32_t C_S5_DLG_BTN_BD[4]  = { 0x3EDCDCDDu, 0x3EDCDCDDu, 0x3EDCDCDDu, F32_1_0 };     /* #6E6E6E */
+static const uint32_t C_S5_HELP_BD[4]     = { 0x3F3EBEBFu, 0x3F3EBEBFu, 0x3F3EBEBFu, F32_1_0 };     /* #BEBEBE */
+
 static volatile uint32_t s_render_busy = 0u;
+typedef struct {
+    int16_t x, y, w, h;
+    uint16_t command;
+} S5UiTouchRegion;
+
+/* Two rails, a content list and header controls are the largest frame. */
+static S5UiTouchRegion s_touch_regions[32];
+static uint32_t s_touch_region_count;
+static uint32_t s_touch_frame;
+static uint32_t s_touch_view_w, s_touch_view_h;
+
+static void ui_touch_region(int32_t x, int32_t y, int32_t w, int32_t h,
+                            uint32_t kind, uint32_t index) {
+    if (w <= 0 || h <= 0 || s_touch_region_count >= sizeof(s_touch_regions) / sizeof(s_touch_regions[0]))
+        return;
+    S5UiTouchRegion *region = &s_touch_regions[s_touch_region_count++];
+    *region = (S5UiTouchRegion){(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h,
+                              S5_UI_TOUCH_ACTION(kind, index)};
+}
+
+uint16_t s5_ui_touch_hit(uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    if (x == 0u || y == 0u || x > width || y > height || width > 4096u || height > 4096u)
+        return 0u;
+    if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
+        return 0u;
+    uint16_t result = 0u;
+    if (s_touch_frame == s5_ui_get_touch_epoch() && s_touch_view_w && s_touch_view_h) {
+        int32_t px = (int32_t)((x - 1u) * s_touch_view_w / width);
+        int32_t py = (int32_t)((y - 1u) * s_touch_view_h / height);
+        for (uint32_t i = s_touch_region_count; i > 0u; --i) {
+            const S5UiTouchRegion *region = &s_touch_regions[i - 1u];
+            if (px < region->x || py < region->y ||
+                px >= region->x + region->w || py >= region->y + region->h) continue;
+            result = region->command;
+            if ((result >> 8) == S5_UI_TOUCH_GAUGE && region->h > 1) {
+                /* Top/bottom 16px pad zones snap cleanly to 100% / 0% on real LCD drags */
+                int32_t pad = (region->h > 64) ? 16 : 0;
+                int32_t top = region->y + pad;
+                int32_t bot = region->y + region->h - 1 - pad;
+                int32_t cy  = (py < top) ? top : (py > bot) ? bot : py;
+                uint32_t value = (bot > top) ? (uint32_t)((bot - cy) * 100 / (bot - top)) : 0u;
+                result = S5_UI_TOUCH_ACTION(S5_UI_TOUCH_GAUGE, value);
+            }
+            break;
+        }
+    }
+    __sync_lock_release(&s_render_busy);
+    return result;
+}
 static int32_t           s_cur_surf_h = 640;
 static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
 static S5UiRailView      s_render_rail;
@@ -149,8 +253,28 @@ static volatile uint32_t s_fdl_draw_busy              = 0u;
 static volatile uint32_t s_sc_reopen_fail_cnt         = 0u;
 static volatile uint32_t s_sc_reopen_backoff_until_ms = 0u;
 static volatile uint32_t s_sc_reopen_skip_calls       = 0u;
+/* One-shot swap request from ui_draw_fdl_text() to the create_path sem shims.
+ * s_fdl_req_ctx: 0 = idle, 0xFFFFFFFF = being armed, else SC ctx to swap in. */
+static volatile uint32_t s_fdl_req_ctx                = 0u;
+static volatile uint32_t s_fdl_req_eng                = 0u;
+static volatile uint32_t s_fdl_req_sp                 = 0u;
+static volatile uint32_t s_fdl_swap_orig              = 0u; /* stock ctx saved while swapped */
+static volatile uint32_t s_fdl_swap_sp                = 0u; /* caller_sp of the swapping call */
+static S5HookId          s_hk_fdl_cp_wai              = S5_HOOK_INVALID_ID;
+static S5HookId          s_hk_fdl_cp_sig              = S5_HOOK_INVALID_ID;
+static int32_t         (*s_next_fdl_cp_wai)(uint32_t) = 0;
+static int32_t         (*s_next_fdl_cp_sig)(uint32_t) = 0;
+extern const uint8_t     __s5_payload_end[];
 static void ui_fdl_close_sc_ctx_for_sleep(void);
 #endif
+
+/* Per-frame OpenVG state deduplication cache (cuts ~45% redundant GPU driver calls/frame!) */
+static uint32_t          s_last_fill_rgba[4];
+static uint32_t          s_last_stroke_rgba[4];
+static uint8_t           s_fill_col_valid   = 0u;
+static uint8_t           s_stroke_col_valid = 0u;
+static uint8_t           s_paints_dirty     = 0u;
+static uint8_t           s_path_mat_dirty   = 0u;
 
 /* Exact integer -> IEEE-754 float32 bit-pattern converter (ZERO VFP/FPU!) */
 static uint32_t ui_i32_to_f32(int32_t v) {
@@ -261,6 +385,9 @@ static int ui_ensure_gpu_assets(uint32_t dpy, uint32_t cur_ctx) {
         return 0;
     }
 
+    s5_fw_vg_set_param_i(pf, VG_PAINT_TYPE, (int32_t)VG_PAINT_TYPE_COLOR);
+    s5_fw_vg_set_param_i(ps, VG_PAINT_TYPE, (int32_t)VG_PAINT_TYPE_COLOR);
+
     g_ui_state.paint_fill   = pf;
     g_ui_state.paint_stroke = ps;
     g_ui_state.img_white    = 0u; /* Native FDL vector font: zero bitmap texture needed! */
@@ -271,19 +398,56 @@ static int ui_ensure_gpu_assets(uint32_t dpy, uint32_t cur_ctx) {
     g_ui_state.gpu_epoch    = g_ui_state.egl_epoch;
     g_ui_state.gpu_ready    = 1u;
     g_ui_state.gpu_reinit_cnt++;
+    s_fill_col_valid        = 0u;
+    s_stroke_col_valid      = 0u;
     s5_ui_diag_event("GINI", cur_ctx, (pf << 16) | (ps & 0xFFFFu), 0u);
     return 1;
 }
 
 /* ========================= LOW-LEVEL VECTOR PRIMITIVES ========================= */
 
+static inline void ui_sync_vector_state(void) {
+    if (s_path_mat_dirty) {
+        s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+        s5_fw_vg_load_identity();
+        s_path_mat_dirty = 0u;
+    }
+    if (s_paints_dirty) {
+        s5_fw_vg_set_paint(g_ui_state.paint_fill, VG_FILL_PATH);
+        s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
+        s_paints_dirty = 0u;
+    }
+}
+
 static void ui_set_solid(uint32_t paint, const uint32_t *rgba) {
-    s5_fw_vg_set_param_i(paint, VG_PAINT_TYPE, (int32_t)VG_PAINT_TYPE_COLOR);
+    ui_sync_vector_state();
+    if (paint == g_ui_state.paint_fill) {
+        if (s_fill_col_valid &&
+            s_last_fill_rgba[0] == rgba[0] && s_last_fill_rgba[1] == rgba[1] &&
+            s_last_fill_rgba[2] == rgba[2] && s_last_fill_rgba[3] == rgba[3]) {
+            return;
+        }
+        s_last_fill_rgba[0] = rgba[0]; s_last_fill_rgba[1] = rgba[1];
+        s_last_fill_rgba[2] = rgba[2]; s_last_fill_rgba[3] = rgba[3];
+        s_fill_col_valid = 1u;
+    } else if (paint == g_ui_state.paint_stroke) {
+        if (s_stroke_col_valid &&
+            s_last_stroke_rgba[0] == rgba[0] && s_last_stroke_rgba[1] == rgba[1] &&
+            s_last_stroke_rgba[2] == rgba[2] && s_last_stroke_rgba[3] == rgba[3]) {
+            return;
+        }
+        s_last_stroke_rgba[0] = rgba[0]; s_last_stroke_rgba[1] = rgba[1];
+        s_last_stroke_rgba[2] = rgba[2]; s_last_stroke_rgba[3] = rgba[3];
+        s_stroke_col_valid = 1u;
+    } else {
+        s5_fw_vg_set_param_i(paint, VG_PAINT_TYPE, (int32_t)VG_PAINT_TYPE_COLOR);
+    }
     s5_fw_vg_set_param_fv(paint, VG_PAINT_COLOR, 4, rgba);
 }
 
 static void ui_draw_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h, uint32_t modes) {
     if (w <= 0 || h <= 0) return;
+    ui_sync_vector_state();
     int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
     int16_t y0 = (int16_t)(surf_h - y_top - h), y1 = (int16_t)(surf_h - y_top);
     static const uint8_t segs[5] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
@@ -294,10 +458,7 @@ static void ui_draw_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, in
 static void ui_draw_rrect(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h,
                           int32_t r, uint32_t modes) {
     if (w <= 0 || h <= 0) return;
-    if (r <= 0) {
-        ui_draw_rect(surf_h, x, y_top, w, h, modes);
-        return;
-    }
+    ui_sync_vector_state();
     if (r * 2 > w) r = w / 2;
     if (r * 2 > h) r = h / 2;
     int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
@@ -342,6 +503,9 @@ static void ui_draw_chevron(int32_t surf_h, int32_t cx, int32_t cy_top, const ui
     s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 3, segs, coords, VG_STROKE_PATH);
 }
 
+#include "s5_ui_icons.h"
+#include "s5_ui_lang_glyphs.h"
+
 /* ========================= NATIVE OFFICIAL FDL VECTOR FONT ENGINE ========================= */
 
 static uint32_t ui_next_utf8(const uint8_t **pp) {
@@ -349,34 +513,85 @@ static uint32_t ui_next_utf8(const uint8_t **pp) {
     uint32_t cp;
     if (p[0] < 0x80u) {
         cp = p[0]; *pp = p + 1;
-    } else if ((p[0] & 0xE0u) == 0xC0u && p[1]) {
+    } else if ((p[0] & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
         cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu); *pp = p + 2;
-    } else if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
+    } else if ((p[0] & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
         cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); *pp = p + 3;
+    } else if ((p[0] & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u &&
+               (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        cp = ((uint32_t)(p[0] & 7u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+             ((uint32_t)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+        *pp = p + 4;
     } else {
         cp = 0x20u; *pp = p + 1;
     }
     return cp;
 }
 
+static int ui_is_s5_theme(void) {
+    return (s5_ui_get_theme() != S5_UI_THEME_MINIMAL);
+}
+
 static uint32_t ui_color_rgba(uint32_t color_id) {
-    if (color_id == S5_UI_COL_DARK)
-        return 0x14161AFFu; /* #14161A */
-    if (color_id == S5_UI_COL_MUTED)
-        return 0xA2A8B2FFu; /* #A2A8B2 */
-    if (color_id == S5_UI_COL_AMBER)
-        return 0xF0AD14FFu; /* #F0AD14 Panasonic Amber */
     if (color_id == S5_UI_COL_GREEN)
         return 0x3CE07AFFu; /* #3CE07A */
     if (color_id == S5_UI_COL_RED)
         return 0xF53B3BFFu; /* #F53B3B */
     if (color_id == S5_UI_COL_CYAN)
         return 0x33E6F2FFu; /* #33E6F2 */
+    if (ui_is_s5_theme()) {
+        if (color_id == S5_UI_COL_DARK)
+            return 0x010101FFu; /* #010101 crisp black on amber bar */
+        if (color_id == S5_UI_COL_MUTED)
+            return 0x8A8A8AFFu; /* #8A8A8A neutral S5 muted gray */
+        if (color_id == S5_UI_COL_AMBER)
+            return 0xFFB316FFu; /* #FFB316 authentic S5 amber text */
+        if (color_id == S5_UI_COL_DISABLED)
+            return 0x3C3C3CFFu; /* #3C3C3C GDB-verified authentic S5 disabled gray */
+        if (color_id == S5_UI_COL_ACCENT_BLUE)
+            return 0x468CFFFFu; /* #468CFF authentic S5 Setup sub-page title blue */
+        if (color_id == S5_UI_COL_ACCENT_RED)
+            return 0xFF3C28FFu; /* #FF3C28 authentic S5 Photo/Video sub-page title red */
+        return 0xDCDCDCFFu;     /* #DCDCDC authentic S5 neutral white */
+    }
+    if (color_id == S5_UI_COL_DARK)
+        return 0x14161AFFu; /* #14161A */
+    if (color_id == S5_UI_COL_MUTED || color_id == S5_UI_COL_DISABLED)
+        return 0xA2A8B2FFu; /* #A2A8B2 */
+    if (color_id == S5_UI_COL_AMBER)
+        return 0xF0AD14FFu; /* #F0AD14 */
+    if (color_id == S5_UI_COL_ACCENT_BLUE)
+        return 0x468CFFFFu;
+    if (color_id == S5_UI_COL_ACCENT_RED)
+        return 0xFF3C28FFu;
     return 0xF4F6F9FFu;     /* #F4F6F9 */
 }
 
+static void ui_style_wh(uint32_t style, uint8_t *out_w, uint8_t *out_h) {
+    if (ui_is_s5_theme()) {
+        if (style == S5_UI_STYLE_S5_BADGE) {
+            /* Pixel-measured from Stock S5D m02_main_disp_r0.png [DISP. X] badge: 71x27px condensed tall text */
+            *out_w = 29u; *out_h = 40u;
+            return;
+        }
+        /* Authentic Panasonic 05_postboot1 1:1 square FDL desc=[sz,sz] — preserves native glyph proportions on real HW */
+        uint8_t s = S5_FDL_SIZE_S5_MAIN;
+        if (style == S5_UI_STYLE_SUB)               s = S5_FDL_SIZE_S5_SUB;
+        else if (style == S5_UI_STYLE_S5_HDR)       s = S5_FDL_SIZE_S5_HDR;
+        else if (style == S5_UI_STYLE_S5_TITLE)     s = S5_FDL_SIZE_S5_TITLE;
+        else if (style == S5_UI_STYLE_S5_GAUGE_NUM) s = S5_FDL_SIZE_S5_BIG;
+        else if (style == S5_UI_STYLE_S5_TICK)      s = S5_FDL_SIZE_S5_TICK;
+        *out_w = s; *out_h = s;
+        return;
+    }
+    uint8_t s = (style == S5_UI_STYLE_SUB) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
+    *out_w = s; *out_h = s;
+}
+
 static uint8_t ui_style_px(uint32_t style) {
-    return (style == 1u) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
+    uint8_t w = 0u, h = 0u;
+    ui_style_wh(style, &w, &h);
+    return w;
 }
 
 static int ui_fdl_ready(void) {
@@ -763,6 +978,166 @@ static void ui_fdl_close_sc_ctx_for_sleep(void) {
 }
 #endif
 
+#ifndef S5_HOST_TEST
+/* ===================== create_path sem-bracket swap (0x072A066E / 0x072A09A6) =====================
+ * Stock FDL users read 0x0B14BF4C only while holding FDL sem 0x138. Swapping the slot between our
+ * own sig_sem and create_path's wai_sem (the previous design) let a queued stock task receive the
+ * sem with OUR SC ctx in the slot: wrong glyphs on JA/KR/TC OSD, and a stock FDL_SelectFontBank()
+ * in that window would close our ctx and orphan the stock one (1 of 10 engine slots lost forever).
+ * Now the slot holds sc_ctx only between create_path's own wai_sem and sig_sem, i.e. never while
+ * any other task can hold the sem. */
+
+/* 1 if caller_sp is the frame of the create_path call issued by our armed ui_draw_fdl_text(). */
+static int ui_fdl_cp_is_ours(uint32_t caller_sp) {
+    uint32_t req_sp = s_fdl_req_sp;
+    if (req_sp == 0u || caller_sp >= req_sp)
+        return 0;
+    uint32_t depth = req_sp - caller_sp;
+    if (depth < S5_FDL_CP_FRAME_BYTES || depth > S5_FDL_CP_MAX_SP_DEPTH)
+        return 0;
+    uint32_t ret = *(const volatile uint32_t *)(uintptr_t)(caller_sp + S5_FDL_CP_SAVED_LR_OFF);
+    return (ret >= S5_CORE_CODE_VA && ret < (uint32_t)(uintptr_t)__s5_payload_end) ? 1 : 0;
+}
+
+/* Undo the swap. Caller MUST hold FDL sem 0x138 (or be the unlocked last-resort path). */
+static void ui_fdl_cp_restore_locked(uint32_t want) {
+    volatile uint32_t *const slot = (volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
+    uint32_t orig = s_fdl_swap_orig;
+    s5_dmb_sy();
+    if (orig == 0u)
+        return;
+    if (!ui_atomic_cas_u32(slot, want, orig)) {
+        /* Slot no longer holds our ctx: never overwrite it. Retire want so it is never reused,
+         * republished as a zombie, or double-closed (paired with ui_fdl_close_sc_ctx_for_sleep). */
+        s_fdl_invalidated_ctx = want;
+        s5_dmb_sy();
+        if (ui_atomic_cas_u32(&s_fdl_sc_ctx, want, 0u))
+            (void)ui_atomic_cas_u32(&s_fdl_sc_engine, s_fdl_req_eng, 0u);
+        s5_ui_diag_event("FDLI", want, *slot, orig);
+    }
+    s_fdl_swap_sp   = 0u;
+    s5_dmb_sy();
+    s_fdl_swap_orig = 0u;
+    s5_dmb_sy();
+}
+
+/* Runs on EVERY create_path call (stock tasks included): keep it tiny, no stack buffers. */
+__attribute__((used, noinline, noclone))
+static int32_t ui_fdl_cp_wai_c(uint32_t sem, uint32_t caller_sp) {
+    int32_t (*next)(uint32_t) = s_next_fdl_cp_wai;
+    int32_t rc = next ? next(sem) : s5_fw_rtos_wai_sem(sem);
+    uint32_t want = s_fdl_req_ctx;
+    if (want == 0u || want == 0xFFFFFFFFu)
+        return rc;
+    s5_dmb_sy();
+    if (rc != 0 || !ui_fdl_cp_is_ours(caller_sp))
+        return rc;
+    volatile uint32_t *const slot = (volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
+    uint32_t cur = *slot;
+    if (cur != 0u && cur != want && s_fdl_swap_orig == 0u &&
+        s_fdl_sc_closing == 0u && s_fdl_sc_ctx == want &&
+        *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA == s_fdl_req_eng &&
+        *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA != S5_FDL_BANK_SC) {
+        s_fdl_swap_orig = cur;
+        s_fdl_swap_sp   = caller_sp;
+        s5_dmb_sy();
+        *slot = want;
+        s5_dmb_sy();
+    }
+    return rc;
+}
+
+__attribute__((used, noinline, noclone))
+static int32_t ui_fdl_cp_sig_c(uint32_t sem, uint32_t caller_sp) {
+    if (s_fdl_swap_orig != 0u && s_fdl_swap_sp == caller_sp) {
+        s5_dmb_sy();
+        ui_fdl_cp_restore_locked(s_fdl_req_ctx);
+    }
+    int32_t (*next)(uint32_t) = s_next_fdl_cp_sig;
+    return next ? next(sem) : s5_fw_rtos_sig_sem(sem);
+}
+
+/* BL replacements: pass create_path's SP (r1) and tail-branch so LR still returns into create_path. */
+__attribute__((naked, used))
+static void ui_fdl_cp_wai_hook(void) {
+    __asm__ volatile(
+        "mov r1, sp\n\t"
+        "b.w ui_fdl_cp_wai_c\n\t"
+    );
+}
+
+__attribute__((naked, used))
+static void ui_fdl_cp_sig_hook(void) {
+    __asm__ volatile(
+        "mov r1, sp\n\t"
+        "b.w ui_fdl_cp_sig_c\n\t"
+    );
+}
+
+static int ui_fdl_cp_hooks_live(void) {
+    return (s_hk_fdl_cp_wai != S5_HOOK_INVALID_ID && s_hk_fdl_cp_sig != S5_HOOK_INVALID_ID) ? 1 : 0;
+}
+
+/* Fallback when create_path returned with the swap still active (sig callsite reverted to stock
+ * mid-call by a 05_postboot1 re-DMA): restore under the FDL sem, or unlocked CAS as last resort. */
+static void ui_fdl_cp_restore_after_miss(uint32_t want) {
+    uint32_t sem = 0u;
+    if (ui_fdl_sem_lock(&sem)) {
+        ui_fdl_cp_restore_locked(want);
+        ui_fdl_sem_unlock(sem);
+    } else {
+        ui_fdl_cp_restore_locked(want);
+    }
+    s5_ui_diag_event("FDLM", want, sem, 0u);
+}
+
+static uint32_t ui_fdl_cp_bl_target(uint32_t site) {
+    uint16_t hw1 = *(const volatile uint16_t *)(uintptr_t)site;
+    uint16_t hw2 = *(const volatile uint16_t *)(uintptr_t)(site + 2u);
+    if ((hw1 & 0xF800u) != 0xF000u || (hw2 & 0xD000u) != 0xD000u)
+        return 0u;
+    uint32_t S     = (hw1 >> 10) & 1u;
+    uint32_t I1    = (~(((uint32_t)hw2 >> 13) ^ S)) & 1u;
+    uint32_t I2    = (~(((uint32_t)hw2 >> 11) ^ S)) & 1u;
+    uint32_t imm25 = (S << 24) | (I1 << 23) | (I2 << 22) |
+                     ((uint32_t)(hw1 & 0x3FFu) << 12) | ((uint32_t)(hw2 & 0x7FFu) << 1);
+    if (S) imm25 |= 0xFE000000u;
+    return (site + 4u + imm25) & ~1u;
+}
+
+static int ui_fdl_cp_try_hook(uint32_t site, uint32_t stock_target, void *repl,
+                              S5HookId *id, void **next_slot) {
+    /* Only (re)hook while the callsite still holds the exact stock BL (first boot, or after a
+     * 05_postboot1 re-DMA wiped our patch). Our own patched BL never matches. */
+    if (ui_fdl_cp_bl_target(site) != stock_target)
+        return 0;
+    if (*id != S5_HOOK_INVALID_ID) {
+        (void)s5_hook_remove(*id);
+        *id = S5_HOOK_INVALID_ID;
+    }
+    if (s5_hook_bl(site, repl, id, next_slot) != S5_HOOK_OK) {
+        *id = S5_HOOK_INVALID_ID;
+        return 0;
+    }
+    return 1;
+}
+#endif
+
+/* Install / self-heal the create_path sem-bracket hooks (called from the uiTSK heartbeat). */
+int s5_ui_render_try_install_fdl_hooks(void) {
+#ifdef S5_HOST_TEST
+    return 0;
+#else
+    /* sig first: a live wai hook must never exist without its restoring partner */
+    int n = ui_fdl_cp_try_hook(S5_FDL_CP_SIG_CALL_VA, S5_FDL_CP_SIG_TARGET_VA,
+                               (void *)ui_fdl_cp_sig_hook, &s_hk_fdl_cp_sig, (void **)&s_next_fdl_cp_sig);
+    if (s_hk_fdl_cp_sig != S5_HOOK_INVALID_ID)
+        n += ui_fdl_cp_try_hook(S5_FDL_CP_WAI_CALL_VA, S5_FDL_CP_WAI_TARGET_VA,
+                                (void *)ui_fdl_cp_wai_hook, &s_hk_fdl_cp_wai, (void **)&s_next_fdl_cp_wai);
+    return n;
+#endif
+}
+
 /* Ensure Panasonic's built-in 21,107-glyph Simplified Chinese FDL font ([20] osdover NAND) is ready
  * on non-CN cameras (UK/EU/US/JP/TC/KR/AR). MUST be called OUTSIDE eglSwapBuffers! */
 void s5_ui_ensure_cjk_font(void) {
@@ -921,6 +1296,18 @@ void s5_ui_ensure_cjk_font(void) {
 /* Pure-RAM teardown for dram_sleep (0x0644F9BE): ZERO RTOS semaphore, ZERO NAND I/O, ZERO FDL calls! */
 void s5_ui_render_shutdown(void) {
 #ifndef S5_HOST_TEST
+    /* Never leave our SC ctx in the stock slot (normally impossible: sig shim restores it) */
+    if (s_fdl_swap_orig != 0u && s_fdl_req_ctx != 0u)
+        (void)ui_atomic_cas_u32((volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA,
+                                s_fdl_req_ctx, s_fdl_swap_orig);
+    s_fdl_req_ctx                = 0u;
+    s_fdl_req_eng                = 0u;
+    s_fdl_req_sp                 = 0u;
+    s_fdl_swap_orig              = 0u;
+    s_fdl_swap_sp                = 0u;
+    /* Nodes themselves are torn down by s5_hook_remove_all() right after s5_ui_shutdown() */
+    s_hk_fdl_cp_wai              = S5_HOOK_INVALID_ID;
+    s_hk_fdl_cp_sig              = S5_HOOK_INVALID_ID;
     s_fdl_sc_ctx                 = 0u;
     s_fdl_sc_engine              = 0u;
     s_fdl_sc_ctx_hdr0            = 0u;
@@ -943,59 +1330,96 @@ void s5_ui_render_shutdown(void) {
 #endif
 }
 
-/* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units (ZERO FPU!) */
+
+/* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units (ZERO FPU!)
+ * Calibrated directly against real 20_osdover.bin FDL pixel widths in pvc03v (digits = 16/32 em). */
 static const uint8_t s_ascii_w32[95] = {
-    10, 10, 13, 20, 19, 27, 23,  8, 12, 12, 16, 20, 10, 12, 10, 13, /* 0x20..0x2F: space..slash */
-    19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 10, 10, 20, 20, 20, 18, /* 0x30..0x3F: 0-9 : ; < = > ? */
-    29, 22, 22, 22, 23, 20, 19, 24, 23, 10, 17, 22, 19, 27, 23, 25, /* 0x40..0x4F: @ A-O */
-    21, 25, 22, 21, 20, 23, 21, 29, 21, 20, 20, 12, 13, 12, 18, 18, /* 0x50..0x5F: P-Z [ \ ] ^ _ */
-    11, 18, 19, 17, 19, 18, 12, 19, 19,  9,  9, 18,  9, 28, 19, 19, /* 0x60..0x6F: ` a-o */
-    19, 19, 13, 16, 12, 19, 17, 25, 17, 17, 16, 13, 10, 13, 20      /* 0x70..0x7E: p-z { | } ~ */
+     9,  9, 12, 18, 17, 24, 21,  7, 11, 11, 14, 18,  9, 11,  9, 12, /* 0x20..0x2F: space..slash */
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16,  9,  9, 18, 18, 18, 16, /* 0x30..0x3F: 0-9 : ; < = > ? */
+    26, 20, 20, 20, 21, 18, 17, 22, 21,  9, 15, 20, 17, 24, 21, 22, /* 0x40..0x4F: @ A-O */
+    19, 22, 20, 19, 18, 21, 19, 26, 19, 18, 18, 11, 12, 11, 16, 16, /* 0x50..0x5F: P-Z [ \ ] ^ _ */
+    10, 16, 17, 15, 17, 16, 11, 17, 17,  8,  8, 16,  8, 25, 17, 17, /* 0x60..0x6F: ` a-o */
+    17, 17, 12, 14, 11, 17, 15, 22, 15, 15, 14, 12,  9, 12, 18      /* 0x70..0x7E: p-z { | } ~ */
 };
 
-static int32_t ui_char_width_px(uint32_t style, uint32_t cp) {
-    int32_t sz = (int32_t)ui_style_px(style);
+static int ui_is_cjk(uint32_t cp) {
+    return (cp >= 0x2E80u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+           (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0xFF01u && cp <= 0xFF60u);
+}
+
+typedef struct {
+    uint8_t width;
+    uint8_t height;
+} S5UiTextSize;
+
+static S5UiTextSize ui_text_size(uint32_t style) {
+    S5UiTextSize size;
+    ui_style_wh(style, &size.width, &size.height);
+    return size;
+}
+
+static const S5UiLangGlyph *ui_find_lang_glyph(const char *s) {
+    if (s && ((uint8_t)s[0] >= 0x80u)) {
+        char c0 = s[0];
+        for (uint32_t i = 0u; i < sizeof(k_s5_lang_glyphs) / sizeof(k_s5_lang_glyphs[0]); ++i)
+            if (k_s5_lang_glyphs[i].utf8_key[0] == c0 && s5_i18n_streq(s, k_s5_lang_glyphs[i].utf8_key))
+                return &k_s5_lang_glyphs[i];
+    }
+    return 0;
+}
+
+static int32_t ui_scale_lang_dim(int32_t dim, uint32_t style) {
+    return (dim * ui_style_px(style) + S5_FDL_SIZE_S5_MAIN / 2u) / S5_FDL_SIZE_S5_MAIN;
+}
+
+static void ui_draw_lang_glyph(int32_t surf_h, uint32_t color_id, uint32_t style,
+                               int32_t x, int32_t y_top, const S5UiLangGlyph *glyph);
+
+static int32_t ui_char_width_px(int32_t sz, uint32_t cp) {
     if (cp >= 0x20u && cp <= 0x7Eu)
         return ((int32_t)s_ascii_w32[cp - 0x20u] * sz + 16) >> 5;
-    if (cp >= 0x2E80u)
+    if (ui_is_cjk(cp))
         return sz; /* Fullwidth CJK Hanzi / punctuation */
+    if (cp >= 0x0300u && cp <= 0x036Fu)
+        return 0; /* Combining accents share the preceding base advance. */
     return (sz * 18 + 16) >> 5;
 }
 
-static int32_t ui_measure_text_span(uint8_t style, const char *s, const char *end) {
+static int32_t ui_measure_text(const char *s, int32_t width) {
     if (!s) return 0;
     const uint8_t *p = (const uint8_t *)s;
-    const uint8_t *e = (const uint8_t *)end;
     int32_t cx = 0;
-    while (*p && (!e || p < e)) {
-        uint32_t cp = ui_next_utf8(&p);
-        cx += ui_char_width_px((uint32_t)style, cp);
-    }
+    while (*p) cx += ui_char_width_px(width, ui_next_utf8(&p));
     return cx;
 }
 
-int32_t s5_ui_gfx_measure_text(uint8_t style, const char *s) {
-    return ui_measure_text_span(style, s, 0);
+static int32_t ui_measure_styled_text(uint32_t style, const char *s) {
+    const S5UiLangGlyph *glyph = ui_find_lang_glyph(s);
+    if (glyph) return ui_scale_lang_dim(glyph->w_px, style);
+    return ui_measure_text(s, ui_text_size(style).width);
 }
 
-static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
-                            int32_t x, int32_t y_top, const char *utf8) {
+int32_t s5_ui_gfx_measure_text(uint8_t style, const char *s) {
+    return ui_measure_styled_text(style, s5_ui_tr(s));
+}
+
+/* noinline: the create_path shims locate our call by stack depth below sp_marker (<= 512 B),
+ * which must not grow by inlining into a large render frame. */
+static __attribute__((noinline)) void ui_draw_fdl_text(int32_t surf_h, uint32_t color_id, S5UiTextSize size,
+                             int32_t x, int32_t y_top, const char *utf8) {
     if (!utf8 || !utf8[0] || !ui_fdl_ready())
         return;
 
-    uint8_t sz = ui_style_px(style);
-    uint8_t desc[12] = { sz, sz, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint8_t desc[12] = { size.width, size.height };
 #ifndef S5_HOST_TEST
-    volatile uint32_t *const ctx_slot = (volatile uint32_t *)(uintptr_t)S5_FDL_CTX_PTR_VA;
-    uint32_t orig_ctx    = 0u;
-    uint32_t orig_ctx8   = 0u;
-    uint32_t used_sc_ctx = 0u;
-    uint32_t used_eng    = 0u;
-    uint32_t used_bank   = 0u;
-    int swapped = 0;
+    /* Address of this local marks our stack position; the create_path shims accept only a
+     * caller SP a few hundred bytes below it (see ui_fdl_cp_is_ours). */
+    volatile uint32_t sp_marker = 0u;
+    int req_armed = 0;
     int draw_counted = 0;
 
-    if (ui_has_non_ascii(utf8)) {
+    if (*(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA != S5_FDL_BANK_SC &&
+        ui_has_non_ascii(utf8)) {
         /* Mark FDL draw active + full barrier BEFORE checking s_fdl_sc_closing / snapshotting
          * s_fdl_sc_ctx so ui_fdl_close_sc_ctx_for_sleep() cannot close sc_ctx underneath us! */
         s5_atomic_fetch_add_u32(&s_fdl_draw_busy, 1u);
@@ -1063,35 +1487,20 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
                 }
             }
 
-            if (s_fdl_sc_closing == 0u && sc_ctx != 0u && sc_eng == eng) {
-                /* Serialize snapshot of (engine, ctx8, bank, ctx1) + swap against stock
-                 * FDL_SelectFontBank() / FDL_Deinit() via FDL sem 0x138 (released BEFORE
-                 * calling s5_fw_text_create_path() so zero self-deadlock!). */
-                uint32_t swap_sem = 0u;
-                if (ui_fdl_sem_lock(&swap_sem)) {
-                    uint32_t live_eng  = *(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA;
-                    uint32_t live_bank = *(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA;
-                    uint32_t live_ctx8 = *(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA;
-                    uint32_t cur       = *ctx_slot;
-                    int bail_null = (cur == 0u);
-                    if (!bail_null && live_eng == eng && live_bank == bank &&
-                        live_bank != S5_FDL_BANK_SC && cur != sc_ctx &&
-                        s_fdl_sc_closing == 0u && s_fdl_sc_ctx == sc_ctx) {
-                        if (ui_atomic_cas_u32(ctx_slot, cur, sc_ctx)) {
-                            orig_ctx    = cur;
-                            orig_ctx8   = live_ctx8;
-                            used_sc_ctx = sc_ctx;
-                            used_eng    = live_eng;
-                            used_bank   = live_bank;
-                            swapped     = 1;
-                        }
-                    }
-                    ui_fdl_sem_unlock(swap_sem);
-                    if (bail_null) {
-                        s5_dmb_sy();
-                        s5_atomic_fetch_add_u32(&s_fdl_draw_busy, 0xFFFFFFFFu);
-                        return;
-                    }
+            if (s_fdl_sc_closing == 0u && sc_ctx != 0u && sc_eng == eng &&
+                ui_fdl_cp_hooks_live()) {
+                /* Arm a one-shot request. The actual 0x0B14BF4C swap happens INSIDE
+                 * s5_fw_text_create_path() right after its own wai_sem(0x138) and is undone right
+                 * before its own sig_sem(0x138) (see ui_fdl_cp_wai_c / ui_fdl_cp_sig_c), so no other
+                 * task can ever observe sc_ctx in the stock slot. CAS-claim so only one draw at a
+                 * time can own the request. */
+                if (ui_atomic_cas_u32(&s_fdl_req_ctx, 0u, 0xFFFFFFFFu)) {
+                    s_fdl_req_eng = eng;
+                    s_fdl_req_sp  = (uint32_t)(uintptr_t)&sp_marker;
+                    s5_dmb_sy();
+                    s_fdl_req_ctx = sc_ctx;
+                    s5_dmb_sy();
+                    req_armed = 1;
                 }
             }
         }
@@ -1099,44 +1508,19 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
 #endif
     uint32_t path = s5_fw_text_create_path(desc, utf8);
 #ifndef S5_HOST_TEST
-    if (swapped && orig_ctx != 0u) {
-        /* Acquire FDL sem 0x138 (already released by s5_fw_text_create_path() -> zero deadlock!)
-         * to make stock_changed check + 0x0B14BF4C CAS restore atomic with respect to stock
-         * FDL_SelectFontBank() / FDL_Deinit(). If wai_sem() fails (sem_ok == 0), NEVER run an
-         * unlocked CAS restore (would reopen the ABA window) and NEVER call sig_sem() — invalidate
-         * used_sc_ctx cleanly instead! */
-        uint32_t rest_sem = 0u;
-        int sem_ok = ui_fdl_sem_lock(&rest_sem);
-        int stock_changed = 0;
-        int cas_ok = 0;
-        if (sem_ok) {
-            s5_dmb_sy();
-            stock_changed =
-                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_ENGINE_PTR_VA != used_eng) ||
-                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_CTX8_PTR_VA   != orig_ctx8) ||
-                (*(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA    != used_bank);
-            if (!stock_changed) {
-                cas_ok = ui_atomic_cas_u32(ctx_slot, used_sc_ctx, orig_ctx);
-            }
-            ui_fdl_sem_unlock(rest_sem);
+    if (req_armed) {
+        uint32_t req_ctx = s_fdl_req_ctx;
+        s5_dmb_sy();
+        if (s_fdl_swap_orig != 0u) {
+            /* The sig_sem shim did not run (e.g. 05_postboot1 re-DMA'd the callsite mid-call):
+             * restore 0x0B14BF4C under the FDL sem ourselves. */
+            ui_fdl_cp_restore_after_miss(req_ctx);
         }
-        if (!sem_ok || stock_changed || !cas_ok) {
-            /* Record invalidation BEFORE CAS-clearing active & zombie slots (Dekker-paired with
-             * ui_fdl_close_sc_ctx_for_sleep() so an invalidated handle can NEVER be republished
-             * as a zombie, reused (UAF), or double-closed!). */
-            s_fdl_invalidated_ctx = used_sc_ctx;
-            s5_dmb_sy();
-            if (ui_atomic_cas_u32(&s_fdl_sc_ctx, used_sc_ctx, 0u)) {
-                (void)ui_atomic_cas_u32(&s_fdl_sc_engine, used_eng, 0u);
-            }
-            if (ui_atomic_cas_u32(&s_fdl_sc_zombie_ctx, used_sc_ctx, 0u)) {
-                (void)ui_atomic_cas_u32(&s_fdl_sc_zombie_eng, used_eng, 0u);
-            }
-            uint32_t reason = !sem_ok ? 3u : (stock_changed ? 1u : 2u);
-            s5_ui_diag_event("FDLI", used_sc_ctx, *ctx_slot,
-                             (*(const volatile uint32_t *)(uintptr_t)S5_FDL_BANK_ID_VA << 16) |
-                             reason);
-        }
+        s_fdl_req_sp  = 0u;
+        s_fdl_req_eng = 0u;
+        s5_dmb_sy();
+        s_fdl_req_ctx = 0u;
+        s5_dmb_sy();
     }
     if (draw_counted) {
         s5_dmb_sy();
@@ -1153,30 +1537,39 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
     (void)s5_fw_text_draw_path(desc, path, ui_color_rgba(color_id));
     s5_fw_text_release_path(path);
 
-    /* Restore identity path matrix & our persistent fill/stroke paints (0x072A09F0 destroys its temp paint!) */
-    s5_fw_vg_load_identity();
-    s5_fw_vg_set_paint(g_ui_state.paint_fill, VG_FILL_PATH);
-    s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
+    /* Defer identity matrix & fill/stroke paint rebind until next non-text vector primitive!
+     * Saves 3 OpenVG driver calls per consecutive text draw while guaranteeing exact state! */
+    s_path_mat_dirty = 1u;
+    s_paints_dirty   = 1u;
+}
+
+static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
+                            int32_t x, int32_t y_top, const char *s) {
+    const S5UiLangGlyph *glyph = ui_find_lang_glyph(s);
+    if (glyph) ui_draw_lang_glyph(surf_h, color_id, style, x, y_top, glyph);
+    else ui_draw_fdl_text(surf_h, color_id, ui_text_size(style), x, y_top, s);
 }
 
 static void ui_draw_text_col(int32_t surf_h, uint32_t color_id, uint32_t style,
                              int32_t x, int32_t y_top, const char *s) {
-    ui_draw_fdl_str(surf_h, color_id, style, x, y_top, s);
+    ui_draw_fdl_str(surf_h, color_id, style, x, y_top, s5_ui_tr(s));
 }
 
 /* Overflow-safe UTF-8 text drawer: guarantees text stays inside [x, x + max_w].
  * Automatically truncates at a valid UTF-8 codepoint boundary with "..." in a single FDL draw! */
 static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
                              int32_t x, int32_t y_top, int32_t max_w, int align_right, const char *s) {
+    s = s5_ui_tr(s);
     if (!s || !s[0] || max_w <= 0) return;
-    int32_t full_w = ui_measure_text_span((uint8_t)style, s, 0);
+    int32_t full_w = ui_measure_styled_text(style, s);
     if (full_w <= max_w) {
         int32_t draw_x = align_right ? (x + max_w - full_w) : x;
         ui_draw_fdl_str(surf_h, color_id, style, draw_x, y_top, s);
         return;
     }
 
-    int32_t ell_w = ui_measure_text_span((uint8_t)style, "...", 0);
+    S5UiTextSize size = ui_text_size(style);
+    int32_t ell_w = ui_measure_text("...", size.width);
     if (ell_w > max_w) return;
 
     int32_t budget = max_w - ell_w;
@@ -1187,7 +1580,7 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
     while (*p) {
         const uint8_t *prev = p;
         uint32_t cp = ui_next_utf8(&p);
-        int32_t adv = ui_char_width_px(style, cp);
+        int32_t adv = ui_char_width_px(size.width, cp);
         if (cx + adv > budget || (uint32_t)((const char *)p - s) > sizeof(tmp) - 4u) {
             cut = (const char *)prev;
             break;
@@ -1208,7 +1601,7 @@ static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
     int32_t drawn_w = cx + ell_w;
     int32_t draw_x = align_right ? (x + max_w - drawn_w) : x;
     if (draw_x < x) draw_x = x;
-    ui_draw_fdl_str(surf_h, color_id, style, draw_x, y_top, tmp);
+    ui_draw_fdl_text(surf_h, color_id, size, draw_x, y_top, tmp);
 }
 
 /* Public HUD-friendly OpenVG helpers (exposed via S5CoreApi) */
@@ -1222,10 +1615,7 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
         ui_u8_to_f32((uint8_t)((rgba8      ) & 0xFFu)),
     };
     ui_set_solid(g_ui_state.paint_fill, col);
-    if (r <= 0)
-        ui_draw_rect(s_cur_surf_h, x, y, w, h, VG_FILL_PATH);
-    else
-        ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
+    ui_draw_rrect(s_cur_surf_h, x, y, w, h, r, VG_FILL_PATH);
 }
 
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {
@@ -1247,34 +1637,257 @@ static void ui_fmt_page_counter(char *dst, uint32_t max_len, uint32_t cur_p, uin
     dst[p] = '\0';
 }
 
+static void ui_draw_text_centered(int32_t surf_h, uint32_t color_id, uint32_t style,
+                                  int32_t x, int32_t y_top, int32_t w, const char *s) {
+    s = s5_ui_tr(s);
+    if (!s || !s[0] || w <= 0) return;
+    int32_t tw = ui_measure_styled_text(style, s);
+    if (tw <= w) {
+        ui_draw_fdl_str(surf_h, color_id, style, x + (w - tw) / 2, y_top, s);
+    } else {
+        ui_draw_text_fit(surf_h, color_id, style, x, y_top, w, 0, s);
+    }
+}
+
+/* Render one of the 8 regional-bank native language names (简体中文/繁體中文/日本語/한국어/
+ * ไทย/हिन्दी/العربية/فارسی) directly via OpenVG vector paths so ALL 27 languages display in
+ * their genuine native script simultaneously in EVERY camera language mode! */
+static void ui_draw_lang_glyph(int32_t surf_h, uint32_t color_id, uint32_t style,
+                               int32_t x, int32_t y_top, const S5UiLangGlyph *glyph) {
+    if (!g_ui_state.gpu_ready) return;
+    int32_t px = ui_style_px(style);
+    int32_t h = ui_scale_lang_dim(glyph->h_px, style);
+    int32_t y_bot = surf_h - y_top - (px + h) / 2;
+    /* Convert the style ratio from Q8 to float bits by shifting its exponent. */
+    uint32_t scale = ui_i32_to_f32((px * 256 + S5_FDL_SIZE_S5_MAIN / 2u) /
+                                   S5_FDL_SIZE_S5_MAIN) - (8u << 23);
+    uint32_t rgba = ui_color_rgba(color_id);
+    uint32_t col[4] = {
+        ui_u8_to_f32((uint8_t)(rgba >> 24)), ui_u8_to_f32((uint8_t)(rgba >> 16)),
+        ui_u8_to_f32((uint8_t)(rgba >> 8)), ui_u8_to_f32((uint8_t)rgba),
+    };
+    ui_set_solid(g_ui_state.paint_fill, col);
+    s5_fw_vg_seti(VG_FILL_RULE, (int32_t)VG_NON_ZERO);
+    s5_fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+    s5_fw_vg_load_identity();
+    s5_fw_vg_translate(ui_i32_to_f32(x), ui_i32_to_f32(y_bot));
+    s5_fw_vg_scale(scale, scale);
+    s_path_mat_dirty = 1u;
+    s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, 0x3E000000u /* 0.125f */, F32_0_0,
+                           glyph->seg_cnt, glyph->segs, glyph->coords, VG_FILL_PATH);
+}
+
+/* Adaptive 1-line (48u) <-> 2-line (32u) text renderer inside a fixed-height S5D menu cell,
+ * matching native Panasonic WB / ISO / Exposure long-label auto-wrapping:
+ *   1. Fits at full style (48u)         -> crisp single-line 48u
+ *   2. Overflows 48u with delimiter     -> balanced 2-line wrap at 32u (splits at space/_/-/:/slash)
+ *   3. No delimiter                    -> 2-line wrap at a UTF-8 character boundary
+ * align: 0 = left, 1 = center, 2 = right */
+static __attribute__((noinline)) void ui_draw_text_adaptive_box(
+        int32_t surf_h, uint32_t color_id, uint32_t style,
+        int32_t x, int32_t ry, int32_t w, int32_t rh, int align, const char *s) {
+    s = s5_ui_tr(s);
+    if (!s || !s[0] || w <= 0) return;
+
+    int32_t main_px = (int32_t)ui_style_px(style);
+    int32_t tw = ui_measure_styled_text(style, s);
+    if (tw <= w || !ui_is_s5_theme() || rh < 64) {
+        int32_t ty = ry + (rh - main_px) / 2 + 1;
+        if (tw <= w) {
+            int32_t dx = (align == 1) ? (x + (w - tw) / 2)
+                       : (align == 2) ? (x + w - tw) : x;
+            ui_draw_fdl_str(surf_h, color_id, style, dx, ty, s);
+        } else {
+            ui_draw_text_fit(surf_h, color_id, style, x, ty, w, (align == 2) ? 1 : 0, s);
+        }
+        return;
+    }
+
+    S5UiTextSize sub_size = ui_text_size(S5_UI_STYLE_SUB);
+    int32_t tw_sub = ui_measure_styled_text(S5_UI_STYLE_SUB, s);
+    int32_t target_w = (tw_sub <= w * 2) ? (tw_sub / 2) : w;
+
+    const uint8_t *p = (const uint8_t *)s;
+    const uint8_t *fit_end = p;
+    const uint8_t *mid_end = 0;
+    const uint8_t *best_end = 0;
+    const uint8_t *best_next = 0;
+    int32_t best_score = 0x7FFFFFFF;
+    int32_t cx = 0;
+
+    while (*p) {
+        const uint8_t *prev = p;
+        uint32_t cp = ui_next_utf8(&p);
+        int32_t cw = ui_char_width_px(sub_size.width, cp);
+        if (cx + cw <= w && (uint32_t)(p - (const uint8_t *)s) < S5_UI_VAL_TEXT_MAX) {
+            fit_end = p;
+            if (*p && cx + cw <= target_w) mid_end = p;
+        }
+
+        int is_space = (cp == ' ');
+        int is_delim = (cp == '_' || cp == '-' || cp == '/' || cp == ':' || cp == '.');
+        if (is_space || is_delim) {
+            const uint8_t *cand_end  = is_space ? prev : p;
+            const uint8_t *cand_next = p;
+            while (*cand_next == ' ') cand_next++;
+            int32_t l1_w = is_space ? cx : (cx + cw);
+            if (cand_end > (const uint8_t *)s && (uint32_t)(cand_end - (const uint8_t *)s) < S5_UI_VAL_TEXT_MAX &&
+                *cand_next && l1_w <= w) {
+                int32_t l2_w = tw_sub - (cx + cw);
+                if (l2_w <= w || tw_sub > w * 2) {
+                    int32_t diff = l1_w - target_w;
+                    if (diff < 0) diff = -diff;
+                    if (!is_space) diff += 8;
+                    if (diff < best_score) {
+                        best_score = diff;
+                        best_end   = cand_end;
+                        best_next  = cand_next;
+                    }
+                }
+            }
+        }
+        cx += cw;
+    }
+
+    if (!best_end) {
+        best_end = (mid_end && tw_sub - target_w < w) ? mid_end : fit_end;
+        best_next = best_end;
+    }
+    const uint8_t *split_end = best_end;
+    const uint8_t *split_next = best_next;
+    while (*split_next == ' ') split_next++;
+
+    char l1[S5_UI_VAL_TEXT_MAX];
+    uint32_t n = 0u;
+    for (const uint8_t *q = (const uint8_t *)s; q < split_end && n + 1u < sizeof(l1); ++q)
+        l1[n++] = (char)*q;
+    l1[n] = '\0';
+
+    const char *l2 = (const char *)split_next;
+    int32_t pitch = 34;
+    int32_t sub_px = (int32_t)ui_style_px(S5_UI_STYLE_SUB);
+    int32_t y1 = ry + (rh - (pitch + sub_px)) / 2;
+    int32_t y2 = y1 + pitch;
+
+    if (l1[0]) {
+        int32_t w1 = ui_measure_styled_text(S5_UI_STYLE_SUB, l1);
+        if (w1 <= w) {
+            int32_t dx1 = (align == 1) ? (x + (w - w1) / 2)
+                        : (align == 2) ? (x + w - w1) : x;
+            ui_draw_fdl_str(surf_h, color_id, S5_UI_STYLE_SUB, dx1, y1, l1);
+        } else {
+            ui_draw_text_fit(surf_h, color_id, S5_UI_STYLE_SUB, x, y1, w, (align == 2) ? 1 : 0, l1);
+        }
+    }
+    if (l2[0]) {
+        int32_t w2 = ui_measure_styled_text(S5_UI_STYLE_SUB, l2);
+        if (w2 <= w) {
+            int32_t dx2 = (align == 1) ? (x + (w - w2) / 2)
+                        : (align == 2) ? (x + w - w2) : x;
+            ui_draw_fdl_str(surf_h, color_id, S5_UI_STYLE_SUB, dx2, y2, l2);
+        } else {
+            ui_draw_text_fit(surf_h, color_id, S5_UI_STYLE_SUB, x, y2, w, (align == 2) ? 1 : 0, l2);
+        }
+    }
+}
+
+static void ui_fmt_i32_local(char *dst, uint32_t cap, int32_t val) {
+    if (!dst || cap < 2u) return;
+    char tmp[14];
+    uint32_t k = 0u, pos = 0u, u;
+    if (val < 0) {
+        dst[pos++] = '-';
+        u = (uint32_t)(-(val + 1)) + 1u;
+    } else {
+        u = (uint32_t)val;
+    }
+    if (u == 0u) {
+        tmp[k++] = '0';
+    } else {
+        while (u > 0u && k < 12u) {
+            tmp[k++] = (char)('0' + (u % 10u));
+            u /= 10u;
+        }
+    }
+    while (k > 0u && pos + 1u < cap)
+        dst[pos++] = tmp[--k];
+    dst[pos] = '\0';
+}
+
 /* ========================= MODAL DIALOG / POPUP RENDERER ========================= */
 
-static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
-                             const S5UiDialogView *dlg) {
+static __attribute__((noinline)) void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
+                                                       const S5UiDialogView *dlg) {
+    (void)surf_w;
     if (!dlg || !dlg->active) return;
+    s_touch_region_count = 0u;
 
-    /* 1. Dimmed full-screen scrim so popup stands out cleanly over menu or viewfinder */
-    ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
+    int s5_theme = ui_is_s5_theme();
+    const uint32_t *col_bg  = s5_theme ? C_S5_DLG_PANEL  : C_DIALOG_BG;
+    const uint32_t *col_bd  = s5_theme ? C_S5_WHITE_FG   : C_HIGHLIGHT;
+    const uint32_t *col_acc = s5_theme ? C_S5_AMBER      : C_HIGHLIGHT;
+    const uint32_t *col_bbg = s5_theme ? C_S5_DLG_BTN_BG : C_KEYCAP_BG;
+    const uint32_t *col_bbd = s5_theme ? C_S5_DLG_BTN_BD : C_KEYCAP_BD;
+    int32_t card_r          = s5_theme ? 0 : 10;
+    int32_t btn_r           = s5_theme ? 0 : 6;
+    uint32_t title_style    = s5_theme ? S5_UI_STYLE_S5_HDR : S5_UI_STYLE_MAIN;
+    uint32_t body_style     = S5_UI_STYLE_MAIN; /* GDB-verified 48u (36*4/3) in S5 themes */
 
-    /* 2. Centered floating dark card with solid Lumix amber border (centered inside visible viewport!) */
-    int32_t dw = (vp_w >= 680) ? 640 : (vp_w - 48);
-    int32_t dh = 286;
+    /* 1. Backdrop: Authentic S5D Reset dialog uses full pure #000000 screen + top-left blue title + bottom-left U-tab */
+    if (s5_theme) {
+        ui_fill_solid_rect(surf_h, 0, 0, vp_w, vp_h, C_S5_BG);
+        if (dlg->title[0]) {
+            ui_draw_text_fit(surf_h, S5_UI_COL_ACCENT_BLUE, S5_UI_STYLE_S5_TITLE,
+                             27, 24, vp_w - 54, 0, dlg->title);
+        }
+    } else {
+        ui_fill_solid_rect(surf_h, 0, 0, vp_w, vp_h, C_DIALOG_SCRIM);
+    }
+
+    /* 2. Centered box (exact Stock S5D Reset r2c_04_reset_yesno.png: 620x308 @ (170,166), #000000 fill, 3px #DCDCDC border) */
+    int32_t dw = s5_theme ? ((vp_w >= 660) ? 620 : (vp_w - 40)) : ((vp_w >= 680) ? 640 : (vp_w - 48));
+    int32_t dh = s5_theme ? 308 : 286;
     int32_t dx = (vp_w - dw) / 2;
     int32_t dy = (vp_h - dh) / 2;
 
-    ui_set_solid(g_ui_state.paint_fill, C_DIALOG_BG);
-    ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
-    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
-    ui_draw_rrect(surf_h, dx, dy, dw, dh, 10, VG_FILL_PATH | VG_STROKE_PATH);
+    ui_set_solid(g_ui_state.paint_fill, col_bg);
+    ui_set_solid(g_ui_state.paint_stroke, col_bd);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, s5_theme ? F32_3_0 : F32_2_0);
+    if (card_r == 0) {
+        ui_draw_rect(surf_h, dx, dy, dw, dh, VG_FILL_PATH | VG_STROKE_PATH);
+    } else {
+        ui_draw_rrect(surf_h, dx, dy, dw, dh, card_r, VG_FILL_PATH | VG_STROKE_PATH);
+    }
 
-    /* 3. Dialog Header & Hairline */
-    ui_fill_solid_rect(surf_h, dx + 22, dy + 18, 5, 28, C_HIGHLIGHT);
-    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 36, dy + 16, dw - 56, 0, dlg->title);
-    ui_fill_solid_rect(surf_h, dx + 18, dy + 62, dw - 36, 1, C_DIVIDER_HI);
+    /* 3. Dialog Header (Minimal theme draws title inside card; S5 themes show title top-left in Setup Blue like stock!) */
+    if (!s5_theme) {
+        ui_fill_solid_rect(surf_h, dx + 22, dy + 18, 5, 28, col_acc);
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, title_style, dx + 38, dy + 16, dw - 58, 0, dlg->title);
+        ui_fill_solid_rect(surf_h, dx + 18, dy + 62, dw - 36, 1, C_DIVIDER_HI);
+    }
 
-    /* 4. Multi-line Message Body (up to 3 lines split on '\n', overflow-safe) */
-    const char *p = dlg->message;
-    int32_t line_y = dy + 78;
+    /* 4. Multi-line Message Body (up to 3 lines split on '\n', vertically centered in upper box like Stock Reset) */
+    const char *msg_tr = s5_ui_tr(dlg->message);
+    int32_t nlines = 0;
+    {
+        const char *q = msg_tr;
+        while (nlines < 3 && q && *q) {
+            nlines++;
+            while (*q && *q != '\n') q++;
+            if (*q == '\n') q++;
+        }
+    }
+    const char *p = msg_tr;
+    int32_t line_pitch = s5_theme ? ((nlines >= 3) ? 46 : 50) : 38;
+    int32_t line_y;
+    if (s5_theme) {
+        /* Exact Stock Reset 1-line prompt cap top = dy+37 (166+37=203 -> y_top = dy+30) */
+        if (nlines <= 1)      line_y = dy + 30;
+        else if (nlines == 2) line_y = dy + 28;
+        else                  line_y = dy + 14;
+    } else {
+        line_y = dy + 82;
+    }
     for (int line = 0; line < 3 && p && *p; ++line) {
         char lbuf[96];
         uint32_t n = 0u;
@@ -1284,14 +1897,18 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         }
         lbuf[n] = '\0';
         if (*p == '\n') p++;
-        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 26, line_y, dw - 52, 0, lbuf);
-        line_y += 38;
+        if (s5_theme) {
+            ui_draw_text_centered(surf_h, S5_UI_COL_WHITE, body_style, dx + 22, line_y, dw - 44, lbuf);
+        } else {
+            ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, body_style, dx + 26, line_y, dw - 52, 0, lbuf);
+        }
+        line_y += line_pitch;
     }
 
-    /* 5. Action Buttons (1 centered or 2 side-by-side) */
-    int32_t by = dy + dh - 68;
-    int32_t bh = 48;
-    int32_t bw = 200;
+    /* 5. Action Buttons (exact Stock S5D Reset: 240x80 @ y=dy+171=337, gap=80 -> x=200 & x=520) */
+    int32_t bh = s5_theme ? 80 : 50;
+    int32_t by = s5_theme ? (dy + 171) : (dy + dh - bh - 20);
+    int32_t bw = s5_theme ? 240 : 200;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
@@ -1299,35 +1916,669 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         if (cnt == 1u) {
             bx = dx + (dw - bw) / 2;
         } else {
-            int32_t gap = 28;
+            int32_t gap = s5_theme ? 80 : 28;
             int32_t total_w = bw * 2 + gap;
             bx = dx + (dw - total_w) / 2 + (int32_t)b * (bw + gap);
         }
 
+        ui_touch_region(bx, by, bw, bh, S5_UI_TOUCH_DIALOG, b);
         int focused = (b == dlg->focus_btn);
         if (focused) {
-            ui_set_solid(g_ui_state.paint_fill, C_HIGHLIGHT);
-            ui_draw_rrect(surf_h, bx, by, bw, bh, 6, VG_FILL_PATH);
+            ui_set_solid(g_ui_state.paint_fill, col_acc);
+            if (btn_r == 0) ui_draw_rect(surf_h, bx, by, bw, bh, VG_FILL_PATH);
+            else            ui_draw_rrect(surf_h, bx, by, bw, bh, btn_r, VG_FILL_PATH);
         } else {
-            ui_set_solid(g_ui_state.paint_fill, C_KEYCAP_BG);
-            ui_set_solid(g_ui_state.paint_stroke, C_KEYCAP_BD);
-            s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
-            ui_draw_rrect(surf_h, bx, by, bw, bh, 6, VG_FILL_PATH | VG_STROKE_PATH);
+            ui_set_solid(g_ui_state.paint_fill, col_bbg);
+            if (s5_theme) {
+                ui_draw_rect(surf_h, bx, by, bw, bh, VG_FILL_PATH);
+            } else {
+                ui_set_solid(g_ui_state.paint_stroke, col_bbd);
+                s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
+                ui_draw_rrect(surf_h, bx, by, bw, bh, btn_r, VG_FILL_PATH | VG_STROKE_PATH);
+            }
         }
 
-        int32_t tw = s5_ui_gfx_measure_text(0u, dlg->btn_labels[b]);
-        int32_t btn_pad = 10;
-        if (tw <= bw - 2 * btn_pad) {
-            ui_draw_text_col(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + (bw - tw) / 2, by + 7, dlg->btn_labels[b]);
-        } else {
-            ui_draw_text_fit(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + btn_pad, by + 7, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
-        }
+        int32_t text_y = s5_theme ? (by + (bh - (int32_t)S5_FDL_SIZE_S5_MAIN) / 2 + 1) : (by + 7);
+        ui_draw_text_centered(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, body_style,
+                              bx + 10, text_y, bw - 20, dlg->btn_labels[b]);
+    }
+
+    /* 6. Crisp bottom-left U-turn return icon (exact match to Stock S5D Reset dialog!) */
+    if (s5_theme) {
+        ui_draw_s5_return_icon(surf_h, vp_h, C_S5_WHITE_FG);
+        ui_touch_region(10, vp_h - 75, 86, 75, S5_UI_TOUCH_BACK, 0u);
     }
 }
 
-/* ========================= MAIN CONTROL PANEL RENDERER (PURE BLACK + LEFT L1/L2 RAILS, NO FOOTER) ========================= */
+/* Authentic Panasonic S5D [DISP. X] dismiss badge inside DISP. tooltip (pixel-measured 118x44 from m02_main_disp_r0.png:
+ * condensed tall 'DISP.' 71x27px using desc=[29,40] + crisp 30x30px 4.5px-stroke 'X' right-side-up!) */
+static void ui_draw_disp_close_badge(int32_t surf_h, int32_t x, int32_t y, int32_t w, int32_t h) {
+    ui_set_solid(g_ui_state.paint_fill, C_S5_BG);
+    ui_set_solid(g_ui_state.paint_stroke, C_S5_ICON_MUTED);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
+    ui_draw_rect(surf_h, x, y, w, h, VG_FILL_PATH | VG_STROKE_PATH);
+
+    /* Condensed tall 'DISP.' (desc=[29,40] -> cap height 27px @ y+9..y+36, x+9..x+79) */
+    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_BADGE, x + 9, y + 3, "DISP.");
+
+    /* Bold crisp 30x30px vector 'X' icon on the right side of the badge (stroke 4.5px) */
+    int32_t cx = x + w - 23;
+    int32_t cy = y + h / 2;
+    static const int8_t slash1[4] = { -12, -12,  12,  12 };
+    static const int8_t slash2[4] = { -12,  12,  12, -12 };
+    ui_ico_stroke_poly(surf_h, cx, cy, slash1, 2u, 0x40900000u /* 4.5f */, C_S5_WHITE_FG);
+    ui_ico_stroke_poly(surf_h, cx, cy, slash2, 2u, 0x40900000u /* 4.5f */, C_S5_WHITE_FG);
+}
+
+static int32_t ui_s5_subpage_row_height(int32_t vp_h) {
+    if (vp_h > 640) {
+        int32_t rh = (vp_h - 88 - 90) / (int32_t)S5_UI_SUBPAGE_ROWS;
+        return rh > 120 ? 120 : rh;
+    }
+    int32_t rh = (vp_h - 88 - 80) / (int32_t)S5_UI_SUBPAGE_ROWS;
+    if (rh < 52) return 52;
+    return rh > 77 ? 77 : rh;
+}
+
+/* ========================= AUTHENTIC S5D DISP. TOOLTIP POPOVER =========================
+ * Pixel + GDB-calibrated 1:1 to real S5D__V29.bin `m02_main_disp_r0.png`:
+ *   - NO full-screen dimming scrim (highlighted amber bar stays 100% vivid right above/below!)
+ *   - Anchored right below the active amber row (flips above for lower rows 3..5)
+ *   - Exact box: x=344..946 (w=603), h=284, solid #000000 fill, crisp 3px #BEBEBE border (rx=0)
+ *   - Official 48u (36*4/3) native FDL #DCDCDC description text @ (dx+16, dy+14 -> cap y=dy+21), 56px pitch
+ *   - Bottom-right [DISP. X] dismiss badge @ (dx+dw-122, dy+dh-52, 117x44) */
+static __attribute__((noinline)) void ui_render_help(int32_t vp_w, int32_t vp_h, int32_t surf_h,
+                                                     const S5UiHelpView *help) {
+    if (!help || !help->active) return;
+
+    int32_t dw = (vp_w >= 660) ? 603 : (vp_w - 32);
+    int32_t dh = 284;
+    int32_t dx = vp_w - dw - 13; /* 344 on 960px LCD -> right edge at 947 (matches 344..946!) */
+    if (dx < 16) dx = 16;
+
+    /* Compute anchored Y directly below the highlighted amber row, flipping above for bottom rows */
+    int32_t ry0 = 88;
+    int32_t rh = ui_s5_subpage_row_height(vp_h);
+
+    int32_t dy;
+    if (help->anchor_row == 0xFFu) {
+        /* Inside right-side drawer: place cleanly on the left/center */
+        dy = (vp_h - dh) / 2;
+    } else {
+        int32_t row_y = ry0 + (int32_t)help->anchor_row * rh;
+        if (row_y + rh + 2 + dh <= vp_h - 10) {
+            dy = row_y + rh + 2;
+        } else {
+            dy = row_y - dh - 2;
+            if (dy < 12) dy = 12;
+        }
+    }
+
+    ui_touch_region(dx, dy, dw, dh, S5_UI_TOUCH_KEY, S5_UI_KEY_DISP);
+    /* 1. Pure black opaque fill + crisp 3px #BEBEBE sharp rectangular border (rx=0) */
+    ui_set_solid(g_ui_state.paint_fill, C_S5_BG);
+    ui_set_solid(g_ui_state.paint_stroke, C_S5_HELP_BD);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_3_0);
+    ui_draw_rect(surf_h, dx, dy, dw, dh, VG_FILL_PATH | VG_STROKE_PATH);
+
+    /* Native 48u FDL text, with up to four lines above the dismiss badge. */
+    const uint8_t *p = (const uint8_t *)s5_ui_tr(help->body);
+    S5UiTextSize size = ui_text_size(S5_UI_STYLE_MAIN);
+    int32_t line_w = dw - 32;
+    int reflow = 0;
+    int32_t width = 0;
+    for (const uint8_t *scan = p; scan && *scan;) {
+        uint32_t cp = ui_next_utf8(&scan);
+        if (cp == '\n') width = 0;
+        else if (cp != '\r') width += ui_char_width_px(size.width, cp);
+        if (width > line_w) {
+            reflow = 1;
+            break;
+        }
+    }
+
+    int32_t line_y = dy + 14; /* cap top at dy+21 (142+21=163, exact 1:1 with m02_main_disp_r0.png!) */
+    for (int line = 0; line < 4 && p && *p; ++line) {
+        char lbuf[96];
+        const uint8_t *start = p;
+        const uint8_t *space = 0;
+        const uint8_t *prev = p;
+        width = 0;
+        while (*p && (reflow || *p != '\n')) {
+            const uint8_t *next = p;
+            uint32_t cp = ui_next_utf8(&next);
+            if (cp == '\n') cp = ' ';
+            int32_t advance = cp == '\r' ? 0 : ui_char_width_px(size.width, cp);
+            if (width + advance > line_w || next - start > (int32_t)sizeof(lbuf) - 4) {
+                /* Keep a Latin word together when it straddles the wrap point. */
+                if (space && cp > ' ' && cp <= '~' && *prev > ' ' && *prev <= '~')
+                    p = space;
+                else if (prev > start && (cp == 0x3001u || cp == 0x3002u ||
+                          cp == 0xff0cu || cp == 0xff01u || cp == 0xff1fu || cp == 0x300du))
+                    p = prev; /* Keep CJK punctuation with the preceding character. */
+                break;
+            }
+            if (cp == ' ' && p > start) space = p;
+            if (cp >= 0x80u) space = 0;
+            width += advance;
+            prev = p;
+            p = next;
+        }
+        const uint8_t *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\r' || end[-1] == '\n')) --end;
+        uint32_t length = 0;
+        while (start < end) {
+            char c = (char)*start++;
+            if (c != '\r') lbuf[length++] = c == '\n' ? ' ' : c;
+        }
+        while (*p == ' ' || *p == '\r') ++p;
+        if (*p == '\n') ++p;
+        if (line == 3 && *p) {
+            lbuf[length++] = '.';
+            lbuf[length++] = '.';
+            lbuf[length++] = '.';
+        }
+        lbuf[length] = '\0';
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_MAIN, dx + 16, line_y, line_w, 0, lbuf);
+        line_y += 56;
+    }
+
+    /* 3. Authentic bottom-right [DISP. X] dismiss badge inside tooltip (118x44 @ dx+dw-122, dy+dh-52) */
+    ui_draw_disp_close_badge(surf_h, dx + dw - 122, dy + dh - 52, 118, 44);
+}
+
+/* Authentic Panasonic S5D top-right numbered page tabs (1:1 to `Focus/Shutter` & `Monitor/Display`
+ * `ref_02_gear_mon_l3.png`):
+ *   - 48x48 px square tabs right-aligned at right_x, y_top
+ *   - Inactive: #000000 fill + 3px #646464 border + #646464 digit
+ *   - Active  : solid active_bg fill (#006EFF / lframe_col) + #000000 black digit
+ *   - Touch target encodes target_sel (bits 6..7: 0=ITEM, 1=OPTION, 2=L1, 3=L2) | page_idx (bits 0..5) */
+static int32_t ui_draw_s5_page_tabs(int32_t surf_h, int32_t right_x, int32_t y_top,
+                                    uint32_t cur_p, uint32_t total_pages,
+                                    uint32_t target_sel, const uint32_t *active_bg) {
+    if (total_pages <= 1u) return 0;
+    const uint32_t max_vis = 5u;
+    uint32_t vis = (total_pages > max_vis) ? max_vis : total_pages;
+    uint32_t start_p = 1u;
+    if (total_pages > max_vis) {
+        if (cur_p > 3u) start_p = cur_p - 2u;
+        if (start_p + max_vis - 1u > total_pages) start_p = total_pages - max_vis + 1u;
+    }
+
+    const int32_t tab_w = 48;
+    const int32_t tab_h = 48;
+    const int32_t gap   = (vis <= 3u) ? 28 : 12;
+    int32_t tot_w = (int32_t)vis * tab_w + (int32_t)(vis - 1u) * gap;
+    int32_t x0    = right_x - tot_w;
+    int32_t hit_pad = gap / 2;
+
+    for (uint32_t i = 0u; i < vis; ++i) {
+        uint32_t p = start_p + i;
+        int32_t tx = x0 + (int32_t)i * (tab_w + gap);
+        int is_act = (p == cur_p);
+
+        if (is_act) {
+            ui_fill_solid_rect(surf_h, tx, y_top, tab_w, tab_h, active_bg);
+        } else {
+            ui_set_solid(g_ui_state.paint_fill, C_S5_BG);
+            ui_set_solid(g_ui_state.paint_stroke, C_S5_ICON_MUTED);
+            s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_3_0);
+            ui_draw_rect(surf_h, tx, y_top, tab_w, tab_h, VG_FILL_PATH | VG_STROKE_PATH);
+        }
+
+        char pnum[8];
+        ui_fmt_i32_local(pnum, sizeof(pnum), (int32_t)p);
+        uint8_t sty = (p >= 10u) ? S5_UI_STYLE_SUB : S5_UI_STYLE_S5_HDR;
+        int32_t fh  = (p >= 10u) ? (int32_t)S5_FDL_SIZE_S5_SUB : (int32_t)S5_FDL_SIZE_S5_HDR;
+        ui_draw_text_centered(surf_h, is_act ? S5_UI_COL_DARK : S5_UI_COL_MUTED, sty,
+                              tx, y_top + (tab_h - fh) / 2, tab_w, pnum);
+
+        if (p <= 64u) {
+            uint32_t idx = ((target_sel & 3u) << 6) | ((p - 1u) & 0x3Fu);
+            ui_touch_region(tx - hit_pad, y_top - 4, tab_w + hit_pad * 2, tab_h + 8,
+                            S5_UI_TOUCH_SCROLL, idx);
+        }
+    }
+    return tot_w;
+}
+
+/* ========================= AUTHENTIC S5 RIGHT-SIDE OPTION DRAWER =========================
+ * Pixel-calibrated to real S5D__V29.bin `15_sleep_mode_sub.png`:
+ *   - Left 80% black scrim @ x=0..612 dims parent screen to exact 20% brightness
+ *   - Crisp 5px #323232 vertical divider @ x=613..617
+ *   - Pure #010101 right drawer @ x=618..959 with centered zebra rows @ x=629..949 (y0=88, rh=77)
+ *   - Bottom-left return icon redrawn crisp #DCDCDC on top of scrim in sub-page mode!
+ */
+static __attribute__((noinline)) void ui_render_drawer(int32_t vp_w, int32_t vp_h, int32_t surf_h,
+                                                       const S5UiDrawerView *drw, int show_return_btn) {
+    if (!drw || !drw->active) return;
+    const S5UiItemSpec *sp = s5_ui_get_item_spec(drw->item);
+    if (!sp) return;
+
+    int32_t div_x = vp_w - 347; /* 613 on 960px LCD */
+    if (div_x < vp_w / 2) div_x = vp_w / 2;
+    s_touch_region_count = 0u;
+    ui_touch_region(0, 0, div_x, vp_h, S5_UI_TOUCH_BACK, 0u);
+
+    /* 1. Left 80% black scrim + 5px #323232 divider (y=10..vp_h, exact match to 02_hpvol_slider.png) + #000000 right panel */
+    ui_fill_solid_rect(surf_h, 0, 0, div_x, vp_h, C_S5_SCRIM_80);
+    ui_fill_solid_rect(surf_h, div_x, 10, 5, vp_h - 10, C_S5_DRAWER_DIV);
+    ui_fill_solid_rect(surf_h, div_x + 5, 0, vp_w - (div_x + 5), vp_h, C_S5_BG);
+
+    int32_t rx = div_x + 16; /* 629 on 960px LCD */
+    int has_scroll = ((drw->kind == S5_UI_DRAWER_ENUM) && drw->count > S5_UI_SUBPAGE_ROWS);
+    int32_t rw = vp_w - rx - (has_scroll ? 16 : 11); /* 320 on 960px LCD */
+    int32_t ry0 = 88;
+    int32_t rh = ui_s5_subpage_row_height(vp_h);
+
+    if (drw->kind == S5_UI_DRAWER_TOGGLE || drw->kind == S5_UI_DRAWER_ENUM) {
+        static const char *const k_tog_opt[2] = { "ON", "OFF" };
+        uint32_t vis = (drw->count > drw->scroll) ? (uint32_t)(drw->count - drw->scroll) : 0u;
+        if (vis > S5_UI_SUBPAGE_ROWS) vis = S5_UI_SUBPAGE_ROWS;
+
+        /* Even populated rows (0,2,4) = #111111 zebra, odd = #000000; empty trailing rows stay pure black (matches 15_sleep_mode_sub.png!) */
+        for (uint32_t r = 0u; r < vis; ++r) {
+            uint32_t idx = (uint32_t)drw->scroll + r;
+            int sel = (idx == drw->sel);
+            int32_t ry = ry0 + (int32_t)r * rh;
+            ui_touch_region(rx, ry, rw, rh, S5_UI_TOUCH_OPTION, idx);
+            if (sel) {
+                ui_fill_solid_rect(surf_h, rx, ry, rw, rh, C_S5_AMBER);
+            } else if ((r & 1u) == 0u) {
+                ui_fill_solid_rect(surf_h, rx, ry, rw, rh, C_S5_ZEBRA);
+            }
+
+            const char *opt = "";
+            if (drw->kind == S5_UI_DRAWER_TOGGLE) {
+                opt = (idx < 2u) ? k_tog_opt[idx] : "";
+            } else if (sp->enum_labels && idx < sp->enum_count && sp->enum_labels[idx]) {
+                opt = sp->enum_labels[idx];
+            }
+
+            ui_draw_text_adaptive_box(surf_h, sel ? S5_UI_COL_DARK : S5_UI_COL_WHITE,
+                                      S5_UI_STYLE_S5_VAL, rx + 10, ry, rw - 20, rh, 1, opt);
+        }
+
+        if (has_scroll && drw->count > 1u) {
+            uint32_t drw_pages = ((uint32_t)drw->count + S5_UI_SUBPAGE_ROWS - 1u) / S5_UI_SUBPAGE_ROWS;
+            uint32_t drw_cur_p = ((uint32_t)drw->scroll / S5_UI_SUBPAGE_ROWS) + 1u;
+            if (drw_cur_p > drw_pages) drw_cur_p = drw_pages;
+
+            /* Clean Panasonic `1/5` page counter (matches stock Language screen; NO cramped tabs in narrow drawer) */
+            char ptxt[12];
+            ui_fmt_page_counter(ptxt, sizeof(ptxt), drw_cur_p, drw_pages);
+            int32_t pw = s5_ui_gfx_measure_text(S5_UI_STYLE_SUB, ptxt);
+            ui_draw_text_col(surf_h, S5_UI_COL_MUTED, S5_UI_STYLE_SUB, vp_w - 14 - pw, 28, ptxt);
+
+            /* Tapping the right scrollbar track or `1/5` counter steps to prev/next page without cluttering UI */
+            uint32_t next_p = (drw_cur_p < drw_pages) ? drw_cur_p : 0u; /* 0-based page index */
+            uint32_t prev_p = (drw_cur_p > 1u) ? (drw_cur_p - 2u) : (drw_pages - 1u);
+            ui_touch_region(vp_w - 80, 8, 80, 68, S5_UI_TOUCH_SCROLL, (1u << 6) | (next_p & 0x3Fu));
+
+            int32_t trk_h = (int32_t)S5_UI_SUBPAGE_ROWS * rh;
+            ui_fill_solid_rect(surf_h, vp_w - 10, ry0, 5, trk_h, C_S5_SCROLL_TRK);
+            int32_t thumb_h = (trk_h * (int32_t)S5_UI_SUBPAGE_ROWS) / (int32_t)drw->count;
+            if (thumb_h < 40) thumb_h = 40;
+            int32_t thumb_y = ry0 + ((trk_h - thumb_h) * (int32_t)drw->sel) / (int32_t)(drw->count - 1u);
+            ui_fill_solid_rect(surf_h, vp_w - 10, thumb_y, 5, thumb_h, C_S5_SCROLL_THM);
+            ui_touch_region(vp_w - 28, ry0, 28, trk_h / 2, S5_UI_TOUCH_SCROLL, (1u << 6) | (prev_p & 0x3Fu));
+            ui_touch_region(vp_w - 28, ry0 + trk_h / 2, 28, trk_h - trk_h / 2, S5_UI_TOUCH_SCROLL, (1u << 6) | (next_p & 0x3Fu));
+        }
+    } else if (drw->kind == S5_UI_DRAWER_INT) {
+        /* Authentic Panasonic S5D Headphone Volume Vertical Segmented Bar Gauge
+         * Pixel-calibrated 1:1 to real S5D__V29.bin `02_hpvol_slider.png`:
+         *   - Top crisp #DCDCDC large numeric readout (no loud amber box!)
+         *   - 15 vertical segments (25x22px, 2px black gaps, x=765..789, y=194..551)
+         *     filled bottom-up in #FFB316 amber over #282828 dark charcoal
+         *   - 3 right-aligned scale ticks (max / mid / min) to the left of the bar
+         *   - 2 sleek 50x28px sharp-miter open V-chevrons (up/down) to the right of the bar */
+        int32_t panel_x = div_x + 5;
+        int32_t panel_w = vp_w - panel_x;
+        int32_t bar_x   = div_x + 152; /* 765 on 960px LCD */
+        int32_t bar_w   = 25;
+        int32_t seg_h   = 22;
+        int32_t seg_gap = 2;
+        int32_t bar_y0  = 194;
+        if (vp_h > 640) {
+            bar_y0 += (vp_h - 640) / 2;
+        } else if (bar_y0 + 15 * (seg_h + seg_gap) > vp_h - 36) {
+            seg_h = (vp_h - bar_y0 - 36) / 15 - seg_gap;
+            if (seg_h < 10) seg_h = 10;
+        }
+        int32_t pitch = seg_h + seg_gap;
+        int32_t span  = (int32_t)sp->int_max - (int32_t)sp->int_min;
+
+        /* 1. Top Large Readout (numeric + unit / LEVEL, or custom formatted string)
+         *    Calibrated to r2b_02b_hpvol_gauge_up.png: 95u digit cap y=61..125, LEVEL 32u cap y=104..125 */
+        if (!sp->format_val) {
+            char nbuf[14];
+            ui_fmt_i32_local(nbuf, sizeof(nbuf), drw->cur_val);
+            int32_t num_w = s5_ui_gfx_measure_text(S5_UI_STYLE_S5_GAUGE_NUM, nbuf);
+            int32_t y_num = bar_y0 - 146; /* 48 on 640px LCD -> cap y=61..125 (stock 61..124!) */
+            if (y_num < 14) y_num = 14;
+
+            if (sp->int_unit && sp->int_unit[0]) {
+                int32_t unit_w  = s5_ui_gfx_measure_text(S5_UI_STYLE_S5_HDR, sp->int_unit);
+                int32_t tot_w   = num_w + 6 + unit_w;
+                int32_t start_x = panel_x + (panel_w - tot_w) / 2;
+                if (start_x < panel_x + 12) start_x = panel_x + 12;
+                ui_draw_text_col(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_GAUGE_NUM, start_x, y_num, nbuf);
+                ui_draw_text_col(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_HDR,
+                                 start_x + num_w + 6, y_num + 44, sp->int_unit);
+            } else {
+                const char *lbl = "LEVEL";
+                int32_t lbl_w   = s5_ui_gfx_measure_text(S5_UI_STYLE_SUB, lbl);
+                int32_t tot_w   = lbl_w + 16 + num_w;
+                int32_t start_x = panel_x + (panel_w - tot_w) / 2;
+                if (start_x < panel_x + 12) start_x = panel_x + 12;
+                ui_draw_text_col(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_SUB, start_x, y_num + 51, lbl);
+                ui_draw_text_col(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_GAUGE_NUM,
+                                 start_x + lbl_w + 16, y_num, nbuf);
+            }
+        } else {
+            char vbuf[S5_UI_VAL_TEXT_MAX];
+            s5_ui_format_int_value(drw->item, drw->cur_val, vbuf, sizeof(vbuf));
+            int32_t y_txt = bar_y0 - 112;
+            if (y_txt < 20) y_txt = 20;
+            ui_draw_text_centered(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_VAL,
+                                  panel_x + 12, y_txt, panel_w - 24, vbuf);
+        }
+
+        /* 2. 15 Vertical Segmented Bars (pure integer math — ZERO FPU!) */
+        int32_t filled = 0;
+        if (span > 0) {
+            int32_t rel = drw->cur_val - (int32_t)sp->int_min;
+            if (rel <= 0) {
+                filled = 0;
+            } else if (rel >= span) {
+                filled = 15;
+            } else {
+                filled = (rel * 15 + span / 2) / span;
+                if (filled < 1) filled = 1;
+                if (filled > 14) filled = 14;
+            }
+        }
+        for (int32_t s = 0; s < 15; ++s) {
+            int lit = ((15 - s) <= filled);
+            ui_fill_solid_rect(surf_h, bar_x, bar_y0 + s * pitch, bar_w, seg_h,
+                               lit ? C_S5_AMBER : C_S5_GAUGE_OFF);
+        }
+
+        /* 3. Scale Tick Labels (max / mid / min) right-aligned to the left of the bar (27u = 18px cap) */
+        int32_t tick_x = panel_x + 8;
+        int32_t tick_w = (bar_x - 16) - tick_x;
+        if (tick_w > 24) {
+            char tbuf[14];
+            if (span > 0) {
+                ui_fmt_i32_local(tbuf, sizeof(tbuf), (int32_t)sp->int_max);
+                ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_TICK,
+                                 tick_x, bar_y0 - 12, tick_w, 1, tbuf);
+            }
+            if (span >= 2) {
+                int32_t mid_v = ((int32_t)sp->int_min + (int32_t)sp->int_max + 1) / 2;
+                ui_fmt_i32_local(tbuf, sizeof(tbuf), mid_v);
+                ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_TICK,
+                                 tick_x, bar_y0 + 7 * pitch - 13, tick_w, 1, tbuf);
+            }
+            ui_fmt_i32_local(tbuf, sizeof(tbuf), (int32_t)sp->int_min);
+            ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_S5_TICK,
+                             tick_x, bar_y0 + 14 * pitch + seg_h - 11, tick_w, 1, tbuf);
+        }
+
+        /* 4. Sleek Sharp-Miter Open Chevrons (Up / Down) to the right of the bar */
+        int32_t chev_x = bar_x + bar_w + 70; /* 860 on 960px LCD */
+        if (chev_x + 28 > vp_w) chev_x = vp_w - 28;
+        int32_t chev_up_y = bar_y0 + 76;              /* 270 on 640px LCD */
+        int32_t chev_dn_y = bar_y0 + 15 * pitch - 84; /* 470 on 640px LCD */
+        int32_t bar_h_tot = 14 * pitch + seg_h;
+        int32_t split_x   = bar_x + bar_w + 18;       /* ~808 on 960px LCD */
+        int32_t mid_y     = bar_y0 + bar_h_tot / 2;
+        /* Top big numeric readout ("70 %") also acts as a generous confirm tap zone (no cluttered OK button!) */
+        ui_touch_region(panel_x, 0, panel_w, bar_y0 - 16, S5_UI_TOUCH_KEY, S5_UI_KEY_SET);
+        /* Generous 186px-wide gauge drag zone (+16px top/bottom pad for crisp 0%/100% reach) */
+        ui_touch_region(panel_x + 4, bar_y0 - 16, split_x - (panel_x + 4), bar_h_tot + 32,
+                        S5_UI_TOUCH_GAUGE, 0u);
+        /* Generous right-half Up / Down chevron tap zones (152x196px each) */
+        ui_touch_region(split_x, bar_y0 - 16, vp_w - split_x, (mid_y - (bar_y0 - 16)),
+                        S5_UI_TOUCH_KEY, S5_UI_KEY_UP);
+        ui_touch_region(split_x, mid_y, vp_w - split_x, (bar_y0 + bar_h_tot + 16) - mid_y,
+                        S5_UI_TOUCH_KEY, S5_UI_KEY_DOWN);
+        ui_draw_s5_gauge_chevron(surf_h, chev_x, chev_up_y, 0,
+                                 (drw->cur_val < sp->int_max) ? C_S5_WHITE_FG : C_S5_FRAME);
+        ui_draw_s5_gauge_chevron(surf_h, chev_x, chev_dn_y, 1,
+                                 (drw->cur_val > sp->int_min) ? C_S5_WHITE_FG : C_S5_FRAME);
+    }
+
+    /* 3. Redraw crisp bottom-left return button ON TOP of the 80% scrim (exact match to 15_sleep_mode_sub.png!) */
+    if (show_return_btn) {
+        ui_draw_s5_return_icon(surf_h, vp_h, C_S5_WHITE_FG);
+    }
+}
+
+/* Authentic Panasonic S5D Centered Info Popup (1:1 to Stock `r2b_04_reset_dialog.png`:
+ * full-screen 80% dark scrim + centered 686x118 #000000 box with 3px #DCDCDC border + 48u text) */
+static __attribute__((noinline)) void ui_render_s5_info_toast(int32_t vp_w, int32_t vp_h,
+                                                              int32_t surf_h, const char *toast) {
+    if (!toast || !toast[0]) return;
+    s_touch_region_count = 0u;
+    ui_touch_region(0, 0, vp_w, vp_h, S5_UI_TOUCH_TOAST, 0u);
+    ui_fill_solid_rect(surf_h, 0, 0, vp_w, vp_h, C_S5_SCRIM_80);
+
+    int32_t text_w = s5_ui_gfx_measure_text(S5_UI_STYLE_MAIN, toast);
+    int32_t tw = 686;
+    if (text_w + 80 > tw) tw = text_w + 80;
+    if (tw > vp_w - 60)   tw = vp_w - 60;
+    int32_t th = 118;
+    int32_t tx = (vp_w - tw) / 2;
+    int32_t ty = (vp_h - th) / 2;
+
+    ui_set_solid(g_ui_state.paint_fill, C_S5_BG);
+    ui_set_solid(g_ui_state.paint_stroke, C_S5_WHITE_FG);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_3_0);
+    ui_draw_rect(surf_h, tx, ty, tw, th, VG_FILL_PATH | VG_STROKE_PATH);
+    ui_draw_text_centered(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_MAIN,
+                          tx + 24, ty + (th - (int32_t)S5_FDL_SIZE_S5_MAIN) / 2 + 1, tw - 48, toast);
+}
+
+/* ========================= AUTHENTIC S5 POWER SAVE MODE SUB-PAGE RENDERER (THEME 0) =========================
+ * Pixel-calibrated to real DC-S5D FW V2.90 `14_power_save_mode.png` & `15_sleep_mode_sub.png`:
+ *   - Pure #000000 black backdrop, ZERO L1/L2 sidebar, ZERO top divider bar, ZERO '>' chevrons
+ *   - Top-left title @ (27, 25) in Setup Panasonic Blue #468CFF
+ *   - Full-width 6-row zebra list @ x=10..949, y0=88, rh=77 (even populated=#111111, odd & empty=#000000)
+ *   - Focused row: full-width solid #FFB316 amber bar + crisp #010101 black text
+ *   - Value centered in right column @ x=629..949 (cx=789, aligned with right-side option drawer!)
+ *   - Authentic open-top #171717 touch tab + U-turn return icon @ x=11..95, y=vp_h-75..vp_h-1
+ */
+static __attribute__((noinline)) void ui_render_panel_s5_subpage(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
+                                                                 uint32_t cursor, uint32_t scroll_top,
+                                                                 S5UiHandle cur_page, uint32_t depth, uint32_t total_items) {
+    /* 1. Pure Black Backdrop (#000000) via hardware vgClear() */
+    s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_S5_BG);
+    s5_fw_vg_clear(0, 0, surf_w, surf_h);
+
+    uint8_t zone = s_render_rail.focus_zone;
+    uint32_t total_rows = 0u;
+    uint32_t active_row = 0u;
+    uint32_t row_scroll = 0u;
+    const char *title = "Luminol";
+
+    if (zone == S5_UI_FOCUS_L1) {
+        title      = "Luminol";
+        total_rows = (uint32_t)s_render_rail.l1_count;
+        active_row = (uint32_t)s_render_rail.l1_sel;
+        row_scroll = (uint32_t)s_render_rail.l1_scroll;
+    } else if (zone == S5_UI_FOCUS_L2 && s_render_rail.has_l2) {
+        title      = s5_ui_get_page_title(s_render_rail.active_l1);
+        total_rows = (uint32_t)s_render_rail.l2_count;
+        active_row = (uint32_t)s_render_rail.l2_sel;
+        row_scroll = (uint32_t)s_render_rail.l2_scroll;
+    } else {
+        zone = S5_UI_FOCUS_LIST;
+        if (depth > 1u) {
+            title = s5_ui_get_page_title(cur_page);
+        } else if (s_render_rail.has_l2) {
+            title = s5_ui_get_page_title(s_render_rail.active_l2);
+        } else {
+            title = s5_ui_get_page_title(s_render_rail.active_l1);
+        }
+        total_rows = total_items;
+        active_row = cursor;
+        row_scroll = scroll_top;
+    }
+    if (!title || !title[0]) title = "Luminol";
+
+    /* 2. Top-left Setup Blue Title (#468CFF) — zero top divider bar! */
+    uint32_t total_pages = (total_rows == 0u) ? 1u : ((total_rows + S5_UI_SUBPAGE_ROWS - 1u) / S5_UI_SUBPAGE_ROWS);
+
+    int32_t title_max_w = vp_w - 54;
+    if (total_pages > 1u) {
+        uint32_t target_sel = (zone == S5_UI_FOCUS_L1) ? 2u
+                            : (zone == S5_UI_FOCUS_L2) ? 3u : 0u;
+        uint32_t page_from_scroll = (row_scroll / S5_UI_SUBPAGE_ROWS) + 1u;
+        if (page_from_scroll > total_pages) page_from_scroll = total_pages;
+        int32_t nav_w = ui_draw_s5_page_tabs(surf_h, vp_w - 14, 20, page_from_scroll, total_pages, target_sel, C_S5_BLUE);
+        title_max_w = (vp_w - 14 - nav_w - 16) - 27;
+    }
+    ui_draw_text_fit(surf_h, S5_UI_COL_ACCENT_BLUE, S5_UI_STYLE_S5_TITLE, 27, 24, title_max_w, 0, title);
+
+    /* 3. Full-Width 6-Row Zebra List (x=10..949, y0=88, rh=77; no right scrollbar — top-right [1] [2] tabs handle paging) */
+    int32_t rx  = 10;
+    int32_t rw  = vp_w - 20;
+    int32_t ry0 = 88;
+    int32_t rh = ui_s5_subpage_row_height(vp_h);
+
+    uint32_t rows_to_draw = (total_rows > row_scroll) ? (total_rows - row_scroll) : 0u;
+    if (rows_to_draw > S5_UI_SUBPAGE_ROWS) rows_to_draw = S5_UI_SUBPAGE_ROWS;
+
+    /* Even populated rows (0,2,4) = #111111 zebra; empty rows stay pure black (matches real 14_power_save_mode.png!) */
+    for (uint32_t r = 0u; r < rows_to_draw; ++r) {
+        if ((r & 1u) == 0u && (row_scroll + r) != active_row)
+            ui_fill_solid_rect(surf_h, rx, ry0 + (int32_t)r * rh, rw, rh, C_S5_ZEBRA);
+    }
+
+    g_ui_diag.rx = rx;
+    g_ui_diag.rw = rw;
+    g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
+
+    if (rows_to_draw == 0u) {
+        const char *empty_msg = "No items";
+        ui_draw_text_centered(surf_h, S5_UI_COL_MUTED, S5_UI_STYLE_MAIN, rx, vp_h / 2 - 20, rw, empty_msg);
+    }
+
+    /* Right value column aligned identically with the right-side option drawer (x=vp_w-331..vp_w-11) */
+    int32_t val_col_x = vp_w - 331; /* 629 on 960px LCD */
+    int32_t val_col_w = (rx + rw) - val_col_x;
+    if (val_col_w < 180) {
+        val_col_w = 180;
+        val_col_x = (rx + rw) - val_col_w;
+    }
+    int32_t lbl_x = rx + 40; /* 50 on 960px LCD */
+
+    for (uint32_t r = 0u; r < rows_to_draw; ++r) {
+        uint32_t idx = row_scroll + r;
+        int32_t ry = ry0 + (int32_t)r * rh;
+        uint32_t kind = zone == S5_UI_FOCUS_L1 ? S5_UI_TOUCH_L1
+                        : zone == S5_UI_FOCUS_L2 ? S5_UI_TOUCH_L2 : S5_UI_TOUCH_ITEM;
+        uint32_t target = kind == S5_UI_TOUCH_ITEM ? (uint32_t)s_render_vis_ids[idx] : idx;
+        ui_touch_region(rx, ry, rw, rh, kind, target);
+        int sel = (idx == active_row);
+        int disabled = 0;
+        const char *lbl = "";
+        char vbuf[S5_UI_VAL_TEXT_MAX];
+        vbuf[0] = '\0';
+
+        if (zone == S5_UI_FOCUS_L1) {
+            S5UiHandle l1_id = s_render_rail.l1_ids[idx];
+            lbl = s5_ui_get_page_title(l1_id);
+            /* Show leading toggle/enum status on root row when module's first item is a status control */
+            S5UiHandle first_item = S5_UI_INVALID_HANDLE;
+            if (s5_ui_collect_visible_items(l1_id, &first_item, 1u) == 1u) {
+                const S5UiItemSpec *fsp = s5_ui_get_item_spec(first_item);
+                if (fsp && (fsp->kind == S5_UI_TOGGLE || fsp->kind == S5_UI_ENUM)) {
+                    int is_act = 0;
+                    s5_ui_format_item_value(first_item, vbuf, sizeof(vbuf), &is_act);
+                }
+            }
+        } else if (zone == S5_UI_FOCUS_L2) {
+            lbl = s5_ui_get_page_title(s_render_rail.l2_ids[idx]);
+        } else {
+            S5UiHandle item_id = s_render_vis_ids[idx];
+            const S5UiItemSpec *sp = s5_ui_get_item_spec(item_id);
+            if (!sp) continue;
+            lbl = sp->label;
+            disabled = ((sp->flags & S5_UI_FLAG_DISABLED) != 0u);
+            if (sp->kind != S5_UI_SUBPAGE && sp->kind != S5_UI_ACTION) {
+                int is_act = 0;
+                s5_ui_format_item_value(item_id, vbuf, sizeof(vbuf), &is_act);
+            } else if (sp->kind == S5_UI_ACTION && sp->format_val) {
+                int is_act = 0;
+                s5_ui_format_item_value(item_id, vbuf, sizeof(vbuf), &is_act);
+            }
+        }
+
+        if (sel) {
+            ui_fill_solid_rect(surf_h, rx, ry, rw, rh, C_S5_AMBER);
+        }
+
+        uint32_t tcol = sel ? S5_UI_COL_DARK : (disabled ? S5_UI_COL_DISABLED : S5_UI_COL_WHITE);
+        int32_t text_y = ry + (rh - (int32_t)S5_FDL_SIZE_S5_MAIN) / 2 + 1;
+
+        if (vbuf[0] == '\0') {
+            int32_t full_w = (rx + rw - 24) - lbl_x;
+            ui_draw_text_fit(surf_h, tcol, S5_UI_STYLE_MAIN, lbl_x, text_y, full_w, 0, lbl);
+            if (!g_ui_diag.captured && r < S5_UI_DIAG_MAX_ROWS) {
+                g_ui_diag.rows[r].lw = s5_ui_gfx_measure_text(S5_UI_STYLE_MAIN, lbl);
+                g_ui_diag.rows[r].vw = 0;
+                g_ui_diag.rows[r].lbl_w = full_w;
+                g_ui_diag.rows[r].val_w = 0;
+                g_ui_diag.rows[r].val_rx = rx + rw - 24;
+            }
+        } else {
+            int32_t lbl_max_w = (val_col_x - 16) - lbl_x;
+            if (lbl_max_w < 120) lbl_max_w = 120;
+            ui_draw_text_fit(surf_h, tcol, S5_UI_STYLE_MAIN, lbl_x, text_y, lbl_max_w, 0, lbl);
+            ui_draw_text_adaptive_box(surf_h, tcol, S5_UI_STYLE_S5_VAL, val_col_x + 8, ry, val_col_w - 16, rh, 1, vbuf);
+            if (!g_ui_diag.captured && r < S5_UI_DIAG_MAX_ROWS) {
+                g_ui_diag.rows[r].lw = s5_ui_gfx_measure_text(S5_UI_STYLE_MAIN, lbl);
+                g_ui_diag.rows[r].vw = s5_ui_gfx_measure_text(S5_UI_STYLE_S5_VAL, vbuf);
+                g_ui_diag.rows[r].lbl_w = lbl_max_w;
+                g_ui_diag.rows[r].val_w = val_col_w - 16;
+                g_ui_diag.rows[r].val_rx = val_col_x + val_col_w - 8;
+            }
+        }
+    }
+
+    /* 4. Authentic Bottom-Left U-Turn Return Icon (zero extra bottom-bar or scrollbar clutter!) */
+    ui_draw_s5_return_icon(surf_h, vp_h, C_S5_WHITE_FG);
+    ui_touch_region(10, vp_h - 75, 86, 75, S5_UI_TOUCH_BACK, 0u);
+
+    /* 6. Right-Side Option Drawer overlay (if open) */
+    const S5UiDrawerView *drw = s5_ui_get_active_drawer();
+    if (drw) {
+        ui_render_drawer(vp_w, vp_h, surf_h, drw, 1);
+    }
+
+    /* 7. Official S5D Centered Info Popup with Dark Scrim (on top of drawer/page) */
+    const char *toast = s5_ui_get_active_toast();
+    if (toast) {
+        ui_render_s5_info_toast(vp_w, vp_h, surf_h, toast);
+    }
+}
+
+/* ========================= AUTHENTIC S5 3-ZONE COLOR-CODED MAIN MENU (THEME 1) =========================
+ * Pixel-calibrated to real DC-S5D V2.90 captures (`07_l1_photo.png` .. `20_setup_list_focus.png`):
+ *   - 4-color L1 categories (Photo/Video Red, Custom/Setup Blue, MyMenu Purple, Playback Green)
+ *   - Focus=L1  : L1 cutout=#FFB316, active L2=#FFB316 bare, L-frame=#3C3C3C, title=#DCDCDC
+ *   - Focus=L2  : L1 cutout=dark cat, active L2=solid #FFB316 square + black inverted icon, L-frame=#FFB316, title=#FFB316
+ *   - Focus=LIST: L1 cutout=dark cat, active L2=bright cat, L-frame=dark cat, title=#DCDCDC, ZERO '>' chevrons!
+ */
+static void ui_draw_touch_back(int32_t surf_h) {
+    ui_fill_solid_rect(surf_h, 8, 8, 44, 48, C_S5_DLG_BTN_BG);
+    ui_draw_text_centered(surf_h, S5_UI_COL_WHITE, S5_UI_STYLE_MAIN, 8, 14, 44, "<");
+    ui_touch_region(8, 8, 44, 48, S5_UI_TOUCH_BACK, 0u);
+}
+
+/* ========================= MAIN CONTROL PANEL RENDERER (3-THEME DISPATCH) ========================= */
 
 static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h) {
     uint32_t cursor = 0u, scroll_top = 0u, depth = 1u;
@@ -1338,6 +2589,12 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
     uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_MAX_ITEMS);
 
+    uint8_t theme = s5_ui_get_theme();
+    if (theme == S5_UI_THEME_S5_SUBPAGE) {
+        ui_render_panel_s5_subpage(vp_w, vp_h, surf_w, surf_h, cursor, scroll_top, cur_page, depth, total_items);
+        return;
+    }
+
     /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */
     s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_BLACK);
@@ -1346,8 +2603,9 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
     int32_t hdr_h = 64;
     ui_fill_solid_rect(surf_h, 0, hdr_h, vp_w, 1, C_DIVIDER_HI);
-    ui_fill_solid_rect(surf_h, 20, 17, 5, 30, C_HIGHLIGHT);
-    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "Luminol");
+    ui_draw_touch_back(surf_h);
+    ui_fill_solid_rect(surf_h, 64, 17, 5, 30, C_HIGHLIGHT);
+    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 80, 15, "Luminol");
 
     /* Header right: dynamic page counter */
     uint32_t total_pages = (total_items == 0u) ? 1u : ((total_items + S5_UI_ROWS_PER_PAGE - 1u) / S5_UI_ROWS_PER_PAGE);
@@ -1374,6 +2632,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     for (uint32_t r = 0u; r < l1_vis; ++r) {
         uint32_t idx = (uint32_t)s_render_rail.l1_scroll + r;
         int32_t ty = rail_y0 + (int32_t)r * rail_step;
+        ui_touch_region(0, ty, l1_w, rail_h, S5_UI_TOUCH_L1, idx);
         int is_act = (idx == s_render_rail.l1_sel);
         int is_foc = (is_act && s_render_rail.focus_zone == S5_UI_FOCUS_L1);
         uint32_t tcol = S5_UI_COL_MUTED;
@@ -1406,6 +2665,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         for (uint32_t r = 0u; r < l2_vis; ++r) {
             uint32_t idx = (uint32_t)s_render_rail.l2_scroll + r;
             int32_t ty = rail_y0 + (int32_t)r * rail_step;
+            ui_touch_region(l2_x, ty, l2_w, rail_h, S5_UI_TOUCH_L2, idx);
             int is_act = (idx == s_render_rail.l2_sel);
             int is_foc = (is_act && s_render_rail.focus_zone == S5_UI_FOCUS_L2);
             uint32_t tcol = S5_UI_COL_MUTED;
@@ -1445,7 +2705,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
 
     if (rows_to_draw == 0u) {
-        const char *empty_msg = "当前分类暂无项目";
+        const char *empty_msg = "No items";
         int32_t ew = s5_ui_gfx_measure_text(0u, empty_msg);
         ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u, rx + (rw - ew) / 2, vp_h / 2 - 14, empty_msg);
     }
@@ -1458,6 +2718,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         if (!sp) continue;
 
         int32_t ry = ry0 + (int32_t)r * rstep;
+        ui_touch_region(rx, ry, rw, rh, S5_UI_TOUCH_ITEM, (uint32_t)item_id);
         int sel = (list_focused && idx == cursor);
 
         if (sel) {
@@ -1749,6 +3010,10 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
 
     s5_fw_vg_set_paint(g_ui_state.paint_fill, VG_FILL_PATH);
     s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
+    s_paints_dirty     = 0u;
+    s_path_mat_dirty   = 0u;
+    s_fill_col_valid   = 0u;
+    s_stroke_col_valid = 0u;
     paints_swapped = 1;
     if (ui_check_vg_err(S5_UI_VG_STAGE_SAVE, cur_ctx, surf) != 0u) {
         /* Handle rejected (e.g. context was recycled outside our hook) -> force reinit next frame! */
@@ -1756,11 +3021,22 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         goto out_restore;
     }
 
-    /* 3. Render Control Panel or active HUDs, then float Modal Dialog Popup on top! */
+    /* 3. Render Control Panel or active HUDs, then float DISP. Help / Modal Dialog on top! */
+    s_touch_region_count = 0u;
+    s_touch_frame = s5_ui_get_touch_epoch();
+    /* Rear LCD is strictly 960x640 (disp_idx == 0); EVF is 1024x768 & HDMI is 1280x720/1920x1080.
+     * Disable rear-LCD touch hit-testing whenever the active viewport is not 960x640 Rear LCD! */
+    s_touch_view_w = ((g_ui_diag.pb1_mode_idx >> 8) == 0u && vp_w == 960 && vp_h == 640)
+        ? (uint32_t)vp_w : 0u;
+    s_touch_view_h = (uint32_t)vp_h;
     if (g_ui_state.visible)
         ui_render_panel(vp_w, vp_h, surf_w, surf_h);
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
+
+    const S5UiHelpView *help = s5_ui_get_active_help();
+    if (help)
+        ui_render_help(vp_w, vp_h, surf_h, help);
 
     if (dlg)
         ui_render_dialog(vp_w, vp_h, surf_w, surf_h, dlg);
@@ -1797,7 +3073,7 @@ out_restore:
 
 out_unlock:
 #ifndef S5_HOST_TEST
-    s5_dmb_sy();
+    __asm__ volatile("dmb sy" ::: "memory");
     __sync_lock_release(&s_render_busy);
 #else
     s_render_busy = 0u;

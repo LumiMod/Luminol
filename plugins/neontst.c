@@ -808,36 +808,36 @@ int s5_plugin_init(const S5CoreApi *api) {
     /* Best-effort attach to 07_postboot3 (does nothing until user arms s_pb3_armed!) */
     try_attach_pb3();
 
-    S5UiHandle l1 = api->ui_add_l1_tab("NEON测试", FOURCC_NEON);
+    S5UiHandle l1 = api->ui_add_l1_tab("NEON Test", FOURCC_NEON);
     if (l1 < 0) return -2;
 
     static const S5UiItemSpec it_all = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 1u, .kind = S5_UI_ACTION,
-        .label = "运行全部15项测试", .on_action = act_run_all,
+        .label = "Run All 15 Tests", .on_action = act_run_all,
     };
     static const S5UiItemSpec it_step = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 2u, .kind = S5_UI_ACTION,
-        .label = "单步测试(下一条)", .on_action = act_run_next,
+        .label = "Run Next Step", .on_action = act_run_next,
     };
     static const S5UiItemSpec it_prog = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 3u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 200u,
-        .label = "测试结果", .format_val = fmt_progress,
+        .label = "Test Progress", .format_val = fmt_progress,
     };
     static const S5UiItemSpec it_regs = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 4u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 200u,
-        .label = "硬件寄存器", .format_val = fmt_regs,
+        .label = "HW Registers", .format_val = fmt_regs,
     };
     static const S5UiItemSpec it_pb3 = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 5u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "拍照任务中测试", .ctx = &s_pb3_armed,
+        .label = "Test In Capture Task", .ctx = &s_pb3_armed,
         .get_val = get_i32, .set_val = set_pb3_armed,
     };
     static const S5UiItemSpec it_rst = {
         .plugin_fourcc = FOURCC_NEON, .item_id = 6u, .kind = S5_UI_ACTION,
-        .label = "重置测试进度", .on_action = act_reset,
+        .label = "Reset Progress", .on_action = act_reset,
     };
 
     if (api->ui_register_item(l1, &it_all)  < 0) return -10;

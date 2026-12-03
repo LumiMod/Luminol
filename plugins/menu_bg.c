@@ -1,7 +1,7 @@
 /* S5_ALLOW_NEON */
 /* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3)
  *
- * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
+ * Blends wallpaper into Panasonic dark menus and previews it in Luminol
  * using Core's managed DRAM heap (api->heap_alloc / api->heap_free: 16 MiB Bank-0
  * official DRAM slab on real HW, automatic 4.92 MiB 07_postboot3 cave fallback):
  *   - Lazy allocation: 0 B consumed when disabled; 1,228,800 B (1.17 MiB) allocated
@@ -13,7 +13,7 @@
  *     0x8DA0A800 single-word stalls, streamed in 4-row L1-resident strips (15 KiB << 32 KiB L1):
  *       DCIMVAC (invalidate stale lines) -> NEON 8-pixel SIMD -> conditional DCCMVAC (clean only dirty rows!)
  *   - ARMv7-A NEON 8-pixel branchless Smart Text-Protection kernel (zero divisions, zero dly_tsk sleeps)
- *   - Preserves crisp white text, blue icons, amber highlight bars; skips transparent LiveView & Luminol UI
+ *   - Preserves bright text, blue icons and amber highlights; skips transparent LiveView
  *   - Built-in real-time 1 ms SYSTIM (0x08AB6394) frame-time profiler shown live in UI
  */
 #include <stddef.h>
@@ -32,11 +32,13 @@
 #define DMP_FB0_PA             0x0DA0A800u
 #define DMP_FB1_PA             0x0DD0A800u
 #define VA_DISP_ACTIVE_IDX     0x0B14BFC0u /* 0=Rear LCD (960x640), 1=LVF/EVF (1024x768) */
+#define VA_LCD_PAGE            0x0B352DE8u
 #define VA_RTOS_SYSTIM_MS      0x08AB6394u
 
 /* Verified MC801 V2.9 addresses (outside all 47 protected redlines) */
 #define VA_PB1_PAGE_COMPOSE_0  0x072895F8u /* BL 0x072890D8 in 05_postboot1.bin */
 #define VA_PB1_PAGE_COMPOSE_1  0x0728962Eu /* BL 0x072890D8 in 05_postboot1.bin */
+#define VA_EGL_SWAP            0x064C3CDAu /* eglSwapBuffers(dpy, surf) — chained AFTER Core UI */
 #define VA_VG_FINISH           0x065D92CAu /* vgFinish() — drain DMP jobs before CPU blend */
 #define VA_FS_PARSE_PATH       0x06426DA6u
 #define VA_FS_OPEN             0x067DC0D4u
@@ -46,9 +48,9 @@
 
 #define BG_IO_CHUNK_BYTES      4096u
 #define BG_MODE_COUNT          10u /* 0=Off, 1=Built-in, 2..9 = 01.S5B..08.S5B */
-#define BG_OPACITY_COUNT       4u
 
 typedef void     (*page_compose_fn)(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3);
+typedef uint32_t (*egl_swap_fn)(uint32_t dpy, uint32_t surf);
 typedef void     (*vg_finish_fn)(void);
 typedef uint32_t (*fs_parse_fn)(const char *path, uint32_t *out_drv, const char **out_rel, uint16_t *out_flag);
 typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, uint32_t mode);
@@ -59,14 +61,16 @@ typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 static const S5CoreApi *s_api = 0;
 static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
-static S5HookId         s_hk_comp0   = S5_HOOK_INVALID_ID;
-static S5HookId         s_hk_comp1   = S5_HOOK_INVALID_ID;
-static page_compose_fn  s_next_comp0 = 0;
-static page_compose_fn  s_next_comp1 = 0;
+static S5HookId         s_hk_comp0    = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_comp1    = S5_HOOK_INVALID_ID;
+static S5HookId         s_hk_egl_swap = S5_HOOK_INVALID_ID;
+static page_compose_fn  s_next_comp0  = 0;
+static page_compose_fn  s_next_comp1  = 0;
+static egl_swap_fn      s_next_egl_swap = 0;
 
 /* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via S5_UI_FLAG_PERSIST) */
-static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
-static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
+static int32_t          s_bg_mode     = 0;  /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
+static int32_t          s_opacity_pct = 25; /* 5..60% (step 5%, default 25% -> alpha=64) */
 static uint8_t          s_bg_ready    = 0u;
 static uint16_t        *s_bg_buf      = 0; /* 1.17 MiB RGB565 buffer from Core managed DRAM heap */
 
@@ -76,16 +80,10 @@ static uint32_t         s_last_blend_ms   = 0u;
 static uint32_t         s_last_finish_ms  = 0u;
 static uint32_t         s_last_dirty_rows = 0u;
 
-static const uint8_t OPACITY_ALPHA[BG_OPACITY_COUNT] = { 38u, 64u, 90u, 128u }; /* 15%, 25%, 35%, 50% */
-
 static const char *const BG_MODE_LABELS[BG_MODE_COUNT] = {
-    "关闭(原厂纯黑)", "内置暗纹",
-    "壁纸 01", "壁纸 02", "壁纸 03", "壁纸 04",
-    "壁纸 05", "壁纸 06", "壁纸 07", "壁纸 08",
-};
-
-static const char *const BG_OPACITY_LABELS[BG_OPACITY_COUNT] = {
-    "15% (极淡)", "25% (标准)", "35% (清晰)", "50% (浓郁)",
+    "OFF", "Built-in",
+    "Wallpaper 01", "Wallpaper 02", "Wallpaper 03", "Wallpaper 04",
+    "Wallpaper 05", "Wallpaper 06", "Wallpaper 07", "Wallpaper 08",
 };
 
 static inline int is_dark_page_marker(uint32_t v) {
@@ -296,13 +294,13 @@ static int is_fullscreen_opaque_menu(const volatile uint32_t *fb_nc) {
  * Returns 1 if any pixel in the row was modified (caller skips DCCMVAC on clean rows). */
 __attribute__((optimize("O3")))
 static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
-                               uint8_t alpha, uint8_t slope_q7) {
+                               uint8_t alpha, uint16_t slope_q7) {
     const uint8x8_t v_ff    = vdup_n_u8(0xFFu);
     const uint8x8_t v_fe    = vdup_n_u8(0xFEu);
     const uint8x8_t v_96    = vdup_n_u8(96u);
     const uint8x8_t v_28    = vdup_n_u8(28u);
     const uint8x8_t v_alpha = vdup_n_u8(alpha);
-    const uint8x8_t v_slope = vdup_n_u8(slope_q7);
+    const uint16x8_t v_slope = vdupq_n_u16(slope_q7);
     const uint8x8_t v_f8    = vdup_n_u8(0xF8u);
     const uint8x8_t v_3f    = vdup_n_u8(0x3Fu);
     const uint8x8_t v_1f    = vdup_n_u8(0x1Fu);
@@ -333,7 +331,7 @@ static uint32_t blend_row_neon(uint32_t *drow, const uint16_t *srow,
          *   mx <= 28     -> full alpha (0x000000 black, 0x111111 frosted zebra, any dark panel) */
         uint8x8_t mx_c  = vmax_u8(mx, v_28);
         uint8x8_t rem   = vqsub_u8(v_96, mx_c);
-        uint8x8_t ramp  = vqshrn_n_u16(vmull_u8(rem, v_slope), 7);
+        uint8x8_t ramp  = vqshrn_n_u16(vmulq_u16(vmovl_u8(rem), v_slope), 7);
         uint8x8_t eff_a = vand_u8(vmin_u8(v_alpha, ramp), m_fresh);
 
         if (vget_lane_u64(vreinterpret_u64_u8(eff_a), 0) == 0ULL)
@@ -374,11 +372,11 @@ static void blend_official_menu_fb(uint32_t fb_low_va) {
     const uint16_t *bg  = s_bg_buf;
     if (!bg) return;
 
-    int32_t op_i = s_opacity_idx;
-    if (op_i < 0) op_i = 0;
-    if (op_i >= (int32_t)BG_OPACITY_COUNT) op_i = (int32_t)(BG_OPACITY_COUNT - 1u);
-    uint8_t alpha    = OPACITY_ALPHA[op_i];
-    uint8_t slope_q7 = (uint8_t)(((uint32_t)alpha * 128u + 67u) / 68u);
+    int32_t pct = s_opacity_pct;
+    if (pct < 5) pct = 5;
+    if (pct > 60) pct = 60;
+    uint8_t alpha    = (uint8_t)(((uint32_t)pct * 255u + 50u) / 100u);
+    uint16_t slope_q7 = (uint16_t)(((uint32_t)alpha * 128u + 67u) / 68u);
 
     uint32_t dirty_rows = 0u;
 
@@ -417,40 +415,26 @@ static void blend_official_menu_fb(uint32_t fb_low_va) {
     s_blend_hits++;
 }
 
-static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3,
-                                page_compose_fn next_fn) {
-    uint32_t fb_low = 0u;
-    int eligible = 0;
+static uint32_t bg_lcd_framebuffer(uint32_t page, uint32_t egl_surf) {
+    if (page < 0x06000000u || page >= 0x40000000u || (page & 3u) != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)VA_DISP_ACTIVE_IDX != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)(page + 0x18u) != BG_W ||
+        *(const volatile uint32_t *)(uintptr_t)(page + 0x1Cu) != BG_H)
+        return 0u;
 
-    if (s_bg_mode > 0 && s_bg_ready && s_bg_buf != 0 && page >= 0x06000000u && page < 0x40000000u &&
-        (page & 3u) == 0u && !(s_api && s_api->ui_is_open && s_api->ui_is_open())) {
-        /* Auto-disable when LVF/EVF (disp_idx != 0) or non-960x640 viewport (EVF 1024x768, HDMI) is active */
-        uint32_t disp_idx = *(const volatile uint32_t *)(uintptr_t)VA_DISP_ACTIVE_IDX;
-        uint32_t vis_w    = *(const volatile uint32_t *)(uintptr_t)(page + 0x18u);
-        uint32_t vis_h    = *(const volatile uint32_t *)(uintptr_t)(page + 0x1Cu);
-        if (disp_idx == 0u && vis_w == BG_W && vis_h == BG_H) {
-            uint32_t surf = *(const volatile uint32_t *)(uintptr_t)(page + 0x2Cu);
-            if (surf >= 0x06000000u && surf < 0x40000000u && (surf & 3u) == 0u) {
-                uint32_t p74 = *(const volatile uint32_t *)(uintptr_t)(page + 0x74u);
-                uint32_t p7c = *(const volatile uint32_t *)(uintptr_t)(page + 0x7Cu);
-                if (is_dark_page_marker(p74) || is_dark_page_marker(p7c)) {
-                    uint32_t idx = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(surf + 0x0Eu);
-                    uint32_t fb_pa = (idx != 0u)
-                        ? *(const volatile uint32_t *)(uintptr_t)(surf + 0x10u)
-                        : *(const volatile uint32_t *)(uintptr_t)(surf + 0x14u);
-                    fb_low = fb_pa & 0x3FFFFFFFu;
-                    if (fb_low == DMP_FB0_PA || fb_low == DMP_FB1_PA)
-                        eligible = 1;
-                }
-            }
-        }
-    }
+    uint32_t win = *(const volatile uint32_t *)(uintptr_t)(page + 0x2Cu);
+    if (win < 0x06000000u || win >= 0x40000000u || (win & 3u) != 0u)
+        return 0u;
+    if (egl_surf != 0u && *(const volatile uint32_t *)(uintptr_t)(win + 4u) != egl_surf)
+        return 0u;
 
-    if (next_fn)
-        next_fn(page, a1, a2, a3);
+    uint32_t idx = *(const volatile uint16_t *)(uintptr_t)(win + 0x0Eu);
+    uint32_t fb_low = *(const volatile uint32_t *)(uintptr_t)(win + (idx ? 0x10u : 0x14u)) & 0x3FFFFFFFu;
+    return (fb_low == DMP_FB0_PA || fb_low == DMP_FB1_PA) ? fb_low : 0u;
+}
 
-    if (!eligible)
-        return;
+static void bg_blend_finished_frame(uint32_t fb_low) {
+    if (fb_low == 0u) return;
 
     uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     vg_finish_fn f_finish = (vg_finish_fn)(uintptr_t)(VA_VG_FINISH | 1u);
@@ -468,6 +452,21 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     s_last_blend_ms  = t2 - t1;
 }
 
+static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3,
+                                page_compose_fn next_fn) {
+    uint32_t fb_low = 0u;
+    if (s_bg_mode > 0 && s_bg_ready && s_bg_buf &&
+        !(s_api && s_api->ui_is_open && s_api->ui_is_open())) {
+        fb_low = bg_lcd_framebuffer(page, 0u);
+        if (fb_low != 0u &&
+            !is_dark_page_marker(*(const volatile uint32_t *)(uintptr_t)(page + 0x74u)) &&
+            !is_dark_page_marker(*(const volatile uint32_t *)(uintptr_t)(page + 0x7Cu)))
+            fb_low = 0u;
+    }
+    if (next_fn) next_fn(page, a1, a2, a3);
+    bg_blend_finished_frame(fb_low);
+}
+
 static void hook_page_compose_0(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3) {
     handle_page_compose(page, a1, a2, a3, s_next_comp0);
 }
@@ -476,16 +475,34 @@ static void hook_page_compose_1(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     handle_page_compose(page, a1, a2, a3, s_next_comp1);
 }
 
+static void ensure_compose_hook(uint32_t site, uint16_t stock_suffix, page_compose_fn hook,
+                                 S5HookId *id, page_compose_fn *next) {
+    const volatile uint16_t *insn = (const volatile uint16_t *)(uintptr_t)site;
+    if (insn[0] != 0xF7FFu || insn[1] != stock_suffix) return;
+    if (*id != S5_HOOK_INVALID_ID) {
+        if (s_api->hook_remove(*id) != S5_HOOK_OK) return;
+        *id = S5_HOOK_INVALID_ID;
+    }
+    (void)s_api->hook_bl(site, (void *)hook, id, (void **)next);
+}
+
 static void ensure_pb1_hooks(void) {
-    if (!s_api) return;
-    if (s_hk_comp0 == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB1_PAGE_COMPOSE_0,
-                             (void *)hook_page_compose_0, &s_hk_comp0, (void **)&s_next_comp0);
+    /* Postboot1 can load after the plugin or overwrite previously installed sites. */
+    ensure_compose_hook(VA_PB1_PAGE_COMPOSE_0, 0xFD6Eu, hook_page_compose_0, &s_hk_comp0, &s_next_comp0);
+    ensure_compose_hook(VA_PB1_PAGE_COMPOSE_1, 0xFD53u, hook_page_compose_1, &s_hk_comp1, &s_next_comp1);
+}
+
+/* Chained AFTER Core's ui_hook_egl_swap (FIFO tail-append on 0x064C3CDA):
+ * blends the active RGB565 wallpaper onto Luminol's S5 Sub-Page / Main Menu too,
+ * giving seamless visual continuity with Panasonic's official dark sub-pages
+ * AND real-time live preview while adjusting Menu Wallpaper / Opacity! */
+static uint32_t hook_egl_swap(uint32_t dpy, uint32_t surf) {
+    if (surf != 0u && s_bg_mode > 0 && s_bg_ready && s_bg_buf) {
+        ensure_pb1_hooks();
+        if (s_api->ui_is_open && s_api->ui_is_open())
+            bg_blend_finished_frame(bg_lcd_framebuffer(VA_LCD_PAGE, surf));
     }
-    if (s_hk_comp1 == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB1_PAGE_COMPOSE_1,
-                             (void *)hook_page_compose_1, &s_hk_comp1, (void **)&s_next_comp1);
-    }
+    return s_next_egl_swap ? s_next_egl_swap(dpy, surf) : 0u;
 }
 
 static int bg_apply_current(void) {
@@ -515,6 +532,10 @@ static void menubg_on_deinit(void) {
             (void)s_api->hook_remove(s_hk_comp1);
             s_hk_comp1 = S5_HOOK_INVALID_ID;
         }
+        if (s_hk_egl_swap != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_hk_egl_swap);
+            s_hk_egl_swap = S5_HOOK_INVALID_ID;
+        }
     }
     bg_release_buf();
 }
@@ -534,15 +555,15 @@ static void bg_set_mode(void *ctx, int32_t v) {
     int rc = bg_apply_current();
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
         s_api->ui_invalidate();
-        if (rc == 0 && v > 0) s_api->ui_toast("退出回到官方菜单即生效", 1500u);
-        else if (rc == -10)   s_api->ui_toast("未找到 A:\\BG\\0X.S5B", 1500u);
-        else if (rc != 0)     s_api->ui_toast("壁纸格式无效(需960x640 RGB565)", 1500u);
+        if (rc == 0 && v > 0) s_api->ui_toast("Active in Panasonic Menu", 1500u);
+        else if (rc == -10)   s_api->ui_toast("Missing A:\\BG\\0X.S5B", 1500u);
+        else if (rc != 0)     s_api->ui_toast("Invalid BG (960x640 RGB565)", 1500u);
     }
 }
 
 static void bg_set_opacity(void *ctx, int32_t v) {
-    if (v < 0) v = 0;
-    if (v >= (int32_t)BG_OPACITY_COUNT) v = (int32_t)(BG_OPACITY_COUNT - 1u);
+    if (v < 5) v = 5;
+    if (v > 60) v = 60;
     *(int32_t *)ctx = v;
     if (s_api) s_api->ui_invalidate();
 }
@@ -552,9 +573,9 @@ static void bg_act_reload(void *ctx) {
     int rc = bg_apply_current();
     if (s_api) {
         s_api->ui_invalidate();
-        if (rc == 0) s_api->ui_toast(s_bg_ready ? "官方菜单壁纸已重载" : "已恢复原厂纯黑菜单", 1500u);
-        else if (rc == -10) s_api->ui_toast("未找到对应壁纸文件", 1500u);
-        else s_api->ui_toast("壁纸加载失败", 1500u);
+        if (rc == 0) s_api->ui_toast(s_bg_ready ? "Wallpaper Reloaded" : "Restored Pure Black Menu", 1500u);
+        else if (rc == -10) s_api->ui_toast("Wallpaper File Not Found", 1500u);
+        else s_api->ui_toast("Wallpaper Load Failed", 1500u);
     }
 }
 
@@ -564,7 +585,7 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (cap < 8u) return;
     buf[0] = '\0';
     if (!s_bg_ready || !s_bg_buf) {
-        str_append(buf, &pos, cap, "未启用 (0KB)");
+        str_append(buf, &pos, cap, "OFF (0KB)");
         return;
     }
     if (bg_has_heap()) {
@@ -592,35 +613,41 @@ int s5_plugin_init(const S5CoreApi *api) {
 
     ensure_pb1_hooks();
 
-    S5UiHandle l1 = api->ui_add_l1_tab("菜单美化", FOURCC_MNBG);
+    (void)api->hook_inline(VA_EGL_SWAP, (void *)hook_egl_swap, &s_hk_egl_swap, (void **)&s_next_egl_swap);
+
+    S5UiHandle l1 = api->ui_add_l1_tab("Menu Theme", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[4] = {
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "官方菜单壁纸",
+            .label = "Menu Wallpaper",
             .enum_labels = BG_MODE_LABELS, .enum_count = BG_MODE_COUNT,
             .ctx = &s_bg_mode, .get_val = bg_get_i32, .set_val = bg_set_mode,
+            .help = "Blend a custom RGB565\nwallpaper behind dark\nPanasonic menus.",
         },
         {
-            .plugin_fourcc = FOURCC_MNBG, .item_id = 2u, .kind = S5_UI_ENUM,
+            .plugin_fourcc = FOURCC_MNBG, .item_id = 2u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "壁纸不透明度",
-            .enum_labels = BG_OPACITY_LABELS, .enum_count = BG_OPACITY_COUNT,
-            .ctx = &s_opacity_idx, .get_val = bg_get_i32, .set_val = bg_set_opacity,
+            .label = "Opacity",
+            .int_min = 5, .int_max = 60, .int_step = 5, .int_fast_step = 15, .int_unit = "%",
+            .ctx = &s_opacity_pct, .get_val = bg_get_i32, .set_val = bg_set_opacity,
+            .help = "Adjust wallpaper blend\nstrength (5% to 60%)\nwith text protection.",
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "壁纸内存/耗时",
+            .label = "Memory / Time",
             .format_val = bg_fmt_status,
+            .help = "Shows DRAM buffer usage\nand real-time NEON\nblend duration.",
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 6u, .kind = S5_UI_ACTION,
-            .label = "重新加载当前壁纸",
+            .label = "Reload Wallpaper",
             .on_action = bg_act_reload,
+            .help = "Reload the selected\n.S5B wallpaper file\nfrom the SD card.",
         },
     };
     for (uint32_t i = 0u; i < 4u; ++i) {

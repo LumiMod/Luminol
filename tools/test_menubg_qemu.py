@@ -46,6 +46,7 @@ import verify_qemu as vq  # noqa: E402
 RET_TRAP = 0x0A003F00
 VA_HEARTBEAT_CALL = 0x06475E62
 VA_UI_DISPLAY_UPD = 0x06832C1C
+VA_VG_FINISH = 0x065D92CA
 VA_RTOS_SYSTIM_MS = 0x08AB6394
 
 VA_PB1_COMP_0 = 0x072895F8
@@ -201,6 +202,15 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
+            def open_wallpaper_tab() -> None:
+                key(K_DOWN)  # Sound FX -> Menu Theme
+                key(K_RIGHT)
+
+            def choose_next_wallpaper() -> None:
+                key(K_SET)
+                key(K_DOWN)
+                key(K_SET)
+
             def beat_ui(systim_ms: int) -> None:
                 g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", systim_ms))
                 vq.run_thumb(g, VA_HEARTBEAT_CALL, 0x0A002FF0, {VA_HEARTBEAT_CALL + 4}, h)
@@ -234,12 +244,12 @@ def main() -> None:
             assert g.rmem(VA_PB1_COMP_0, 4) != stock_comp0, "0x072895F8 not hooked!"
             assert g.rmem(VA_PB1_COMP_1, 4) != stock_comp1, "0x0728962E not hooked!"
 
-            # Open Luminol UI -> stays pure black (0 subimage draws, 0 VG leaks)
+            # With wallpaper off, Luminol draws its normal menu.
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
-            assert canvas.subimg_draws == 0, "Luminol menu must stay pure black (wallpaper is for official menu)!"
+            assert canvas.subimg_draws == 0
             print(f"[PASS] QEMU Test 1 (Boot menu_bg.s5p): trace='SB', arena={bg_arena_sz} B (<10K!), PB1 0x072895F8/962E hooked, Luminol UI pure black!")
 
             # ------------------------------------------------------------------
@@ -247,6 +257,8 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Navigate to sfx -> load A:\SFX\01.WAV first (for Test 4 dual-cave check), then to menu_bg
             key(0)
+            key(K_RIGHT)  # Sound FX -> Groups
+            key(K_RIGHT)  # Focus & Global -> Controls
             for _ in range(3):
                 key(K_DOWN)
             key(K_SET)  # Load A:\SFX\01.WAV into Core managed DRAM heap (PB3 fallback in QEMU)
@@ -254,13 +266,12 @@ def main() -> None:
             assert HEAP_PB3_LO <= sfx_e1[1] < HEAP_PB3_HI and (sfx_e1[1] & 127) == 0
             sfx_pcm_before = g.rmem(sfx_e1[1], 8192)
 
-            key(K_LEFT)   # List -> L2
-            key(K_LEFT)   # L2 -> L1 (sfx)
-            key(K_DOWN)   # L1 -> menu_bg ("菜单美化")
-            key(K_RIGHT)  # L1 -> List Row 0 ("官方菜单壁纸")
+            key(K_LEFT)  # Controls -> Groups
+            key(K_LEFT)  # Groups -> Root
+            open_wallpaper_tab()
 
             g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", 20_000))
-            key(K_SET)    # Mode 1 ("内置暗纹") -> triggers 1500 ms Toast!
+            choose_next_wallpaper()  # Built-in -> triggers 1500 ms toast
             assert active_toast_ptr() != 0, "Expected active toast right after selecting Mode 1!"
 
             commits_before = counts["commit_ui"]
@@ -275,9 +286,6 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 3: Official Panasonic Menu Post-DMP Smart Blending via 0x072895F8
             # ------------------------------------------------------------------
-            # Close Luminol UI so official menu compositor hook is active
-            key(K_BACK)
-
             # Set up real Panasonic page (0x0B352DE8) & surface (0x0B352D38) structs for Rear LCD (disp_idx=0, 960x640)
             g.wmem(VA_DISP_ACTIVE_IDX, struct.pack("<I", 0))
             page_buf = bytearray(0x80)
@@ -289,10 +297,57 @@ def main() -> None:
             g.wmem(VA_PAGE_STRUCT, bytes(page_buf))
 
             surf_buf = bytearray(0x20)
+            struct.pack_into("<I", surf_buf, 4, 2)  # EGL handle, distinct from the window descriptor
             struct.pack_into("<H", surf_buf, 0x0E, 0)       # target index = 0 -> FB0 (0x0DA0A800)
             struct.pack_into("<I", surf_buf, 0x10, FB1_PA)  # FB B
             struct.pack_into("<I", surf_buf, 0x14, FB0_PA)  # FB A
             g.wmem(VA_SURF_STRUCT, bytes(surf_buf))
+
+            finish = h[VA_VG_FINISH]
+            finish_draw_counts = []
+
+            def record_finish(gdb: vq.GDB) -> None:
+                finish_draw_counts.append(canvas.fdl_draws)
+                finish(gdb)
+
+            h[VA_VG_FINISH] = record_finish
+
+            def render_preview(surf: int = 2) -> int:
+                g.wmem(FB0_PA, bytes(build_official_menu_fb()))
+                vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=surf, lr=RET_TRAP)
+                return fb_pixel(g, FB0_PA, 880, 22)
+
+            assert render_preview(3) == 0x010101FF, "A different surface received wallpaper"
+            finish_draw_counts.clear()
+            before_draw = canvas.fdl_draws
+            preview = render_preview()
+            assert (preview & 0xFF) == 0xFE, "Luminol wallpaper preview did not blend"
+            assert finish_draw_counts == [canvas.fdl_draws] and canvas.fdl_draws > before_draw, (
+                "Wallpaper must blend after Core finished drawing"
+            )
+
+            key(K_DOWN)  # Opacity
+            key(K_SET)
+            for _ in range(5):
+                key(K_UP)  # 25 -> 50
+            blends = [render_preview()]
+            for _ in range(2):
+                key(K_UP)
+                blends.append(render_preview())
+            assert all((a >> 8) < (b >> 8) for a, b in zip(blends, blends[1:])), (
+                f"50/55/60% preview is not getting brighter: {blends!r}"
+            )
+            key(K_LEFT)  # Cancel -> 25%
+            assert render_preview() == preview
+            g.wmem(VA_PB1_COMP_0, stock_comp0)
+            g.wmem(VA_PB1_COMP_1, stock_comp1)
+            assert render_preview() == preview
+            assert g.rmem(VA_PB1_COMP_0, 4) != stock_comp0 and g.rmem(VA_PB1_COMP_1, 4) != stock_comp1
+            h[VA_VG_FINISH] = finish
+            print("[PASS] LCD preview, 25–60% opacity, surface isolation and Postboot1 reload recovery")
+
+            key(K_BACK)  # List -> Root
+            key(K_BACK)  # Close so the official compositor hook is active
 
             # Fill FB0 with official Panasonic menu chrome
             g.wmem(FB0_PA, bytes(build_official_menu_fb()))
@@ -384,17 +439,15 @@ def main() -> None:
             # ------------------------------------------------------------------
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             key(0)
-            key(K_LEFT)   # List -> L2 (sfx)
-            key(K_LEFT)   # L2 -> L1 (sfx)
-            key(K_DOWN)   # L1 -> menu_bg ("菜单美化")
-            key(K_RIGHT)  # L1 -> List Row 0 ("官方菜单壁纸")
-            key(K_SET)    # Row 0 -> Mode 2 ("壁纸 01": A:\BG\01.S5B, 1.17 MiB RGB565!)
+            open_wallpaper_tab()
+            choose_next_wallpaper()  # A:\BG\01.S5B
             # Verify Core managed DRAM heap holds BOTH sfx PCM and 1.17 MiB wallpaper with ZERO overlap/corruption!
             hs_both = read_heap_stats()
             assert hs_both["backend"] == 2 and hs_both["pool_base"] == HEAP_PB3_LO, f"Unexpected heap stats: {hs_both}"
             assert hs_both["used_bytes"] >= BG_BYTES + 8192, f"Expected >= 1.17 MiB + SFX in heap: {hs_both}"
             assert g.rmem(sfx_e1[1], 8192) == sfx_pcm_before, "menu_bg corrupted sfx.s5p heap PCM!"
 
+            key(K_BACK)
             key(K_BACK)
             g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<I", 0xFF010101))
             g.wmem(VA_PAGE_STRUCT + 0x7C, struct.pack("<I", 0xFF010101))

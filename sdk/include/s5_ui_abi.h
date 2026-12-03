@@ -28,7 +28,8 @@
 #define S5_UI_MAX_ITEMS           96u
 #define S5_UI_MAX_HUDS            8u
 #define S5_UI_NAV_DEPTH           3u
-#define S5_UI_ROWS_PER_PAGE       7u         /* No bottom footer bar -> 7 crisp rows fit cleanly */
+#define S5_UI_ROWS_PER_PAGE       7u         /* Minimal panel rows per page */
+#define S5_UI_SUBPAGE_ROWS        6u         /* Authentic S5 Power Save Mode sub-page rows (above bottom-left return icon) */
 #define S5_UI_RAIL_ROWS_MAX       7u         /* Visible slots per vertical L1/L2 rail */
 #define S5_UI_VAL_TEXT_MAX        64u
 #define S5_UI_TOAST_MAX           48u
@@ -36,10 +37,10 @@
 #define S5_UI_DIALOG_MSG_MAX      160u
 #define S5_UI_DIALOG_BTN_MAX      24u
 
-/* Focus column inside the left-rail control panel */
-#define S5_UI_FOCUS_L1            0u         /* Left primary vertical rail (一级菜单) */
-#define S5_UI_FOCUS_L2            1u         /* Left secondary vertical rail (二级菜单) */
-#define S5_UI_FOCUS_LIST          2u         /* Right content list (右侧条目列表) */
+/* Focus column inside the left-rail control panel / subpage hierarchy depth */
+#define S5_UI_FOCUS_L1            0u         /* Left primary vertical rail / Sub-page root module list */
+#define S5_UI_FOCUS_L2            1u         /* Left secondary vertical rail / Sub-page L2 group list */
+#define S5_UI_FOCUS_LIST          2u         /* Right content list / Sub-page settings item list */
 
 #define S5_UI_DEFAULT_REFRESH_MS  100u        /* 10 Hz default Live Ticker cap */
 #define S5_UI_MIN_REFRESH_MS      50u         /* 20 Hz hard upper frequency limit */
@@ -73,7 +74,7 @@ typedef enum {
 #define S5_UI_CFG_DIRTY           3u    /* 未保存 */
 #define S5_UI_CFG_NO_SD           4u    /* 无SD卡 */
 
-/* Text color IDs for HUD gfx_draw_text */
+/* Text color IDs for HUD gfx_draw_text & renderer */
 #define S5_UI_COL_WHITE           0u
 #define S5_UI_COL_DARK            1u
 #define S5_UI_COL_MUTED           2u
@@ -81,6 +82,15 @@ typedef enum {
 #define S5_UI_COL_GREEN           4u
 #define S5_UI_COL_RED             5u
 #define S5_UI_COL_CYAN            6u
+#define S5_UI_COL_DISABLED        7u    /* Panasonic S5 disabled item text (#484848) */
+#define S5_UI_COL_ACCENT_BLUE     8u    /* Panasonic S5 Setup sub-page title blue (#468CFF) */
+#define S5_UI_COL_ACCENT_RED      9u    /* Panasonic S5 Photo/Video sub-page title red (#FF3C28) */
+
+/* Built-in UI visual themes (persisted under __core__ in A:\S5_UD_A.BIN) */
+#define S5_UI_THEME_S5_SUBPAGE    0u    /* Authentic S5 Power Save Mode sub-page + right drawer (default) */
+#define S5_UI_THEME_MINIMAL       1u    /* Original Luminol minimal pure-black layout */
+#define S5_UI_THEME_COUNT         2u
+#define S5_UI_THEME_S5_NATIVE     S5_UI_THEME_S5_SUBPAGE
 
 /* Standard UI key codes (matching verified DC-S5 V2.9 0x0663EB5A / 0x06F10054 table:
  *   b0 0x01=LEFT->3, 0x02=RIGHT->4, 0x04=UP->5, 0x08=DOWN->6, 0x10=CENTER->7) */
@@ -146,6 +156,7 @@ typedef struct S5UiItemSpec {
     void             (*on_action)(void *ctx);
     void             (*format_val)(void *ctx, char *buf, uint32_t max_len);
     int              (*is_visible)(void *ctx);
+    const char        *help;          /* Optional DISP. feature detail text (supports '\n' up to 4 lines) */
 } S5UiItemSpec;
 
 /* Independent viewfinder HUD overlay descriptor passed to api->ui_register_hud() */
@@ -350,6 +361,7 @@ int  s5_ui_is_cb_active(void);
 /* Internal Core <-> UI Manager API (linked into S5_DEVKIT.BIN) */
 void       s5_ui_init(void);
 void       s5_ui_install_hooks(void);
+void       s5_ui_install_egl_hook(void);
 void       s5_ui_set_loading_owner(int32_t owner_slot);
 void       s5_ui_rollback_owner(int32_t owner_slot);
 void       s5_ui_finalize_boot(void);
@@ -385,13 +397,69 @@ void       s5_ui_reset_defaults(void);
 /* Renderer entrypoints (implemented in s5_ui_render.c) */
 void       s5_ui_ensure_cjk_font(void);
 void       s5_ui_render_shutdown(void);
+int        s5_ui_render_try_install_fdl_hooks(void);
 void       s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
 void       s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t rgba8);
 void       s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8);
 int32_t    s5_ui_gfx_measure_text(uint8_t style, const char *utf8);
 
+/* Internal touch actions emitted by the current rendered hit regions. */
+enum {
+    S5_UI_TOUCH_KEY = 1,
+    S5_UI_TOUCH_L1,
+    S5_UI_TOUCH_L2,
+    S5_UI_TOUCH_ITEM,
+    S5_UI_TOUCH_OPTION,
+    S5_UI_TOUCH_GAUGE,
+    S5_UI_TOUCH_DIALOG,
+    S5_UI_TOUCH_SCROLL,
+    S5_UI_TOUCH_BACK,
+    S5_UI_TOUCH_TOAST,
+};
+#define S5_UI_TOUCH_ACTION(kind, index) (((uint16_t)(kind) << 8) | (uint8_t)(index))
+uint16_t s5_ui_touch_hit(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+uint32_t s5_ui_get_touch_epoch(void);
+
+/* Right-side option drawer state (authentic Panasonic S5 Sleep Mode right drawer) */
+#define S5_UI_DRAWER_NONE         0u
+#define S5_UI_DRAWER_TOGGLE       1u
+#define S5_UI_DRAWER_ENUM         2u
+#define S5_UI_DRAWER_INT          3u
+
+typedef struct {
+    uint8_t    active;            /* 0=closed, 1=open */
+    uint8_t    kind;              /* S5_UI_DRAWER_* */
+    uint8_t    count;             /* Option count (TOGGLE=2, ENUM=enum_count, INT=0) */
+    uint8_t    sel;               /* Highlighted option index (TOGGLE/ENUM) */
+    uint8_t    scroll;            /* Top visible option index (6-row drawer window) */
+    uint8_t    pad[3];
+    S5UiHandle item;              /* Target item being edited */
+    int32_t    orig_val;          /* Original value before drawer opened (for cancel) */
+    int32_t    cur_val;           /* Current live value (INT) */
+} S5UiDrawerView;
+
+/* DISP. feature detail tooltip snapshot (authentic S5D anchored black popover) */
+#define S5_UI_HELP_TITLE_MAX      44u
+#define S5_UI_HELP_BODY_MAX       224u
+typedef struct {
+    uint8_t active;
+    uint8_t anchor_row;           /* Highlighted visible row 0..5 (0xFF = right drawer) */
+    uint8_t pad[2];
+    char    title[S5_UI_HELP_TITLE_MAX];
+    char    body[S5_UI_HELP_BODY_MAX];
+} S5UiHelpView;
+
 /* Renderer data accessors exposed by s5_ui_mgr.c */
 const char *s5_ui_get_page_title(S5UiHandle page);
+uint32_t    s5_ui_get_page_fourcc(S5UiHandle page);
+uint8_t     s5_ui_get_theme(void);
+void        s5_ui_set_theme(uint8_t theme);
+uint32_t    s5_ui_get_rows_per_page(void);
+int         s5_ui_is_drawer_open(void);
+const S5UiDrawerView *s5_ui_get_active_drawer(void);
+const S5UiHelpView   *s5_ui_get_active_help(void);
+int                   s5_ui_current_has_help(void);
+void        s5_ui_format_int_value(S5UiHandle item, int32_t val, char *buf, uint32_t max_len);
 S5UiHandle  s5_ui_get_current_page(void);
 void        s5_ui_get_nav_view(uint32_t *out_cursor, uint32_t *out_scroll_top,
                                S5UiHandle *out_stack, uint32_t *out_depth);

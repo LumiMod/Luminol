@@ -5077,15 +5077,25 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "启用直出LUT",
         .ctx = &s_enabled, .get_val = get_i32, .set_val = set_enabled,
     };
+    static const char *s_lut_enum_labels[255];
+    uint32_t lut_enum_cnt = 1u;
+    if (s_catalog_cnt == 0u) {
+        s_lut_enum_labels[0] = "无可用LUT";
+    } else {
+        uint32_t cap = (s_catalog_cnt > 254u) ? 254u : s_catalog_cnt;
+        s_lut_enum_labels[0] = "关闭";
+        for (uint32_t i = 0u; i < cap; ++i)
+            s_lut_enum_labels[i + 1u] = s_catalog[i].title;
+        lut_enum_cnt = cap + 1u;
+    }
     static S5UiItemSpec it_mode = {
-        .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_INT,
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
         .label = "当前LUT",
-        .int_min = 0, .int_max = 0, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_mode, .get_val = get_i32, .set_val = set_mode, .format_val = format_mode,
     };
-    it_mode.int_max = (int16_t)s_catalog_cnt;
-    it_mode.int_fast_step = (s_catalog_cnt >= 20u) ? 10 : 1;
+    it_mode.enum_labels = s_lut_enum_labels;
+    it_mode.enum_count  = (uint8_t)lut_enum_cnt;
     static const S5UiItemSpec it_str = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 3u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,

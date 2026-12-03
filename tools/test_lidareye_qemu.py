@@ -93,6 +93,7 @@ def main() -> None:
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    set_theme_fn = int(exp["s5_ui_set_theme"], 16) | 1
 
     with tempfile.TemporaryDirectory(prefix="s5-lidareye-qemu-") as td:
         td_path = Path(td)
@@ -238,6 +239,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 4: Toggle both UI switches OFF -> stock gate rejects & model reverts to "DC-S5"
             # ------------------------------------------------------------------
+            vq.run_thumb(g, set_theme_fn, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)  # Open Luminol (List Row 0)
             key(0)
             key(K_CENTER)  # Row 0: LiDAR对焦通道 -> OFF

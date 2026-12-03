@@ -106,15 +106,15 @@ static const uint8_t SLOT_ORDER[SFX_SLOT_COUNT] = {
 };
 
 static const char *const SLOT_ENUM_LABELS[SFX_SLOT_COUNT] = {
-    "01 对焦音1", "02 对焦音2", "03 对焦音3",
-    "20 电快单1", "21 电快单2", "22 电快单3",
-    "11 电快连1", "12 电快连2", "13 电快连3",
-    "00 自拍音",
-    "14 慢门开1", "15 慢门开2", "16 慢门开3",
-    "17 慢门闭1", "18 慢门闭2", "19 慢门闭3",
-    "24 定时音",  "08 短单音",  "10 双音尾",  "09 长单音",
-    "04 警告音",  "05 状态长",  "06 录制音",  "07 长完成",
-    "23 极短音",  "25 备用25",  "26 备用26",  "27 循环警",
+    "01 AF Beep 1",   "02 AF Beep 2",   "03 AF Beep 3",
+    "20 E-Shut Sgl 1","21 E-Shut Sgl 2","22 E-Shut Sgl 3",
+    "11 E-Shut Con 1","12 E-Shut Con 2","13 E-Shut Con 3",
+    "00 Self-Timer",
+    "14 Slow Open 1", "15 Slow Open 2", "16 Slow Open 3",
+    "17 Slow Close 1","18 Slow Close 2","19 Slow Close 3",
+    "24 Timer Beep",  "08 Short Beep",  "10 Double Tail", "09 Long Beep",
+    "04 Warning",     "05 Status Long", "06 Rec Start",   "07 Long Done",
+    "23 Micro Beep",  "25 Spare 25",    "26 Spare 26",    "27 Loop Alert",
 };
 
 /* ============================================================================
@@ -673,7 +673,7 @@ static void sfx_fmt_pool_status(void *ctx, char *buf, uint32_t max_len) {
     if (max_len < 8u) return;
     buf[0] = '\0';
     str_append_u32(buf, &pos, max_len, sfx_custom_count());
-    str_append(buf, &pos, max_len, "槽 ");
+    str_append(buf, &pos, max_len, "s ");
     str_append_u32(buf, &pos, max_len, (sfx_used_bytes() + 1023u) / 1024u);
     str_append(buf, &pos, max_len, "K");
     if (sfx_has_heap()) {
@@ -694,13 +694,13 @@ static void sfx_fmt_slot_state(void *ctx, char *buf, uint32_t max_len) {
     if (max_len < 8u) return;
     buf[0] = '\0';
     if (s_mute_focus && is_focus_beep_slot(slot)) {
-        str_append(buf, &pos, max_len, "已静音(安全)");
+        str_append(buf, &pos, max_len, "Muted (Safe)");
     } else if (s_slot_has_custom[slot]) {
-        str_append(buf, &pos, max_len, "自定义 ");
+        str_append(buf, &pos, max_len, "Custom ");
         str_append_u32(buf, &pos, max_len, (s_slot_pcm_size[slot] + 1023u) / 1024u);
         str_append(buf, &pos, max_len, "KB");
     } else {
-        str_append(buf, &pos, max_len, "原厂 ");
+        str_append(buf, &pos, max_len, "Stock ");
         str_append_u32(buf, &pos, max_len, (s_stock_tbl[slot].size + 1023u) / 1024u);
         str_append(buf, &pos, max_len, "KB");
     }
@@ -715,11 +715,11 @@ static void sfx_act_load_all(void *ctx) {
     if (s_api) {
         s_api->ui_invalidate();
         if (n > 0u && too_large > 0u)
-            s_api->ui_toast("已加载部分(有WAV超3.0s)", 1800u);
+            s_api->ui_toast("Partial load (WAV > 3.0s)", 1800u);
         else if (n == 0u && too_large > 0u)
-            s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
+            s_api->ui_toast("WAV too long (max 3.0s/slot)", 1800u);
         else
-            s_api->ui_toast(n > 0u ? "已加载并保存自定义提示音" : "未找到卡内提示音文件", 1600u);
+            s_api->ui_toast(n > 0u ? "Loaded & saved custom SFX" : "No WAV files found on SD", 1600u);
     }
 }
 
@@ -732,7 +732,7 @@ static void sfx_act_restore_all(void *ctx) {
     sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("已恢复全部28槽原厂提示音", 1600u);
+        s_api->ui_toast("Restored all 28 stock sounds", 1600u);
     }
 }
 
@@ -747,15 +747,15 @@ static void sfx_act_load_cur(void *ctx) {
     if (s_api) {
         s_api->ui_invalidate();
         if (rc == 0)
-            s_api->ui_toast("当前槽位已更新并保存", 1500u);
+            s_api->ui_toast("Slot updated & saved", 1500u);
         else if (rc == -6)
-            s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
+            s_api->ui_toast("WAV too long (max 3.0s/slot)", 1800u);
         else if (rc == -5)
-            s_api->ui_toast("动态内存池空间不足", 1600u);
+            s_api->ui_toast("DRAM heap pool full", 1600u);
         else if (rc == -10)
-            s_api->ui_toast("未找到对应WAV提示音文件", 1600u);
+            s_api->ui_toast("Slot WAV file not found", 1600u);
         else
-            s_api->ui_toast("WAV格式不支持(仅16位PCM)", 1600u);
+            s_api->ui_toast("Unsupported WAV (16-bit PCM)", 1600u);
     }
 }
 
@@ -765,7 +765,7 @@ static void sfx_act_preview_cur(void *ctx) {
     audio_play_fn play = (audio_play_fn)(uintptr_t)(VA_AUDIO_PLAY | 1u);
     play(slot, SFX_PREVIEW_VOL_HIGH);
     if (s_api)
-        s_api->ui_toast("已触发当前槽位试听", 1200u);
+        s_api->ui_toast("Previewing sound slot", 1200u);
 }
 
 static void sfx_act_restore_cur(void *ctx) {
@@ -778,7 +778,7 @@ static void sfx_act_restore_cur(void *ctx) {
     sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("当前槽位已恢复原厂并保存", 1500u);
+        s_api->ui_toast("Slot restored to stock", 1500u);
     }
 }
 
@@ -835,40 +835,40 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -2;
     }
 
-    /* 4. Register Luminol UI tab: "提示音" -> "对焦与全局" / "28槽管理" */
-    S5UiHandle l1 = s_api->ui_add_l1_tab("提示音", FOURCC_SFX);
+    /* 4. Register Luminol UI tab: "Sound FX" -> "Focus & Global" / "28-Slot Manager" */
+    S5UiHandle l1 = s_api->ui_add_l1_tab("Sound FX", FOURCC_SFX);
     if (l1 < 0) return -10;
 
-    S5UiHandle l2_global = s_api->ui_add_l2_tab(l1, "对焦与全局");
+    S5UiHandle l2_global = s_api->ui_add_l2_tab(l1, "Focus & Global");
     if (l2_global < 0) return -11;
 
     static const S5UiItemSpec global_items[5] = {
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "对焦提示音静音",
+            .label = "Mute AF Beep",
             .ctx = &s_mute_focus, .get_val = sfx_get_i32, .set_val = sfx_set_mute_focus,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "开机加载卡提示音",
+            .label = "Auto-Load SD WAV",
             .ctx = &s_auto_load, .get_val = sfx_get_i32, .set_val = sfx_set_auto_load,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "动态内存池",
+            .label = "Heap Pool",
             .format_val = sfx_fmt_pool_status,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 4u, .kind = S5_UI_ACTION,
-            .label = "加载全部SD提示音",
+            .label = "Load All SD Sounds",
             .on_action = sfx_act_load_all,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 5u, .kind = S5_UI_ACTION,
-            .label = "恢复全部原厂音",
+            .label = "Restore All Stock",
             .on_action = sfx_act_restore_all,
         },
     };
@@ -877,36 +877,36 @@ int s5_plugin_init(const S5CoreApi *api) {
             return -12;
     }
 
-    S5UiHandle l2_slots = s_api->ui_add_l2_tab(l1, "28槽管理");
+    S5UiHandle l2_slots = s_api->ui_add_l2_tab(l1, "28-Slot Manager");
     if (l2_slots < 0) return -20;
 
     static const S5UiItemSpec slot_items[5] = {
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 10u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "选择提示音槽位",
+            .label = "Select Sound Slot",
             .enum_labels = SLOT_ENUM_LABELS, .enum_count = SFX_SLOT_COUNT,
             .ctx = &s_sel_order, .get_val = sfx_get_i32, .set_val = sfx_set_sel_slot,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 11u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "当前槽位状态",
+            .label = "Slot Status",
             .format_val = sfx_fmt_slot_state,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 12u, .kind = S5_UI_ACTION,
-            .label = "加载当前槽WAV",
+            .label = "Load Slot WAV",
             .on_action = sfx_act_load_cur,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 13u, .kind = S5_UI_ACTION,
-            .label = "试听当前槽位",
+            .label = "Preview Sound",
             .on_action = sfx_act_preview_cur,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 14u, .kind = S5_UI_ACTION,
-            .label = "恢复当前槽原厂",
+            .label = "Restore Slot Stock",
             .on_action = sfx_act_restore_cur,
         },
     };
