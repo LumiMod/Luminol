@@ -4008,7 +4008,7 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
 
-    int do_stamp = (s_stamp_fmt > 0);
+    int do_stamp = s_stamp_fmt > 0 && !pass->extended_geometry && pass->w != S5_CDU_96MP_WIDTH;
     int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
     if (!lut17_style_allows(pass->photo_style))
         do_lut = 0;
@@ -5280,7 +5280,8 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -2;
     static const S5PhotoEffectSpec photo_spec = {
         .plugin_fourcc = FOURCC_LUT17,
-        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12 |
+                         S5_PHOTO_FLAG_96MP_JPEG | S5_PHOTO_FLAG_HIGHRES_JPEG,
         .min_w         = 1024u,
         .min_h         = 512u,
         .ctx           = 0,
