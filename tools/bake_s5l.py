@@ -8,7 +8,8 @@ Container Format "S5L1" (22,660 bytes total, 32-byte aligned internal blocks):
       +0x08 u32 flags   = bit0(BEEF9_LV) | bit1(YCBCR17_JPG)
       +0x0C u32 crc32   = IEEE 802.3 CRC32 over bytes [0x0040 .. 0x5884)
       +0x10 char[24] title (UTF-8 / ASCII null-terminated display name)
-      +0x28 u8[24]   reserved (0)
+      +0x28 u8[23]   reserved (0; lut17 CACHE files use +0x28..0x3B)
+      +0x3F u8       photo_style (0=unknown/any, 1..16 = S5L_STYLE_TAGS below; lut17 生效格调=匹配当前格调)
   0x0040 .. 0x0BBF ( 2944 B) : 0xBEEF 9^3 octant-mapped 6-bit RGB LUT (for Live View ISP 3D-LUT)
       +0x00 u16[2]   = {0xBEEF, 1}
       +0x04 u16[1458]= 729 octant-mapped 32-bit entries (2920 B payload + 24 B zero pad)
@@ -21,6 +22,11 @@ Usage examples:
   python tools/bake_s5l.py --preset teal_orange --out out/lut/001.S5L
   python tools/bake_s5l.py --gen-samples out/lut
   python tools/bake_s5l.py --info out/lut/001.S5L
+  python tools/bake_s5l.py --input warm.cube --size 33 --style std --out out/lut/WARM.S5L
+
+Photo style tag: read automatically from a LUMIX "#LUMIXPHOTOSTYLE <TAG>" header line
+(LUMIX Lab / Real Time LUT convention: STD VIVD NAT LCLASN FLAT LAND PORT MONO LMONO LMONOD
+LMONOS CNED2 CNEV2 709L 2100HLG VLOG) or overridden with --style <tag|auto|none>.
 """
 
 from __future__ import annotations
@@ -46,6 +52,54 @@ S5L_YCBCR33_NODES = 33 * 33 * 33
 S5L_YCBCR33_SIZE = S5L_YCBCR33_NODES * 4
 S5L_TOTAL_SIZE = S5L_HEADER_SIZE + S5L_BEEF9_SIZE + S5L_YCBCR17_SIZE
 S5L33_TOTAL_SIZE = S5L_HEADER_SIZE + S5L_BEEF9_SIZE + S5L_YCBCR33_SIZE
+
+# S5LHeader +0x3F photo_style byte (last reserved byte; 0 in all pre-existing files = unknown)
+S5L_STYLE_OFFSET = 0x3F
+# On-disk codes (must match LUT_STYLE_* / LUT_STYLE_TAGS in plugins/lut17.c; append only)
+S5L_STYLE_TAGS = (
+    "", "VLOG", "STD", "NAT", "VIVD", "LCLASN", "FLAT", "LAND", "PORT",
+    "MONO", "LMONO", "LMONOD", "LMONOS", "CNED2", "CNEV2", "709L", "2100HLG",
+)
+S5L_STYLE_NONE = 0
+S5L_STYLE_VLOG = 1
+S5L_STYLE_STD = 2
+S5L_STYLE_NAT = 3
+S5L_STYLE_NAMES = {i: (t.lower() if t else "none") for i, t in enumerate(S5L_STYLE_TAGS)}
+_STYLE_TOKENS = {t: i for i, t in enumerate(S5L_STYLE_TAGS) if t}
+_STYLE_TOKENS.update({
+    "V-LOG": S5L_STYLE_VLOG, "V_LOG": S5L_STYLE_VLOG, "STANDARD": S5L_STYLE_STD,
+    "NATURAL": S5L_STYLE_NAT, "VIVID": 4, "SCENERY": 7, "LANDSCAPE": 7, "PORTRAIT": 8,
+    "LIKE709": 15, "HLG": 16, "2100HLGF": 16,
+})
+
+
+def style_from_token(token: str) -> int:
+    """Map a LUMIX Photo Style token (STD / NAT / VLOG ...) to an S5L_STYLE_* code."""
+    return _STYLE_TOKENS.get(token.strip().upper(), S5L_STYLE_NONE)
+
+
+def read_lumix_photo_style(path: Path) -> int:
+    """Return the S5L_STYLE_* code from a "#LUMIXPHOTOSTYLE <TOKEN>" header line, or 0."""
+    with path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for raw_line in fh:
+            line = raw_line.lstrip("\ufeff").strip()
+            if not line:
+                continue
+            if line[0] in "0123456789.-+":
+                break  # header ended
+            m = re.match(r"#\s*LUMIXPHOTOSTYLE\s+(\S+)", line, re.IGNORECASE)
+            if m:
+                return style_from_token(m.group(1))
+    return S5L_STYLE_NONE
+
+
+def resolve_style(arg: str, src: Path | None) -> int:
+    """--style auto reads the source header; explicit values override it."""
+    if arg == "auto":
+        return read_lumix_photo_style(src) if src is not None else S5L_STYLE_NONE
+    if arg == "none":
+        return S5L_STYLE_NONE
+    return style_from_token(arg)
 
 # Verified Panasonic DC-S5 V2.9 (MC801) 0x06E39EB4 9^3 octant slot map
 # Indexed by (b*81 + g*9 + r), yields octant slot index in 0..728.
@@ -306,10 +360,13 @@ def bake_s5l_bytes(
     rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
     title: str,
     grid_size: int = 17,
+    style: int = S5L_STYLE_NONE,
 ) -> bytes:
     """Bake both 0xBEEF 9^3 (ISP Live View) and Direct-YCbCr 17^3 or 33^3 (SOOC JPEG) into an S5L1 container."""
     if grid_size not in (17, 33):
         raise ValueError(f"Unsupported S5L grid_size={grid_size} (must be 17 or 33)")
+    if style not in S5L_STYLE_NAMES:
+        raise ValueError(f"Unsupported S5L photo style code {style}")
 
     # 1. Bake 0xBEEF 9^3 octant block (2,944 B)
     beef_words = [0] * (S5L_BEEF9_SIZE // 2)
@@ -369,7 +426,7 @@ def bake_s5l_bytes(
         S5L_FLAG_BEEF9 | ycbcr_flag,
         crc,
         title_padded,
-        b"\x00" * 24,
+        b"\x00" * 23 + bytes([style]),
     )
     assert len(hdr) == S5L_HEADER_SIZE
     data = hdr + body
@@ -391,7 +448,7 @@ def inspect_s5l(path: Path) -> None:
     raw = path.read_bytes()
     if len(raw) not in (S5L_TOTAL_SIZE, S5L33_TOTAL_SIZE):
         raise SystemExit(f"Invalid S5L size: {len(raw)} (expected {S5L_TOTAL_SIZE} or {S5L33_TOTAL_SIZE})")
-    magic, ver, flags, crc, title_b, _ = struct.unpack_from("<4I24s24s", raw, 0)
+    magic, ver, flags, crc, title_b, rsv = struct.unpack_from("<4I24s24s", raw, 0)
     grid_n = 33 if (flags & S5L_FLAG_YCBCR33) else 17
     mid_i = grid_n // 2
     calc_crc = zlib.crc32(raw[S5L_HEADER_SIZE:]) & 0xFFFFFFFF
@@ -406,6 +463,7 @@ def inspect_s5l(path: Path) -> None:
     print(f"File     : {path} ({len(raw)} B, {grid_n}^3 Direct-YCbCr)")
     print(f"Header   : magic=0x{magic:08X} ({'OK' if magic == S5L_MAGIC else 'BAD'}) ver={ver} flags=0x{flags:X}")
     print(f"Title    : {title!r}")
+    print(f"Style    : {S5L_STYLE_NAMES.get(rsv[23], f'invalid({rsv[23]})')}")
     print(f"CRC32    : 0x{crc:08X} (calc=0x{calc_crc:08X} -> {'PASS' if crc == calc_crc else 'FAIL'})")
     print(f"BEEF9    : hdr=0x{beef_m:04X}/{beef_v} ({'OK' if beef_m == 0xBEEF and beef_v == 1 else 'BAD'})")
     print(f"Neutral  : black=(Y={y0&0xFF},Cb={(y0>>8)&0xFF},Cr={y0>>16}) "
@@ -424,6 +482,10 @@ def main() -> None:
     ap.add_argument("--batch", type=Path, help="Batch-convert all .cube/.vlt files in a folder -> 001..256.S5L + S5L.TXT")
     ap.add_argument("--out-dir", type=Path, help="Output directory for --batch (e.g. D:\\LUT)")
     ap.add_argument("--info", type=Path, help="Inspect & verify an existing .S5L file")
+    ap.add_argument("--style", choices=("auto", "none") + tuple(t.lower() for t in S5L_STYLE_TAGS if t),
+                    default="auto", type=str.lower,
+                    help="Target camera Photo Style for lut17 生效格调=匹配当前格调 "
+                         "(default auto: read '#LUMIXPHOTOSTYLE' from the .CUBE header)")
     args = ap.parse_args()
 
     if args.info:
@@ -442,11 +504,13 @@ def main() -> None:
         for idx, src in enumerate(src_files, start=1):
             lut_n, triplets, parsed_title = load_cube_or_vlt(src)
             rgb_fn = make_rgb_sampler(lut_n, triplets)
+            style = resolve_style(args.style, src)
             fname = f"{idx:03d}.S5L"
             out_p = args.out_dir / fname
-            out_p.write_bytes(bake_s5l_bytes(rgb_fn, parsed_title, grid_size=args.size))
+            out_p.write_bytes(bake_s5l_bytes(rgb_fn, parsed_title, grid_size=args.size, style=style))
             manifest_lines.append(f"{fname}\n")
-            print(f"[BATCH {idx:03d}/{len(src_files):03d}] {src.name} ({lut_n}^3 -> {args.size}^3) -> {fname} ({parsed_title!r})")
+            print(f"[BATCH {idx:03d}/{len(src_files):03d}] {src.name} ({lut_n}^3 -> {args.size}^3) -> {fname} "
+                  f"({parsed_title!r}, style={S5L_STYLE_NAMES[style]})")
         (args.out_dir / "S5L.TXT").write_text("".join(manifest_lines), encoding="ascii")
         print(f"[DONE] Baked {len(src_files)} {args.size}^3 LUTs + S5L.TXT -> {args.out_dir}")
         return
@@ -474,18 +538,20 @@ def main() -> None:
         lut_n, triplets, parsed_title = load_cube_or_vlt(args.input)
         rgb_fn = make_rgb_sampler(lut_n, triplets)
         title = args.title or parsed_title
-        print(f"[LOAD] {args.input} ({lut_n}^3, title={title!r})")
+        style = resolve_style(args.style, args.input)
+        print(f"[LOAD] {args.input} ({lut_n}^3, title={title!r}, style={S5L_STYLE_NAMES[style]})")
     elif args.preset:
         preset_title, rgb_fn = PRESETS[args.preset]
         title = args.title or preset_title
+        style = resolve_style(args.style, None)
     else:
         ap.error("Specify either --input <.cube/.vlt> or --preset <name>")
 
     verify_83_path(args.out)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    blob = bake_s5l_bytes(rgb_fn, title, grid_size=args.size)
+    blob = bake_s5l_bytes(rgb_fn, title, grid_size=args.size, style=style)
     args.out.write_bytes(blob)
-    print(f"[BAKED] {args.out} ({len(blob)} B, {args.size}^3, title={title!r})")
+    print(f"[BAKED] {args.out} ({len(blob)} B, {args.size}^3, title={title!r}, style={S5L_STYLE_NAMES[style]})")
 
 
 if __name__ == "__main__":
