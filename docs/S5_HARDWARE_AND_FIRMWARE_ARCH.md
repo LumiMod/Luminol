@@ -202,7 +202,7 @@ flowchart TB
 - **视频配置与编码管线**：
   - 菜单表 `0x08A6836C`（154 槽）+ UI 行表 `0x08AA45E0`（40B/行）+ 频率域清洗 `0x066B777E` → `rec_mode` 表 `0x06E3B090`（60B/项）→ `enc_mode`（`0x00xx/01xx` H.264 8-bit 4:2:0 双核、`0x10xx` HEVC 10-bit 4:2:0 双核、`0x20xx` H.264 10-bit 4:2:2 单核）；
   - 116B RCP Profile（`0x065AF25C`，`w[17]=1` 在 `0x06547BF4` 触发 96M/核硬钳位）+ 12B 硬件码控 `rc12`（`0x065A6742`）→ 下发 `07_postboot3` `setInitVideoParam (0x077C96B0)`；
-  - `07_postboot3 @ 0x0773E3A0` 硬编码 HEVC 池上限：`pool 0x4D = 91M`，`pool 0x4F + 0x50 = 84M/核`，`pool 0x16 = 50M`（导致 5.9K/5.4K OG 稳录而 6K OG 因需 `100M/核` & `61M` 必 OOM 崩溃）。
+  - `07_postboot3 @ 0x0773E3A0` 硬编码 HEVC 池上限：`pool 0x4D = 91M`，`pool 0x4F + 0x50 = 84M/核`，`pool 0x16 = 50M`（5.9K 稳录；5.4K OG 因原厂 `0x06FB0770` 缺传感器键 `0x2E` 开录必死锁 #55 已移除；6K OG 严守 200M 原厂红线）。
 - **AF 主体识别（CDNN on CEVA-XM4）**：输入 `256×384` → 下采样至 `8×12` + 上采样 `16×24`（ceil-mode 3×3/s2 池化，特征融合 544ch / RPN 448ch，9600 anchors，Proposal 算子 24，NMS `0.3`，pre/post top-N `3000/30`）。
 
 ### 6.5 音频引擎、RTC 与跨模块系统调用桩 `[反汇编][实机]`

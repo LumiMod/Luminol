@@ -67,9 +67,12 @@ VA_VP_RCP_RC12     = 0x065A6742
 VA_VP_REC_BPS      = 0x0656DDAA
 VA_VP_SYS_PAL      = 0x08CC59EC
 VA_VP_MAX_SEC      = 0x08CC2048
+STOCK_PROF_1054    = 0x06A08B4C
+STOCK_PROF_1055    = 0x06A08BC0
 STOCK_PROF_1056    = 0x06A08C34
 STOCK_PROF_1059    = 0x06A08D90
-VP_S74C_VBV2_ADDRS = [0x069C0FC4, 0x069C1710, 0x069C1E5C, 0x069C25A8, 0x069C2CF4, 0x069C3440]
+VP_S74C_VBV2_ADDRS = [0x069C1E5C, 0x069C25A8, 0x069C2CF4, 0x069C3440]
+STOCK_54K_VBV2_ADDRS = [0x069C0FC4, 0x069C1710]
 
 VA_DISO_WORD       = 0x063029D0
 VA_DISO_REC_U8     = 0x063029D0
@@ -300,10 +303,11 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 2: Fused v_patch.s5p — Default 200M -> 265M Toggle + 91 MiB Redline
             # ------------------------------------------------------------------
-            # Default boot MUST keep 200M (原厂): ALL 6 VBV2 == 182400, stock ROM pointers untouched
+            # Default boot MUST keep 200M (原厂): ALL VBV2 == 182400, stock ROM pointers untouched
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC, "0x00A9 fmt table not patched!"
             vbv_def = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_def == [182400] * 6, f"Default 200M must keep stock VBV2=182400, got {vbv_def}"
+            assert vbv_def == [182400] * 4, f"Default 200M must keep stock VBV2=182400, got {vbv_def}"
+            assert [struct.unpack("<I", g.rmem(a, 4))[0] for a in STOCK_54K_VBV2_ADDRS] == [182400, 182400]
             _, p_1056_def = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
             assert p_1056_def == STOCK_PROF_1056, f"Default 200M must pass through stock ROM 0x1056, got 0x{p_1056_def:08X}"
 
@@ -312,7 +316,7 @@ def main() -> None:
             max_sec_after = struct.unpack("<I", g.rmem(VA_VP_MAX_SEC, 4))[0]
             assert rv_lim == 0 and max_sec_after == 0x57E3F, f"rv_lim={rv_lim}, max_sec=0x{max_sec_after:X}"
 
-            # Switch v_patch bitrate tier via UI: Tab 1 ("视频解锁") -> Row 1 ("5.9K/OG 码率上限") -> 200M->250M->265M
+            # Switch v_patch bitrate tier via UI: Tab 1 ("视频解锁") -> Row 1 ("5.9K 码率上限") -> 200M->250M->265M
             open_tab(1)
             key(K_DOWN); key(0)
             key(K_CENTER); key(0)  # 200M -> 250M
@@ -320,9 +324,10 @@ def main() -> None:
             key(K_BACK)
 
             vbv_vals = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_vals == [265*977, 210*977, 265*977, 210*977, 182400, 182400], (
+            assert vbv_vals == [265*977, 210*977, 182400, 182400], (
                 f"VBV2 mismatch (0x1058/59 MUST remain stock 182400): {vbv_vals}"
             )
+            assert [struct.unpack("<I", g.rmem(a, 4))[0] for a in STOCK_54K_VBV2_ADDRS] == [182400, 182400]
 
             # Real 0x065AF25C(0x1056) -> 265M prefilled immutable profile
             _, p_1056 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
@@ -331,12 +336,13 @@ def main() -> None:
             _, p_1056_2 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
             assert p_1056_2 == p_1056, "Profile slot must be permanently immutable!"
 
-            # Real 0x065AF25C(0x1054)->265M, 0x1055->210M, 0x1059->100% stock ROM passthrough (91 MiB redline!)
+            # Real 0x065AF25C(0x1057)->210M; excluded 0x1054/0x1055 (#55) & 0x1059 (91 MiB redline) -> stock ROM passthrough!
             _, p_1054 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1054, lr=RET_TRAP)
             _, p_1055 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1055, lr=RET_TRAP)
+            _, p_1057 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1057, lr=RET_TRAP)
             _, p_1059 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1059, lr=RET_TRAP)
-            assert struct.unpack("<I", g.rmem(p_1054 + 6*4, 4))[0] == 265_000_000
-            assert struct.unpack("<I", g.rmem(p_1055 + 6*4, 4))[0] == 210_000_000
+            assert p_1054 == STOCK_PROF_1054 and p_1055 == STOCK_PROF_1055, "Excluded 5.4K 0x1054/0x1055 must stay stock ROM!"
+            assert struct.unpack("<I", g.rmem(p_1057 + 6*4, 4))[0] == 210_000_000
             assert p_1059 == STOCK_PROF_1059, f"0x1059 91 MiB redline MUST pass stock ROM 0x{STOCK_PROF_1059:08X}, got 0x{p_1059:08X}"
 
             # Real 0x065A6742(0x1056) rc12 scaling: stock (206249, 185624) * 265/200 = (273279, 245951)
@@ -532,7 +538,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             unload_plugin("v_patch.s5p")
             vbv_restored = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_restored == [182400] * 6, f"VBV2 not restored to stock 182400: {vbv_restored}"
+            assert vbv_restored == [182400] * 4, f"VBV2 not restored to stock 182400: {vbv_restored}"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA, "0x067E6DD8 not restored on v_patch unload!"
             assert g.rmem(VA_VP_RCP_PROF, 4) == stock_prof_4b, "v_patch hook not restored!"
 
