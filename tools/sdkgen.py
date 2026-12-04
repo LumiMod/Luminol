@@ -229,6 +229,14 @@ def generate_all(reg: dict, out_dir: Path) -> None:
     for s in reg["symbols"]:
         if s["kind"] == "func":
             h_lines.append(f"extern {s['ret']} {s['name']}({s['args']});")
+    h_lines += ["", "#if defined(S5_FIRMWARE_POINTER_CALLS) && !defined(S5_HOST_TEST)",
+                "/* Relocatable Thumb plugins call fixed firmware addresses through registers. */"]
+    for symbol in reg["symbols"]:
+        if symbol["kind"] == "func":
+            name = symbol["name"]
+            address = parse_hex(symbol["addr"]) | (1 if symbol["isa"] == "thumb" else 0)
+            h_lines.append(f"#define {name} ((__typeof__(&{name}))(uintptr_t)0x{address:08X}u)")
+    h_lines.append("#endif")
     h_lines += ["", "#ifdef S5_HOST_TEST"]
     for s in reg["symbols"]:
         if s["kind"] == "var":
