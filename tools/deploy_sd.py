@@ -9,7 +9,7 @@ Subcommands:
   sync-mods         --target <sd_root>   Hot-update S5_DK.BIN + MODS/*.s5p without touching KV/LUT/SFX/DCIM.
   make-rescue       --official <fw> --target <sd_root>
                                          Verify exact official V2.90 SHA-256 and write Channel-4 MC801.upd.
-  audit             --target <sd_root>   Audit FAT32 8.3 compliance, S5_DK.BIN / *.s5p CRC32, LIST.TXT,
+  audit             --target <sd_root>   Audit FAT32 8.3 compliance, S5_DK.BIN / *.s5p / LUT/*.S5L CRC32, LIST.TXT,
                                          plugin arena budget (<= 1,012 KiB), MC801e.upd danger, and logs.
 """
 
@@ -26,6 +26,8 @@ import sys
 import zlib
 from pathlib import Path
 from typing import Any
+
+from bake_s5l import read_verified_s5l
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -690,6 +692,18 @@ def run_audit(target: Path) -> dict[str, Any]:
             else:
                 cnt = sum(1 for p in sub_dir.iterdir() if p.is_file())
                 add(f"assets.{sub_name}", "PASS", f"{cnt} file(s) in {sub_name}/ all strict FAT32 8.3")
+
+    lut_dir = target / "LUT"
+    if lut_dir.is_dir():
+        for path in sorted(lut_dir.iterdir()):
+            if path.suffix.lower() != ".s5l" or not path.is_file():
+                continue
+            try:
+                _, grid = read_verified_s5l(path)
+            except (OSError, ValueError) as exc:
+                add(f"LUT/{path.name}", "FAIL", str(exc))
+            else:
+                add(f"LUT/{path.name}", "PASS", f"{grid}^3 S5L header and CRC32 verified")
 
     # 6. Camera diagnostic logs summary (read-only)
     for log_name in ("S5_DK.LOG", "S5_UI.LOG"):

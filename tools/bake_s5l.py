@@ -444,14 +444,29 @@ def verify_83_path(p: Path) -> None:
         )
 
 
-def inspect_s5l(path: Path) -> None:
-    raw = path.read_bytes()
+def read_verified_s5l(path: Path) -> tuple[bytes, int]:
+    """Read one S5L using the size, grid flag and CRC checks in lut17's loader."""
+    with path.open("rb") as stream:
+        raw = stream.read(S5L33_TOTAL_SIZE + 1)
     if len(raw) not in (S5L_TOTAL_SIZE, S5L33_TOTAL_SIZE):
-        raise SystemExit(f"Invalid S5L size: {len(raw)} (expected {S5L_TOTAL_SIZE} or {S5L33_TOTAL_SIZE})")
-    magic, ver, flags, crc, title_b, rsv = struct.unpack_from("<4I24s24s", raw, 0)
-    grid_n = 33 if (flags & S5L_FLAG_YCBCR33) else 17
-    mid_i = grid_n // 2
+        raise ValueError(f"invalid S5L size (expected {S5L_TOTAL_SIZE} or {S5L33_TOTAL_SIZE} bytes)")
+    magic, version, flags, crc = struct.unpack_from("<4I", raw)
+    if magic != S5L_MAGIC or version != S5L_VERSION:
+        raise ValueError(f"invalid S5L header: magic=0x{magic:08X}, version={version}")
+    grid = 17 if len(raw) == S5L_TOTAL_SIZE else 33
+    grid_flag = S5L_FLAG_YCBCR17 if grid == 17 else S5L_FLAG_YCBCR33
+    if not (flags & grid_flag):
+        raise ValueError(f"grid flags 0x{flags:X} do not match {grid}^3 file size")
     calc_crc = zlib.crc32(raw[S5L_HEADER_SIZE:]) & 0xFFFFFFFF
+    if crc != calc_crc:
+        raise ValueError(f"CRC32 mismatch: stored=0x{crc:08X}, calculated=0x{calc_crc:08X}")
+    return raw, grid
+
+
+def inspect_s5l(path: Path) -> None:
+    raw, grid_n = read_verified_s5l(path)
+    magic, ver, flags, crc, title_b, rsv = struct.unpack_from("<4I24s24s", raw)
+    mid_i = grid_n // 2
     beef_m, beef_v = struct.unpack_from("<HH", raw, S5L_HEADER_SIZE)
     y0, y_mid, y_max = (
         struct.unpack_from(
@@ -461,10 +476,10 @@ def inspect_s5l(path: Path) -> None:
     )
     title = title_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     print(f"File     : {path} ({len(raw)} B, {grid_n}^3 Direct-YCbCr)")
-    print(f"Header   : magic=0x{magic:08X} ({'OK' if magic == S5L_MAGIC else 'BAD'}) ver={ver} flags=0x{flags:X}")
+    print(f"Header   : magic=0x{magic:08X} (OK) ver={ver} flags=0x{flags:X}")
     print(f"Title    : {title!r}")
     print(f"Style    : {S5L_STYLE_NAMES.get(rsv[23], f'invalid({rsv[23]})')}")
-    print(f"CRC32    : 0x{crc:08X} (calc=0x{calc_crc:08X} -> {'PASS' if crc == calc_crc else 'FAIL'})")
+    print(f"CRC32    : 0x{crc:08X} (PASS)")
     print(f"BEEF9    : hdr=0x{beef_m:04X}/{beef_v} ({'OK' if beef_m == 0xBEEF and beef_v == 1 else 'BAD'})")
     print(f"Neutral  : black=(Y={y0&0xFF},Cb={(y0>>8)&0xFF},Cr={y0>>16}) "
           f"mid=(Y={y_mid&0xFF},Cb={(y_mid>>8)&0xFF},Cr={y_mid>>16}) "
@@ -489,7 +504,10 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.info:
-        inspect_s5l(args.info)
+        try:
+            inspect_s5l(args.info)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{args.info}: {exc}") from None
         return
 
     if args.batch:
