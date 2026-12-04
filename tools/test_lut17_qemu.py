@@ -1943,6 +1943,20 @@ def main() -> None:
             "A:\\LUT\\006.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Log Hdr", style=bake_s5l.S5L_STYLE_VLOG),
         }
         all_titles = ["Plain A", "Std Hdr", "Log Title (VLOG)", "Nat Cube", "Std Two", "Log Hdr"]
+        # Native V2.90 menu IDs are independent of the on-disk S5L tag numbers.
+        extra_styles = {
+            0x01: (4, "Vivid"), 0x03: (9, "Monochrome"),
+            0x04: (10, "L.Monochrome"), 0x05: (7, "Landscape"), 0x06: (8, "Portrait"),
+            0x09: (15, "Like709"), 0x0C: (16, "Like2100"), 0x0D: (11, "L.Monochrome D"),
+            0x0E: (6, "Flat"), 0x0F: (13, "Cinelike D2"), 0x10: (14, "Cinelike V2"),
+            0x1C: (5, "L.ClassicNeo"), 0x1D: (12, "L.Monochrome S"),
+        }
+        for slot, (tag, title) in enumerate(extra_styles.values(), 7):
+            tagged = bytearray(s5l_id)
+            tagged[16:40] = title.encode("ascii").ljust(24, b"\x00")
+            tagged[bake_s5l.S5L_STYLE_OFFSET] = tag
+            sd_flt[f"A:\\LUT\\{slot:03d}.S5L"] = bytes(tagged)
+            all_titles.append(title)
         qb, g, h, c, canvas, key = boot_lut17(sd_flt)
         try:
             g.wmem(0x08AA45B5, b"\x00")
@@ -2021,9 +2035,14 @@ def main() -> None:
             expect = {
                 0x00: ["", "Plain A", "Std Hdr", "Std Two"],                 # Standard: S5L header tag
                 0x0A: ["", "Plain A", "Log Title (VLOG)", "Log Hdr"],        # V-Log: title suffix + header tag
+                0x0B: ["", "Plain A", "Log Title (VLOG)", "Log Hdr"],        # Stock V-Log family alias
                 0x02: ["", "Plain A", "Nat Cube"],                           # Natural: .CUB #LUMIXPHOTOSTYLE
+                0x07: ["", "Plain A"],                                       # Legacy Cinelike D is distinct from D2
+                0x08: ["", "Plain A"],                                       # Legacy Cinelike V is distinct from V2
+                0x11: ["", "Plain A"],                                       # Standard(HLG) is distinct from Standard
                 0x30: ["", "Plain A"],                                       # unclassified: untagged only
             }
+            expect.update({ps: ["", "Plain A", title] for ps, (_, title) in extra_styles.items()})
             pngs = {0x00: "lut17_picker_filter_std.png", 0x0A: "lut17_picker_filter_vlog.png",
                     0x02: "lut17_picker_filter_nat.png"}
             for ps, exp_ring in expect.items():
@@ -2081,7 +2100,7 @@ def main() -> None:
                 f"生效格调=全部照片格调 should list every LUT, got {ring_all!r}"
             )
             print("[PASS] QEMU Test 15 (生效格调=匹配当前格调: S5L hdr / .CUB #LUMIXPHOTOSTYLE / title suffix tags, "
-                  "STD 0x00 / V-Log 0x0A / NAT 0x02 / unclassified -> untagged only, mismatched LUT not applied, "
+                  "all 16 supported tags, V-Log alias, legacy Cinelike/HLG Photo/unknown fallback, mismatched LUT not applied, "
                   "全部照片格调 -> full list) -> out/lut17_picker_filter_{std,vlog,nat}.png")
         finally:
             qb.__exit__(None, None, None)

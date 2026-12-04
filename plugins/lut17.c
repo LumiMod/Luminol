@@ -662,12 +662,25 @@ static void rebuild_active_lut(void) {
 static uint8_t lut17_style_of_ps(uint8_t ps) {
     if (s5_photo_style_is_vlog(ps))
         return LUT_STYLE_VLOG;            /* 0x0A / 0x0B (is_vlog_style 0x066A07F4) */
+    /* DC-S5 V2.90 native Photo Style byte. The camera's menu order table at
+     * 03_program 0x0708B90C lists these IDs. The native MakerNote switch at
+     * 0x067A3B28 independently translates them to EXIF tag 0x0089. */
     switch (ps) {
-    case 0x00u: return LUT_STYLE_STD;     /* retail DC-S5 V2.90 */
-    case 0x02u: return LUT_STYLE_NAT;     /* retail DC-S5 V2.90 */
-    case 0x0Cu: return LUT_STYLE_HLG;     /* Like2100(HLG) (is_hlg_style 0x066A2034) */
-    /* Vivid, L.ClassicNeo, Flat, Scenery, Portrait, Monochrome family, Cinelike D2/V2 and Like709:
-     * IDs still to be verified on hardware. Until listed here those styles show untagged LUTs only. */
+    case 0x00u: return LUT_STYLE_STD;
+    case 0x01u: return LUT_STYLE_VIVD;
+    case 0x02u: return LUT_STYLE_NAT;
+    case 0x03u: return LUT_STYLE_MONO;
+    case 0x04u: return LUT_STYLE_LMONO;
+    case 0x05u: return LUT_STYLE_LAND;
+    case 0x06u: return LUT_STYLE_PORT;
+    case 0x09u: return LUT_STYLE_709L;
+    case 0x0Cu: return LUT_STYLE_HLG; /* Like2100, distinct from HLG Photo variants */
+    case 0x0Du: return LUT_STYLE_LMONOD;
+    case 0x0Eu: return LUT_STYLE_FLAT;
+    case 0x0Fu: return LUT_STYLE_CNED2;
+    case 0x10u: return LUT_STYLE_CNEV2;
+    case 0x1Cu: return LUT_STYLE_LCLASN;
+    case 0x1Du: return LUT_STYLE_LMONOS;
     default:    return LUT_STYLE_NONE;
     }
 }
