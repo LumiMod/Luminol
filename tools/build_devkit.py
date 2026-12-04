@@ -351,7 +351,7 @@ def main() -> None:
         action="store_true",
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
-    plugin_test_suites = ["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "shutoff", "wfm", "custom"]
+    plugin_test_suites = ["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "shutoff", "timelapse", "wfm", "custom"]
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
@@ -456,6 +456,13 @@ def main() -> None:
         "-o", str(host_exe),
     ], check=True)
     subprocess.run([str(host_exe)], check=True)
+    timelapse_test = build_dir / _exe("test_timelapse_ae")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c"),
+        "-o", str(timelapse_test),
+    ], check=True)
+    subprocess.run([str(timelapse_test)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -551,6 +558,7 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
+            "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
@@ -679,7 +687,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "timelapse", "shutoff",
             "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
