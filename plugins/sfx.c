@@ -498,7 +498,7 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
         }
     } else {
         uint32_t step_fp = mul_div_u32(wi.sample_rate, 65536u, SFX_TARGET_RATE);
-        uint32_t pos_fp  = 0u;
+        uint64_t pos_fp  = 0u; /* A valid clip can exceed 65,535 input frames. */
         int16_t s0 = 0, s1 = 0;
         uint32_t cur_idx = 0u;
         uint32_t read_frames = 0u;
@@ -511,8 +511,8 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
                 s1 = s0;
             }
             for (uint32_t i = 0u; i < out_samples; ++i) {
-                uint32_t f0   = pos_fp >> 16;
-                uint32_t frac = pos_fp & 0xFFFFu;
+                uint32_t f0   = (uint32_t)(pos_fp >> 16);
+                uint32_t frac = (uint32_t)pos_fp & 0xFFFFu;
                 while (cur_idx < f0) {
                     s0 = s1;
                     cur_idx++;
@@ -522,7 +522,8 @@ static int sfx_stream_wav_path(uint32_t slot, const char *path) {
                         s1 = s0;
                     }
                 }
-                dst[actual_out++] = (int16_t)(s0 + (((int32_t)(s1 - s0) * (int32_t)frac) >> 16));
+                int32_t interp = (int32_t)(((int64_t)(s1 - s0) * frac) >> 16);
+                dst[actual_out++] = (int16_t)(s0 + interp);
                 pos_fp += step_fp;
             }
         }
