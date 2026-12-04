@@ -48,7 +48,7 @@ UI_MAX_HUDS = 16
 ALL_PLUGINS = [
     "lut17.s5p", "v_patch.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p",
-    "netssh.s5p", "lumixlab.s5p",
+    "netssh.s5p", "lumixlab.s5p", "timelaps.s5p",
 ]
 
 
