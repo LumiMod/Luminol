@@ -242,9 +242,10 @@ static void lht_close_slot(LabHttpServer *h, uint32_t idx, int call_tcp_close) {
          * never overwrites dma_buf while CPU3 s5netd is still reading it! */
     }
     if (h->lut_rx_active && h->lut_rx_slot == (int8_t)idx) {
-        lab_lut_cancel_upload(h->lut);
-        h->lut_rx_active = 0u;
-        h->lut_rx_slot   = -1;
+        /* The App sends every upload chunk on its OWN connection. Closing that
+         * connection must NOT abort the transfer: only drop slot ownership, an
+         * explicit /lut/abort-send (or a failed chunk) ends the upload. */
+        h->lut_rx_slot = -1;
     }
     if (s->fd_open && h->api && h->api->file_close) {
         h->api->file_close(s->fd);
@@ -463,6 +464,8 @@ static void lht_pump_slot(LabHttpServer *h, uint32_t idx) {
 }
 
 /* Send a small JSON response with custom HTTP status using slot's stage[] */
+static void lht_close_slot(LabHttpServer *h, uint32_t idx, int call_tcp_close);
+
 static void lht_send_small_json_status(LabHttpServer *h, uint32_t idx, const char *status, const char *json) {
     LabHttpSlot *s = &h->slots[idx];
     uint32_t jlen = lht_strlen(json);
@@ -477,10 +480,11 @@ static void lht_send_small_json_status(LabHttpServer *h, uint32_t idx, const cha
     s->stage_len = pos;
     s->file_rem  = 0u;
     lht_pump_slot(h, idx);
+    lht_close_slot(h, idx, 1);   /* Release the per-request connection */
 }
 
 static void lht_send_small_json(LabHttpServer *h, uint32_t idx, const char *json) {
-    lht_send_small_json_status(h, idx, "200 OK", json);
+    lht_send_small_json_status(h, idx, "200 OK", json);   /* releases the slot */
 }
 
 /* Send resp_buf[hdr_off..body_end] via TX_BUF (builds header directly into resp_buf: 0 B stack!) */
@@ -881,7 +885,31 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
         (void)lht_json_get_str(jb, blen, "filename", fname, sizeof(fname));
         uint32_t flen = lht_strlen(fname);
         lht_strip_lut_ext(fname, &flen);
-        uint32_t slot0 = (lut_id > 0u) ? (lut_id - 1u) : 0u;
+        uint32_t slot0;
+        if (lut_id > 0u) {
+            slot0 = lut_id - 1u;
+        } else {
+            /* The App always sends LutId 0 (and, after a reboot, sometimes an
+             * existing id). Probe the card for the first free LLxx.CUB so a new
+             * upload never overwrites a LUT the user already has. */
+            static const char hx[] = "0123456789ABCDEF";
+            slot0 = LAB_LUT_MAX_SLOTS;
+            for (uint32_t i = 0u; i < LAB_LUT_MAX_SLOTS; ++i) {
+                char nm[16];
+                nm[0] = 'L'; nm[1] = 'L';
+                nm[2] = hx[(i / 10u) % 10u];
+                nm[3] = hx[i % 10u];
+                nm[4] = '.'; nm[5] = 'C'; nm[6] = 'U'; nm[7] = 'B'; nm[8] = '\0';
+                char lpath[32];
+                lab_lut_make_path(lpath, nm);
+                uint32_t lbfd = 0u;
+                int exists = (h->api && h->api->file_open &&
+                              h->api->file_open(lpath, S5_FOPEN_READ, &lbfd) == 0);
+                if (exists) { if (h->api->file_close) h->api->file_close(lbfd); }
+                else { slot0 = i; break; }
+            }
+            if (slot0 >= LAB_LUT_MAX_SLOTS) slot0 = 0u;
+        }
         if (lab_lut_start_upload(h->lut, slot0, (const uint8_t *)fname, flen) != 0) {
             lht_send_small_json(h, idx,
                 "{\"Header\":{\"ResponseCode\":200,\"Messages\":\"\"},\"Data\":{\"Result\":1,\"bufsize\":0,\"errorinfo\":\"slot\"}}");
