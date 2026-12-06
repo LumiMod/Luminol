@@ -734,7 +734,13 @@ static int lab_is_style_rec_tag(uint32_t p1) {
 
 static int lab_is_handled_opcode(uint16_t op, uint32_t p1) {
     if (op == 0x1001u) return 1;
-    if (op == 0x9107u || op == 0x9108u) return 1;
+    /* Capability info (allowed values). LUMIX Lab needs the plugin's lists (photo styles, its ISO /
+     * WB subsets). LUMIX Flow reads F / SS / ISO / EV / WB lists (groups 0x02000040 / 30 / 20 / 60
+     * / 50) and enables a control only if its list is there: in Flow mode everything except the
+     * photo-style groups goes to stock, which answers with the camera's real lists (and 0x9402 /
+     * 0x9403 for those tags already go to stock). */
+    if (op == 0x9107u || op == 0x9108u)
+        return (s_flow_mode && p1 != 0x02000010u && p1 != 0x02000220u) ? 0 : 1;
     /* 0x9116 (LUMIX Flow SetEventTypeFromCamera): the plugin takes the data and answers 2005.
      * OK made the iOS app crash-loop; stock sometimes never answers, which blocks every later
      * command. */
