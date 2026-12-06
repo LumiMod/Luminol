@@ -358,7 +358,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "lvcnd",
         "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -560,6 +560,7 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
+            "# lvcnd.s5p  # Live View Composite: stock lighten or running mean (electronic-shutter Live ND)\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
@@ -689,7 +690,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "lvcnd",
             "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:

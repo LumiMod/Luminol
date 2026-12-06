@@ -12,14 +12,14 @@
 - **3-Layer Architecture**:
   1. **Base ROM (`S5___V29_DEVKIT_BASE.bin` / optional `S5___V29_DEVKIT_NET.bin`)**: Flashed once (UPD shell `0x0300` Ver 3.0 → `S5___V30.BIN`; flashed body `0x0200` Ver 2.0 @ `0x063B0000/02`). Contains Safe-Updater v2.1 (`5,224 B` @ `0x070F8000`) + Stage-1 Loader (`0x070FA000`). **47/48 partitions 0-byte diff vs official V2.90** (`DEVKIT_NET` additionally adds CPU3 `s5netd` + `s5_sae.ko` to `[30] rootfs1`, 46/48 0-byte diff).
   2. **Hot-Pluggable Core (`A:\S5_DK.BIN`, ~58 KB payload / ~155 KB total)**: Loaded from SD at boot into `0x07100000` (`256 KiB` slot). Runs Chained Hook Engine (`128` sites / `256` nodes), Core Photo Pipeline & Kahn Still-DAG, Native FDL Vector-Font UI (`Luminol` menu), KV Store, **Core Managed `16 MiB` DRAM Heap (`s5_heap` via official `0x067E2E80` + `4.53 MiB` PB3 fallback)**, Cross-CPU `s5_net`/`s5_bt` (`384 KiB` SHM @ `0x87A00000`), Unified Key Service (`s5_key`), USB-C PTP DevLink (`0x07F6943E`), and `S5P1` Coalescing Plugin Loader. **Zero NAND reflash for Core/UI/Plugin updates.**
-  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p` (fused 6-hook + zero-hook `0x067E6DD8` direct table write, default `200M` stock bitrate / optional `250M`/`265M` VBV2), `sfx.s5p` (optional), `flash.s5p` (optional), `shutoff.s5p` (optional, one-shot physical power-off shutter curtain close, zero SD I/O), `menu_bg.s5p` (optional), `wfm.s5p` (optional, 3 hooks), `cinhud.s5p` (optional, top status bar default), `dualiso.s5p` (optional, 32-bit atomic CAS), `netssh.s5p` (optional, Wire v2.0 AP/LAN debug), `lumixlab.s5p` (optional, official LUMIX Lab v3.1.0 BLE + USB-C PTP + Wi-Fi AP TLS 1.2 compat, `A:\LUT\` bridge to `lut17.s5p`), `spktr.s5p` (optional, beta, mutually exclusive with `lut17.s5p`), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
+  3. **Relocatable Plugins (`A:\MODS\*.s5p`, `S5P1` ABI v2)**: Explicitly listed in `A:\MODS\LIST.TXT` (line order = init = hook chain = UI order). Built-in: `lut17.s5p`, `v_patch.s5p` (fused 6-hook + zero-hook `0x067E6DD8` direct table write, default `200M` stock bitrate / optional `250M`/`265M` VBV2), `sfx.s5p` (optional), `flash.s5p` (optional), `shutoff.s5p` (optional, one-shot physical power-off shutter curtain close, zero SD I/O), `lvcnd.s5p` (optional, Live View Composite lighten -> running mean = electronic-shutter Live ND with RAW), `menu_bg.s5p` (optional), `wfm.s5p` (optional, 3 hooks), `cinhud.s5p` (optional, top status bar default), `dualiso.s5p` (optional, 32-bit atomic CAS), `netssh.s5p` (optional, Wire v2.0 AP/LAN debug), `lumixlab.s5p` (optional, official LUMIX Lab v3.1.0 BLE + USB-C PTP + Wi-Fi AP TLS 1.2 compat, `A:\LUT\` bridge to `lut17.s5p`), `spktr.s5p` (optional, beta, mutually exclusive with `lut17.s5p`), `lidareye.s5p` (optional, unstable/test), `neontst.s5p` (self-test).
 
 ```text
 Luminol/
 ├── registry/s5_v29.json      # SSOT: 71 funcs + 10 RAM vars + 21 hooks + 47 redlines + memory map
 ├── loader/                   # Layer 0 Stage-1 bootstrapper (0x070FA000)
 ├── core/                     # Layer 1 S5_DK.BIN runtime (Hook Engine / UI / FDL / KV / Heap / DevLink / Plugin Mgr)
-├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / flash / shutoff / menu_bg / wfm / cinhud / dualiso / netssh / lumixlab / spktr [beta] / lidareye / neontst)
+├── plugins/                  # Layer 2 built-in plugins (lut17 / v_patch / sfx / flash / shutoff / lvcnd / menu_bg / wfm / cinhud / dualiso / netssh / lumixlab / spktr [beta] / lidareye / neontst)
 ├── sdk/include/              # ABI headers (s5_sdk.h, s5_hook.h, s5_heap_abi.h, s5_plugin_abi.h, s5_ui_abi.h, s5_kv_abi.h, s5_devlink.h + generated/)
 ├── tools/                    # build_devkit, sdkgen, doctor, check_docs, QEMU suites, s5_dev, deploy_sd, s5_usb_deploy, bake_s5l, make_bg
 ├── safe-updater/             # Safe-Updater v2.1 PC verifier & in-camera gate builder (zero npm deps)
@@ -71,7 +71,7 @@ python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 16 + sfx 6 + flash 5 + shutoff 6 + menubg 5 + wfm 8 + custom 6 + lidareye 5 + devlink 10 + allplg 1 + netssh 6 + lumixlab 7; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 16 + sfx 6 + flash 5 + shutoff 6 + lvcnd 8 + menubg 5 + wfm 8 + custom 6 + lidareye 5 + devlink 10 + allplg 1 + netssh 6 + lumixlab 7; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone

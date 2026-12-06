@@ -1,6 +1,6 @@
 # 测试工作流与双层 QEMU 仿真指南（L0 ～ L3）
 
-> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 16 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
+> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 17 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。
 > **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../qemu/README.md)。
 
 ---
@@ -13,7 +13,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>16 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + sfx(6) + flash(4) + shutoff(6) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(1) + netssh(6) + lumixlab(7)"]
+    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>17 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + sfx(6) + flash(4) + shutoff(6) + lvcnd(8) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(1) + netssh(6) + lumixlab(7)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0"]
     L0 --> L1 --> L2 --> L3
 ```
@@ -28,7 +28,7 @@ flowchart TB
 | **查看全部套件与当前 QEMU 层级支持** | `python3 tools/run_qemu_suite.py --list` | `< 1s` |
 | **日常迭代单个 `.s5p` 插件** | `python3 tools/build_devkit.py --mod-only` | `~25s` |
 | **只复跑某 1～2 个 QEMU 套件** | `python3 tools/run_qemu_suite.py --only lut17,vpatch` | `~20s` |
-| **只跑 L2 快速 HLE 全套（16 套件 / 132 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~2 min` |
+| **只跑 L2 快速 HLE 全套（17 套件 / 140 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~2 min` |
 | **只跑 L3 `pvc03v` 全启动链 + 部署 SVC 冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~30s`（命中缓存） |
 | **单独演练新机部署（离线 SD + 活体 `pvc03v` SVC）** | `python3 tools/run_qemu_suite.py --only deploy --require-pvc03v` | `~16s` |
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
