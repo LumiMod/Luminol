@@ -2178,8 +2178,13 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
     s_enable_lab = new_val ? 1 : 0;
     lab_ensure_hooks();
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
+    /* Flow needs USB-C: switching USB-C off by hand also switches Flow off (else Flow would
+     * silently turn USB-C back on at the next boot) */
+    int flow_off = (!s_enable_lab && s_flow_mode && from_ui) ? 1 : 0;
+    if (flow_off) s_flow_mode = 0;
     if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
         (void)s_api->kv_set_i32(s_kv, "en_lab", s_enable_lab);
+        if (flow_off) (void)s_api->kv_set_i32(s_kv, "en_flow", 0);
         if (s_api->kv_flush) (void)s_api->kv_flush();
     }
     int ble_warn = 0;
@@ -2268,8 +2273,8 @@ static void lab_set_flow_mode(void *ctx, int32_t new_val) {
             if (s_api->kv_flush) (void)s_api->kv_flush();
         }
         if (s_api->ui_toast)
-            s_api->ui_toast(lab_turned_on ? "LUMIX Flow模式+USB-C已开(重插USB生效)"
-                            : (s_flow_mode ? "LUMIX Flow模式(重插USB生效)" : "LUMIX Lab模式(重插USB生效)"), 1600u);
+            s_api->ui_toast(lab_turned_on ? "外接显示器已开(USB-C同时开启,重插USB生效)"
+                            : (s_flow_mode ? "外接显示器已开(重插USB生效)" : "外接显示器已关(重插USB生效)"), 1600u);
         s_api->ui_invalidate();
     }
 }
@@ -2577,20 +2582,13 @@ static int lab_on_register(const S5PluginCtx *ctx) {
         return -10;
     }
 
-    static const S5UiItemSpec items[8] = {
+    static const S5UiItemSpec items[7] = {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 1u, .kind = S5_UI_TOGGLE,
             /* Persisted directly via "en_lab" KV (single source of truth; avoids UI_FLAG_PERSIST race) */
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "LUMIX Lab USB-C",
             .ctx = &s_enable_lab, .get_val = lab_get_i32, .set_val = lab_set_enable,
-        },
-        {
-            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
-            /* Persisted directly via "en_flow" KV, like "en_lab" */
-            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "LUMIX Flow模式 (USB)",
-            .ctx = &s_flow_mode, .get_val = lab_get_i32, .set_val = lab_set_flow_mode,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 2u, .kind = S5_UI_TOGGLE,
@@ -2630,11 +2628,25 @@ static int lab_on_register(const S5PluginCtx *ctx) {
             .on_action = lab_act_clear_pair,
         },
     };
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < 7u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0) {
             lab_deinit(0, 1);
             return -11;
         }
+    }
+
+    /* LUMIX Flow (USB external monitor) is its own feature: own top-level tab. It shares the
+     * USB-C DC-S9 identity and PTP hooks with LUMIX Lab, so it stays in this plugin. */
+    S5UiHandle l1_flow = api->ui_add_l1_tab("LUMIX Flow", FOURCC_LLAB);
+    if (l1_flow >= 0) {
+        static const S5UiItemSpec flow_item = {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
+            /* Persisted directly via "en_flow" KV, like "en_lab" */
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "USB外接显示器",
+            .ctx = &s_flow_mode, .get_val = lab_get_i32, .set_val = lab_set_flow_mode,
+        };
+        (void)api->ui_register_item(l1_flow, &flow_item);
     }
 
     /* Do NOT auto-open /dev/stpbt at boot (prevents fighting stock ./mtkbt
