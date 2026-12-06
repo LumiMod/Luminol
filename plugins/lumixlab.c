@@ -97,6 +97,7 @@ void *memset(void *dst, int c, size_t n) {
                                              * (Android j23.m: any other PID -> "Incorrect connect mode") */
 #define LAB_PTP_EV_BT_SEARCH_RES    0xC221u
 #define LAB_PTP_EV_CAM_MODE         0xC222u /* LumixNotifyCameraMode (j10=1 enter, 2 exit) */
+#define LAB_PTP_EV_REC_INFO         0xC102u /* LuxChangeRecInfo (p1 = changed tag group), 16 B */
 
 #define LAB_TX_USB_SLICE            65536u  /* 64 KiB per USB DMA (exact 1:1 match with Android p6/k.java!) */
 #define LAB_TX_STREAM_CHUNK         LAB_TX_USB_SLICE
@@ -272,6 +273,7 @@ static uint8_t          s_c222_armed     = 0u;
 static uint32_t         s_c222_fire_ms   = 0u;
 static uint8_t          s_ev_deferred    = 0u;
 static uint16_t         s_ev_code        = 0u;
+static uint8_t          s_flow_rec_last  = 0u; /* last recording flag reported to LUMIX Flow */
 static uint32_t         s_ev_j10         = 0u;
 static uint32_t         s_ev_j11         = 0u;
 static uint32_t         s_ev_j12         = 0u;
@@ -455,7 +457,9 @@ static void lab_send_intr_event(uint16_t ev_code, uint32_t j10, uint32_t j11, ui
         return;
     }
 
-    s5_wr_u32le(s_intr_evt_buf + 0u,  24u);
+    /* 0xC102 goes out as a 16 B one-parameter event: LUMIX Flow reads events in 16 B transfers */
+    uint32_t elen = (ev_code == LAB_PTP_EV_REC_INFO) ? 16u : 24u;
+    s5_wr_u32le(s_intr_evt_buf + 0u,  elen);
     s5_wr_u16le(s_intr_evt_buf + 4u,  4u); /* ContainerType = Event */
     s5_wr_u16le(s_intr_evt_buf + 6u,  ev_code);
     s5_wr_u32le(s_intr_evt_buf + 8u,  0xFFFFFFFFu);
@@ -472,11 +476,13 @@ static void lab_send_intr_event(uint16_t ev_code, uint32_t j10, uint32_t j11, ui
     if (wr >= 480u) wr = 0u;
     *p_wr   = wr;
     *p_pend = 1u;
-    *p_alen = 24u;
+    *p_alen = (uint16_t)elen;
     s_ev_deferred = 0u;
 
-    ((ptp_send_intr_fn)(uintptr_t)(VA_PB5_SEND_INTR_IN | 1u))(1u, 24u, s_intr_evt_buf);
-    if (s_api && s_api->log_str) {
+    ((ptp_send_intr_fn)(uintptr_t)(VA_PB5_SEND_INTR_IN | 1u))(1u, elen, s_intr_evt_buf);
+    if (ev_code == LAB_PTP_EV_REC_INFO) {
+        lab_flow_log_line('R', (uint16_t)j10, j10);
+    } else if (s_api && s_api->log_str) {
         if (ev_code == LAB_PTP_EV_CAM_MODE)
             s_api->log_str((j10 == 1u) ? "[lab] C222 j10=1\n" : "[lab] C222 j10=2\n");
         else
@@ -839,6 +845,23 @@ static void lab_handle_get_param_9414(uint32_t p1) {
             s5_wr_u16le(pay + 18u, 0u);
             plen = 20u;
         }
+    } else if (s_flow_mode && (p1 == 0x12000010u || p1 == 0x12000013u)) {
+        /* LUMIX Flow camera status: CameraStatus (u16, 1 = Recording, 0 = Ready) drives Flow's
+         * record button; GetAll also carries CardState like the LUMIX Lab reply below. */
+        uint32_t o = 0u;
+        s5_wr_u32le(pay + 0u, 0x12000013u);
+        s5_wr_u32le(pay + 4u, 2u);
+        s5_wr_u16le(pay + 8u, (*(const volatile uint8_t *)(uintptr_t)VA_OSD_MOVIE_REC == 1u) ? 1u : 0u);
+        o = 10u;
+        if (p1 == 0x12000010u) {
+            s5_wr_u32le(pay + o + 0u, 0x12000015u);
+            s5_wr_u32le(pay + o + 4u, 6u);
+            s5_wr_u16le(pay + o + 8u, 2u);
+            s5_wr_u16le(pay + o + 10u, lab_probe_sd_present('A'));
+            s5_wr_u16le(pay + o + 12u, lab_probe_sd_present('B'));
+            o += 14u;
+        }
+        plen = o;
     } else if (p1 == 0x12000010u || p1 == 0x12000015u) {
         /* CardStatus (g.All=0x12000010 or g.CardStatus=0x12000015 -> TLV tag 0x12000015):
          * u32 tag=0x12000015, u32 6, u16 count=2, u16 sd1, u16 sd2 (probed live!) */
@@ -1229,6 +1252,17 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
     if (s_ev_deferred)
         lab_send_intr_event(s_ev_code, s_ev_j10, s_ev_j11, s_ev_j12);
 
+    /* LUMIX Flow learns "recording" only from CameraStatus (0x9414 0x12000013) and re-reads that
+     * group when an event names it. On every change of the S5 recording flag (checked on each USB
+     * message; Flow polls live view ~30x/s) send 0xC102 with p1 = 0x12000010. */
+    if (s_flow_mode && !s_ev_deferred) {
+        uint8_t rec = (*(const volatile uint8_t *)(uintptr_t)VA_OSD_MOVIE_REC == 1u) ? 1u : 0u;
+        if (rec != s_flow_rec_last) {
+            s_flow_rec_last = rec;
+            lab_send_intr_event(LAB_PTP_EV_REC_INFO, 0x12000010u, 0u, 0u);
+        }
+    }
+
     /* Stock 0x9706 live view frame on its way out: rewrite the header into Flow's layout */
     if (mid == S5_PTP_MSG_TX_DATA_IN) lab_stock_data_in((void *)(uintptr_t)msg->param);
 
@@ -1245,6 +1279,7 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
             s_rx_expected = 0u;
             s_ev_deferred = 0u;
             s_c222_armed  = 0u;
+            s_flow_rec_last = 0u; /* re-announce an ongoing recording to a new Flow session */
         }
         if (op != 0x9924u && op != 0x9923u && s_lut.up_pending && (!s_http || !s_http->lut_rx_active))
             lab_lut_cancel_upload(&s_lut);
