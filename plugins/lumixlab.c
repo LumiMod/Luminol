@@ -741,6 +741,10 @@ static int lab_is_handled_opcode(uint16_t op, uint32_t p1) {
      * patched on the way out (it is not posted from 09_postboot5). */
     if (op == 0x9402u && p1 == 0x02000070u && s_flow_mode) return 1;
     if (op == 0x940Au || op == 0x940Bu) return 1;
+    /* LUMIX Flow live view size: the stock list offers 640x480 / 832x624 / 1024x768 (JPEG 640x360 /
+     * 832x472 / 1024x576). Flow picks the largest entry and sends it back unchanged, which the stock
+     * firmware accepts, so both go to stock. */
+    if (s_flow_mode && ((op == 0x9414u && p1 == 0x0D800012u) || (op == 0x9415u && p1 == 0x0D800011u))) return 0;
     if (op == 0x9414u || op == 0x9415u || op == 0x9419u) return 1;
     if (op >= 0x9911u && op <= 0x9918u) return 1;
     if (op >= 0x9921u && op <= 0x9924u) return 1;
@@ -869,7 +873,6 @@ static void lab_handle_get_param_9414(uint32_t p1) {
         plen = 10u;
     } else if (p1 == 0x0D800012u) {
         plen = lab_style_build_lv_qual_list(pay, 64u);
-        if (s_flow_mode && plen >= 16u) s5_wr_u16le(pay + 14u, 360u); /* Flow: the S5 live view JPEG is 640x360 */
     } else {
         s5_wr_u32le(pay + 0u, p1);
         s5_wr_u32le(pay + 4u, 0u);
@@ -998,7 +1001,8 @@ typedef struct {
 #define LAB_LV_HDR_FIXED  140u  /* Flow header size without the histogram body */
 #define LAB_LV_HIST_EMPTY 12u   /* flag, int, count = 0 */
 
-static int lab_lv_parse(const uint8_t *p, uint32_t plen, LabLvInfo *f) {
+/* need_jpeg = 0: only the header must be in this buffer (large frames may span several chunks) */
+static int lab_lv_parse(const uint8_t *p, uint32_t plen, LabLvInfo *f, int need_jpeg) {
     uint32_t pos = 0u;
     for (uint32_t i = 0u; i < sizeof(*f); ++i) ((uint8_t *)f)[i] = 0u;
     if (plen < 64u || s5_rd_u32le_flow(p) != 0x17000000u) return -1;
@@ -1019,8 +1023,9 @@ static int lab_lv_parse(const uint8_t *p, uint32_t plen, LabLvInfo *f) {
         }
         pos += 8u + len;
     }
-    if (f->jpg_sz < 12u || f->jpg_off > plen || f->jpg_sz - 12u > plen - f->jpg_off) return -2;
-    if (p[f->jpg_off] != 0xFFu || p[f->jpg_off + 1u] != 0xD8u) return -3;
+    if (f->jpg_sz < 12u || f->jpg_off == 0u) return -2;
+    if (need_jpeg && (f->jpg_off > plen || f->jpg_sz - 12u > plen - f->jpg_off)) return -2;
+    if (f->jpg_off + 2u <= plen && (p[f->jpg_off] != 0xFFu || p[f->jpg_off + 1u] != 0xD8u)) return -3;
     return 0;
 }
 
@@ -1058,7 +1063,7 @@ static uint8_t *lab_lv_write_hdr(uint8_t *o, uint32_t jpg_off, const LabLvInfo *
 /* Full rebuild into dst (separate buffer): new header with the S5 histogram, then the JPEG. */
 static int lab_lv_rebuild_into(const uint8_t *src, uint32_t slen, uint8_t *dst, uint32_t cap) {
     LabLvInfo f;
-    int rc = lab_lv_parse(src, slen, &f);
+    int rc = lab_lv_parse(src, slen, &f, 1);
     if (rc < 0) return rc;
     if (!f.hist) return -4;
     uint32_t jlen = f.jpg_sz - 12u;
@@ -1074,9 +1079,9 @@ static int lab_lv_rebuild_into(const uint8_t *src, uint32_t slen, uint8_t *dst, 
 /* In-place fallback: header with an empty histogram, padded up to the unchanged JPEG offset. */
 static int lab_lv_convert(uint8_t *p, uint32_t plen) {
     LabLvInfo f;
-    int rc = lab_lv_parse(p, plen, &f);
+    int rc = lab_lv_parse(p, plen, &f, 0);
     if (rc < 0) return rc;
-    if (f.jpg_off < LAB_LV_HDR_FIXED + LAB_LV_HIST_EMPTY) return -6;
+    if (f.jpg_off < LAB_LV_HDR_FIXED + LAB_LV_HIST_EMPTY || f.jpg_off > plen) return -6;
     uint8_t hist[LAB_LV_HIST_EMPTY] = { 0u };
     if (f.hist) for (uint32_t i = 0u; i < 4u; ++i) hist[i] = f.hist[i]; /* keep the S5 flag */
     else hist[0] = 1u;
