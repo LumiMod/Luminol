@@ -92,6 +92,7 @@ void *memset(void *dst, int c, size_t n) {
 
 /* LUMIX Lab USB PID & PTP Opcodes */
 #define LAB_USB_PID_DCS9            0x2387u /* DC-S9 [USB Mode] = LUMIX Lab */
+#define VA_OSD_MOVIE_REC            0x0B3939D8u /* u8: 1 = recording a movie (verified, cinhud) */
 #define LAB_USB_PID_DCS9_FLOW       0x2384u /* DC-S9 [USB Mode] = LUMIX Flow: the ONLY PID LUMIX Flow accepts
                                              * (Android j23.m: any other PID -> "Incorrect connect mode") */
 #define LAB_PTP_EV_BT_SEARCH_RES    0xC221u
@@ -1055,7 +1056,11 @@ static uint8_t *lab_lv_write_hdr(uint8_t *o, uint32_t jpg_off, const LabLvInfo *
     o += 8u;
     o = lab_lv_put_hdr(o, 0x17000007u, 8u);                     /* Pts, 30 fps steps */
     s5_wr_u32le(o + 0u, s_lv_frames * 33333u); s5_wr_u32le(o + 4u, 0u); o += 8u;
-    o = lab_lv_put_hdr(o, 0x17000008u, 2u); s5_wr_u16le(o, 0u); o += 2u; /* RecordState */
+    /* RecordState: 1 while the S5 records a movie (same OSD flag as cinhud's REC frame). Flow's
+     * record button and REC display follow it; recording itself is stock 0x940C 0x07000011/12. */
+    o = lab_lv_put_hdr(o, 0x17000008u, 2u);
+    s5_wr_u16le(o, (*(const volatile uint8_t *)(uintptr_t)VA_OSD_MOVIE_REC == 1u) ? 1u : 0u);
+    o += 2u;
     s_lv_frames++;
     return o;
 }
