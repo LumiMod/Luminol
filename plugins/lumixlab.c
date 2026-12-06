@@ -748,10 +748,10 @@ static int lab_is_handled_opcode(uint16_t op, uint32_t p1) {
      * patched on the way out (it is not posted from 09_postboot5). */
     if (op == 0x9402u && p1 == 0x02000070u && s_flow_mode) return 1;
     if (op == 0x940Au || op == 0x940Bu) return 1;
-    /* LUMIX Flow live view size: the stock list offers 640x480 / 832x624 / 1024x768 (JPEG 640x360 /
-     * 832x472 / 1024x576). Flow picks the largest entry and sends it back unchanged, which the stock
-     * firmware accepts, so both go to stock. */
-    if (s_flow_mode && ((op == 0x9414u && p1 == 0x0D800012u) || (op == 0x9415u && p1 == 0x0D800011u))) return 0;
+    /* LUMIX Flow live view size: the plugin answers the list (0x9414 0x0D800012, see
+     * lab_handle_get_param_9414: stock sizes, higher JPEG quality); Flow picks the largest entry and
+     * sends it back unchanged with 0x9415 0x0D800011, which goes to stock. */
+    if (s_flow_mode && op == 0x9415u && p1 == 0x0D800011u) return 0;
     if (op == 0x9414u || op == 0x9415u || op == 0x9419u) return 1;
     if (op >= 0x9911u && op <= 0x9918u) return 1;
     if (op >= 0x9921u && op <= 0x9924u) return 1;
@@ -845,6 +845,23 @@ static void lab_handle_get_param_9414(uint32_t p1) {
             s5_wr_u16le(pay + 18u, 0u);
             plen = 20u;
         }
+    } else if (s_flow_mode && p1 == 0x0D800012u) {
+        /* LUMIX Flow live view size list (RecommendImageQualityList): the stock S5 list, entries
+         * u16 height, width, quality, fps: 640x480 / 832x624 / 1024x768 (JPEG 640x360 / 832x472 /
+         * 1024x576), quality 32 / 190 / 290. The third value sets the JPEG size target; stock
+         * accepts up to ~800, where the S5 encodes with all-1 quantization tables (~430 KB frames,
+         * still 30 fps; 290 gives ~240 KB). Sizes above 1024 and 60 fps are refused / ignored.
+         * The largest entry offers 800, so Flow requests the sharpest stream itself. */
+        static const uint16_t k_lv_sizes[3][4] = {
+            { 480u, 640u, 32u, 30u }, { 624u, 832u, 190u, 30u }, { 768u, 1024u, 800u, 30u },
+        };
+        s5_wr_u32le(pay + 0u, 0x0D800012u);
+        s5_wr_u32le(pay + 4u, 4u + 3u * 8u);
+        s5_wr_u16le(pay + 8u, 3u);
+        s5_wr_u16le(pay + 10u, 8u);
+        for (uint32_t i = 0u; i < 3u; ++i)
+            for (uint32_t k = 0u; k < 4u; ++k) s5_wr_u16le(pay + 12u + i * 8u + k * 2u, k_lv_sizes[i][k]);
+        plen = 12u + 3u * 8u;
     } else if (s_flow_mode && (p1 == 0x12000010u || p1 == 0x12000013u)) {
         /* LUMIX Flow camera status: CameraStatus (u16, 1 = Recording, 0 = Ready) drives Flow's
          * record button; GetAll also carries CardState like the LUMIX Lab reply below. */
