@@ -785,6 +785,13 @@ static uint32_t lab_flow_build_lut_info(uint8_t *out) {
 }
 
 static void lab_handle_get_param_9414(uint32_t p1) {
+    /* LUMIX Flow exposure group 0x12000020 (F 21 / SS 22 / ISOAuto 23): the metered values the S5
+     * can't supply. An OK answer without them made Flow show F0.0, SS "B" and ISO 4294967295; on a
+     * non-OK answer the app keeps the stock F/SS/ISO settings (0x02000040/30/20) and "AUTO". */
+    if (s_flow_mode && p1 >= 0x12000020u && p1 <= 0x12000023u) {
+        lab_reply_now(S5_PTP_RC_OP_NOT_SUPPORTED, 0, 0u);
+        return;
+    }
     void *tx = lab_get_tx_buf();
     if (!tx) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
     uint8_t *pay = (uint8_t *)tx + 12u;
@@ -815,12 +822,6 @@ static void lab_handle_get_param_9414(uint32_t p1) {
         for (uint32_t i = 0u; i < 13u; ++i) pay[o + 8u + i] = 0u;
         lab_copy_str((char *)(pay + o + 8u), 13u, "S5LENS000001", 12u);
         plen = o + 21u;
-    } else if (s_flow_mode && p1 == 0x12000023u) {
-        /* ISO auto: u32 0xFFFFFFFF = AUTO */
-        s5_wr_u32le(pay + 0u, 0x12000023u);
-        s5_wr_u32le(pay + 4u, 4u);
-        s5_wr_u32le(pay + 8u, 0xFFFFFFFFu);
-        plen = 12u;
     } else if (s_flow_mode && (p1 == 0x51000020u || p1 == 0x51000021u)) {
         /* FlowState (+ FlowStorageStatus 0 for GetAll) */
         s5_wr_u32le(pay + 0u, 0x51000021u);
