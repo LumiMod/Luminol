@@ -2247,13 +2247,23 @@ static void lab_set_flow_mode(void *ctx, int32_t new_val) {
     (void)ctx;
     s_flow_mode = new_val ? 1 : 0;
     lab_flow_log_line('T', (uint16_t)s_flow_mode, (uint32_t)new_val); /* trace: Flow toggle */
+    /* Flow needs the USB-C DC-S9 identity (PID 0x2384): turn USB-C mode on with it. BLE / Wi-Fi
+     * no longer need "LUMIX Lab USB-C", so it is easily left off; Flow then says "not supported". */
+    int lab_turned_on = 0;
+    if (s_flow_mode && !s_enable_lab) {
+        s_enable_lab = 1;
+        lab_turned_on = 1;
+        lab_ensure_hooks();
+    }
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
         if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
             (void)s_api->kv_set_i32(s_kv, "en_flow", s_flow_mode);
+            if (lab_turned_on) (void)s_api->kv_set_i32(s_kv, "en_lab", 1);
             if (s_api->kv_flush) (void)s_api->kv_flush();
         }
         if (s_api->ui_toast)
-            s_api->ui_toast(s_flow_mode ? "LUMIX Flow模式(重插USB生效)" : "LUMIX Lab模式(重插USB生效)", 1600u);
+            s_api->ui_toast(lab_turned_on ? "LUMIX Flow模式+USB-C已开(重插USB生效)"
+                            : (s_flow_mode ? "LUMIX Flow模式(重插USB生效)" : "LUMIX Lab模式(重插USB生效)"), 1600u);
         s_api->ui_invalidate();
     }
 }
@@ -2546,6 +2556,7 @@ static int lab_on_register(const S5PluginCtx *ctx) {
                 /* Preserve enabled state across hot-push for already-paired cameras */
                 s_enable_lab = 1;
             }
+            if (s_flow_mode) s_enable_lab = 1; /* Flow mode requires the USB-C DC-S9 identity */
         }
     }
 
