@@ -159,6 +159,10 @@ typedef struct S5UiHudSpec {
     int       (*on_key)(void *ctx, uint32_t key); /* return 1=consumed, 0=passthrough */
 } S5UiHudSpec;
 
+/* Optional touch input for a registered HUD. Coordinates use the rear LCD viewport. */
+typedef int  (*S5UiHudTouchHit)(void *ctx, int32_t x, int32_t y);
+typedef void (*S5UiHudTouchFn)(void *ctx, uint32_t action, int32_t x, int32_t y);
+
 /* Modal dialog / popup descriptor passed to api->ui_show_dialog() */
 typedef struct S5UiDialogSpec {
     const char *title;            /* Popup header title (UTF-8) */
@@ -362,6 +366,7 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec);
 int        s5_ui_unregister_item(S5UiHandle item);
 S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec);
 int        s5_ui_set_hud_visible(S5UiHandle hud, int visible);
+int        s5_ui_set_hud_touch(S5UiHandle hud, S5UiHudTouchHit hit, S5UiHudTouchFn on_touch);
 
 void       s5_ui_invalidate(void);
 void       s5_ui_mark_cfg_dirty(void);
@@ -375,6 +380,19 @@ void       s5_ui_close(int save_cfg);
 
 /* Input & Dynamic Refresh entrypoints (also directly callable by tests) */
 int        s5_ui_handle_key(uint32_t key);
+enum {
+    S5_UI_TOUCH_CANCEL = 0,
+    S5_UI_TOUCH_DOWN   = 1,
+    S5_UI_TOUCH_MOVE   = 2,
+    S5_UI_TOUCH_UP     = 3,
+};
+uint32_t   s5_ui_touch_epoch(void);
+uint32_t   s5_ui_touch_frame_begin(void);
+void       s5_ui_touch_frame_presented(uint32_t epoch, int lcd);
+int        s5_ui_handle_touch(uint32_t action, int32_t x, int32_t y);
+int        s5_ui_touch_heartbeat_ready(void);
+S5UiHandle s5_ui_hud_touch_hit_test(int32_t x, int32_t y);
+int        s5_ui_handle_hud_touch(S5UiHandle hud, uint32_t action, int32_t x, int32_t y);
 int        s5_ui_inject_key(uint32_t key);
 int        s5_ui_drain_injected_key(void);
 void       s5_ui_on_poll_tick(uint32_t elapsed_ms);
@@ -387,7 +405,7 @@ void       s5_ui_refresh_system_pages(void);
 /* Renderer entrypoints (implemented in s5_ui_render.c) */
 void       s5_ui_ensure_cjk_font(void);
 void       s5_ui_render_shutdown(void);
-void       s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
+int        s5_ui_render_overlay(uint32_t dpy, uint32_t surf);
 void       s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r, uint32_t rgba8);
 void       s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8);
 int32_t    s5_ui_gfx_measure_text(uint8_t style, const char *utf8);

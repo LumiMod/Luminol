@@ -125,6 +125,7 @@
     { "name": "s5_fw_vg_create_std_img_dmp","domain": "program",   "addr": "0x065DA992", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t fmt, int32_t w, int32_t h, uint32_t bytes, const void *data, uint32_t qual", "group": "gfx" },
     { "name": "s5_fw_commit_ui",            "domain": "program",   "addr": "0x0683291C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "ui" },
     { "name": "s5_fw_online_manual_open",   "domain": "program",   "addr": "0x068A35A6", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t mode, uint32_t flag", "group": "ui" },
+    { "name": "s5_fw_ui_release_message",  "domain": "program",   "addr": "0x067F0DD0", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void *message", "group": "ui", "note": "Return the dispatched UI payload to the stock pool" },
 
     { "name": "s5_fw_key_dispatch",         "domain": "program",   "addr": "0x06643680", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t *ev", "group": "input" },
     { "name": "s5_fw_phys_key_gate",        "domain": "program",   "addr": "0x066BFD22", "isa": "thumb", "kind": "func", "ret": "int",      "args": "void", "group": "input" },
@@ -199,6 +200,7 @@
     { "name": "s5_var_rtos_max_tid",      "domain": "dram_bss",  "addr": "0x08AA7FD4", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "rtos" },
     { "name": "s5_var_rtos_tcb_tbl",      "domain": "dram_bss",  "addr": "0x08E15798", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "rtos" },
     { "name": "s5_var_drive_dial_adc",    "domain": "dram_bss",  "addr": "0x08E21132", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
+    { "name": "s5_var_ui_display_index",  "domain": "dram_bss",  "addr": "0x0B14BFC0", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "ui", "note": "Current postboot1 display index; zero selects the rear LCD" },
     { "name": "s5_var_sound_table",       "domain": "program",   "addr": "0x06E35100", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 224, "group": "audio" },
     { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" }
   ],
@@ -206,6 +208,7 @@
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
     { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
+    { "id": "ui_touch_message_call", "domain": "program",   "addr": "0x06475BCC", "kind": "bl_callsite",     "expected_target": "0x0686697C", "note": "uiTSK001 rear touch message 0x11F410 before native dispatch" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },
     { "id": "fn_lut_select_call",         "domain": "program",   "addr": "0x0686A074", "kind": "bl_callsite",     "expected_target": "0x06465A02" },

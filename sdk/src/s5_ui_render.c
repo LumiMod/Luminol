@@ -16,6 +16,7 @@
 #include "s5_ui_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sdk.h"
+#include "s5_ui_layout.h"
 #include "common/s5_bits.h"
 
 /* Khronos OpenVG 1.1 / EGL 1.4 hardware-verified constants (0x064DC988 / 0x064C3952) */
@@ -1261,10 +1262,8 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
 
     /* 2. Centered floating dark card with solid Lumix amber border (centered inside visible viewport!) */
-    int32_t dw = (vp_w >= 680) ? 640 : (vp_w - 48);
-    int32_t dh = 286;
-    int32_t dx = (vp_w - dw) / 2;
-    int32_t dy = (vp_h - dh) / 2;
+    UiLayoutRect card = ui_dialog_bounds(vp_w, vp_h);
+    int32_t dw = card.w, dh = card.h, dx = card.x, dy = card.y;
 
     ui_set_solid(g_ui_state.paint_fill, C_DIALOG_BG);
     ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
@@ -1299,20 +1298,11 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     }
 
     /* 5. Action Buttons (1 centered or 2 side-by-side) */
-    int32_t by = dy + dh - 68;
-    int32_t bh = 48;
-    int32_t bw = 200;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
-        int32_t bx;
-        if (cnt == 1u) {
-            bx = dx + (dw - bw) / 2;
-        } else {
-            int32_t gap = 28;
-            int32_t total_w = bw * 2 + gap;
-            bx = dx + (dw - total_w) / 2 + (int32_t)b * (bw + gap);
-        }
+        UiLayoutRect button = ui_dialog_button(card, cnt, b);
+        int32_t bx = button.x, by = button.y, bw = button.w, bh = button.h;
 
         int focused = (b == dlg->focus_btn);
         if (focused) {
@@ -1376,10 +1366,10 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 1u, px, 19, ptxt);
 
     /* 3. Left Primary Vertical Rail (L1 一级菜单纵向条, x=0..163, y=65..vp_h) */
-    int32_t l1_w = 164;
-    int32_t rail_y0 = 72;
-    int32_t rail_h  = 70;
-    int32_t rail_step = 78;
+    int32_t l1_w = UI_L1_WIDTH;
+    int32_t rail_y0 = UI_ROW_TOP;
+    int32_t rail_h  = UI_ROW_HEIGHT;
+    int32_t rail_step = UI_ROW_STEP;
 
     ui_fill_solid_rect(surf_h, l1_w, hdr_h + 1, 1, vp_h - (hdr_h + 1), C_DIVIDER);
     uint32_t l1_vis = (s_render_rail.l1_count > s_render_rail.l1_scroll)
@@ -1410,8 +1400,8 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
     /* 4. Optional Left Secondary Vertical Rail (L2 二级菜单纵向条, x=165..327)
      *    Automatically rendered ONLY when the selected L1 tab has L2 sub-tabs! */
-    int32_t l2_x = l1_w + 1;
-    int32_t l2_w = 163;
+    int32_t l2_x = UI_L2_X;
+    int32_t l2_w = UI_L2_WIDTH;
     if (s_render_rail.has_l2) {
         ui_fill_solid_rect(surf_h, l2_x + l2_w, hdr_h + 1, 1, vp_h - (hdr_h + 1), C_DIVIDER);
         uint32_t l2_vis = (s_render_rail.l2_count > s_render_rail.l2_scroll)
@@ -1446,11 +1436,11 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     }
 
     /* 5. Right Main Content List (7 rows/page, ZERO bottom footer bar!) */
-    int32_t rx = s_render_rail.has_l2 ? (l2_x + l2_w + 14) : (l1_w + 16);
-    int32_t rw = vp_w - rx - 36;
-    int32_t ry0 = 72;
-    int32_t rh = 70;
-    int32_t rstep = 78;
+    int32_t rx = ui_content_left(s_render_rail.has_l2);
+    int32_t rw = vp_w - rx - UI_CONTENT_MARGIN;
+    int32_t ry0 = UI_ROW_TOP;
+    int32_t rh = UI_ROW_HEIGHT;
+    int32_t rstep = UI_ROW_STEP;
 
     uint32_t rows_to_draw = (total_items > scroll_top) ? (total_items - scroll_top) : 0u;
     if (rows_to_draw > S5_UI_ROWS_PER_PAGE) rows_to_draw = S5_UI_ROWS_PER_PAGE;
@@ -1548,16 +1538,15 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
     /* 6. Right Vertical Scrollbar (full height, y=74..vp_h-20) */
     if (total_items > 1u) {
-        int32_t trk_h = vp_h - 94;
-        if (trk_h < 120) trk_h = 120;
-        ui_fill_solid_rect(surf_h, vp_w - 20, 74, 6, trk_h, C_TRACK);
+        int32_t trk_h = ui_scroll_height(vp_h);
+        ui_fill_solid_rect(surf_h, vp_w - 20, UI_SCROLL_TOP, 6, trk_h, C_TRACK);
         int32_t inner_h = trk_h - 4;
         int32_t thumb_h = (total_items > S5_UI_ROWS_PER_PAGE)
             ? ((inner_h * (int32_t)S5_UI_ROWS_PER_PAGE) / (int32_t)total_items)
             : 110;
         if (thumb_h < 48) thumb_h = 48;
         uint32_t cur_clamped = (cursor < total_items) ? cursor : (total_items - 1u);
-        int32_t thumb_y = 76 + ((inner_h - thumb_h) * (int32_t)cur_clamped) / (int32_t)(total_items - 1u);
+        int32_t thumb_y = UI_SCROLL_TOP + 2 + ((inner_h - thumb_h) * (int32_t)cur_clamped) / (int32_t)(total_items - 1u);
         ui_fill_solid_rect(surf_h, vp_w - 20, thumb_y, 6, thumb_h, C_THUMB);
     }
 }
@@ -1642,11 +1631,11 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 static S5UiDialogView s_render_dlg_snap;
 static char           s_render_toast_snap[S5_UI_TOAST_MAX];
 
-void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
+int s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
      *    Prevents drawing into OpenGL ES contexts, unbound contexts, or secondary surfaces. */
@@ -1654,16 +1643,17 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u) {
         g_ui_state.render_skip_cnt++;
         s5_ui_diag_event("SKIP", S5_UI_SKIP_REENTRANT, dpy, surf);
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
     }
 #else
     if (s_render_busy) {
         g_ui_state.render_skip_cnt++;
-        return;
+        return UI_TOUCH_FRAME_SKIPPED;
     }
     s_render_busy = 1u;
 #endif
 
+    int touch_frame = UI_TOUCH_FRAME_SKIPPED;
     uint32_t cur_api  = s5_fw_egl_query_api();
     uint32_t cur_ctx  = s5_fw_egl_get_current_ctx();
     uint32_t cur_draw = s5_fw_egl_get_current_surf(EGL_DRAW);
@@ -1686,6 +1676,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         s5_ui_diag_event("SKIP", S5_UI_SKIP_SURF_MISMATCH, cur_draw, surf);
         goto out_unlock;
     }
+    touch_frame = UI_TOUCH_FRAME_INVALID;
 
     int32_t surf_w = 960, surf_h = 640;
     int32_t qw = 0, qh = 0;
@@ -1790,9 +1781,13 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (has_toast)
         ui_render_toast(vp_w, vp_h, surf_h, s_render_toast_snap);
 
-    if (ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf) == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
+    uint32_t draw_error = ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf);
+    if (draw_error == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
         ui_reset_gpu_handles();
     }
+    if ((g_ui_state.visible || has_dlg) && draw_error == 0u &&
+        vp_w == UI_REAR_WIDTH && vp_h == UI_REAR_HEIGHT)
+        touch_frame = UI_TOUCH_FRAME_LCD;
 
     g_ui_state.render_count++;
 
@@ -1827,4 +1822,5 @@ out_unlock:
 #else
     s_render_busy = 0u;
 #endif
+    return touch_frame;
 }

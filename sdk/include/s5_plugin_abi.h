@@ -222,6 +222,8 @@ typedef struct {
     int           (*bt_adv_raw)(uint8_t connectable, uint16_t interval_ms,
                                 const uint8_t *adv_data, uint8_t adv_len,
                                 const uint8_t *scan_rsp, uint8_t scan_rsp_len);
+    /* Optional input for an owned HUD, registered from plugin init. */
+    int           (*ui_set_hud_touch)(S5UiHandle hud, S5UiHudTouchHit hit, S5UiHudTouchFn on_touch);
 } S5CoreApi;
 
 typedef int  (*s5_plugin_init_fn)(const S5CoreApi *api); /* return 0=ok */

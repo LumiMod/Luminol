@@ -24,6 +24,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_sdk.h"
+#include "s5_ui_layout.h"
 #include "common/s5_bits.h"
 
 #define VA_ONLINE_MANUAL_CALL   0x0685942Au
@@ -78,6 +79,8 @@ typedef struct {
     uint8_t     pad;
     uint32_t    last_check_ms;
     S5UiHudSpec spec;
+    S5UiHudTouchHit touch_hit;
+    S5UiHudTouchFn  on_touch;
 } S5UiHudSlot;
 
 typedef struct {
@@ -144,6 +147,73 @@ static uint8_t        s_l1_sel     = 0u;
 static uint8_t        s_l1_scroll  = 0u;
 static uint8_t        s_l2_sel     = 0u;
 static uint8_t        s_l2_scroll  = 0u;
+
+typedef enum {
+    UI_TOUCH_NONE,
+    UI_TOUCH_L1,
+    UI_TOUCH_L2,
+    UI_TOUCH_ITEM,
+    UI_TOUCH_DIALOG,
+    UI_TOUCH_SCROLL,
+} UiTouchKind;
+
+typedef struct {
+    UiTouchKind kind;
+    uint32_t index;
+    S5UiHandle id;
+    S5UiHandle page;
+} UiTouchTarget;
+
+/* Only uiTSK changes the pending target. Other tasks invalidate it by epoch. */
+static UiTouchTarget s_touch_pending;
+static uint32_t s_touch_pending_epoch;
+static volatile uint32_t s_touch_epoch = 1u;
+static volatile uint32_t s_touch_layout_writers;
+static volatile uint32_t s_touch_drawn_epoch;
+static volatile S5UiHandle s_touch_hud = S5_UI_INVALID_HANDLE;
+static uint32_t s_touch_hud_epoch;
+
+static void ui_touch_invalidate(void) {
+    s5_dmb_sy();
+    (void)s5_atomic_fetch_add_u32(&s_touch_epoch, 1u);
+    s5_dmb_sy();
+}
+
+static void ui_touch_begin_layout(void) {
+    (void)s5_atomic_fetch_add_u32(&s_touch_layout_writers, 1u);
+    ui_touch_invalidate();
+}
+
+static void ui_touch_end_layout(void) {
+    ui_touch_invalidate();
+    (void)s5_atomic_fetch_add_u32(&s_touch_layout_writers, 0xFFFFFFFFu);
+    s5_dmb_sy();
+}
+
+uint32_t s5_ui_touch_epoch(void) {
+    uint32_t epoch = s_touch_epoch;
+    s5_dmb_sy();
+    return epoch;
+}
+
+/* A renderer can overlap changes on the input task, including nested
+ * mutations from a plug-in callback. Only a stable layout supplies a token. */
+uint32_t s5_ui_touch_frame_begin(void) {
+    uint32_t epoch = s5_ui_touch_epoch();
+    return s_touch_layout_writers == 0u && epoch == s5_ui_touch_epoch() ? epoch : 0u;
+}
+
+void s5_ui_touch_frame_presented(uint32_t epoch, int lcd) {
+    if (lcd && epoch != 0u && epoch == s5_ui_touch_frame_begin()) {
+        s_touch_drawn_epoch = epoch;
+    } else if (s_touch_drawn_epoch != 0u) {
+        /* A gesture from the previous LCD frame cannot resume after an
+         * intervening EVF frame, stale layout or failed presentation. */
+        s_touch_drawn_epoch = 0u;
+        ui_touch_invalidate();
+    }
+    s5_dmb_sy();
+}
 
 #ifndef S5_HOST_TEST
 /* Dynamic hook next pointers & IDs */
@@ -265,6 +335,11 @@ static void ui_commit_now(int force) {
     s_last_commit_ms = g_ui_state.now_ms;
     g_ui_state.total_commits++;
     s5_fw_commit_ui();
+}
+
+static void ui_touch_commit_layout(void) {
+    ui_touch_end_layout();
+    ui_commit_now(1);
 }
 
 /* ========================= NAV & ITEM FILTERING ========================= */
@@ -519,6 +594,7 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
+    ui_touch_begin_layout();
     if (g_ui_state.dialog_open)
         s5_ui_close_dialog();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
@@ -537,6 +613,10 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
         if (s_huds[h].used && s_huds[h].owner_slot == (int8_t)owner_slot) {
             s_huds[h].used = 0u;
             s_huds[h].visible = 0u;
+            s_huds[h].touch_hit = 0;
+            s_huds[h].on_touch = 0;
+            if (s_touch_hud == (S5UiHandle)h)
+                s_touch_hud = S5_UI_INVALID_HANDLE;
             if (g_ui_state.hud_count > 0u) g_ui_state.hud_count--;
         }
     }
@@ -563,13 +643,14 @@ void s5_ui_rollback_owner(int32_t owner_slot) {
     } else {
         ui_clamp_nav_top();
     }
-    s5_dmb_sy();
+    ui_touch_end_layout();
 }
 
 static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, int8_t parent_page, uint8_t level) {
     if (!title || !title[0]) return S5_UI_INVALID_HANDLE;
     for (uint32_t p = 1u; p < S5_UI_MAX_PAGES; ++p) {
         if (!s_pages[p].used) {
+            ui_touch_begin_layout();
             s_pages[p].used = 1u;
             s_pages[p].owner_slot = (int8_t)s_loading_owner;
             s_pages[p].parent_page = parent_page;
@@ -577,6 +658,7 @@ static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, 
             s_pages[p].plugin_fourcc = plugin_fourcc;
             s_pages[p].title = title;
             g_ui_state.page_count++;
+            ui_touch_end_layout();
             return (S5UiHandle)p;
         }
     }
@@ -611,6 +693,7 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
 
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
         if (!s_items[i].used) {
+            ui_touch_begin_layout();
             s_items[i].used = 1u;
             s_items[i].owner_slot = (int8_t)s_loading_owner;
             s_items[i].page_id = (uint8_t)page;
@@ -625,6 +708,7 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
             s_items[i].has_hash = 0u;
             s_items[i].spec = *spec;
             g_ui_state.item_count++;
+            ui_touch_end_layout();
             return (S5UiHandle)i;
         }
     }
@@ -634,9 +718,11 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
 int s5_ui_unregister_item(S5UiHandle item) {
     if (item < 0 || (uint32_t)item >= S5_UI_MAX_ITEMS || !s_items[item].used)
         return -1;
+    ui_touch_begin_layout();
     s_items[item].used = 0u;
     if (g_ui_state.item_count > 0u) g_ui_state.item_count--;
     ui_clamp_nav_top();
+    ui_touch_end_layout();
     if (g_ui_state.visible)
         s5_ui_invalidate();
     return 0;
@@ -646,11 +732,14 @@ S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec) {
     if (!spec || !spec->on_render) return S5_UI_INVALID_HANDLE;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) {
         if (!s_huds[h].used) {
-            s_huds[h].used = 1u;
             s_huds[h].owner_slot = (int8_t)s_loading_owner;
             s_huds[h].visible = 0u;
             s_huds[h].last_check_ms = 0u;
             s_huds[h].spec = *spec;
+            s_huds[h].touch_hit = 0;
+            s_huds[h].on_touch = 0;
+            s5_dmb_sy();
+            s_huds[h].used = 1u;
             g_ui_state.hud_count++;
             return (S5UiHandle)h;
         }
@@ -661,8 +750,27 @@ S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec) {
 int s5_ui_set_hud_visible(S5UiHandle hud, int visible) {
     if (hud < 0 || (uint32_t)hud >= S5_UI_MAX_HUDS || !s_huds[hud].used)
         return -1;
-    s_huds[hud].visible = visible ? 1u : 0u;
+    uint8_t show = visible ? 1u : 0u;
+    if (s_huds[hud].visible != show) {
+        s_huds[hud].visible = show;
+        if (s_huds[hud].on_touch)
+            ui_touch_invalidate();
+    }
     ui_commit_now(1);
+    return 0;
+}
+
+int s5_ui_set_hud_touch(S5UiHandle hud, S5UiHudTouchHit hit, S5UiHudTouchFn on_touch) {
+    if (hud < 0 || (uint32_t)hud >= S5_UI_MAX_HUDS ||
+        !s_huds[hud].used || s_huds[hud].owner_slot != (int8_t)s_loading_owner ||
+        ((hit == 0) != (on_touch == 0)))
+        return -1;
+
+    if (s_touch_hud == hud)
+        s_touch_hud = S5_UI_INVALID_HANDLE;
+    s_huds[hud].touch_hit = hit;
+    s_huds[hud].on_touch = on_touch;
+    ui_touch_invalidate();
     return 0;
 }
 
@@ -734,6 +842,7 @@ void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
 
 int s5_ui_show_dialog(const S5UiDialogSpec *spec) {
     if (!spec) return -1;
+    ui_touch_begin_layout();
     /* Cancel any prior Key Learn if a new dialog overwrites an existing learn dialog */
     if (s_dialog.active && s5_key_learn_is_active() && spec->on_result != s_dialog_cb)
         s5_key_learn_cancel();
@@ -769,12 +878,13 @@ int s5_ui_show_dialog(const S5UiDialogSpec *spec) {
     g_ui_state.dialog_open = 1u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-    ui_commit_now(1);
+    ui_touch_commit_layout();
     return 0;
 }
 
 void s5_ui_close_dialog(void) {
     if (!s_dialog.active && !g_ui_state.dialog_open) return;
+    ui_touch_begin_layout();
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
@@ -785,7 +895,7 @@ void s5_ui_close_dialog(void) {
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-    ui_commit_now(1);
+    ui_touch_commit_layout();
 }
 
 int s5_ui_is_dialog_open(void) {
@@ -797,6 +907,7 @@ int s5_ui_is_open(void) {
 }
 
 void s5_ui_open(S5UiHandle page) {
+    ui_touch_begin_layout();
     S5UiHandle l1_ids[S5_UI_MAX_PAGES];
     S5UiHandle l2_ids[S5_UI_MAX_PAGES];
     uint32_t l1_cnt = ui_collect_l1_tabs(l1_ids, S5_UI_MAX_PAGES);
@@ -848,10 +959,11 @@ void s5_ui_open(S5UiHandle page) {
 #ifndef S5_HOST_TEST
     s5_ui_ensure_cjk_font();
 #endif
-    ui_commit_now(1);
+    ui_touch_commit_layout();
 }
 
 void s5_ui_close(int save_cfg) {
+    ui_touch_begin_layout();
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
@@ -869,7 +981,7 @@ void s5_ui_close(int save_cfg) {
 #ifndef S5_HOST_TEST
     s5_ui_flush_diag_log();
 #endif
-    ui_commit_now(1);
+    ui_touch_commit_layout();
 }
 
 /* ========================= INTERACTION & NAVIGATION ========================= */
@@ -954,6 +1066,7 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
 static void ui_sys_on_reset_defaults(void *ctx);
 
 void s5_ui_reset_defaults(void) {
+    ui_touch_begin_layout();
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
     for (uint32_t i = 0u; i < S5_UI_MAX_ITEMS; ++i) {
@@ -972,6 +1085,7 @@ void s5_ui_reset_defaults(void) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
     s5_key_reset_defaults();
     g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+    ui_touch_end_layout();
     s5_ui_toast("已恢复默认", 1200u);
 }
 
@@ -985,6 +1099,7 @@ static int ui_is_shutter_key(uint32_t key) {
 }
 
 int s5_ui_handle_key(uint32_t key) {
+    ui_touch_begin_layout();
     /* 0. Active Modal Dialog captures ALL keys exclusively until dismissed! */
     if (s_dialog.active) {
         g_ui_state.key_events++;
@@ -1007,6 +1122,7 @@ int s5_ui_handle_key(uint32_t key) {
                 s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
             }
             s5_ui_close(1);
+            ui_touch_end_layout();
             return 1;
         }
         if (s_dialog.btn_count == 2u &&
@@ -1014,7 +1130,7 @@ int s5_ui_handle_key(uint32_t key) {
              key == S5_UI_KEY_UP     || key == S5_UI_KEY_DOWN  ||
              key == S5_UI_KEY_DIAL_L || key == S5_UI_KEY_DIAL_R)) {
             s_dialog.focus_btn = s_dialog.focus_btn ? 0u : 1u;
-            ui_commit_now(1);
+            ui_touch_commit_layout();
             return 1;
         }
         if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
@@ -1036,7 +1152,7 @@ int s5_ui_handle_key(uint32_t key) {
                 s5_dmb_sy();
                 s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
             }
-            ui_commit_now(1);
+            ui_touch_commit_layout();
             return 1;
         }
         if (ui_is_back_key(key)) {
@@ -1057,9 +1173,10 @@ int s5_ui_handle_key(uint32_t key) {
                 s5_dmb_sy();
                 s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
             }
-            ui_commit_now(1);
+            ui_touch_commit_layout();
             return 1;
         }
+        ui_touch_end_layout();
         return 1;
     }
 
@@ -1073,19 +1190,21 @@ int s5_ui_handle_key(uint32_t key) {
                     s5_dmb_sy();
                     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
                     g_ui_state.key_events++;
-                    ui_commit_now(1);
+                    ui_touch_commit_layout();
                     return 1;
                 }
             }
         }
         s5_dmb_sy();
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        ui_touch_end_layout();
         return 0;
     }
 
     g_ui_state.key_events++;
     if (ui_is_shutter_key(key)) {
         s5_ui_close(1);
+        ui_touch_end_layout();
         return 1;
     }
     ui_sync_active_content_page(0);
@@ -1116,9 +1235,10 @@ int s5_ui_handle_key(uint32_t key) {
             ui_sys_on_reset_defaults(0);
         } else if (ui_is_back_key(key)) {
             s5_ui_close(1);
+            ui_touch_end_layout();
             return 1;
         }
-        ui_commit_now(1);
+        ui_touch_commit_layout();
         return 1;
     }
 
@@ -1139,9 +1259,10 @@ int s5_ui_handle_key(uint32_t key) {
             ui_sys_on_reset_defaults(0);
         } else if (ui_is_back_key(key)) {
             s5_ui_close(1);
+            ui_touch_end_layout();
             return 1;
         }
-        ui_commit_now(1);
+        ui_touch_commit_layout();
         return 1;
     }
 
@@ -1189,6 +1310,7 @@ int s5_ui_handle_key(uint32_t key) {
             ui_clamp_nav_top();
         } else {
             s5_ui_close(1);
+            ui_touch_end_layout();
             return 1;
         }
     }
@@ -1205,8 +1327,205 @@ int s5_ui_handle_key(uint32_t key) {
         }
     }
 
-    ui_commit_now(1);
+    ui_touch_commit_layout();
     return 1;
+}
+
+static UiTouchTarget ui_touch_target(int32_t x, int32_t y) {
+    if (x < 0 || x >= UI_REAR_WIDTH || y < 0 || y >= UI_REAR_HEIGHT)
+        return (UiTouchTarget){0};
+
+    if (s_dialog.active) {
+        UiLayoutRect card = ui_dialog_bounds(UI_REAR_WIDTH, UI_REAR_HEIGHT);
+        for (uint32_t b = 0u; b < s_dialog.btn_count; ++b) {
+            UiLayoutRect r = ui_dialog_button(card, s_dialog.btn_count, b);
+            if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+                return (UiTouchTarget){ .kind = UI_TOUCH_DIALOG, .index = b };
+        }
+        return (UiTouchTarget){0};
+    }
+    if (!g_ui_state.visible)
+        return (UiTouchTarget){0};
+
+    int in_row = y >= UI_ROW_TOP && (y - UI_ROW_TOP) % UI_ROW_STEP < UI_ROW_HEIGHT;
+    uint32_t row = (y >= UI_ROW_TOP) ? (uint32_t)(y - UI_ROW_TOP) / UI_ROW_STEP : 0u;
+    S5UiRailView rail;
+    s5_ui_get_rail_view(&rail);
+    if (in_row && row < S5_UI_RAIL_ROWS_MAX) {
+        if (x < UI_L1_WIDTH && rail.l1_scroll + row < rail.l1_count) {
+            uint32_t index = rail.l1_scroll + row;
+            return (UiTouchTarget){ UI_TOUCH_L1, index, rail.l1_ids[index], 0 };
+        }
+        if (rail.has_l2 && x >= UI_L2_X && x < UI_L2_X + UI_L2_WIDTH &&
+            rail.l2_scroll + row < rail.l2_count) {
+            uint32_t index = rail.l2_scroll + row;
+            return (UiTouchTarget){ UI_TOUCH_L2, index, rail.l2_ids[index], rail.active_l1 };
+        }
+    }
+
+    if (x < ui_content_left(rail.has_l2))
+        return (UiTouchTarget){0};
+    uint32_t top = 0u, depth = 0u;
+    S5UiHandle pages[S5_UI_NAV_DEPTH];
+    s5_ui_get_nav_view(0, &top, pages, &depth);
+    S5UiHandle page = pages[depth - 1u];
+    uint32_t count = s5_ui_collect_visible_items(page, s_mgr_vis_ids, S5_UI_MAX_ITEMS);
+    if (x >= UI_REAR_WIDTH - UI_CONTENT_MARGIN) {
+        if (count > 1u && y >= UI_SCROLL_TOP && y < UI_SCROLL_TOP + ui_scroll_height(UI_REAR_HEIGHT))
+            return (UiTouchTarget){ .kind = UI_TOUCH_SCROLL, .page = page };
+        return (UiTouchTarget){0};
+    }
+    if (in_row && row < S5_UI_ROWS_PER_PAGE && top + row < count)
+        return (UiTouchTarget){ UI_TOUCH_ITEM, top + row, s_mgr_vis_ids[top + row], page };
+    return (UiTouchTarget){0};
+}
+
+static void ui_touch_activate(UiTouchTarget target, int32_t y) {
+    switch (target.kind) {
+    case UI_TOUCH_DIALOG:
+        s_dialog.focus_btn = (uint8_t)target.index;
+        (void)s5_ui_handle_key(S5_UI_KEY_SET);
+        break;
+    case UI_TOUCH_ITEM:
+        s_focus_zone = S5_UI_FOCUS_LIST;
+        s_nav[g_ui_state.nav_depth - 1u].cursor = target.index;
+        (void)s5_ui_handle_key(S5_UI_KEY_SET);
+        break;
+    case UI_TOUCH_L1:
+    case UI_TOUCH_L2:
+        ui_touch_begin_layout();
+        if (target.kind == UI_TOUCH_L1) {
+            if (s_l1_sel != target.index)
+                s_l2_sel = 0u;
+            s_l1_sel = (uint8_t)target.index;
+        } else {
+            s_l2_sel = (uint8_t)target.index;
+        }
+        s_focus_zone = (target.kind == UI_TOUCH_L1) ? S5_UI_FOCUS_L1 : S5_UI_FOCUS_L2;
+        ui_sync_active_content_page(1);
+        ui_touch_commit_layout();
+        break;
+    case UI_TOUCH_SCROLL: {
+        uint32_t count = s5_ui_collect_visible_items(target.page, 0, S5_UI_MAX_ITEMS);
+        if (count < 2u)
+            break;
+        ui_touch_begin_layout();
+        s_focus_zone = S5_UI_FOCUS_LIST;
+        s_nav[g_ui_state.nav_depth - 1u].cursor =
+            ((uint32_t)(y - UI_SCROLL_TOP) * (count - 1u)) /
+            (uint32_t)(ui_scroll_height(UI_REAR_HEIGHT) - 1);
+        ui_clamp_nav_top();
+        ui_touch_commit_layout();
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+int s5_ui_handle_touch(uint32_t action, int32_t x, int32_t y) {
+    int open = g_ui_state.visible || g_ui_state.dialog_open;
+    uint32_t epoch = s5_ui_touch_frame_begin();
+    if (!open || action == S5_UI_TOUCH_CANCEL || epoch == 0u || s_touch_drawn_epoch != epoch) {
+        s_touch_pending.kind = UI_TOUCH_NONE;
+        return open;
+    }
+
+    UiTouchTarget target = ui_touch_target(x, y);
+    if (epoch != s5_ui_touch_frame_begin()) {
+        s_touch_pending.kind = UI_TOUCH_NONE;
+        return 1;
+    }
+    if (action == S5_UI_TOUCH_DOWN) {
+        s_touch_pending = target;
+        s_touch_pending_epoch = epoch;
+        if (target.kind == UI_TOUCH_ITEM) {
+            s_focus_zone = S5_UI_FOCUS_LIST;
+            s_nav[g_ui_state.nav_depth - 1u].cursor = target.index;
+            ui_commit_now(1);
+        }
+        return 1;
+    }
+
+    UiTouchTarget pending = s_touch_pending;
+    int matches = pending.kind != UI_TOUCH_NONE && s_touch_pending_epoch == epoch &&
+        target.kind == pending.kind && target.index == pending.index &&
+        target.id == pending.id && target.page == pending.page;
+    if (action == S5_UI_TOUCH_MOVE && matches)
+        return 1;
+
+    s_touch_pending.kind = UI_TOUCH_NONE;
+    if (action == S5_UI_TOUCH_UP && matches)
+        ui_touch_activate(target, y);
+    return 1;
+}
+
+static int ui_hud_touch_allowed(void) {
+    return !g_ui_state.visible && !g_ui_state.dialog_open &&
+           !s_dialog.active && s5_is_live_shooting_view();
+}
+
+S5UiHandle s5_ui_hud_touch_hit_test(int32_t x, int32_t y) {
+    if (x < 0 || x >= UI_REAR_WIDTH || y < 0 || y >= UI_REAR_HEIGHT ||
+        !ui_hud_touch_allowed())
+        return S5_UI_INVALID_HANDLE;
+
+    S5UiHandle match = S5_UI_INVALID_HANDLE;
+    uint32_t epoch = s5_ui_touch_epoch();
+    /* The plug-in manager waits for this guard after detaching an owner. */
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
+    for (uint32_t h = S5_UI_MAX_HUDS; h > 0u; --h) {
+        S5UiHudSlot *slot = &s_huds[h - 1u];
+        S5UiHudTouchHit hit = slot->touch_hit;
+        /* HUDs are drawn in slot order. The uppermost hit gets the contact. */
+        if (slot->used && slot->visible && hit && hit(slot->spec.ctx, x, y)) {
+            if (slot->used && slot->visible && epoch == s5_ui_touch_epoch() &&
+                ui_hud_touch_allowed())
+                match = (S5UiHandle)(h - 1u);
+            break;
+        }
+    }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+    return match;
+}
+
+int s5_ui_handle_hud_touch(S5UiHandle hud, uint32_t action, int32_t x, int32_t y) {
+    if (hud < 0 || (uint32_t)hud >= S5_UI_MAX_HUDS || action > S5_UI_TOUCH_UP)
+        return 0;
+    if (action == S5_UI_TOUCH_DOWN && (x < 0 || x >= UI_REAR_WIDTH || y < 0 || y >= UI_REAR_HEIGHT))
+        return 0;
+
+    int handled = 0;
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
+    S5UiHudSlot *slot = &s_huds[hud];
+    S5UiHudTouchFn on_touch = slot->on_touch;
+    if (slot->used && on_touch) {
+        if (action == S5_UI_TOUCH_DOWN) {
+            /* The physical DOWN already resolved the HUD and captured its hit.
+             * Repeating the probe here could select a newly redrawn item. */
+            if (s_touch_hud == S5_UI_INVALID_HANDLE && slot->visible && slot->touch_hit &&
+                ui_hud_touch_allowed()) {
+                s_touch_hud_epoch = s5_ui_touch_epoch();
+                s_touch_hud = hud;
+                handled = 1;
+            }
+        } else if (s_touch_hud == hud) {
+            if (action != S5_UI_TOUCH_CANCEL &&
+                (!slot->visible || s_touch_hud_epoch != s5_ui_touch_epoch() || !ui_hud_touch_allowed()))
+                action = S5_UI_TOUCH_CANCEL;
+            if (action != S5_UI_TOUCH_MOVE)
+                s_touch_hud = S5_UI_INVALID_HANDLE;
+            handled = 1;
+        }
+        if (handled)
+            on_touch(slot->spec.ctx, action, x, y);
+    }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+    return handled;
 }
 
 /* ========================= L3 PERIODIC LIVE TICKER ========================= */
@@ -2102,6 +2421,7 @@ static void ui_hook_soft_key(uint32_t *ev) {
 static int  ui_try_install_postboot1_hooks(void);
 extern void s5_devlink_poll_heal(void);
 extern void s5_photo_poll_heal(void);
+extern void s5_core_drain_touch(void);
 
 /* Entry #2B: uiTSK Periodic Heartbeat (0x06475E62: BL 0x06832C1C)
  * Runs continuously inside native uiTSK (~100 Hz even when idle with zero key presses!).
@@ -2111,6 +2431,7 @@ extern void s5_photo_poll_heal(void);
  *   3. Periodically self-heals 05_postboot1 & 09_postboot5 hooks even when idle. */
 static void ui_hook_heartbeat(void) {
     (void)s5_ui_drain_injected_key();
+    s5_core_drain_touch();
     if (s_toast_commit_req) {
         s_toast_commit_req = 0u;
         s5_dmb_sy();
@@ -2447,6 +2768,8 @@ static void ui_hook_phys_dial(uint32_t *pkt) {
 /* Entry #4A: eglDestroyContext (0x064C33EE) — invalidate cached VG handles if our owning context is destroyed!
  * Called during mode switches (0x0729311A/0x07299350) AND before sleep! */
 static uint32_t ui_hook_egl_destroy_ctx(uint32_t dpy, uint32_t ctx) {
+    if (g_ui_state.gpu_ctx == ctx)
+        ui_touch_invalidate();
     s5_ui_on_egl_context_lost(dpy, ctx, 0);
     return s_next_egl_destroy_ctx ? s_next_egl_destroy_ctx(dpy, ctx) : 0u;
 }
@@ -2454,6 +2777,7 @@ static uint32_t ui_hook_egl_destroy_ctx(uint32_t dpy, uint32_t ctx) {
 /* Entry #4B: eglTerminate (0x064C111C) — invalidate ALL GPU assets & cleanly dismiss open menu on sleep/GPU reset!
  * Called by 05_postboot1 @ 0x072ED5BA / 0x072ED5FE / 0x07396004 during Sleep and GPU memory switches. */
 static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
+    ui_touch_invalidate();
     s5_ui_on_egl_context_lost(dpy, 0u, 1);
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
@@ -2473,9 +2797,14 @@ static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
 
 /* Entry #4C: eglSwapBuffers (0x064C3CDA) — OpenVG overlay before native presentation */
 static uint32_t ui_hook_egl_swap(uint32_t dpy, uint32_t surf) {
+    uint32_t epoch = s5_ui_touch_frame_begin();
+    int touch_frame = UI_TOUCH_FRAME_SKIPPED;
     if (g_ui_state.visible || g_ui_state.dialog_open || s5_ui_has_active_huds() || s5_ui_get_active_toast() != 0)
-        s5_ui_render_overlay(dpy, surf);
-    return s_next_egl_swap ? s_next_egl_swap(dpy, surf) : 0u;
+        touch_frame = s5_ui_render_overlay(dpy, surf);
+    uint32_t swapped = s_next_egl_swap ? s_next_egl_swap(dpy, surf) : 0u;
+    if (touch_frame != UI_TOUCH_FRAME_SKIPPED)
+        s5_ui_touch_frame_presented(epoch, swapped != 0u && touch_frame == UI_TOUCH_FRAME_LCD);
+    return swapped;
 }
 
 /* Entry #5: Dynamic Menu String Lookup Hooks in 05_postboot1.bin (0x073636F2 & 0x073636AC)
@@ -2517,6 +2846,11 @@ void s5_ui_init(void) {
     s_loading_owner = -1;
     s_last_commit_ms = 0u;
     s_ui_cb_depth = 0u;
+    ui_touch_invalidate();
+    s_touch_layout_writers = 0u;
+    s_touch_drawn_epoch = 0u;
+    s_touch_pending.kind = UI_TOUCH_NONE;
+    s_touch_hud = S5_UI_INVALID_HANDLE;
 #ifndef S5_HOST_TEST
     s_poll_seq = 1u;
     s_last_consumed_seq = 0u;
@@ -2577,7 +2911,17 @@ void s5_ui_install_hooks(void) {
 #endif
 }
 
+int s5_ui_touch_heartbeat_ready(void) {
+#ifdef S5_HOST_TEST
+    return 0;
+#else
+    return s_hk_ui_heartbeat != S5_HOOK_INVALID_ID;
+#endif
+}
+
 void s5_ui_shutdown(void) {
+    ui_touch_invalidate();
+    s_touch_hud = S5_UI_INVALID_HANDLE;
 #ifndef S5_HOST_TEST
     s5_ui_render_shutdown();
 #endif
