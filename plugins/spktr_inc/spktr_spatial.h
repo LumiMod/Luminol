@@ -605,8 +605,11 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
         plan->n_diff_g = ng;
     }
 
-    /* 2. In-Emulsion Scatter (core Gaussian + 3-Gaussian exponential tail, LR/HF split at 0.45 cells) */
+    /* 2. In-Emulsion Scatter (core Gaussian + 3-Gaussian exponential tail, LR/HF split at 0.45 cells).
+     * 0..100% scales scatter fraction s_amt in [0, 1]; >100% keeps s_amt=1.0 (energy-conserving)
+     * and scales physical core/tail scatter radii proportionally up to 2.0x. */
     float s_amt = (scatter_pct > 0) ? spk_clampf((float)scatter_pct * 0.01f, 0.0f, 1.0f) : 0.0f;
+    float s_rad_scale = (scatter_pct > 100) ? spk_clampf((float)scatter_pct * 0.01f, 1.0f, 2.0f) : 1.0f;
     plan->s_amount = s_amt;
     plan->scatter_active = (s_amt > 1e-5f) ? 1u : 0u;
     for (uint32_t c = 0u; c < 3u; ++c) {
@@ -629,7 +632,7 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
 
             /* 2A. Gaussian core */
             if (cw > 1e-7f) {
-                float core_um = (sc_core[c] > 0.0f) ? sc_core[c] : 0.0f;
+                float core_um = (sc_core[c] > 0.0f) ? (sc_core[c] * s_rad_scale) : 0.0f;
                 float sx = core_um * inv_ux;
                 float sy = core_um * inv_uy;
                 if (sx >= 0.45f) {
@@ -645,7 +648,7 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
 
             /* 2B. Exponential tail via exact 3-Gaussian fit */
             if (tw > 1e-7f) {
-                float tail_um = (sc_tail[c] > 0.0f) ? sc_tail[c] : 0.0f;
+                float tail_um = (sc_tail[c] > 0.0f) ? (sc_tail[c] * s_rad_scale) : 0.0f;
                 for (uint32_t m = 0u; m < 3u; ++m) {
                     float sig_um = tail_um * EXP_RATIO[m];
                     float wm     = tw * EXP_AMP[m];

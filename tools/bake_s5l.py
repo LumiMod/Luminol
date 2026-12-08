@@ -168,8 +168,19 @@ def clamp_s8(v: float) -> int:
     return -128 if iv < -128 else (127 if iv > 127 else iv)
 
 
+def truncate_utf8(text: str, max_bytes: int = 23) -> bytes:
+    """Truncate a string to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character."""
+    out = bytearray()
+    for ch in text:
+        cb = ch.encode("utf-8")
+        if len(out) + len(cb) > max_bytes:
+            break
+        out.extend(cb)
+    return bytes(out)
+
+
 def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]], str]:
-    """Parse Adobe .CUBE (9/17/33/65, with optional LUT_1D_SIZE) or Panasonic .VLT (17^3 0..4095)."""
+    """Parse Adobe .CUBE (9/17/33/65, with optional LUT_1D_SIZE / DOMAIN_MIN / DOMAIN_MAX) or Panasonic .VLT (17^3 0..4095)."""
     text = path.read_text(encoding="utf-8", errors="ignore")
     title = path.stem[:20]
     lut_n = 17
@@ -177,7 +188,7 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
     is_vlt = path.suffix.lower() == ".vlt"
     dom_min = [0.0, 0.0, 0.0]
     dom_max = [1.0, 1.0, 1.0]
-    triplets: list[tuple[float, float, float]] = []
+    raw_triplets: list[tuple[float, float, float]] = []
 
     for raw_line in text.splitlines():
         line = raw_line.lstrip("\ufeff").strip()
@@ -187,7 +198,7 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
         if upper.startswith("TITLE"):
             m = re.search(r'"([^"]+)"', line)
             if m:
-                title = m.group(1).strip()[:20]
+                title = m.group(1).strip()
             continue
         if upper.startswith("VLT_"):
             is_vlt = True
@@ -220,19 +231,45 @@ def load_cube_or_vlt(path: Path) -> tuple[int, list[tuple[float, float, float]],
             continue
         parts = line.split()
         if len(parts) >= 3:
-            r, g, b = float(parts[0]), float(parts[1]), float(parts[2])
-            if is_vlt or r > 2.0 or g > 2.0 or b > 2.0:
-                is_vlt = True
-                triplets.append((clamp01(r / 4095.0), clamp01(g / 4095.0), clamp01(b / 4095.0)))
-            else:
-                triplets.append((clamp01(r), clamp01(g), clamp01(b)))
+            raw_triplets.append((float(parts[0]), float(parts[1]), float(parts[2])))
 
     expected = lut_n * lut_n * lut_n
-    if len(triplets) < expected:
-        raise ValueError(f"{path}: expected {expected} RGB triplets for {lut_n}^3, got {len(triplets)}")
-    # Note: dom_min / dom_max normalization could be applied at sampling time; standard 0..1 assumed
-    _ = (dom_min, dom_max)
-    return lut_n, triplets[:expected], title
+    if len(raw_triplets) < expected:
+        raise ValueError(f"{path}: expected {expected} RGB triplets for {lut_n}^3, got {len(raw_triplets)}")
+    raw_triplets = raw_triplets[:expected]
+
+    # Two-pass scale detection: never switch mid-table on an occasional HDR > 1.0 float!
+    # Treat as 12-bit integer .VLT (0..4095) only when header/extension says VLT or max value > 16.0
+    # and values look integer-quantized.
+    if not is_vlt:
+        max_v = max(max(t) for t in raw_triplets)
+        if max_v > 16.0:
+            sample = raw_triplets[::max(1, len(raw_triplets) // 64)]
+            if all(abs(c - round(c)) < 1e-3 for t in sample for c in t):
+                is_vlt = True
+
+    if is_vlt:
+        triplets = [(clamp01(r / 4095.0), clamp01(g / 4095.0), clamp01(b / 4095.0)) for r, g, b in raw_triplets]
+    else:
+        triplets = [(clamp01(r), clamp01(g), clamp01(b)) for r, g, b in raw_triplets]
+
+    # If non-identity DOMAIN_MIN/DOMAIN_MAX was declared in .CUBE, remap input domain [0,1]^3 -> [dom_min, dom_max]
+    if dom_min != [0.0, 0.0, 0.0] or dom_max != [1.0, 1.0, 1.0]:
+        spans = [dom_max[i] - dom_min[i] for i in range(3)]
+        if all(s > 1e-6 for s in spans):
+            base_sampler = make_rgb_sampler(lut_n, triplets)
+            remapped: list[tuple[float, float, float]] = []
+            denom = float(max(1, lut_n - 1))
+            for bi in range(lut_n):
+                b_u = (bi / denom - dom_min[2]) / spans[2]
+                for gi in range(lut_n):
+                    g_u = (gi / denom - dom_min[1]) / spans[1]
+                    for ri in range(lut_n):
+                        r_u = (ri / denom - dom_min[0]) / spans[0]
+                        remapped.append(base_sampler(r_u, g_u, b_u))
+            triplets = remapped
+
+    return lut_n, triplets, title
 
 
 def make_rgb_sampler(lut_n: int, triplets: list[tuple[float, float, float]]) -> Callable[[float, float, float], tuple[float, float, float]]:
@@ -416,7 +453,7 @@ def bake_s5l_bytes(
 
     body = beef_block + ycbcr_block
     crc = zlib.crc32(body) & 0xFFFFFFFF
-    title_bytes = title.encode("utf-8")[:23]
+    title_bytes = truncate_utf8(title, 23)
     title_padded = title_bytes + b"\x00" * (24 - len(title_bytes))
     ycbcr_flag = S5L_FLAG_YCBCR17 if grid_size == 17 else S5L_FLAG_YCBCR33
     hdr = struct.pack(
@@ -428,10 +465,12 @@ def bake_s5l_bytes(
         title_padded,
         b"\x00" * 23 + bytes([style]),
     )
-    assert len(hdr) == S5L_HEADER_SIZE
+    if len(hdr) != S5L_HEADER_SIZE:
+        raise RuntimeError(f"S5L header size mismatch: {len(hdr)} != {S5L_HEADER_SIZE}")
     data = hdr + body
     expected_total = S5L_TOTAL_SIZE if grid_size == 17 else S5L33_TOTAL_SIZE
-    assert len(data) == expected_total
+    if len(data) != expected_total:
+        raise RuntimeError(f"S5L total size mismatch: {len(data)} != {expected_total}")
     return data
 
 

@@ -53,6 +53,7 @@ typedef struct {
     uint32_t         up_wbuf_cap;
     uint32_t         up_wbuf_len;
     char             up_name[LAB_LUT_NAME_CAP];
+    char             up_fname83[16];
     char             up_path[32];
 
     /* Stats */
@@ -273,11 +274,34 @@ static int lab_lut_rename_slot(LabLutState *st, uint32_t sid, const char *name, 
     return 0;
 }
 
+static int lab_lut_fname_in_use(const LabLutState *st, const char *fname83, uint32_t skip_sid) {
+    if (!st || !fname83 || !fname83[0]) return 0;
+    for (uint32_t i = 0u; i < LAB_LUT_MAX_SLOTS; ++i) {
+        if (i == skip_sid || !st->slots[i].used || !st->slots[i].fname83[0]) continue;
+        if (lab_lut_str_eq_ci(st->slots[i].fname83, fname83))
+            return 1;
+    }
+    return 0;
+}
+
+static void lab_lut_alloc_unique_fname(const LabLutState *st, uint32_t pref_sid, int is_vlt, char out[16]) {
+    lab_lut_make_slot_fname(out, pref_sid, is_vlt);
+    if (!lab_lut_fname_in_use(st, out, pref_sid))
+        return;
+    for (uint32_t cand = 0u; cand < 99u; ++cand) {
+        lab_lut_make_slot_fname(out, cand, is_vlt);
+        if (!lab_lut_fname_in_use(st, out, pref_sid))
+            return;
+    }
+}
+
 static int lab_lut_delete_slot(LabLutState *st, uint32_t sid) {
     if (!st || sid >= LAB_LUT_MAX_SLOTS) return -1;
     lab_lut_refresh(st);
-    if (st->slots[sid].used && st->slots[sid].fname83[0])
+    if (st->slots[sid].used && st->slots[sid].fname83[0] &&
+        !lab_lut_fname_in_use(st, st->slots[sid].fname83, sid)) {
         lab_lut_truncate_sd_file(st, st->slots[sid].fname83);
+    }
     st->slots[sid].used       = 0u;
     st->slots[sid].file_size  = 0u;
     st->slots[sid].fname83[0] = '\0';
@@ -290,9 +314,16 @@ static int lab_lut_rearrange_slots(LabLutState *st, uint32_t a, uint32_t b) {
     if (!st || a >= LAB_LUT_MAX_SLOTS || b >= LAB_LUT_MAX_SLOTS) return -1;
     lab_lut_refresh(st);
     if (a != b) {
-        LabLutSlot tmp = st->slots[a];
-        st->slots[a] = st->slots[b];
-        st->slots[b] = tmp;
+        /* Official LUMIX Lab C2553l7.java performs insert-shift (not a 2-slot swap) */
+        LabLutSlot moved = st->slots[a];
+        if (a < b) {
+            for (uint32_t i = a; i < b; ++i)
+                st->slots[i] = st->slots[i + 1u];
+        } else {
+            for (uint32_t i = a; i > b; --i)
+                st->slots[i] = st->slots[i - 1u];
+        }
+        st->slots[b] = moved;
         lab_lut_save_idx(st);
     }
     return 0;
@@ -393,9 +424,8 @@ static int lab_lut_upload_chunk(LabLutState *st, const uint8_t *data, uint32_t l
             }
         }
         st->up_is_vlt = (uint8_t)is_vlt;
-        char fn[16];
-        lab_lut_make_slot_fname(fn, st->up_slot, is_vlt);
-        lab_lut_make_path(st->up_path, fn);
+        lab_lut_alloc_unique_fname(st, st->up_slot, is_vlt, st->up_fname83);
+        lab_lut_make_path(st->up_path, st->up_fname83);
         if (st->api->file_open(st->up_path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &st->up_fd) != 0) {
             st->up_pending = 0u;
             return -1;
@@ -448,9 +478,9 @@ static int lab_lut_upload_chunk(LabLutState *st, const uint8_t *data, uint32_t l
         lab_lut_free_wbuf(st);
 
         LabLutSlot *s = &st->slots[st->up_slot];
-        char new_fn[16];
-        lab_lut_make_slot_fname(new_fn, st->up_slot, st->up_is_vlt);
-        if (s->used && s->fname83[0] && !lab_lut_str_eq_ci(s->fname83, new_fn)) {
+        if (s->used && s->fname83[0] &&
+            !lab_lut_str_eq_ci(s->fname83, st->up_fname83) &&
+            !lab_lut_fname_in_use(st, s->fname83, st->up_slot)) {
             /* Clean up prior file when overwriting a slot with a different extension/name */
             lab_lut_truncate_sd_file(st, s->fname83);
         }
@@ -459,7 +489,7 @@ static int lab_lut_upload_chunk(LabLutState *st, const uint8_t *data, uint32_t l
         s->is_vlt     = st->up_is_vlt;
         s->base_style = 40u;
         s->file_size  = st->up_written;
-        lab_copy_str(s->fname83, sizeof(s->fname83), new_fn, 15u);
+        lab_copy_str(s->fname83, sizeof(s->fname83), st->up_fname83, 15u);
         lab_copy_str(s->name, LAB_LUT_NAME_CAP, st->up_name, LAB_LUT_NAME_CAP);
         lab_lut_save_idx(st);
         st->up_pending = 0u;

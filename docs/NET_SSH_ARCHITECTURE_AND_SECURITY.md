@@ -101,14 +101,14 @@ flowchart LR
 
 #### 4. 轻量级 S5Wire v2.0 远程调试协议与扩展指令引擎：[s5_ssh_proto.h](../plugins/netssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../plugins/netssh_inc/s5_ssh_cmds.h)、[s5_ssh_debug.h](../plugins/netssh_inc/s5_ssh_debug.h)、[netssh.c](../plugins/netssh.c)
 - **极简帧化明文协议（S5Wire v2.0，无加密层）**：
-  - 帧格式 `[4B LE len][1B type][payload]`，支持 `S5_FRM_AUTH (0x01)`、`S5_FRM_EXEC (0x02)`、`S5_FRM_DATA (0x03)`、`S5_FRM_EOF (0x04)`、`S5_FRM_EXIT (0x05)`、`S5_FRM_ERR (0x06)`。
-  - **认证与全局跨会话退避防爆破**：口令校验使用恒定时间 `ssh_ct_eq()`；`auth_fails` 与 `auth_lockout_ticks` 驻留在全局 `SshServer` 结构体上，跨连接累积计数（连续 5 次失败全服锁定 30s，10 次及以上锁定 120s），连接成功认证即清零；支持握手 30s / 空闲 300s 自动超时，并在会话中断/插件卸载时清理 `cmd_mode` 防止误触发挂起重启。
+  - 8 字节二进制帧头 `<HBBI`：`[2B LE magic 0x3553][1B type][1B flags][4B LE len][payload]`（单帧载荷上限 `4,088 B`），支持 `S5_FRM_AUTH (0x01)`、`S5_FRM_EXEC (0x02)`、`S5_FRM_DATA (0x03)`、`S5_FRM_STDERR (0x04)`、`S5_FRM_EOF (0x05)`、`S5_FRM_EXIT (0x06)`、`S5_FRM_ERR (0x07)`。
+  - **认证与全局跨会话退避防爆破**：口令校验使用恒定时间 `ssh_ct_eq()`；`auth_fails` 与 `auth_lockout_ticks`（基于 RTOS 1 ms 单调时钟 `0x08AB6394`）驻留在全局 `SshServer` 结构体上，跨连接累积计数（连续 5 次失败全服锁定 30s，10 次及以上锁定 120s），连接成功认证即清零；`A:\SSH.CFG` 支持 512 B 注释/配置读取；支持握手 30s / 空闲 300s 自动超时，并在会话中断/插件卸载时清理 `cmd_mode` 防止误触发挂起重启。
   - 严格限定在相机独立热点或受信局域网内使用，搭配 PC 端 CLI [tools/s5_ssh_dev.py](../tools/s5_ssh_dev.py) 完成全部交互。
 - **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h`，全量驻留 `.s5p`，0 B 占用 `S5_DK.BIN` 与 NAND 底包）**：
   - **系统、插件与文件**：`status`、`reboot`、`get_file`、`send_file`、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`plg_list`、`plg_load`、`plg_unload`。
   - **相机参数与控制**：`cam_info`（固件 BCD、RTOS 运行时间、RTC 时钟、照片格调、实时 LUT 槽位/LCD/HDMI 辅助、系统频率、驱动拨盘 ADC、语言与更新菜单门控）、`cam_set`（实时调整 `photo_style / lut_slot / va_lcd / va_hdmi / sys_freq`）、`toast`（在相机 LCD 弹出提示条）、`ui`（查询/打开/关闭 Luminol 控制中心）、`beep`（触发原生 0..27 提示音）、`kv_flush`（立刻落盘 A/B KV 存储）。
   - **内存读取与红线保护热补丁**：`mem_read`（别名 `hexdump`，1..4096 B 十六进制+ASCII 转储，地址上限安全封顶至 `0xFFFE0000`）、`peek`（8/16/32 位对齐单值读取）、`mem_dump`（1 B..1 MiB 原始二进制流式导出）、`patch` / `poke`（支持 1..64 B 写入，强制经由 **49 区间 Safe-Updater/Ch4 硬件红线防火墙**，同时规范化 High-VA `0x80..0xBF` 别名防绕过，并硬拦截 BootEnv / BootGuard / 活体 `s5_net` SHM / `20_osdover`；写入前自动备份原字节至 32 槽回滚表，写后自动维护 `dcache_clean` + High-VA 低别名 `dcache_clean_inv` + 代码区 `icache_sync_smp`）、`patch_list`、`patch_undo <id|all>`（逆序原子恢复并同步缓存）。
-  - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 BootEnv/DevKit/SHM/堆/红线地址；探针计数与序号均采用原子递增。
+  - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 Arena 2（`0x070DD000..0x07267000`）/ BootEnv / DevKit / SHM / 堆 / 红线地址；探针计数与序号均采用原子递增。
   - **日志诊断**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk|ui|lut|neon]`（快捷读取 SD 卡诊断日志，自动 `A:\ -> B:\` 回退）。
 - **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络调试」，提供「网络层总开关」「调试服务(明文)」「服务端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
 
@@ -155,7 +155,7 @@ if (s_api->net_is_enabled()) {
 | 安全维度 | 具体防护机制 | 验证方式与结果 |
 | :--- | :--- | :--- |
 | **1. 固件刷写与校准零风险** | 仅允许改动 `[03] program`（Stage-1 引导）与 `[30] rootfs1`（`+4` 文件：`s5netd` + `S99-s5netd` + `s5_sae.ko` + `hostapd_sae`）；其余 **46/48 分区（含全部 23 个不可解锁硬红线分区：bootloader、EEPROM 校准、`usbcharge` MCU、DTB 等）0 字节差异**；`03_program` 全部 48/48 核心保护区与机内 Safe-To-Flash 硬门禁（`0x070F8000`）完好；校准保活位 `0x00010004` 完整保留。 | `safe-updater --strict --allow-partition rootfs1` → **`SAFE TO FLASH`（FAIL=0, WARN=0）**；全量 48 分区字节比对 + `verify_s5_sae.py --strict` 通过。 |
-| **2. Linux 启动链防卡死与 FD 隔离** | `S99-s5netd` 严格 LF 换行、`0755 root:root`，具备 `! pgrep -x s5netd` 防重入保护，在 `S03-modules`（加载 `cpu_iccdrv`）与 `S20urandom` 之后以 `&` 后台拉起并立即 `exit 0`；`stop` 使用 `pkill -x s5netd`；所有打开的 FD 均设 `O_CLOEXEC`/`SOCK_CLOEXEC`/`FD_CLOEXEC`，子进程 `execve` 前清关 `3..63` 防止敏感设备句柄泄漏。 | `build_net_firmware.py` 逐文件权限审计 + 独立子代理审核通过。 |
+| **2. Linux 启动链防卡死与 FD 隔离** | `S99-s5netd` 严格 LF 换行、`0755 root:root`，具备防重入保护，在 `S03-modules`（加载 `cpu_iccdrv`）与 `S20urandom` 之后以 `&` 后台拉起并立即 `exit 0`；`stop` 向 `s5netd` 发送 `SIGTERM` 并最多等待 `4 s`（80 × 50 ms）让守护进程完成 AP/BLE/`s5_sae.ko` 优雅清理后才兜底 `SIGKILL`；所有打开的 FD 均设 `O_CLOEXEC`/`SOCK_CLOEXEC`/`FD_CLOEXEC`，子进程 `execve` 前清关 `3..63` 防止敏感设备句柄泄漏。 | `build_net_firmware.py` 逐文件权限审计 + 独立子代理审核通过。 |
 | **3. 跨核内存与缓存一致性** | 共享区 `0x87A00000..0x87A5FFFF`（384 KiB）与 Linux 47 MiB RAM（`0x80200000..0x830FFFFF`）、`slram0/1`、`cpu_iccdrv/icsm` 完全不重叠；RTOS 经 `0x00011C02` 非缓存映射访问控制面与描述符环、经 Cached Low-VA 访问 Plan A 零拷贝池，Linux 经 `/dev/mem (O_SYNC)` 访问；启用前清低 VA 缓存别名 `0x07A00000..0x07A5FFFF`；双核均执行 `dmb sy` 屏障与 `head < cap && tail < cap` 越界防护。 | `02_loader3` 页表、`07_postboot3` 单次加载逻辑与 `28_dtb.bin` 反汇编验证 + QEMU 全链路验证。 |
 | **4. 显式关闭严格零开销** | 默认 `net_en = 0`。关闭时 `s5_net_poll()` 首分支立即返回，0 次 ICC 写入、0 次 `0x87A00000` 读写；Linux `s5netd` 阻塞睡眠在内核 `read(/dev/icc2)`，0% CPU、0 socket、0 `/dev/mem`，且卸载 `s5_sae.ko` 回收内核补丁与 1 MiB DMA 缓冲。 | QEMU Test 1 实证：多轮轮询 **0 次 ICC 门铃**、`0x87A00000` `0xA5` 哨兵字节 100% 未触碰。 |
 | **5. 协议内存安全与抗远程溢出** | 帧头长度严格上界拦截（`S5_FRM_EXEC` 拒绝 `len >= 256`，单帧上限校验），`cmd_next_tok()` 拒绝超长 token 静默截断，内存读取地址封顶 `0xFFFE0000`，`trace_add`/`call` 仅放行核验代码区间并叠加 `s5_addr_is_protected()` High-VA 规范化检查。 | Host 单测 + QEMU `test_netssh_qemu.py` 回归验证通过。 |
@@ -183,7 +183,7 @@ if (s_api->net_is_enabled()) {
 | 产物 | 关键指标 | 安全门禁结果 |
 | :--- | :--- | :--- |
 | `out/S5___V29_DEVKIT_NET.bin` | `90,238,464 B`；46/48 分区与官方 0B 差异；`[30] rootfs1` 仅精确 `+4` 文件（`s5netd` + `S99-s5netd` + `s5_sae.ko` + `hostapd_sae`） | `safe-updater --strict --allow-partition rootfs1`: **`SAFE TO FLASH` (FAIL=0, WARN=0)** |
-| `build/s5netd` | **~23 KiB** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，v2 支持 TCP 12 槽 + UDP 6 槽/实际端口回传 + Plan A 固定槽位零拷贝 + **Plan B `SEND_PHYS` + `/proc/s5_dma` 缓存直发** + `/dev/stpbt` 蓝牙 HCI H4 / 原始 31B BLE 广播 + 独立 `ap0` 5 GHz VHT80 WPA3-SAE/WPA2-PSK AP 控制，空闲按需释放 1 MiB DMA 缓冲并卸载 `s5_sae.ko`） | 0 VFP/NEON，0 Thumb，ARM EABI 系统调用 + `O_CLOEXEC` 核验通过 |
+| `build/s5netd` | **~28 KiB** 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，v2 支持 TCP 12 槽 + UDP 6 槽/实际端口回传 + Plan A 固定槽位零拷贝 + **Plan B `SEND_PHYS` + `/proc/s5_dma` 缓存直发** + `/dev/stpbt` 蓝牙 HCI H4 / 原始 31B BLE 广播 + 独立 `ap0` 5 GHz VHT80 WPA3-SAE/WPA2-PSK AP 控制，空闲按需释放 1 MiB DMA 缓冲并卸载 `s5_sae.ko`） | 0 VFP/NEON，0 Thumb，ARM EABI 系统调用 + `O_CLOEXEC` 核验通过 |
 | `build/s5_sae.ko` | Linux 3.18 ARMv7 内核模块（10 处 `wlan_gen3.ko` 补丁点 + `/proc/s5_dma`，`rmmod` 完整还原） | `verify_s5_sae.py --strict`：`nm -u == ["kallsyms_lookup_name", "printk"]`，Zero-FPU，重定位与补丁点校验全部通过 |
 | `out/S5_DK.BIN` | 256 KiB 模块化核心（含原生 FDL 矢量字库、多插件引用计数 `s5_net`、384 KiB SHM 与 `4.53 MiB` PB3 兜底堆隔离） | `Zero-FPU=OK`（`$t/$a/$d` 精确审计），`Zero-ARM-BLX=OK`，`max_stack <= 1024 B` |
 | `out/mods/netssh.s5p` | 独立轻量级 S5Wire v2.0 无线调试插件（含扩展指令、`udp_echo` 零拷贝路径、384 KiB SHM 防火墙、全局认证退避锁定与 `register_deinit` 热卸载安全清理） | `Zero-FPU=OK`，`Zero-ARM-BLX=OK`，`max_stack <= 1024 B`，FAT32 8.3 门禁通过 |

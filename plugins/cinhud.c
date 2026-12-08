@@ -425,7 +425,7 @@ static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode, int is
     }
 }
 
-static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_rec) {
+static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_vid, int is_rec) {
     if (vw < 64 || vh < 64)
         return;
     /* 1. Battery voltage (10 mV/count @ 0x062A9200) */
@@ -549,16 +549,20 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
     bar_w += 14;
     if (bar_w > vw - 24) bar_w = vw - 24;
 
-    /* Centered strictly inside active 16:9 live picture frame (y=50..590 LCD, y=96..672 EVF) */
-    int32_t vid_h = (vw * 9) / 16;
-    if (vid_h > vh) vid_h = vh;
-    int32_t vid_y0 = (vh - vid_h) / 2;
+    /* Centered inside the real active picture frame (handles 3:2 Open Gate, 4:3, 16:9, 17:9) */
+    int32_t ax = 0, ay = 0, aw = vw, ah = vh;
+    ch_get_active_frame_rect(vw, vh, is_vid, is_rec, &ax, &ay, &aw, &ah);
 
     int32_t bar_h = 32;
-    int32_t bar_x = (vw - bar_w) / 2;
+    if (bar_w > vw - 16) bar_w = vw - 16;
+    int32_t bar_x = ax + (aw - bar_w) / 2;
+    if (bar_x < 8) bar_x = 8;
+    if (bar_x + bar_w > vw - 8) bar_x = vw - 8 - bar_w;
     int32_t bar_y = (s_telem_pos == TELEM_BOTTOM)
-                    ? (vid_y0 + vid_h - bar_h - 8)
-                    : (vid_y0 + 8);
+                    ? (ay + ah - bar_h - 8)
+                    : (ay + 8);
+    if (bar_y < 8) bar_y = 8;
+    if (bar_y + bar_h > vh - 8) bar_y = vh - 8 - bar_h;
 
     uint32_t bd_col = is_hot ? RGBA_PILL_HOT_BD : RGBA_PILL_BD;
     s_api->gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 6, RGBA_PILL_BG);
@@ -569,51 +573,57 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
 
     int32_t cx = bar_x + 14;
     int32_t ty = bar_y + 7;
+    int32_t max_x = bar_x + bar_w - 8;
 
     /* Segment 1: Battery */
-    s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, batt_dot);
-    cx += 14;
-    s_api->gfx_draw_text(cx, ty, 1u, batt_cid, batt_str);
-    cx += batt_w;
-    if (bt_w > 0) {
-        cx += 8;
-        s_api->gfx_draw_text(cx, ty, 1u, bt_cid, bt_str);
-        cx += bt_w;
+    if (cx + 14 + batt_w <= max_x) {
+        s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, batt_dot);
+        cx += 14;
+        s_api->gfx_draw_text(cx, ty, 1u, batt_cid, batt_str);
+        cx += batt_w;
+        if (bt_w > 0 && cx + 8 + bt_w <= max_x) {
+            cx += 8;
+            s_api->gfx_draw_text(cx, ty, 1u, bt_cid, bt_str);
+            cx += bt_w;
+        }
     }
 
-    /* Divider 1 */
-    cx += 10;
-    s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
-    cx += 11;
-
-    /* Segment 2: Overheat-governing S/B thermistors */
-    if (is_hot) {
-        s_api->gfx_fill_rrect(cx, bar_y + 3, hot_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
-        s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, hot_str);
-        cx += hot_w + 16;
-    } else {
-        s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, therm_dot);
-        cx += 14;
-        s_api->gfx_draw_text(cx, ty, 1u, s_cid, s_str);
-        cx += s_w + 8;
-        s_api->gfx_draw_text(cx, ty, 1u, b_cid, b_str);
-        cx += b_w;
+    /* Divider 1 + Segment 2: Overheat-governing S/B thermistors */
+    if (cx + 21 + seg2_w <= max_x) {
+        cx += 10;
+        s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
+        cx += 11;
+        if (is_hot) {
+            s_api->gfx_fill_rrect(cx, bar_y + 3, hot_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
+            s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, hot_str);
+            cx += hot_w + 16;
+        } else {
+            s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, therm_dot);
+            cx += 14;
+            s_api->gfx_draw_text(cx, ty, 1u, s_cid, s_str);
+            cx += s_w + 8;
+            s_api->gfx_draw_text(cx, ty, 1u, b_cid, b_str);
+            cx += b_w;
+        }
     }
 
     /* Segment 3: REC timer or standby badges */
     if (bdg_w > 0) {
-        if (is_hot && is_rec) {
-            cx += 10;
-        } else {
-            cx += 10;
-            s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
-            cx += 11;
-        }
-        if (is_rec) {
-            s_api->gfx_fill_rrect(cx, bar_y + 3, bdg_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
-            s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, badge_str);
-        } else {
-            s_api->gfx_draw_text(cx, ty, 1u, S5_UI_COL_CYAN, badge_str);
+        int32_t gap = (is_hot && is_rec) ? 10 : 21;
+        if (cx + gap + seg3_w <= max_x) {
+            if (is_hot && is_rec) {
+                cx += 10;
+            } else {
+                cx += 10;
+                s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
+                cx += 11;
+            }
+            if (is_rec) {
+                s_api->gfx_fill_rrect(cx, bar_y + 3, bdg_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
+                s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, badge_str);
+            } else {
+                s_api->gfx_draw_text(cx, ty, 1u, S5_UI_COL_CYAN, badge_str);
+            }
         }
     }
 }
@@ -652,7 +662,7 @@ static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (s_aspect != ASPECT_OFF)
         ch_render_aspect_guides(vp_w, vp_h, s_aspect, is_vid, is_rec);
     if (s_telem_pos != TELEM_OFF)
-        ch_render_telemetry_bar(vp_w, vp_h, is_rec);
+        ch_render_telemetry_bar(vp_w, vp_h, is_vid, is_rec);
     if (s_rec_frame && is_rec)
         ch_render_rec_frame(vp_w, vp_h);
 }
@@ -689,6 +699,16 @@ static void ch_sync_hud_vis(void) {
 static void ch_hook_heartbeat(void) {
     if (!s_deinited && s_api && s_hud_handle >= 0) {
         uint32_t now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
+        /* Always track REC rising edge on heartbeat so starting REC while a menu is open
+         * captures the true start time without lagging until menu exit. */
+        if (ch_rd8(VA_OSD_MOVIE_REC) == 1u) {
+            if (!s_rec_was_on) {
+                s_rec_was_on = 1u;
+                s_rec_t0_ms  = now_ms;
+            }
+        } else if (s_rec_was_on) {
+            s_rec_was_on = 0u;
+        }
         if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
             s_last_hb_ms = now_ms;
             int want = ch_want_hud_visible();

@@ -21,7 +21,7 @@
 #define S5_HEAP_PERSIST_MAGIC   0x50483553u       /* "S5HP" */
 
 #define S5_HEAP_MAX_ALLOCS      128u
-#define S5_HEAP_MAX_FREE        128u
+#define S5_HEAP_MAX_FREE        (S5_HEAP_MAX_ALLOCS + 1u)
 
 typedef struct {
     uint32_t magic;
@@ -430,12 +430,14 @@ void *s5_heap_alloc_for_owner(uint32_t size, uint32_t align, int32_t owner_slot)
 }
 
 void *s5_heap_alloc(uint32_t size, uint32_t align) {
-    int32_t owner = s_heap_loading_owner;
+    int32_t owner;
 #ifndef S5_HOST_TEST
-    if (owner < 0) {
-        uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
-        owner = s5_plugin_find_owner_by_pc(caller_pc);
-    }
+    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    owner = s5_plugin_find_owner_by_pc(caller_pc);
+    if (owner < 0)
+        owner = s_heap_loading_owner;
+#else
+    owner = s_heap_loading_owner;
 #endif
     return s5_heap_alloc_for_owner(size, align, owner);
 }

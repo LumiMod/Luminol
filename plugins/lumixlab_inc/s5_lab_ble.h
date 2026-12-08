@@ -44,6 +44,21 @@
 #define LAB_CH_TIME_INFO          22u
 #define LAB_CH_ACTION_MODE        23u
 #define LAB_CH_ACTION_MODE_RES    24u
+/* Extended write characteristics appended after #24 (preserves existing ATT handles 0x0012..0x0042!)
+ * Required because LUMIX Lab H5/j.java calls .setWriteType(1) WITHOUT null checks on these! */
+#define LAB_CH_SET_WIFI_BAND      25u
+#define LAB_CH_SHUTTER_ACTION     26u /* bd2014d1-be15-4fab-9f47-4d10437f3a89 (SHUTTER_ACTION in H5/d.java) */
+#define LAB_CH_AUTO_XFER_START    27u
+#define LAB_CH_GPS_INFO           28u
+#define LAB_CH_GPS_START_CMD      29u
+#define LAB_CH_IMG_XFER_ACT       30u
+#define LAB_CH_LIVE_SSID          31u
+#define LAB_CH_LIVE_PASS          32u
+#define LAB_CH_LIVE_QUALITY       33u
+#define LAB_CH_LIVE_URL           34u
+#define LAB_CH_LIVE_ACTION        35u
+#define LAB_CH_AUTO_XFER_NOTIFY   36u /* 52f8c131-dd62-4e34-9283-3086db261fad (AUTO_TRANSFER_START_NOTIFY) */
+#define LAB_CH_GPS_NOTIFY         37u /* 437e6512-321a-4a94-9281-fab1bff49a91 (GPS_ACTION_NOTIFICATION) */
 
 typedef struct {
     const S5CoreApi *api;
@@ -58,7 +73,9 @@ typedef struct {
     uint8_t          ap_notified;     /* 1 after AP_STATE=0x01 notification sent */
     uint8_t          wpa2_requested;  /* 1 if phone wrote BLE_CTRL_S={0x02} */
     uint8_t          net_held;        /* 1 while BLE holds an s5_net refcount */
-    uint8_t          pad_ble[3];
+    uint8_t          wifi_5g_en;      /* Mirrored from s_ap_5g: 1=5GHz, 0=2.4GHz */
+    uint8_t          wifi_band_dirty; /* 1 when phone wrote SET_WIFI_FREQUENCY_BAND */
+    uint8_t          auto_xfer_setting; /* 0x01=ON, 0x02=OFF (default 0x02) */
 
     uint8_t          pub_mac[6];      /* MSB-first 6-byte BD_ADDR; pub_mac[2..5] = 4B PublicBTAddr */
     uint8_t          xor_key[4];      /* INITIAL_INFORM 4-byte scramble key */
@@ -79,7 +96,7 @@ static const uint8_t k_lab_gatt_svc_le[16] = {
     0x6Au, 0x4Eu, 0x44u, 0x83u, 0x85u, 0x1Bu, 0xE7u, 0x1Fu
 };
 
-static const S5GattCharDef k_lab_gatt_chars[24] = {
+static const S5GattCharDef k_lab_gatt_chars[37] = {
     /* 1: INITIAL_INFORM 239c7203-922f-43e9-bdf1-6d1fedf6f43f */
     { LAB_CH_INITIAL_INFORM, S5_GATT_PROP_READ, 0u,
       { 0x3Fu, 0xF4u, 0xF6u, 0xEDu, 0x1Fu, 0x6Du, 0xF1u, 0xBDu, 0xE9u, 0x43u, 0x2Fu, 0x92u, 0x03u, 0x72u, 0x9Cu, 0x23u } },
@@ -116,8 +133,8 @@ static const S5GattCharDef k_lab_gatt_chars[24] = {
     /* 12: WIFI_PASSWORD 42d509f7-f122-4816-92d1-5e402d9453cb */
     { LAB_CH_WIFI_PASS, S5_GATT_PROP_READ, 0u,
       { 0xCBu, 0x53u, 0x94u, 0x2Du, 0x40u, 0x5Eu, 0xD1u, 0x92u, 0x16u, 0x48u, 0x22u, 0xF1u, 0xF7u, 0x09u, 0xD5u, 0x42u } },
-    /* 13: READ_WIFI_FREQUENCY_BAND 419010c2-3a85-47d6-9e71-a1ea58ced881 */
-    { LAB_CH_WIFI_BAND, S5_GATT_PROP_READ, 0u,
+    /* 13: READ_WIFI_FREQUENCY_BAND 419010c2-3a85-47d6-9e71-a1ea58ced881 (allow write so iOS 5G toggle works) */
+    { LAB_CH_WIFI_BAND, S5_GATT_PROP_READ | S5_GATT_PROP_WRITE | S5_GATT_PROP_WRITE_NR, 0u,
       { 0x81u, 0xD8u, 0xCEu, 0x58u, 0xEAu, 0xA1u, 0x71u, 0x9Eu, 0xD6u, 0x47u, 0x85u, 0x3Au, 0xC2u, 0x10u, 0x90u, 0x41u } },
     /* 14: CAMERA_DESTINATION e08508ea-b4f8-4a22-8025-b1f22748e8e4 */
     { LAB_CH_CAM_DEST, S5_GATT_PROP_READ, 0u,
@@ -152,12 +169,69 @@ static const S5GattCharDef k_lab_gatt_chars[24] = {
     /* 24: ACTION_MODE_RESULT 6c875728-7636-425e-818a-f1d93a39e075 */
     { LAB_CH_ACTION_MODE_RES, S5_GATT_PROP_NOTIFY, 0u,
       { 0x75u, 0xE0u, 0x39u, 0x3Au, 0xD9u, 0xF1u, 0x8Au, 0x81u, 0x5Eu, 0x42u, 0x36u, 0x76u, 0x28u, 0x57u, 0x87u, 0x6Cu } },
+    /* 25: SET_WIFI_FREQUENCY_BAND e1e91dde-ad9b-4887-9cee-07a8284bdc16 (Camera 5GHz toggle!) */
+    { LAB_CH_SET_WIFI_BAND, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x16u, 0xDCu, 0x4Bu, 0x28u, 0xA8u, 0x07u, 0xEEu, 0x9Cu, 0x87u, 0x48u, 0x9Bu, 0xADu, 0xDEu, 0x1Du, 0xE9u, 0xE1u } },
+    /* 26: SHUTTER_ACTION bd2014d1-be15-4fab-9f47-4d10437f3a89 */
+    { LAB_CH_SHUTTER_ACTION, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x89u, 0x3Au, 0x7Fu, 0x43u, 0x10u, 0x4Du, 0x47u, 0x9Fu, 0xABu, 0x4Fu, 0x15u, 0xBEu, 0xD1u, 0x14u, 0x20u, 0xBDu } },
+    /* 27: AUTO_TRANSFER_START_CMD 09b2bddf-452b-48e8-96de-92954f48c21b */
+    { LAB_CH_AUTO_XFER_START, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x1Bu, 0xC2u, 0x48u, 0x4Fu, 0x95u, 0x92u, 0xDEu, 0x96u, 0xE8u, 0x48u, 0x2Bu, 0x45u, 0xDFu, 0xBDu, 0xB2u, 0x09u } },
+    /* 28: GPS_INFORMATION 565b4253-8bac-46ae-8c5d-ec6f94fc8714 */
+    { LAB_CH_GPS_INFO, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x14u, 0x87u, 0xFCu, 0x94u, 0x6Fu, 0xECu, 0x5Du, 0x8Cu, 0xAEu, 0x46u, 0xACu, 0x8Bu, 0x53u, 0x42u, 0x5Bu, 0x56u } },
+    /* 29: GPS_ACTION_START_CMD c289b6a4-b9ee-49ab-ab06-7099bb5edaa8 */
+    { LAB_CH_GPS_START_CMD, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xA8u, 0xDAu, 0x5Eu, 0xBBu, 0x99u, 0x70u, 0x06u, 0xABu, 0xABu, 0x49u, 0xEEu, 0xB9u, 0xA4u, 0xB6u, 0x89u, 0xC2u } },
+    /* 30: IMAGE_TRANSFER_ACTION 72ef8930-887b-47b2-bab0-a2cbbd657300 */
+    { LAB_CH_IMG_XFER_ACT, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x00u, 0x73u, 0x65u, 0xBDu, 0xCBu, 0xA2u, 0xB0u, 0xBAu, 0xB2u, 0x47u, 0x7Bu, 0x88u, 0x30u, 0x89u, 0xEFu, 0x72u } },
+    /* 31: SSID 1641e3dc-b07e-4028-b5dc-d09e591b576a */
+    { LAB_CH_LIVE_SSID, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x6Au, 0x57u, 0x1Bu, 0x59u, 0x9Eu, 0xD0u, 0xDCu, 0xB5u, 0x28u, 0x40u, 0x7Eu, 0xB0u, 0xDCu, 0xE3u, 0x41u, 0x16u } },
+    /* 32: AP_PASSWORD_APS 3a42969f-2c83-4a1f-a140-b8f4d08e6062 */
+    { LAB_CH_LIVE_PASS, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x62u, 0x60u, 0x8Eu, 0xD0u, 0xF4u, 0xB8u, 0x40u, 0xA1u, 0x1Fu, 0x4Au, 0x83u, 0x2Cu, 0x9Fu, 0x96u, 0x42u, 0x3Au } },
+    /* 33: SET_QUALITY 3ee36c7f-0e48-4c47-8446-04b103b771c5 */
+    { LAB_CH_LIVE_QUALITY, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xC5u, 0x71u, 0xB7u, 0x03u, 0xB1u, 0x04u, 0x46u, 0x84u, 0x47u, 0x4Cu, 0x48u, 0x0Eu, 0x7Fu, 0x6Cu, 0xE3u, 0x3Eu } },
+    /* 34: SERVER_URL 5c565e17-8fba-4aec-b863-32b9b318bfbd */
+    { LAB_CH_LIVE_URL, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0xBDu, 0xBFu, 0x18u, 0xB3u, 0xB9u, 0x32u, 0x63u, 0xB8u, 0xECu, 0x4Au, 0xBAu, 0x8Fu, 0x17u, 0x5Eu, 0x56u, 0x5Cu } },
+    /* 35: LIVE_STREAMING_ACTION ed38e89c-0a0c-4e0b-a3f5-ee0ef2e7fb68 */
+    { LAB_CH_LIVE_ACTION, S5_GATT_PROP_WRITE_NR | S5_GATT_PROP_WRITE, 0u,
+      { 0x68u, 0xFBu, 0xE7u, 0xF2u, 0x0Eu, 0xEEu, 0xF5u, 0xA3u, 0x0Bu, 0x4Eu, 0x0Cu, 0x0Au, 0x9Cu, 0xE8u, 0x38u, 0xEDu } },
+    /* 36: AUTO_TRANSFER_START_NOTIFY 52f8c131-dd62-4e34-9283-3086db261fad */
+    { LAB_CH_AUTO_XFER_NOTIFY, S5_GATT_PROP_NOTIFY, 0u,
+      { 0xADu, 0x1Fu, 0x26u, 0xDBu, 0x86u, 0x30u, 0x83u, 0x92u, 0x34u, 0x4Eu, 0x62u, 0xDDu, 0x31u, 0xC1u, 0xF8u, 0x52u } },
+    /* 37: GPS_ACTION_NOTIFICATION 437e6512-321a-4a94-9281-fab1bff49a91 */
+    { LAB_CH_GPS_NOTIFY, S5_GATT_PROP_NOTIFY, 0u,
+      { 0x91u, 0x9Au, 0xF4u, 0xBFu, 0xB1u, 0xFAu, 0x81u, 0x92u, 0x94u, 0x4Au, 0x1Au, 0x32u, 0x12u, 0x65u, 0x7Eu, 0x43u } },
 };
 
 static int lab_ble_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
     LabBleState *b = (LabBleState *)io_ctx;
     if (!b || !b->api || !b->api->bt_hci_send) return -1;
     return b->api->bt_hci_send(pkt, len);
+}
+
+static inline char lab_ble_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int lab_ble_is_apple_name(const char *s) {
+    if (!s) return 0;
+    for (uint32_t i = 0u; s[i]; ++i) {
+        if (lab_ble_lower(s[i]) == 'i' && lab_ble_lower(s[i + 1u]) == 'p') {
+            if (lab_ble_lower(s[i + 2u]) == 'a' && lab_ble_lower(s[i + 3u]) == 'd')
+                return 1;
+            if (lab_ble_lower(s[i + 2u]) == 'h' && lab_ble_lower(s[i + 3u]) == 'o' &&
+                lab_ble_lower(s[i + 4u]) == 'n' && lab_ble_lower(s[i + 5u]) == 'e')
+                return 1;
+        }
+    }
+    return 0;
 }
 
 static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint32_t cap) {
@@ -175,11 +249,14 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 5;
     }
     if (char_id == LAB_CH_CAM_FM_VERSION && cap >= 3u) {
-        s5_gatt_memcpy(out, "2.0", 3u);
+        /* M1.java:225-245 parses CAMERA_FM_VERSION as decimal int: DC-S9 uses (v>>8).(v&0x7F) -> "512" = 0x0200 = "2.0" */
+        s5_gatt_memcpy(out, "512", 3u);
         return 3;
     }
     if (char_id == LAB_CH_FUNCTION_LEVEL && cap >= 1u) {
-        out[0] = 0x11u; /* bit0=LUT transfer + bit4=Remote PhotoStyle (keep bit7=0!) */
+        /* bit0=LUT transfer ONLY over BLE/Wi-Fi (do NOT advertise unsupported Wi-Fi Remote PhotoStyle bit4;
+         * USB-C Remote PhotoStyle is hardcoded to 17 inside official APK C2538k2.java:1222). */
+        out[0] = 0x01u;
         return 1;
     }
     if (char_id == LAB_CH_SD_CARD_SLOTS && cap >= 11u) {
@@ -201,7 +278,8 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 12;
     }
     if (char_id == LAB_CH_WIFI_BAND && cap >= 1u) {
-        out[0] = 0x01u; /* M1.java:291 EnumC0639m.values()[bArr[0] - 1] -> MUST be >= 1! */
+        /* M1.java:291 EnumC0639m.values()[bArr[0] - 1]: 1 = 2.4GHz, 2 = 5GHz (MUST be >= 1!) */
+        out[0] = b->wifi_5g_en ? 0x02u : 0x01u;
         return 1;
     }
     if (char_id == LAB_CH_CAM_DEST && cap >= 1u) {
@@ -226,7 +304,8 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 22;
     }
     if (char_id == LAB_CH_LENS_FW && cap >= 3u) {
-        s5_gatt_memcpy(out, "1.0", 3u);
+        /* M1.java:216-254 parses LENS_FM_VERSION as decimal int (v>>8).(v&0x7F): "256" = 0x0100 -> "1.0" */
+        s5_gatt_memcpy(out, "256", 3u);
         return 3;
     }
     if (char_id == LAB_CH_LENS_SERIAL && cap >= 12u) {
@@ -234,7 +313,7 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
         return 12;
     }
     if (char_id == LAB_CH_AUTO_XFER_SET && cap >= 1u) {
-        out[0] = 0x02u; /* 2 = auto-transfer OFF (C1704l1.java:331) */
+        out[0] = b->auto_xfer_setting ? b->auto_xfer_setting : 0x02u; /* 2 = auto-transfer OFF */
         return 1;
     }
     return 0;
@@ -272,13 +351,41 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
             }
             b->paired_phone[flen] = '\0';
             b->step_mask |= 0x08u;
-            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
+            /* Apple iOS/iPadOS Wi-Fi + MT6630 ieee80211w=1 (MFP) triggers 245ms first-segment
+             * TCP stalls (81-96% drops vs 0% on WPA2-PSK ieee80211w=0); auto-select 5GHz VHT80
+             * WPA2-PSK whenever an iPhone/iPad identifies itself over BLE FRIENDLY_NAME. */
+            if (lab_ble_is_apple_name(b->paired_phone)) {
+                b->wpa2_requested = 1u;
+                if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK (iOS->WPA2)\n");
+            } else {
+                b->wpa2_requested = 0u;
+                if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:name OK\n");
+            }
         }
+    } else if ((char_id == LAB_CH_SET_WIFI_BAND || char_id == LAB_CH_WIFI_BAND) && len >= 1u) {
+        if (data[0] == 0x01u || data[0] == 0x02u) {
+            b->wifi_5g_en      = (data[0] == 0x02u) ? 1u : 0u;
+            b->wifi_band_dirty = 1u;
+            if (b->api && b->api->log_str)
+                b->api->log_str(b->wifi_5g_en ? "[lab] BLE W:band=5G\n" : "[lab] BLE W:band=2.4G\n");
+        }
+    } else if (char_id == LAB_CH_AUTO_XFER_START && len >= 1u) {
+        /* Acknowledge Auto-Transfer command with OFF (0x02) notification so LUMIX Lab UI
+         * cleanly unlocks f6984b0 instead of staying wedged waiting for a notification. */
+        b->auto_xfer_setting = 0x02u;
+        uint8_t off = 0x02u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_AUTO_XFER_NOTIFY, &off, 1u);
+        if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:autoxfer -> off\n");
+    } else if (char_id == LAB_CH_GPS_START_CMD && len >= 1u) {
+        uint8_t off = 0x02u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &off, 1u);
     } else if (char_id == LAB_CH_BLE_CTRL_S && len >= 1u) {
         if (data[0] == 0x02u) b->wpa2_requested = 1u;
     } else if (char_id == LAB_CH_ACTION_MODE && len >= 1u) {
         b->ap_req_pending = 1u;
         b->ap_notified    = 0u;
+        uint8_t ok = 0x00u;
+        (void)s5_gatt_notify(&b->gatt, LAB_CH_ACTION_MODE_RES, &ok, 1u);
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:act -> AP\n");
     }
 }
@@ -313,12 +420,16 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
         b->ble_connected = 1u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE conn\n");
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
-        b->ble_connected = 0u;
+        b->ble_connected  = 0u;
+        b->wpa2_requested = 0u;
+        b->ap_notified    = 0u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE disc\n");
         /* Re-advertise cleanly if BLE bridge is still active */
         if (b->bt_active)
             lab_ble_start_adv(b, b->has_paired_uuid ? 0u : 1u);
     }
+    if (b->api && b->api->ui_is_open && b->api->ui_is_open() && b->api->ui_invalidate)
+        b->api->ui_invalidate();
 }
 
 static void lab_ble_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint32_t len) {
@@ -332,6 +443,8 @@ static void lab_ble_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint
              * ALWAYS matches PTP 0xC221 j12 before, during, and after MT6630 open! */
             lab_ble_start_adv(b, b->adv_pairing);
         }
+        if (b->api && b->api->ui_is_open && b->api->ui_is_open() && b->api->ui_invalidate)
+            b->api->ui_invalidate();
     } else if (ev_type == S5_BT_EV_HCI_RX && data && len > 0u) {
         s5_gatt_on_hci_rx(&b->gatt, (const uint8_t *)data, len);
     }
@@ -384,12 +497,13 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
     b->cam_serial[9]  = k_hex[digest[21] & 0xFu];
     b->cam_serial[10] = '\0';
 
-    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 24u,
+    b->auto_xfer_setting = 0x02u;
+    s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, 37u,
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 
-static void lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
-    if (!b || !b->api) return;
+static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
+    if (!b || !b->api) return -1;
     if (!enable) {
         if (b->bt_active) {
             if (b->api->bt_adv_stop) (void)b->api->bt_adv_stop();
@@ -410,21 +524,57 @@ static void lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode)
             b->net_held = 0u;
             (void)b->api->net_set_enabled(0);
         }
-        return;
+        return 0;
     }
 
+    int newly_held = 0;
     if (!b->net_held && b->api->net_set_enabled) {
-        if (b->api->net_set_enabled(1) != S5_NET_OK)
-            return;
+        int nrc = b->api->net_set_enabled(1);
+        if (nrc != S5_NET_OK)
+            return nrc;
         b->net_held = 1u;
+        newly_held  = 1;
     }
-    if (b->bt_cb_id < 0 && b->api->bt_register_cb)
+    if (b->bt_cb_id < 0 && b->api->bt_register_cb) {
         b->bt_cb_id = b->api->bt_register_cb(lab_ble_bt_ev_cb, b);
+        if (b->bt_cb_id < 0) {
+            if (newly_held && b->api->net_set_enabled) {
+                b->net_held = 0u;
+                (void)b->api->net_set_enabled(0);
+            }
+            return b->bt_cb_id;
+        }
+    }
     b->bt_active   = 1u;
     b->adv_pairing = pairing_mode ? 1u : 0u;
-    if (b->api->bt_set_enabled)
-        (void)b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
-    lab_ble_start_adv(b, b->adv_pairing);
+    if (b->api->bt_set_enabled) {
+        int brc = b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+        if (brc != S5_NET_OK) {
+            b->bt_active = 0u;
+            if (b->bt_cb_id >= 0 && b->api->bt_unregister_cb) {
+                (void)b->api->bt_unregister_cb(b->bt_cb_id);
+                b->bt_cb_id = -1;
+            }
+            if (newly_held && b->api->net_set_enabled) {
+                b->net_held = 0u;
+                (void)b->api->net_set_enabled(0);
+            }
+            return brc;
+        }
+    }
+    if (b->ble_connected && b->gatt.conn_handle != 0xFFFFu && b->api->bt_hci_send) {
+        /* Drop active peer cleanly so Disconnection Complete re-advertises in requested mode */
+        uint8_t disc[7] = {
+            0x01u, 0x06u, 0x04u, 0x03u,
+            (uint8_t)(b->gatt.conn_handle & 0xFFu),
+            (uint8_t)((b->gatt.conn_handle >> 8) & 0xFFu),
+            0x13u /* Remote User Terminated Connection */
+        };
+        (void)b->api->bt_hci_send(disc, 7u);
+    } else {
+        lab_ble_start_adv(b, b->adv_pairing);
+    }
+    return 0;
 }
 
 #endif /* S5_LAB_BLE_H */

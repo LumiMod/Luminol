@@ -46,6 +46,15 @@
 #define S5_CDU_MAX_SLICES       S5_PHOTO_MAX_SLICES /* Max 7 remainder phases (k<=8) + 1 phase-0 tail slice */
 #define S5_DAG_MAX_STAGES       32u         /* Max hardware stages in still DAG bitmask */
 
+/* Stock DC-S5 V2.90 XL 3:2 High Resolution JPEG layout after fusion. */
+#define S5_CDU_96MP_WIDTH       12000u
+#define S5_CDU_96MP_HEIGHT      8000u
+#define S5_CDU_96MP_PITCH       14592u
+#define S5_CDU_HIGHRES_EST_STEP 3u
+#define S5_CDU_REGULAR_MAX_WIDTH 8192u
+#define S5_CDU_REGULAR_MAX_HEIGHT 6144u
+#define S5_CDU_REGULAR_PLANE_BYTES (64u * 1024u * 1024u)
+
 typedef uint32_t (*s5_cdu_enc_fn)(void *param);
 typedef void     (*s5_dag_build_fn)(void *ctx, uint32_t *out_count);
 
@@ -362,9 +371,10 @@ static inline uint32_t s5_still_dag_serialize_cdu(void *ctx, uint32_t *out_count
  * Excludes < 0x06000000 (vectors/OS/MMIO) and requires 32-byte DMA alignment.
  * ---------------------------------------------------------------------------- */
 
-static inline uint32_t s5_cdu_addr_to_cpu_va(uint32_t addr, uint32_t bytes, int *out_cached) {
+static inline uint32_t s5_cdu_addr_to_cpu_va_limit(uint32_t addr, uint32_t bytes,
+                                                   uint32_t max_bytes, int *out_cached) {
     if (out_cached) *out_cached = 0;
-    if (bytes == 0u || bytes > 64u * 1024u * 1024u || (addr & 31u))
+    if (bytes == 0u || bytes > max_bytes || (addr & 31u))
         return 0u;
     if (addr >= 0x06000000u && addr < 0x40000000u && addr <= 0x40000000u - bytes) {
         if (out_cached) *out_cached = 1;
@@ -383,6 +393,19 @@ static inline uint32_t s5_cdu_addr_to_cpu_va(uint32_t addr, uint32_t bytes, int 
         return addr;
     }
     return 0u;
+}
+
+static inline uint32_t s5_cdu_addr_to_cpu_va(uint32_t addr, uint32_t bytes, int *out_cached) {
+    return s5_cdu_addr_to_cpu_va_limit(addr, bytes, S5_CDU_REGULAR_PLANE_BYTES, out_cached);
+}
+
+/* High Resolution JPEG can use either image bank. Bank 1 needs its uncached alias. */
+static inline uint32_t s5_cdu_highres_plane_va(uint32_t addr, uint32_t full_bytes,
+                                               int *out_cached) {
+    uint32_t phys = addr & 0x7FFFFFFFu;
+    if (phys < 0x10000000u)
+        return 0u;
+    return s5_cdu_addr_to_cpu_va_limit(phys, full_bytes, full_bytes, out_cached);
 }
 
 /* Row/strip L1-hot cache maintenance helpers (auto no-op on Bank 1 Uncached) */
@@ -427,12 +450,15 @@ typedef struct {
     uint32_t dual_4c;
     uint32_t size_limit; /* param+0x58: CDU HW bit-19 size-limit enable (ALSO set on final!) */
     uint32_t max_bytes;  /* param+0x74: 0xFFFFFFFF uniquely tags HW estimate pass */
-    uint32_t nat_stride; /* (w + 127) & ~127 */
+    uint32_t nat_stride; /* Native stride of the regular or XL buffer */
     uint32_t est_k;      /* 1 = full/unknown, 2..8 = exact decimated stride multiple */
     uint8_t  hw_is_est;  /* param+0x74 == 0xFFFFFFFF ONLY */
     uint8_t  decimated;  /* y_stride >= 2*nat_stride && c_stride >= 2*nat_stride */
     uint8_t  is_est;     /* hw_is_est || decimated */
     uint8_t  is_nv16;    /* fmt_48 != 0 */
+    uint8_t  hires_step; /* 0 = regular or unsupported; 1/3 = matching High Resolution job */
+    uint8_t  hires_flags; /* S5_PHOTO_FLAG_* required for this layout */
+    uint16_t hires_height; /* Physical height of the full JPEG */
 } S5CduRawInfo;
 
 typedef struct {
@@ -448,7 +474,58 @@ typedef struct {
     int      c_cached;
 } S5CduFrame;
 
-static inline void s5_cdu_decode_raw(const void *param, S5CduRawInfo *out) {
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    uint16_t pitch;
+    uint8_t flags;
+} S5CduHighresLayout;
+
+/* NV16 layouts observed on DC-S5 V2.90 after the eight-frame merge. */
+static const S5CduHighresLayout s5_cdu_highres_layouts[] = {
+    { S5_CDU_96MP_WIDTH, S5_CDU_96MP_HEIGHT, S5_CDU_96MP_PITCH, S5_PHOTO_FLAG_96MP_JPEG },
+    { 8000u, 8000u, 10496u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 1:1 XL */
+    { 10656u, 8000u, 14592u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 4:3 XL */
+    { 12000u, 6736u, 14592u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 16:9 XL */
+    { 7552u, 5662u, 10496u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 4:3 LL observed height */
+    { 7552u, 5664u, 10496u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 4:3 LL nominal height */
+    { 8496u, 4784u, 10496u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 16:9 LL */
+    { 5664u, 5664u, 6400u, S5_PHOTO_FLAG_HIGHRES_JPEG }, /* 1:1 LL */
+};
+
+static inline void s5_cdu_match_highres(S5CduRawInfo *raw, uint32_t allowed_flags) {
+    raw->hires_step   = 0u;
+    raw->hires_flags  = 0u;
+    raw->hires_height = 0u;
+    raw->nat_stride   = (raw->w + 127u) & ~127u;
+    if (!allowed_flags || raw->ch > 1u || raw->packed != 0u ||
+        raw->fmt_44 != 1u || raw->fmt_48 != 1u || raw->dual_4c != 0u ||
+        raw->y_stride != raw->c_stride)
+        return;
+
+    uint32_t step = raw->hw_is_est ? S5_CDU_HIGHRES_EST_STEP : 1u;
+    for (uint32_t i = 0u; i < sizeof(s5_cdu_highres_layouts) / sizeof(s5_cdu_highres_layouts[0]); ++i) {
+        const S5CduHighresLayout *layout = &s5_cdu_highres_layouts[i];
+        if ((layout->flags & allowed_flags) == 0u || raw->w != layout->width ||
+            raw->y_stride != layout->pitch * step)
+            continue;
+        if (raw->hw_is_est) {
+            uint32_t est_rows = layout->height / step;
+            if (raw->h != ((est_rows + 7u) & ~7u) && raw->h != (est_rows & ~7u))
+                continue;
+        } else if (raw->h != layout->height) {
+            continue;
+        }
+        raw->hires_step   = (uint8_t)step;
+        raw->hires_flags  = layout->flags;
+        raw->hires_height = layout->height;
+        raw->nat_stride   = layout->pitch;
+        return;
+    }
+}
+
+static inline void s5_cdu_decode_raw_for_effects(const void *param, S5CduRawInfo *out,
+                                                 uint32_t highres_flags) {
     const uint8_t *p = (const uint8_t *)param;
     out->ch         = s5_rd_u32le(p + 0x00u);
     out->y_addr     = s5_rd_u32le(p + 0x04u);
@@ -469,7 +546,7 @@ static inline void s5_cdu_decode_raw(const void *param, S5CduRawInfo *out) {
      * rate-control estimate passes (Mode 0 & Mode 3). */
     out->hw_is_est  = (uint8_t)(out->max_bytes == 0xFFFFFFFFu ? 1u : 0u);
     out->is_nv16    = (uint8_t)(out->fmt_48 != 0u ? 1u : 0u);
-    out->nat_stride = (out->w + 127u) & ~127u;
+    s5_cdu_match_highres(out, highres_flags);
     out->decimated  = (uint8_t)((out->nat_stride > 0u &&
                                  out->y_stride >= 2u * out->nat_stride &&
                                  out->c_stride >= 2u * out->nat_stride) ? 1u : 0u);
@@ -482,9 +559,24 @@ static inline void s5_cdu_decode_raw(const void *param, S5CduRawInfo *out) {
     }
 }
 
-static inline S5CduMapStatus s5_cdu_validate_and_map(const S5CduRawInfo *raw,
-                                                     uint32_t min_w, uint32_t min_h,
-                                                     S5CduFrame *out) {
+static inline void s5_cdu_decode_raw(const void *param, S5CduRawInfo *out) {
+    s5_cdu_decode_raw_for_effects(param, out, S5_PHOTO_FLAG_96MP_JPEG);
+}
+
+/* Full NV16 plane span shared by the estimate and final encode. */
+static inline uint32_t s5_cdu_highres_full_span(const S5CduRawInfo *raw) {
+    return (raw->hires_height - 1u) * raw->nat_stride + ((raw->w + 31u) & ~31u);
+}
+
+static inline int s5_cdu_needs_highres_mapping(const S5CduRawInfo *raw) {
+    return raw->hires_step != 0u &&
+           (raw->w > S5_CDU_REGULAR_MAX_WIDTH || raw->hires_height > S5_CDU_REGULAR_MAX_HEIGHT ||
+            s5_cdu_highres_full_span(raw) > S5_CDU_REGULAR_PLANE_BYTES);
+}
+
+static inline S5CduMapStatus s5_cdu_validate_and_map_hires(const S5CduRawInfo *raw,
+                                                           uint32_t min_w, uint32_t min_h,
+                                                           int allow_highres, S5CduFrame *out) {
     out->raw      = *raw;
     out->y_va     = 0u;
     out->c_va     = 0u;
@@ -496,9 +588,13 @@ static inline S5CduMapStatus s5_cdu_validate_and_map(const S5CduRawInfo *raw,
     out->y_cached = 0;
     out->c_cached = 0;
 
-    if (raw->packed != 0u ||
-        raw->w < min_w || raw->w > 8192u || (raw->w & 1u) ||
-        raw->h < min_h || raw->h > 6144u ||
+    int hires = allow_highres && raw->hires_step != 0u;
+    uint32_t max_regular_h = S5_CDU_REGULAR_MAX_HEIGHT;
+    /* A regular estimate must leave room for a final pass within the same height limit. */
+    if (!hires && raw->decimated && raw->est_k > 1u)
+        max_regular_h = ((max_regular_h / raw->est_k) + 7u) & ~7u;
+    if (raw->packed != 0u || raw->w < min_w || (raw->w & 1u) || raw->h < min_h ||
+        (!hires && (raw->w > S5_CDU_REGULAR_MAX_WIDTH || raw->h > max_regular_h)) ||
         (!raw->is_nv16 && (raw->h & 1u)) ||
         raw->y_stride < raw->w || raw->y_stride > S5_CDU_MAX_STRIDE ||
         raw->c_stride < raw->w || raw->c_stride > S5_CDU_MAX_STRIDE) {
@@ -506,18 +602,33 @@ static inline S5CduMapStatus s5_cdu_validate_and_map(const S5CduRawInfo *raw,
     }
 
     uint32_t bake_h   = raw->h;
+    if (hires && raw->decimated) {
+        /* MCU padding belongs to the encoder. Grade the real phase-0 rows only. */
+        uint32_t rows = (raw->hires_height + raw->hires_step - 1u) / raw->hires_step;
+        if (bake_h > rows)
+            bake_h = rows;
+    }
     uint32_t c_h      = raw->is_nv16 ? bake_h : (bake_h >> 1);
     uint32_t row_span = (raw->w + 31u) & ~31u;
     uint32_t y_bytes  = (bake_h - 1u) * raw->y_stride + row_span;
     uint32_t c_bytes  = (c_h - 1u) * raw->c_stride + row_span;
 
     int y_cached = 0, c_cached = 0;
-    uint32_t y_va = s5_cdu_addr_to_cpu_va(raw->y_addr, y_bytes, &y_cached);
-    uint32_t c_va = s5_cdu_addr_to_cpu_va(raw->c_addr, c_bytes, &c_cached);
+    uint32_t y_va, c_va;
+    uint32_t full_bytes = 0u;
+    if (hires) {
+        /* Validate the final image's full access range even on the first pass. */
+        full_bytes = s5_cdu_highres_full_span(raw);
+        y_va = s5_cdu_highres_plane_va(raw->y_addr, full_bytes, &y_cached);
+        c_va = s5_cdu_highres_plane_va(raw->c_addr, full_bytes, &c_cached);
+    } else {
+        y_va = s5_cdu_addr_to_cpu_va(raw->y_addr, y_bytes, &y_cached);
+        c_va = s5_cdu_addr_to_cpu_va(raw->c_addr, c_bytes, &c_cached);
+    }
 
     /* If a decimated estimate pass rounded height UP to an 8-row MCU boundary past a tightly
      * packed Y plane (zero-padding fallback @ 0x0654A778), clamp bake_h strictly before c_va. */
-    if (y_va != 0u && c_va != 0u && raw->decimated && raw->is_nv16 &&
+    if (!hires && y_va != 0u && c_va != 0u && raw->decimated && raw->is_nv16 &&
         y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
         uint32_t max_rows = ((c_va - y_va - row_span) / raw->y_stride) + 1u;
         if (max_rows < bake_h && max_rows >= min_h && (bake_h - max_rows) <= 16u) {
@@ -538,11 +649,20 @@ static inline S5CduMapStatus s5_cdu_validate_and_map(const S5CduRawInfo *raw,
     out->y_cached = y_cached;
     out->c_cached = c_cached;
 
+    /* Compare distances so the exclusive end of the last Bank 1 row cannot wrap. */
+    uint32_t y_span = hires ? full_bytes : y_bytes;
+    uint32_t c_span = hires ? full_bytes : c_bytes;
     if (y_va == 0u || c_va == 0u ||
-        !(y_va + y_bytes <= c_va || c_va + c_bytes <= y_va)) {
+        (y_va <= c_va ? c_va - y_va < y_span : y_va - c_va < c_span)) {
         return S5_CDU_MAP_ERR_ADDR;
     }
     return S5_CDU_MAP_OK;
+}
+
+static inline S5CduMapStatus s5_cdu_validate_and_map(const S5CduRawInfo *raw,
+                                                     uint32_t min_w, uint32_t min_h,
+                                                     S5CduFrame *out) {
+    return s5_cdu_validate_and_map_hires(raw, min_w, min_h, 0, out);
 }
 
 /* ----------------------------------------------------------------------------
@@ -800,7 +920,7 @@ static inline void s5_cdu_plan_pass(S5CduTracker *tr,
         sl->dith_add  = 0u;
         sl->phys_row0 = 0u;
         sl->phys_step = k;
-        plan->phys_h  = fr->bake_h * k;
+        plan->phys_h  = fr->raw.hires_step ? fr->raw.hires_height : fr->bake_h * k;
     } else {
         sl->dith_mul  = 1u;
         sl->dith_add  = 0u;

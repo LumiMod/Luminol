@@ -310,7 +310,7 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
     const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     const volatile S5BootGuard    *bg  = (const volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     const volatile S5NetShmHdr    *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 
     uint32_t active_patches = 0u;
     for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i)
@@ -391,7 +391,7 @@ __attribute__((noinline))
 static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_shell) {
     (void)api;
     uint16_t fw_bcd  = *(const volatile uint16_t *)(uintptr_t)0x063B0000u;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)0x08AA047Au;
     uint16_t rtc_y = (uint16_t)rtc[0] | ((uint16_t)rtc[1] << 8);
     uint8_t  rtc_mo = rtc[2], rtc_d = rtc[3], rtc_h = rtc[4], rtc_mi = rtc[5], rtc_s = rtc[6];

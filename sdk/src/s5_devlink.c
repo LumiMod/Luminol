@@ -10,6 +10,7 @@
  *   - PUSH_PLUGIN validates S5P1 header + CRC32 BEFORE unloading any live plugin
  */
 #include "s5_devlink.h"
+#include "s5_key_abi.h"
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
@@ -224,13 +225,16 @@ static int dl_validate_sd_path(const char *path, int for_write) {
         return 0;
     uint32_t n = 0u;
     while (n < 63u && path[n]) {
-        if (path[n] == '/' || (uint8_t)path[n] < 0x20u || (uint8_t)path[n] > 0x7Eu)
+        /* Reject spaces (0x20), slashes, control chars, and non-ASCII so FAT32 trailing-space
+         * normalization can never bypass the .UPD red-line check. */
+        if (path[n] == '/' || (uint8_t)path[n] <= 0x20u || (uint8_t)path[n] > 0x7Eu)
             return 0;
         if (path[n] == '.' && path[n + 1u] == '.')
             return 0;
         n++;
     }
     if (path[n] != '\0') return 0;
+    if (n > 0u && path[n - 1u] == '.') return 0;
     if (for_write && dl_ends_with_ci(path, ".UPD"))
         return 0; /* Hardware red line: never allow creating MC801e.upd! */
     return 1;
@@ -297,20 +301,30 @@ static void dl_exec_log_read(uint32_t src_id) {
         return;
     }
 
-    static const char *const LOG_PATHS[3] = {
-        "A:\\S5_DK.LOG",
-        "A:\\S5_UI.LOG",
-        "A:\\CAVE.LOG",
+    static const char *const LOG_NAMES[3] = {
+        "S5_DK.LOG",
+        "S5_UI.LOG",
+        "CAVE.LOG",
     };
     if (src_id > 3u) {
         dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
         return;
     }
+    char log_path[24];
+    log_path[0] = (g_plugin_ledger.list_drive == 1u) ? 'B' : 'A';
+    log_path[1] = ':';
+    log_path[2] = '\\';
+    dl_copy_zstr(log_path + 3u, (uint32_t)sizeof(log_path) - 3u,
+                 (const uint8_t *)LOG_NAMES[src_id - 1u], 16u);
     uint32_t read_len = 0u;
     uint32_t max_r = (cap > 65536u) ? 65536u : cap;
-    if (s5_file_read_all(LOG_PATHS[src_id - 1u], buf, max_r, &read_len) != S5_OK) {
-        dl_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
-        return;
+    if (s5_file_read_all(log_path, buf, max_r, &read_len) != S5_OK) {
+        /* Fallback to the alternate SD slot if booted from B:\ or A:\ mismatch */
+        log_path[0] = (log_path[0] == 'B') ? 'A' : 'B';
+        if (s5_file_read_all(log_path, buf, max_r, &read_len) != S5_OK) {
+            dl_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
+            return;
+        }
     }
     uint32_t pars[1] = { read_len };
     dl_begin_data_in(buf, read_len, S5_PTP_RC_OK, pars, 1u);
@@ -529,6 +543,8 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
     /* 1. New PTP Command Block arrived (0x0009C037) */
     if (mid == S5_PTP_MSG_CMD) {
         uint16_t op = cmd->opcode;
+        if (op != S5_PTP_OP_FILE_WRITE && s_wr_open)
+            dl_close_wr_stream();
         if (op < S5_PTP_OP_DEVLINK_MIN || op > S5_PTP_OP_DEVLINK_MAX) {
             s_active_op = 0u;
             s_phase     = DL_PHASE_IDLE;
@@ -556,10 +572,36 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
         case S5_PTP_OP_MEM_READ:
             dl_exec_mem_read(s_cmd_snap.param[0], s_cmd_snap.param[1]);
             return;
-        case S5_PTP_OP_KEY_INJECT:
-            s5_ui_inject_key(s_cmd_snap.param[0]);
-            dl_reply_now(S5_PTP_RC_OK, 0, 0u);
+        case S5_PTP_OP_KEY_INJECT: {
+            int rc = s5_ui_inject_key(s_cmd_snap.param[0]);
+            dl_reply_now((rc == S5_OK) ? S5_PTP_RC_OK : S5_PTP_RC_DEVICE_BUSY, 0, 0u);
             return;
+        }
+        case S5_PTP_OP_PHYS_KEY: {
+            uint32_t bank = s_cmd_snap.param[0];
+            uint32_t mask = s_cmd_snap.param[1];
+            uint32_t ms   = s_cmd_snap.param[2];
+            uint16_t ptp_rc;
+            if (bank == S5_KEY_REMOTE_CTRL_BANK && mask == 0u) {
+                if (ms == 0u) {
+                    ptp_rc = S5_PTP_RC_OK;
+                } else if (ms == 1u) {
+                    s5_key_remote_abort();
+                    ptp_rc = S5_PTP_RC_OK;
+                } else {
+                    ptp_rc = S5_PTP_RC_INVALID_PARAM;
+                }
+            } else {
+                if (ms > S5_KEY_REMOTE_MAX_MS) ms = S5_KEY_REMOTE_MAX_MS;
+                int rc = s5_key_remote_press(bank, mask, ms);
+                if (rc == S5_OK)            ptp_rc = S5_PTP_RC_OK;
+                else if (rc == S5_ERR_BUSY) ptp_rc = S5_PTP_RC_DEVICE_BUSY;
+                else                        ptp_rc = S5_PTP_RC_INVALID_PARAM;
+            }
+            uint32_t pend = s5_key_remote_pending();
+            dl_reply_now(ptp_rc, &pend, 1u);
+            return;
+        }
         case S5_PTP_OP_SCREEN_GRAB:
             dl_exec_screen_grab(s_cmd_snap.param[0], s_cmd_snap.param[1], s_cmd_snap.param[2]);
             return;
@@ -666,7 +708,7 @@ void s5_devlink_poll_heal(void) {
             (void)s5_hook_remove(s_hk_ptp);
             s_hk_ptp = S5_HOOK_INVALID_ID;
         }
-        s5_hook_set_loading_owner(-1); /* Core-owned hook: never removed by plugin unload */
+        /* Core-owned hook: hook_resolve_owner() auto-assigns -1 without racing s_hook_loading_owner */
         if (s5_hook_bl(S5_VA_PTP_MSG_CALLSITE, (void *)devlink_hook_ptp_msg,
                        &s_hk_ptp, (void **)&s_next_ptp_msg) == S5_HOOK_OK) {
             s_ptp_heals++;

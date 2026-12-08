@@ -279,6 +279,7 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     uint32_t eff_min_h   = 0xFFFFu;
     int      any_dec16   = 0;
     int      any_nv12    = 0;
+    uint32_t highres_flags = 0u;
     int      any_active  = 0;
 
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
@@ -292,12 +293,14 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         if (mh < eff_min_h) eff_min_h = mh;
         if ((sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
         if ((sl->spec.flags & S5_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
+        highres_flags |= sl->spec.flags & (S5_PHOTO_FLAG_96MP_JPEG | S5_PHOTO_FLAG_HIGHRES_JPEG);
     }
     if (!any_active)
         return;
 
-    s5_cdu_decode_raw(param, &s_cdu_raw);
-    if (s5_cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, &s_cdu_fr) != S5_CDU_MAP_OK)
+    s5_cdu_decode_raw_for_effects(param, &s_cdu_raw, highres_flags);
+    if (s5_cdu_validate_and_map_hires(&s_cdu_raw, eff_min_w, eff_min_h, highres_flags != 0u,
+                                     &s_cdu_fr) != S5_CDU_MAP_OK)
         return;
     if (!s_cdu_raw.is_nv16 && !any_nv12)
         return;
@@ -333,6 +336,7 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     s_pass.action      = (uint8_t)s_cdu_plan.action;
     s_pass.skip_step   = (uint8_t)s_cdu_plan.skip_step;
     s_pass.slice_count = (uint8_t)s_cdu_plan.slice_count;
+    s_pass.extended_geometry = s5_cdu_needs_highres_mapping(&s_cdu_fr.raw);
     for (uint32_t i = 0u; i < s_cdu_plan.slice_count && i < S5_PHOTO_MAX_SLICES; ++i)
         s_pass.slices[i] = s_cdu_plan.slices[i];
 
@@ -348,6 +352,8 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         if (s_cdu_fr.raw.w < mw || s_cdu_fr.raw.h < mh)
             continue;
         if (!s_cdu_fr.raw.is_nv16 && (sl->spec.flags & S5_PHOTO_FLAG_NV12) == 0u)
+            continue;
+        if (s_cdu_fr.raw.hires_flags && (sl->spec.flags & s_cdu_fr.raw.hires_flags) == 0u)
             continue;
         if (s_cdu_fr.raw.decimated && (sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) == 0u)
             continue;
@@ -425,10 +431,8 @@ static int photo_ensure_hooks_unlocked(void) {
     if (s_hooks_installed)
         return 0;
 
-    /* Assign Core's shared photo hooks to owner -1 so hot-unloading an individual
-     * plugin never tears down shared CDU/DAG hooks while another plugin still uses them! */
-    s5_hook_set_loading_owner(-1);
-
+    /* Core's shared photo hooks are auto-owned by -1 via hook_resolve_owner()
+     * (never touching shared s_hook_loading_owner across tasks). */
     int rc_a = s5_hook_bl(S5_VA_CDU_ENC_CALL_A, (void *)core_cdu_hook_a,
                           &s_hk_cdu_a, (void **)&s_next_cdu_a);
     int rc_b = s5_hook_bl(S5_VA_CDU_ENC_CALL_B, (void *)core_cdu_hook_b,
@@ -437,8 +441,6 @@ static int photo_ensure_hooks_unlocked(void) {
                      &s_hk_dag_norm, (void **)&s_next_dag_norm);
     (void)s5_hook_bl(S5_VA_DAG_BUILD_ALT, (void *)core_dag_hook_alt,
                      &s_hk_dag_alt, (void **)&s_next_dag_alt);
-
-    s5_hook_set_loading_owner(s_photo_loading_owner);
 
     if (rc_a != S5_HOOK_OK && rc_b != S5_HOOK_OK)
         return -1;
@@ -513,10 +515,11 @@ S5PhotoHandle s5_photo_register(const S5PhotoEffectSpec *spec) {
     if (!spec)
         return S5_PHOTO_INVALID_HANDLE;
 
-    int32_t owner = s_photo_loading_owner;
+    int32_t owner;
 #ifndef S5_HOST_TEST
-    if (owner < 0)
-        owner = s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0));
+    owner = s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u);
+#else
+    owner = s_photo_loading_owner;
 #endif
 
     /* Always keep the PB3 EXIF hook self-healed; only install CDU/DAG hooks if a

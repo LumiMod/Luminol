@@ -11,6 +11,7 @@
 #define S5_OK        (0)
 #define S5_ERR_INVAL (-1)
 #define S5_ERR_IO    (-5)
+#define S5_ERR_BUSY  (-7)
 
 typedef enum {
     S5_KEY_NONE   = 0u,

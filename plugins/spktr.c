@@ -2607,6 +2607,10 @@ static void vlog_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_DISP_MODE;
     if (disp_mode == 2u) /* Never draw over Playback */
         return;
+    if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) +
+                                         sizeof(s_api->is_live_shooting_view)) &&
+        s_api->is_live_shooting_view && !s_api->is_live_shooting_view())
+        return;
     if (is_camera_vlog_active())
         return;
     if (!s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
@@ -2640,8 +2644,12 @@ static void cb_set_toggle(void *ctx, int32_t val) {
     save_cfg();
     if (s_cfg.enabled && s_cfg.lv_sync && s_core_ok && s_hb) {
         uint8_t eff_cs = resolve_effective_input_cs();
-        if (!s_ready || !s_beef_ready || eff_cs != s_baked_cs)
+        if (!s_ready || !s_beef_ready || eff_cs != s_baked_cs) {
+            spktr_drain_cdu_for_reconfig();
+            s5_cdu_lock_acquire(&s_render_lock, s_api);
             rebake_from_ram(eff_cs, SPK_OUT_SRGB);
+            s5_cdu_lock_release(&s_render_lock);
+        }
     }
     sync_liveview_isp();
     if (s_vlog_hud != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
@@ -2660,15 +2668,20 @@ static void cb_set_film(void *ctx, int32_t val) {
     }
     s_cfg.active_recipe[0] = '\0'; /* Manual stock switch -> custom (clear recipe tag) */
     save_cfg();
-    (void)rebuild_spectral_luts();
-    maybe_warn_not_vlog();
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Load film failed (CORE.SPK?)", 2000u);
+    } else {
+        maybe_warn_not_vlog();
+    }
     s_api->ui_invalidate();
 }
 
 static void cb_set_spectral(void *ctx, int32_t val) {
     if (ctx) *(int32_t *)ctx = val;
     save_cfg();
-    (void)rebuild_spectral_luts();
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Bake failed (CORE.SPK?)", 2000u);
+    }
     s_api->ui_invalidate();
 }
 
@@ -2966,8 +2979,9 @@ static void cb_rcp_apply(void *ctx) {
     cfg_from_rcp(&s_recipes[idx]);
     s_cfg.sel_recipe = idx;
     save_cfg();
-    (void)rebuild_spectral_luts();
-    if (!is_camera_vlog_active()) {
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Apply failed (CORE.SPK?)", 2000u);
+    } else if (!is_camera_vlog_active()) {
         maybe_warn_not_vlog();
     } else {
         char msg[48]; uint32_t p = 0u; msg[0] = '\0';
@@ -3221,12 +3235,16 @@ static void cb_rcp_import_sd(void *ctx) {
         s_rcp_sel = (int32_t)first_new;
         s_cfg.sel_recipe = s_rcp_sel;
         save_cfg();
-        (void)rcp_save_library_sd();
+        int save_rc = rcp_save_library_sd();
         rcp_sync_rename_buf();
         char msg[48]; uint32_t p = 0u; msg[0] = '\0';
-        str_append(msg, &p, sizeof(msg), "Imported ");
-        str_append_u32(msg, &p, sizeof(msg), total_added);
-        str_append(msg, &p, sizeof(msg), " recipe(s)");
+        if (save_rc == 0) {
+            str_append(msg, &p, sizeof(msg), "Imported ");
+            str_append_u32(msg, &p, sizeof(msg), total_added);
+            str_append(msg, &p, sizeof(msg), " recipe(s)");
+        } else {
+            str_append(msg, &p, sizeof(msg), "Imported (SD save err)");
+        }
         s_api->ui_toast(msg, 1800u);
     } else {
         s_api->ui_toast("No new IMPORT/Rxx.JSN", 1800u);
@@ -3292,9 +3310,9 @@ static void cb_rcp_delete_dialog_res(void *ctx, int32_t btn_idx) {
     if (s_rcp_count == 0u) s_rcp_sel = 0;
     s_cfg.sel_recipe = s_rcp_sel;
     save_cfg();
-    (void)rcp_save_library_sd();
+    int save_rc = rcp_save_library_sd();
     rcp_sync_rename_buf();
-    s_api->ui_toast("Recipe deleted", 1400u);
+    s_api->ui_toast((save_rc == 0) ? "Recipe deleted" : "Deleted (SD save err)", 1600u);
     s_api->ui_invalidate();
 }
 
@@ -3321,8 +3339,8 @@ static void cb_reset_dialog_res(void *ctx, int32_t btn_idx) {
     cfg_set_defaults();
     s_cfg.sel_recipe = s_rcp_sel;
     save_cfg();
-    (void)rebuild_spectral_luts();
-    s_api->ui_toast("SpektraFilm reset", 1500u);
+    int ok = rebuild_spectral_luts();
+    s_api->ui_toast(ok ? "SpektraFilm reset" : "Reset (CORE.SPK missing)", 1600u);
     s_api->ui_invalidate();
 }
 
@@ -3687,6 +3705,14 @@ static void spktr_on_deinit(void) {
     s_core_ok         = 0u;
     s_opt_cache_valid = 0u;
     s5_dmb_sy();
+
+    /* 0. Explicitly remove all lazily-installed EXIF / 10-bit HSP hooks before draining */
+    if (s_api && s_api->hook_remove) {
+        if (s_exif_hook_id >= 0)     { (void)s_api->hook_remove(s_exif_hook_id);     s_exif_hook_id     = -1; }
+        if (s_hsp_hook_id >= 0)      { (void)s_api->hook_remove(s_hsp_hook_id);      s_hsp_hook_id      = -1; }
+        if (s_hsp_conv_hook_id >= 0) { (void)s_api->hook_remove(s_hsp_conv_hook_id); s_hsp_conv_hook_id = -1; }
+        if (s_hsp_send_hook_id >= 0) { (void)s_api->hook_remove(s_hsp_send_hook_id); s_hsp_send_hook_id = -1; }
+    }
 
     /* 1. Detach from Core Photo Pipeline Service FIRST (drains in-flight CDU & drops DAG refcount!) */
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&

@@ -44,12 +44,14 @@ jobs:
           path: build/qemu-8.2.2.tar.xz
           key: qemu-src-8.2.2
 
-      - name: Download & extract QEMU 8.2.2 source
+      - name: Download, verify SHA-256 & extract QEMU 8.2.2 source
         run: |
           mkdir -p build
+          QEMU_SHA256="847346c1b82c1a54b2c38f6edbd85549edeb17430b7d4d3da12620e2962bc4f3"
           if [ ! -f build/qemu-8.2.2.tar.xz ]; then
             curl -fsSL https://download.qemu.org/qemu-8.2.2.tar.xz -o build/qemu-8.2.2.tar.xz
           fi
+          echo "${QEMU_SHA256}  build/qemu-8.2.2.tar.xz" | sha256sum -c -
           tar xf build/qemu-8.2.2.tar.xz -C build
 
       - name: Patch and build qemu-system-arm with pvc03v

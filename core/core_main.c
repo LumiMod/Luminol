@@ -170,6 +170,7 @@ static void core_hook_power_off(void) {
     void (*orig_tramp)(void) = s_next_power_off;
     if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
+        s5_net_prepare_shutdown();
         s5_devlink_shutdown();
         s5_ui_shutdown();
         s5_plugin_deinit_all();
@@ -199,6 +200,7 @@ static void core_hook_power_off(void) {
 }
 
 int core_shutdown(void) {
+    s5_net_prepare_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
     s5_plugin_deinit_all();
@@ -217,7 +219,9 @@ int core_shutdown(void) {
 static void core_cold_reboot(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
     s5_log_str("[core] cold_reboot requested\n");
+    (void)s5_ui_cfg_save();
     (void)s5_kv_flush();
+    s5_net_prepare_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
     s5_plugin_deinit_all();

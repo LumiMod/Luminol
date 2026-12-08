@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -34,6 +35,7 @@ def main() -> None:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    is_temp = False
     if out_path.suffix.lower() == ".ppm":
         ppm_path = out_path
     elif args.keep_ppm:
@@ -42,27 +44,31 @@ def main() -> None:
         fd, tmp_name = tempfile.mkstemp(suffix=".ppm")
         os.close(fd)
         ppm_path = Path(tmp_name)
-
-    with QmpUnixClient(args.qmp, connect_timeout=5.0) as qmp:
-        qmp.screendump_ppm(ppm_path)
-
-    if out_path.suffix.lower() == ".ppm":
-        print(f"saved {out_path}")
-        return
+        is_temp = True
 
     try:
-        from PIL import Image
-    except ImportError:
-        fallback = out_path.with_suffix(".ppm")
-        os.replace(ppm_path, fallback)
-        print(f"Pillow not available; saved {fallback}")
-        return
+        with QmpUnixClient(args.qmp, connect_timeout=5.0) as qmp:
+            qmp.screendump_ppm(ppm_path)
 
-    with Image.open(ppm_path) as img:
-        img.save(out_path)
-    if not args.keep_ppm and ppm_path.exists():
-        ppm_path.unlink()
-    print(f"saved {out_path}")
+        if out_path.suffix.lower() == ".ppm":
+            print(f"saved {out_path}")
+            return
+
+        try:
+            from PIL import Image
+        except ImportError:
+            fallback = out_path.with_suffix(".ppm")
+            shutil.move(str(ppm_path), str(fallback))
+            is_temp = False
+            print(f"Pillow not available; saved {fallback}")
+            return
+
+        with Image.open(ppm_path) as img:
+            img.save(out_path)
+        print(f"saved {out_path}")
+    finally:
+        if is_temp and ppm_path.exists():
+            ppm_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

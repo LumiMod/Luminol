@@ -41,14 +41,14 @@ RET_TRAP = 0x0A002FF0
 TRIGGER = 0x0A003000
 ARENA_TOTAL_BYTES = 392 * 1024 + 512 * 1024 + 108 * 1024  # 1,012 KiB across 3 segments (0x071C0000..0x07200000 is devlink_stage)
 UI_MAX_PAGES = 40
-UI_MAX_ITEMS = 192
+UI_MAX_ITEMS = 240
 UI_MAX_HUDS = 16
 
 # Built-in plugin set shipped in plugins/*.c (order = LIST.TXT order used here).
 ALL_PLUGINS = [
     "lut17.s5p", "v_patch.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p",
-    "netssh.s5p", "lumixlab.s5p",
+    "netssh.s5p", "lumixlab.s5p", "lidareye.s5p", "neontst.s5p",
 ]
 
 

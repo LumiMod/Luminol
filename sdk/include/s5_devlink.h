@@ -30,14 +30,16 @@
 #define S5_PTP_OP_FILE_WRITE          0x9D09u /* Data-OUT: p0=len, p1=stream_flags (0=single, OPEN/CONT/CLOSE/MKDIR), [path[64]|data] or [data] */
 #define S5_PTP_OP_SET_PATH            0x9D0Au /* Data-OUT: [path[64]] for subsequent FILE_READ */
 #define S5_PTP_OP_FILE_READ           0x9D0Bu /* Data-IN:  p0=offset, p1=len from staged path (unlimited size via FS_SEEK) */
-#define S5_PTP_OP_DEVLINK_MAX         0x9D0Bu
+#define S5_PTP_OP_PHYS_KEY            0x9D0Cu /* Cmd-only: p0=bank(0..2) p1=mask p2=hold_ms -> stock key; p0=0xFF,p1=0,p2=0/1 query/abort; resp p0=pending */
+#define S5_PTP_OP_DEVLINK_MAX         0x9D0Cu
 
 /* Standard PTP Response Codes */
 #define S5_PTP_RC_OK                  0x2001u
 #define S5_PTP_RC_GENERAL_ERROR       0x2002u
 #define S5_PTP_RC_OP_NOT_SUPPORTED    0x2005u
-#define S5_PTP_RC_STORE_FULL          0x200Cu
 #define S5_PTP_RC_OBJ_NOT_FOUND       0x2009u
+#define S5_PTP_RC_STORE_FULL          0x200Cu
+#define S5_PTP_RC_DEVICE_BUSY         0x2019u
 #define S5_PTP_RC_INVALID_PARAM       0x201Du
 
 /* Verified DC-S5 V2.90 09_postboot5.bin USB PTP Runtime Addresses */

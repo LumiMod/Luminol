@@ -278,7 +278,16 @@ function main() {
     const indices = idxStr.split(',').map((s) => parseInt(s.trim(), 10));
     cmdUnpack(get('--in'), get('--out-dir'), indices);
   } else if (args.includes('--pack')) {
-    const ver = parseInt(get('--version-bcd', '0x0300'), 0);
+    const rawVer = (get('--version-bcd', '0x0300') || '').trim();
+    if (!/^0x[0-9]{4}$/i.test(rawVer)) {
+      console.error(`[FAIL] Invalid --version-bcd "${rawVer}": must be 4-digit BCD with 0x prefix (e.g. 0x0300 or 0x0290; do not omit 0x!)`);
+      process.exit(1);
+    }
+    const ver = parseInt(rawVer, 16);
+    if (!Number.isInteger(ver) || ver <= 0 || ver > 0x9999) {
+      console.error(`[FAIL] Out-of-range --version-bcd "${rawVer}"`);
+      process.exit(1);
+    }
     cmdPack(get('--base'), get('--program'), get('--postboot3'), get('--osdover'), get('--rootfs1'), get('--out'), ver, get('--verifier', DEFAULT_VERIFIER));
   } else {
     console.error('Usage: --unpack --in <fw.bin> --out-dir <dir> [--indices 3,7,20,30]  |  --pack --base <safe.bin> [--program <03.bin>] [--postboot3 <07.bin>] [--osdover <20.bin>] [--rootfs1 <30.bin>] --out <out.bin>');

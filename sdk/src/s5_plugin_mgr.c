@@ -524,7 +524,7 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
-        /* 1. Detach Key/Photo hooks, UI items/pages/HUDs, and hooks FIRST so no new callers enter old code */
+        /* 1. Detach Key/Photo/Net/BT hooks, UI items/pages/HUDs, and hooks FIRST so no new callers enter old code */
         s5_key_release_owner((int32_t)slot);
         s5_photo_release_owner((int32_t)slot);
         s5_ui_rollback_owner((int32_t)slot);
@@ -539,11 +539,20 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         s5_yield_ms(40u);
 
         /* 3. Invoke optional plugin deinit() to abort/drain workers & restore firmware tables */
+        int ran_deinit = 0;
         if (m->deinit_fn) {
             s5_plugin_deinit_fn fn = m->deinit_fn;
             m->deinit_fn = 0;
             fn();
+            ran_deinit = 1;
         }
+
+        /* 3A0. Sweep any remaining hooks / net / BT / key callbacks left over after deinit() */
+        s5_net_release_owner((int32_t)slot);
+        s5_key_release_owner((int32_t)slot);
+        uint32_t late_hooks = s5_hook_remove_owner((int32_t)slot);
+        if (ran_deinit || late_hooks > 0u)
+            s5_yield_ms(40u);
 
         /* 3A. Final quiescence barrier: never reclaim/zero code if a UI callback is still live! */
         for (uint32_t wait_ms = 0u;
@@ -579,6 +588,7 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
 
     rec->status = S5_PLG_UNLOADED;
     plg_recalc_ledger_counts();
+    s5_ui_refresh_system_pages();
     s5_ui_invalidate();
     return S5_OK;
 }
@@ -616,7 +626,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 1024u) {
+        hdr.reloc_count > 2048u) {
         return (int)S5_PLG_ERR_HDR;
     }
 
@@ -745,6 +755,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     if (out_init_rc) *out_init_rc = rc;
 
     if (rc != 0) {
+        s5_net_release_owner((int32_t)slot);
         s5_key_release_owner((int32_t)slot);
         s5_photo_release_owner((int32_t)slot);
         uint32_t removed_hooks = s5_hook_remove_owner((int32_t)slot);
@@ -761,11 +772,15 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         s_slot_meta[slot].deinit_fn  = 0;
         rec->status = S5_PLG_ERR_INIT;
         plg_recalc_ledger_counts();
+        s5_ui_refresh_system_pages();
         return (int)S5_PLG_ERR_INIT;
     }
 
     rec->status = S5_PLG_OK;
     plg_recalc_ledger_counts();
+    /* Replay persisted KV UI settings & key bindings for the hot-loaded slot, then refresh system pages */
+    (void)s5_ui_cfg_load_owner((int32_t)slot);
+    s5_ui_refresh_system_pages();
     s5_ui_invalidate();
     return (int)S5_PLG_OK;
 }

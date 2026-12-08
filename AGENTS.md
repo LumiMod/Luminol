@@ -24,7 +24,7 @@ Luminol/
 ├── tools/                    # build_devkit, sdkgen, doctor, check_docs, QEMU suites, s5_dev, deploy_sd, s5_usb_deploy, bake_s5l, make_bg
 ├── safe-updater/             # Safe-Updater v2.1 PC verifier & in-camera gate builder (zero npm deps)
 ├── qemu/                     # QEMU-S5 (pvc03v) full-chain machine & VNC/key harness
-└── docs/                     # 7 single-owner deep engineering/devlink/vpatch/deploy/testing/hardware guides
+└── docs/                     # 10 single-owner deep engineering/devlink/net/photo/flash/vpatch/deploy/testing/hardware guides
 ```
 
 ## 2. Compact Runtime Memory Map (`03_program` RWX Cave + `07_postboot3`)
@@ -35,7 +35,7 @@ Luminol/
 | `safe_updater_gate` | `0x070F8000` | `8 KiB` | **LOCKED** In-camera Safe-To-Flash Gate v2.1 (`5,224 B`) |
 | `loader_code` | `0x070FA000` | `8 KiB` | **LOCKED** Stage-1 Loader (`0x070FA000`) |
 | `abi_region` | `0x070FC000` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`), lock (`+0x0100`), `2 KiB` Stage-1 DMA (`+0x0400`) |
-| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~39 KB payload + ~94 KB BSS) |
+| `mod_code` | `0x07100000` | `256 KiB` | `S5_DK.BIN` Core Runtime (~60 KB payload + ~102 KB BSS) |
 | `plugin_arena_1` | `0x07140000` | `512 KiB` | 3-Seg Coalescing Plugin Arena Seg 1 (contiguous Core-tail reclaim) |
 | `devlink_stage` | `0x071C0000` | `256 KiB` | Dedicated USB-C PTP DevLink staging buffer (`.s5p` / streaming SD chunks) |
 | `app_state` / `persist` / `low_tramp` | `0x07200000` | `20 KiB` | `S5HP` heap warm-reboot guard (`8K`) + breaker/log (`8K`) + Low-VA trampolines (`4K`) |
@@ -71,7 +71,7 @@ python3 tools/build_devkit.py --official /path/to/S5___V29.bin
 # 4. Run full pre-flight doctor (12 checks: toolchain, registry, docs, QEMU, static gates)
 python3 tools/doctor.py
 
-# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 15 + sfx 6 + flash 4 + shutoff 6 + menubg 5 + wfm 8 + custom 6 + lidareye 5 + devlink 10 + allplg 1 + netssh 6 + lumixlab 7; L3: pvc03v + deploy)
+# 5. Run full QEMU test matrix (L2: core 14 + fdl_cjk 12 + neon 15 + vpatch 12 + lut17 16 + sfx 6 + flash 5 + shutoff 6 + menubg 5 + wfm 8 + custom 6 + lidareye 5 + devlink 10 + allplg 1 + netssh 6 + lumixlab 7; L3: pvc03v + deploy)
 python3 tools/build_devkit.py --mod-only --all-tests
 
 # 6. Documentation link & anti-drift check alone

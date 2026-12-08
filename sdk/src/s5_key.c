@@ -11,9 +11,11 @@
  *      interactive Key Learn & live spy capture (`s5_key_register_action`, `s5_key_learn_start`).
  */
 #include "s5_key_abi.h"
+#include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define S5_VA_GUI_SCREEN_ID    0x08A9288Cu
 #define S5_GUI_SCREEN_LIVEVIEW 0x1001u
@@ -48,6 +50,23 @@ typedef struct {
 static S5KeySlot       s_slots[S5_KEY_MAX_HOOKS];
 static S5KeyActionSlot s_actions[S5_KEY_MAX_ACTIONS];
 static int32_t         s_loading_owner = -1;
+typedef struct {
+    uint8_t  bank;
+    uint8_t  pad[3];
+    uint32_t mask;
+    uint32_t hold_ms;
+} S5KeyRemote;
+static S5KeyRemote       s_rk_q[S5_KEY_REMOTE_QUEUE];
+static volatile uint32_t s_rk_head;       /* SPSC producer (USB PTP / DevLink) */
+static volatile uint32_t s_rk_tail;       /* SPSC consumer (uiTSK heartbeat) */
+static volatile uint8_t  s_rk_abort;      /* async safe-abort request flag */
+static volatile uint32_t s_rk_abort_head; /* head snapshot at abort request time */
+static uint8_t           s_rk_time_init;  /* 0 until first remote step sent */
+static uint32_t          s_rk_fb_ms;      /* fallback clock when SYSTIM == 0 */
+static S5KeyRemote       s_rk_cur;
+static uint32_t          s_rk_phase;      /* 0 idle, 1 holding, 2 gap */
+static uint32_t          s_rk_phase_ms;   /* SYSTIM timestamp when current phase started */
+static uint32_t          s_rk_last_ms;
 static uint32_t        s_next_order    = 1u;
 static uint32_t        s_fb_ms         = 0u;
 
@@ -61,6 +80,7 @@ static uint8_t         s_prev_fn_lever    = 0u;
 /* Interactive Key Learn & Live Capture Spy state */
 static uint8_t            s_learn_active         = 0u;
 static uint8_t            s_has_last_cap         = 0u;
+static int8_t             s_learn_owner          = -1;
 static s5_key_learn_cb_fn s_learn_cb             = 0;
 static void              *s_learn_ctx            = 0;
 static uint32_t           s_learn_guard_until_ms = 0u;
@@ -232,6 +252,29 @@ static void key_action_kv_key(uint32_t fourcc, uint16_t action_id, char *dst, ui
     dst[pos] = '\0';
 }
 
+static int key_ids_overlap(uint32_t id_a, uint32_t id_b) {
+    if (id_a == id_b) return 1;
+    if (id_a == 0u || id_b == 0u) return 0;
+    const S5KeyDesc *da = s5_key_get_desc(id_a);
+    const S5KeyDesc *db = s5_key_get_desc(id_b);
+    if (!da || !db) return 0;
+    return (da->bank == db->bank && (da->mask & db->mask) != 0u) ? 1 : 0;
+}
+
+static int8_t key_resolve_cb_owner(const void *cb_ptr) {
+#ifdef S5_HOST_TEST
+    (void)cb_ptr;
+    return (int8_t)s_loading_owner;
+#else
+    if (cb_ptr) {
+        int32_t by_pc = s5_plugin_find_owner_by_pc((uintptr_t)cb_ptr & ~(uintptr_t)1u);
+        if (by_pc >= 0) return (int8_t)by_pc;
+        return (int8_t)-1;
+    }
+    return (int8_t)s_loading_owner;
+#endif
+}
+
 static void key_recompute_conflicts(void) {
     for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
         if (!s_actions[i].used) continue;
@@ -240,8 +283,8 @@ static void key_recompute_conflicts(void) {
         if (ki == 0u) continue;
         for (uint32_t j = 0u; j < S5_KEY_MAX_ACTIONS; ++j) {
             if (i == j || !s_actions[j].used) continue;
-            if (s_actions[j].binding.key_id == ki &&
-                s_actions[j].binding.hold_key_id == s_actions[i].binding.hold_key_id &&
+            if (key_ids_overlap(s_actions[j].binding.key_id, ki) &&
+                key_ids_overlap(s_actions[j].binding.hold_key_id, s_actions[i].binding.hold_key_id) &&
                 (s_actions[i].binding.scope_mask & s_actions[j].binding.scope_mask) != 0u) {
                 s_actions[i].binding.has_conflict = 1u;
                 break;
@@ -255,6 +298,14 @@ void s5_key_init(void) {
     key_zero_bytes(s_actions, sizeof(s_actions));
     key_zero_bytes(&s_last_cap, sizeof(s_last_cap));
     s_loading_owner        = -1;
+    s_rk_head = s_rk_tail  = 0u;
+    s_rk_abort             = 0u;
+    s_rk_abort_head        = 0u;
+    s_rk_time_init         = 0u;
+    s_rk_fb_ms             = 0u;
+    s_rk_phase             = 0u;
+    s_rk_phase_ms          = 0u;
+    s_rk_last_ms           = 0u;
     s_next_order           = 1u;
     s_fb_ms                = 0u;
     s_prev_switch_init     = 0u;
@@ -264,6 +315,7 @@ void s5_key_init(void) {
     s_prev_fn_lever        = 0u;
     s_learn_active         = 0u;
     s_has_last_cap         = 0u;
+    s_learn_owner          = -1;
     s_learn_cb             = 0;
     s_learn_ctx            = 0;
     s_learn_guard_until_ms = 0u;
@@ -281,6 +333,8 @@ void s5_key_set_loading_owner(int32_t owner_slot) {
 }
 
 void s5_key_release_owner(int32_t owner_slot) {
+    if (s_learn_active && (int32_t)s_learn_owner == owner_slot)
+        s5_key_learn_cancel();
     for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
         if (s_actions[i].used && (int32_t)s_actions[i].owner_slot == owner_slot) {
             if (s_actions[i].hook_h >= 0)
@@ -312,12 +366,12 @@ uint32_t s5_key_desc_count(void) {
     return K_DESC_COUNT;
 }
 
-static S5KeyHandle key_alloc_slot(const S5KeyHookSpec *spec, int active) {
+static S5KeyHandle key_alloc_slot(const S5KeyHookSpec *spec, int active, int8_t owner_slot) {
     for (uint32_t i = 0u; i < S5_KEY_MAX_HOOKS; ++i) {
         if (!s_slots[i].used) {
             s_slots[i].used        = 1u;
             s_slots[i].active      = active ? 1u : 0u;
-            s_slots[i].owner_slot  = (int8_t)s_loading_owner;
+            s_slots[i].owner_slot  = owner_slot;
             s_slots[i].lp_tracking = 0u;
             s_slots[i].lp_fired    = 0u;
             s_slots[i].lp_start_ms = 0u;
@@ -340,7 +394,7 @@ S5KeyHandle s5_key_register(const S5KeyHookSpec *spec) {
         return S5_KEY_INVALID_HANDLE;
     if (spec->hold_key_id != 0u && s5_key_get_desc(spec->hold_key_id) == 0)
         return S5_KEY_INVALID_HANDLE;
-    return key_alloc_slot(spec, 1);
+    return key_alloc_slot(spec, 1, key_resolve_cb_owner((const void *)spec->on_key));
 }
 
 int s5_key_unregister(S5KeyHandle h) {
@@ -540,9 +594,13 @@ static const S5KeyDesc *key_resolve_primary(const uint32_t *pkt, uint32_t ev_mas
 }
 
 static uint32_t key_first_held_modifier(const uint32_t *pkt, uint32_t exclude_id) {
+    const S5KeyDesc *ex = s5_key_get_desc(exclude_id);
     for (uint32_t k = 0u; k < K_DESC_COUNT; ++k) {
         const S5KeyDesc *d = &k_descs[k];
         if (d->id == exclude_id || d->bank == S5_KEY_BANK_TOUCH)
+            continue;
+        /* Skip physical-bit aliases (e.g. AF_MODE & FN3 share B0 0x00200000) */
+        if (ex && d->bank == ex->bank && (d->mask & ex->mask) != 0u)
             continue;
         if (key_is_desc_held(d, pkt))
             return d->id;
@@ -817,8 +875,9 @@ S5KeyHandle s5_key_register_action(const S5KeyActionSpec *spec) {
         if (!s_actions[i].used) {
             S5KeyActionSlot *act = &s_actions[i];
             key_zero_bytes(act, sizeof(*act));
+            int8_t act_owner             = key_resolve_cb_owner((const void *)spec->on_action);
             act->used                    = 1u;
-            act->owner_slot              = (int8_t)s_loading_owner;
+            act->owner_slot              = act_owner;
             act->spec                    = *spec;
             if (act->spec.scope_mask == 0u) act->spec.scope_mask = S5_KEY_SCOPE_LIVEVIEW;
             if (act->spec.ev_mask == 0u)    act->spec.ev_mask    = S5_KEY_EV_PRESS;
@@ -843,7 +902,7 @@ S5KeyHandle s5_key_register_action(const S5KeyActionSpec *spec) {
             hs.hold_key_id   = spec->default_hold_id;
             hs.long_press_ms = spec->long_press_ms;
 
-            S5KeyHandle hh = key_alloc_slot(&hs, (spec->default_key_id != 0u) ? 1 : 0);
+            S5KeyHandle hh = key_alloc_slot(&hs, (spec->default_key_id != 0u) ? 1 : 0, act_owner);
             if (hh == S5_KEY_INVALID_HANDLE) {
                 act->used = 0u;
                 return S5_KEY_INVALID_HANDLE;
@@ -939,15 +998,17 @@ int s5_key_cfg_save(void) {
     return (int)saved;
 }
 
-int s5_key_cfg_load(void) {
+int s5_key_cfg_load_owner(int32_t owner_slot) {
     if (g_kv_state.entry_count == 0u)
         return 0;
     S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
     if (kv == S5_KV_INVALID_HANDLE)
         return 0;
+
     uint32_t loaded = 0u;
     for (uint32_t i = 0u; i < S5_KEY_MAX_ACTIONS; ++i) {
         if (!s_actions[i].used) continue;
+        if (owner_slot >= 0 && (int32_t)s_actions[i].owner_slot != owner_slot) continue;
         char kname[20];
         key_action_kv_key(s_actions[i].binding.plugin_fourcc, s_actions[i].binding.action_id, kname, sizeof(kname));
         uint32_t packed = 0u;
@@ -959,6 +1020,10 @@ int s5_key_cfg_load(void) {
         }
     }
     return (int)loaded;
+}
+
+int s5_key_cfg_load(void) {
+    return s5_key_cfg_load_owner(-1);
 }
 
 void s5_key_reset_defaults(void) {
@@ -974,6 +1039,7 @@ void s5_key_reset_defaults(void) {
 
 int s5_key_learn_start(s5_key_learn_cb_fn cb, void *ctx) {
     if (!cb) return S5_ERR_INVAL;
+    s_learn_owner          = key_resolve_cb_owner((const void *)cb);
     s_learn_cb             = cb;
     s_learn_ctx            = ctx;
     s_learn_active         = 1u;
@@ -983,6 +1049,7 @@ int s5_key_learn_start(s5_key_learn_cb_fn cb, void *ctx) {
 
 void s5_key_learn_cancel(void) {
     s_learn_active = 0u;
+    s_learn_owner  = -1;
     s_learn_cb     = 0;
     s_learn_ctx    = 0;
 }
@@ -997,7 +1064,7 @@ int s5_key_learn_try_capture(uint32_t *pkt) {
 
     uint32_t any_trig = pkt[1] | pkt[5] | pkt[9] | pkt[19];
     uint32_t now      = key_now_ms(0);
-    if (now < s_learn_guard_until_ms) {
+    if (s_learn_guard_until_ms != 0u && (int32_t)(now - s_learn_guard_until_ms) < 0) {
         if (any_trig == 0u) {
             s_learn_guard_until_ms = 0u; /* Released opening key -> arm immediately! */
         } else if (pkt[1] & 0x00000010u) {
@@ -1043,4 +1110,182 @@ int s5_key_get_last_capture(S5KeyCaptureInfo *out_cap) {
         return S5_ERR_INVAL;
     *out_cap = s_last_cap;
     return S5_OK;
+}
+
+/* ---- Remote physical key injection (SPSC: producer=DevLink, consumer=uiTSK heartbeat) ---- */
+
+#define VA_KEY_MSG_HANDLER 0x06642D22u
+#define VA_KEY_LATCHED_PKT 0x08CA967Cu
+#define S5_KEY_PKT_BYTES   0x58u
+typedef void (*key_msg_handler_fn)(uint32_t from_latch, void *pkt);
+
+#ifdef S5_HOST_TEST
+#define S5_KEY_TEST_REMOTE_CAP 64u
+static uint8_t  s_test_latched[S5_KEY_PKT_BYTES];
+static uint8_t  s_test_remote_log[S5_KEY_TEST_REMOTE_CAP][S5_KEY_PKT_BYTES];
+static uint32_t s_test_remote_cnt = 0u;
+
+void s5_key_test_remote_reset(const uint8_t *latched_88b) {
+    key_zero_bytes(s_test_latched, sizeof(s_test_latched));
+    if (latched_88b) {
+        for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+            s_test_latched[i] = latched_88b[i];
+    }
+    s_test_remote_cnt = 0u;
+}
+
+uint32_t s5_key_test_remote_get(uint8_t (*out_pkts)[S5_KEY_PKT_BYTES], uint32_t max_pkts) {
+    uint32_t n = s_test_remote_cnt;
+    if (out_pkts && max_pkts > 0u) {
+        uint32_t copy_n = (n < max_pkts) ? n : max_pkts;
+        for (uint32_t i = 0u; i < copy_n; ++i) {
+            for (uint32_t j = 0u; j < S5_KEY_PKT_BYTES; ++j)
+                out_pkts[i][j] = s_test_remote_log[i][j];
+        }
+    }
+    return n;
+}
+#endif
+
+int s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_ms) {
+    if (bank > S5_KEY_BANK_B2 || mask == 0u)
+        return S5_ERR_INVAL;
+    uint32_t h = s_rk_head;
+    uint32_t t = s_rk_tail;
+    s5_dmb_sy();
+    if ((uint32_t)(h - t) >= S5_KEY_REMOTE_QUEUE)
+        return S5_ERR_BUSY;
+    S5KeyRemote *e = &s_rk_q[h % S5_KEY_REMOTE_QUEUE];
+    e->bank    = (uint8_t)bank;
+    e->pad[0]  = e->pad[1] = e->pad[2] = 0u;
+    e->mask    = mask;
+    e->hold_ms = (hold_ms > S5_KEY_REMOTE_MAX_MS) ? S5_KEY_REMOTE_MAX_MS : hold_ms;
+    s5_dmb_sy();
+    s_rk_head = h + 1u;
+    return S5_OK;
+}
+
+void s5_key_remote_abort(void) {
+    s_rk_abort_head = s_rk_head;
+    s5_dmb_sy();
+    s_rk_abort = 1u;
+    s5_dmb_sy();
+}
+
+uint32_t s5_key_remote_pending(void) {
+    uint32_t h = s_rk_head;
+    uint32_t t = s_rk_tail;
+    s5_dmb_sy();
+    return (uint32_t)(h - t) + (s_rk_phase != 0u ? 1u : 0u);
+}
+
+static void key_remote_send(uint32_t held, uint32_t trig, uint32_t rel) {
+    uint32_t pkt[S5_KEY_PKT_BYTES / 4u];
+#ifdef S5_HOST_TEST
+    const uint8_t *src_b = s_test_latched;
+    uint8_t *dst_b = (uint8_t *)pkt;
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+        dst_b[i] = src_b[i];
+#else
+    const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)VA_KEY_LATCHED_PKT;
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES / 4u; ++i)
+        pkt[i] = src[i];
+#endif
+    /* Preserve latched held/switch/dial levels, drop stale edges and dial deltas */
+    for (uint32_t b = 0u; b < 3u; ++b) {
+        pkt[b * 4u + 1u] = 0u;
+        pkt[b * 4u + 2u] = 0u;
+        pkt[b * 4u + 3u] = 0u;
+    }
+    pkt[19] = 0u;
+    uint8_t *pb = (uint8_t *)pkt;
+    pb[0x3Fu] = 0u;
+    pb[0x41u] = 0u;
+    pb[0x42u] = 0u;
+
+    uint32_t b = (uint32_t)s_rk_cur.bank * 4u;
+    uint32_t m = s_rk_cur.mask;
+    if (held) pkt[b] |= m; else pkt[b] &= ~m;
+    if (trig) {
+        pkt[b + 1u] |= m;
+        /* Hardware-exact signed int8_t detent deltas verified in V2.90 0x0664A344/A44E/A6CC:
+         * right/CW = +1 (0x01), left/CCW = -1 (0xFF). */
+        if (s_rk_cur.bank == S5_KEY_BANK_B0) {
+            if (m & 0x08000000u)      pb[0x3Fu] = (uint8_t)1;
+            else if (m & 0x04000000u) pb[0x3Fu] = (uint8_t)-1;
+        } else if (s_rk_cur.bank == S5_KEY_BANK_B1) {
+            if (m & 0x00000002u)      pb[0x41u] = (uint8_t)1;
+            else if (m & 0x00000001u) pb[0x41u] = (uint8_t)-1;
+            if (m & 0x00000008u)      pb[0x42u] = (uint8_t)1;
+            else if (m & 0x00000004u) pb[0x42u] = (uint8_t)-1;
+        }
+    }
+    if (rel) pkt[b + 3u] |= m;
+
+#ifdef S5_HOST_TEST
+    /* Mirror stock 0x06642D22 tail writeback to latched packet buffer */
+    for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+        s_test_latched[i] = pb[i];
+    if (s_test_remote_cnt < S5_KEY_TEST_REMOTE_CAP) {
+        for (uint32_t i = 0u; i < S5_KEY_PKT_BYTES; ++i)
+            s_test_remote_log[s_test_remote_cnt][i] = pb[i];
+        s_test_remote_cnt++;
+    }
+#else
+    ((key_msg_handler_fn)(uintptr_t)(VA_KEY_MSG_HANDLER | 1u))(0u, pkt);
+#endif
+}
+
+void s5_key_remote_tick(uint32_t now_ms) {
+    if (s_rk_abort) {
+        uint32_t ab_head = s_rk_abort_head;
+        s_rk_abort = 0u;
+        s5_dmb_sy();
+        /* Drop only keys queued BEFORE the abort request; never eat newer keys! */
+        if ((int32_t)(ab_head - s_rk_tail) > 0)
+            s_rk_tail = ab_head;
+        s5_dmb_sy();
+        if (s_rk_phase == 1u) {
+            s_rk_cur.hold_ms = 0u;
+        } else {
+            s_rk_phase = 0u;
+            return;
+        }
+    }
+    if (s_rk_phase == 0u && s_rk_tail == s_rk_head)
+        return;
+    /* Fallback monotonic clock when RTOS SYSTIM == 0 (early boot / QEMU) */
+    uint32_t eff_ms = now_ms;
+    if (eff_ms == 0u) {
+        s_rk_fb_ms += S5_KEY_REMOTE_STEP_MS;
+        eff_ms = s_rk_fb_ms;
+    }
+    if (s_rk_time_init && (uint32_t)(eff_ms - s_rk_last_ms) < S5_KEY_REMOTE_STEP_MS)
+        return;
+    s_rk_time_init = 1u;
+    s_rk_last_ms   = eff_ms;
+
+    if (s_rk_phase == 0u) {
+        uint32_t t = s_rk_tail;
+        s5_dmb_sy();
+        s_rk_cur = s_rk_q[t % S5_KEY_REMOTE_QUEUE];
+        s5_dmb_sy();
+        s_rk_tail     = t + 1u;
+        s_rk_phase_ms = eff_ms;
+        s_rk_phase    = 1u;
+        key_remote_send(1u, 1u, 0u);
+        return;
+    }
+    if (s_rk_phase == 1u) {
+        if ((uint32_t)(eff_ms - s_rk_phase_ms) < s_rk_cur.hold_ms) {
+            key_remote_send(1u, 0u, 0u);
+        } else {
+            key_remote_send(0u, 0u, 1u);
+            s_rk_phase_ms = eff_ms;
+            s_rk_phase    = 2u;
+        }
+        return;
+    }
+    if ((uint32_t)(eff_ms - s_rk_phase_ms) >= S5_KEY_REMOTE_GAP_MS)
+        s_rk_phase = 0u;
 }

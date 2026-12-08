@@ -50,7 +50,7 @@ jobs:
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           forbidden_exts = {
               ".bin", ".upd", ".img", ".rom", ".s5p", ".s5l", ".s5b",
-              ".vlt", ".cube", ".wav", ".elf", ".o", ".su", ".map", ".log",
+              ".vlt", ".cube", ".wav", ".elf", ".o", ".ko", ".su", ".map", ".log",
           }
           violations = []
           for rel in tracked:
@@ -114,6 +114,20 @@ jobs:
 
       - name: Run Gates 1-3 + ASan/UBSan host tests (SSOT codegen, ARMv7 Core/Plugins/Loader & audits)
         run: python3 tools/build_devkit.py --no-firmware --sanitize-host
+
+      - name: Compile & audit CPU3 Linux s5netd + s5_sae.ko (freestanding ARMv7)
+        run: |
+          bash -n linux/S99-s5netd linux/build_hostapd_sae.sh
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import build_net_firmware as bnf
+          out_dir = Path("build/ci_linux")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          bnf.compile_s5netd(None, out_dir / "s5netd")
+          bnf.compile_s5_sae_ko(None, out_dir / "s5_sae.ko")
+          PY
 
       - name: Run preflight doctor verification
         run: python3 tools/doctor.py

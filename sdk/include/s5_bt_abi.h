@@ -41,6 +41,7 @@
 #define S5_BT_ERR_OPEN_STPBT     (-10)  /* /dev/stpbt open failed (check WMT / stock BT off) */
 #define S5_BT_ERR_INIT_HCI       (-11)  /* MT6630 HCI reset/init failed */
 #define S5_BT_ERR_BUSY           (-12)  /* /dev/stpbt busy (stock mtkbt running) */
+#define S5_BT_ERR_NO_DAEMON      (-13)  /* CPU3 s5netd absent (requires DEVKIT_NET base) */
 
 /* Ring message types (RTOS -> Linux) */
 #define S5_NET_MSG_BT_CTRL        0x0020u /* payload: S5BtCtrlReq */

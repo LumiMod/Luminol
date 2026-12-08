@@ -193,6 +193,7 @@ static Lut17WorkerRows s_worker_rows[3] __attribute__((aligned(64)));
  * Persistent Static State (.bss — keeps RTOS stack tiny & hook next slots valid)
  * ============================================================================ */
 static const S5CoreApi *s_api           = 0;
+static S5KvHandle       s_kv            = S5_KV_INVALID_HANDLE;
 static S5PhotoHandle    s_photo_h       = S5_PHOTO_INVALID_HANDLE;
 static s5_lv_style_fn   s_next_hlg      = 0;
 static s5_lv_style_fn   s_next_style    = 0;
@@ -665,12 +666,25 @@ static void rebuild_active_lut(void) {
 static uint8_t lut17_style_of_ps(uint8_t ps) {
     if (s5_photo_style_is_vlog(ps))
         return LUT_STYLE_VLOG;            /* 0x0A / 0x0B (is_vlog_style 0x066A07F4) */
+    /* DC-S5 V2.90 native Photo Style byte. The camera's menu order table at
+     * 03_program 0x0708B90C lists these IDs. The native MakerNote switch at
+     * 0x067A3B28 independently translates them to EXIF tag 0x0089. */
     switch (ps) {
-    case 0x00u: return LUT_STYLE_STD;     /* retail DC-S5 V2.90 */
-    case 0x02u: return LUT_STYLE_NAT;     /* retail DC-S5 V2.90 */
-    case 0x0Cu: return LUT_STYLE_HLG;     /* Like2100(HLG) (is_hlg_style 0x066A2034) */
-    /* Vivid, L.ClassicNeo, Flat, Scenery, Portrait, Monochrome family, Cinelike D2/V2 and Like709:
-     * IDs still to be verified on hardware. Until listed here those styles show untagged LUTs only. */
+    case 0x00u: return LUT_STYLE_STD;
+    case 0x01u: return LUT_STYLE_VIVD;
+    case 0x02u: return LUT_STYLE_NAT;
+    case 0x03u: return LUT_STYLE_MONO;
+    case 0x04u: return LUT_STYLE_LMONO;
+    case 0x05u: return LUT_STYLE_LAND;
+    case 0x06u: return LUT_STYLE_PORT;
+    case 0x09u: return LUT_STYLE_709L;
+    case 0x0Cu: return LUT_STYLE_HLG; /* Like2100, distinct from HLG Photo variants */
+    case 0x0Du: return LUT_STYLE_LMONOD;
+    case 0x0Eu: return LUT_STYLE_FLAT;
+    case 0x0Fu: return LUT_STYLE_CNED2;
+    case 0x10u: return LUT_STYLE_CNEV2;
+    case 0x1Cu: return LUT_STYLE_LCLASN;
+    case 0x1Du: return LUT_STYLE_LMONOS;
     default:    return LUT_STYLE_NONE;
     }
 }
@@ -4204,7 +4218,7 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     rec->c_sample = 0u;
     rec->dt_ms    = 0u;
 
-    int do_stamp = (s_stamp_fmt > 0);
+    int do_stamp = s_stamp_fmt > 0 && !pass->extended_geometry && pass->w != S5_CDU_96MP_WIDTH;
     int do_lut   = (s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0);
     if (!lut17_style_allows(pass->photo_style))
         do_lut = 0;
@@ -4654,6 +4668,68 @@ static void on_rescan_luts(void *ctx) {
     rescan_sd_luts_live(1, 1);
 }
 
+static void lut17_save_active_lut_kv(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_set_str)
+        return;
+    char val[S5_DIR_NAME_MAX + 4u];
+    val[0] = '\0';
+    if (s_mode > 0 && s_catalog && (uint32_t)s_mode <= s_catalog_cnt) {
+        uint32_t pos = 0u;
+        str_append(val, &pos, sizeof(val), (s_catalog[s_mode - 1].drv == 0u) ? "A:" : "B:");
+        str_append(val, &pos, sizeof(val), s_catalog[s_mode - 1].fname);
+    }
+    (void)s_api->kv_set_str(s_kv, "active_lut", val);
+    if (s_api->ui_mark_cfg_dirty)
+        s_api->ui_mark_cfg_dirty();
+}
+
+static void lut17_restore_active_lut_kv(void) {
+    s_mode = (s_catalog_cnt > 0u) ? 1 : MODE_OFF;
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE)
+        return;
+    char saved[S5_DIR_NAME_MAX + 4u];
+    saved[0] = '\0';
+    if (s_api->kv_get_str &&
+        s_api->kv_get_str(s_kv, "active_lut", saved, sizeof(saved), 0) == S5_KV_OK) {
+        if (saved[0] == '\0') {
+            s_mode = MODE_OFF;
+            return;
+        }
+        uint8_t want_drv = 0xFFu;
+        const char *want_fn = saved;
+        if ((saved[0] == 'A' || saved[0] == 'a' || saved[0] == 'B' || saved[0] == 'b') &&
+            saved[1] == ':') {
+            want_drv = (saved[0] == 'B' || saved[0] == 'b') ? 1u : 0u;
+            want_fn  = saved + 2;
+        }
+        if (s_catalog) {
+            for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+                if ((want_drv == 0xFFu || s_catalog[i].drv == want_drv) &&
+                    str_eq_ci(s_catalog[i].fname, want_fn)) {
+                    s_mode = (int32_t)(i + 1u);
+                    return;
+                }
+            }
+            /* Fallback: match filename on either slot if card swapped */
+            for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+                if (str_eq_ci(s_catalog[i].fname, want_fn)) {
+                    s_mode = (int32_t)(i + 1u);
+                    return;
+                }
+            }
+        }
+        s_mode = (s_catalog_cnt > 0u) ? 1 : MODE_OFF;
+        return;
+    }
+    /* Legacy upgrade path: migrate old integer _ui.2 slot index once */
+    int32_t old_idx = 0;
+    if (s_api->kv_get_i32 && s_api->kv_get_i32(s_kv, "_ui.2", &old_idx) == S5_KV_OK) {
+        if (old_idx <= 0) s_mode = MODE_OFF;
+        else if ((uint32_t)old_idx <= s_catalog_cnt) s_mode = old_idx;
+        else s_mode = (int32_t)s_catalog_cnt;
+    }
+}
+
 static void set_mode(void *ctx, int32_t v) {
     (void)ctx;
     if (!lut17_reconfig_enter())
@@ -4672,6 +4748,7 @@ static void set_mode(void *ctx, int32_t v) {
     s_mode = v;
     s_prof.dim_w = 0u; /* refresh profiler snapshot cleanly when switching 17^3 <-> 33^3 */
     apply_current_mode();
+    lut17_save_active_lut_kv();
     if (!s_unloading)
         lut17_invalidate_hud();
     if (!s_unloading && s_sd_err != 0u && s_api && s_api->ui_toast) {
@@ -4820,10 +4897,11 @@ static void set_picker_key(void *ctx, int32_t v) {
         (void)s_api->key_action_set_binding(s_act_h, kid, 0u);
     }
 
+    int active = (kid != 0u) ? 1 : 0;
     if (s_hud_h != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
-        (void)s_api->ui_set_hud_visible(s_hud_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+        (void)s_api->ui_set_hud_visible(s_hud_h, active);
     if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
-        (void)s_api->key_set_active(s_key_h, (s_act_h != S5_KEY_INVALID_HANDLE || s_picker_key != PICKER_KEY_OFF) ? 1 : 0);
+        (void)s_api->key_set_active(s_key_h, active);
 }
 
 static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
@@ -4869,6 +4947,26 @@ static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
 #define PICKER_VIS_ROWS 6u
 
 static int lut17_is_trigger_key(uint32_t key) {
+    if (key == 0u)
+        return 0;
+    if (s_act_h != S5_KEY_INVALID_HANDLE && s_api &&
+        s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_action_get_binding) + sizeof(s_api->key_action_get_binding)) &&
+        s_api->key_action_get_binding) {
+        S5KeyBindingInfo bi;
+        if (s_api->key_action_get_binding(s_act_h, &bi) == 0) {
+            if (bi.key_id == 0u)
+                return 0;
+            if (bi.key_id == S5_KEY_ID_AF_MODE || bi.key_id == S5_KEY_ID_FN3)
+                return (key == S5_UI_KEY_AF_MODE || key == S5_UI_KEY_FN3);
+            if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_get_desc) + sizeof(s_api->key_get_desc)) &&
+                s_api->key_get_desc) {
+                const S5KeyDesc *kd = s_api->key_get_desc(bi.key_id);
+                if (kd && kd->ui_key != 0u)
+                    return (key == kd->ui_key);
+            }
+            return 0;
+        }
+    }
     if (s_picker_key == PICKER_KEY_AF_MODE) return (key == S5_UI_KEY_AF_MODE || key == S5_UI_KEY_FN3);
     if (s_picker_key == PICKER_KEY_FN1_DEL) return (key == S5_UI_KEY_DELETE);
     if (s_picker_key == PICKER_KEY_FN2)     return (key == S5_UI_KEY_FN2);
@@ -5253,10 +5351,14 @@ static void lut17_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         s_picker_open = 0u;
         return;
     }
+    /* Synchronize with heartbeat SD rescan so EGL never reads a partially-rebuilt s_catalog[] */
+    if (!lut17_reconfig_try_enter())
+        return;
     if (s_picker_open)
         lut17_hud_render_picker(surf_w, surf_h);
     else
         lut17_hud_render_badge(surf_w, surf_h);
+    lut17_reconfig_leave();
 }
 
 static int lut17_hud_on_key(void *ctx, uint32_t key) {
@@ -5367,6 +5469,12 @@ static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
             s_picker_target = 0;
             s_picker_open   = 0u;
         }
+        /* If user rebound picker from Global Keymap after setting 关闭, ensure HUD & key hook are active */
+        if (s_hud_h != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
+            (void)s_api->ui_set_hud_visible(s_hud_h, 1);
+        if (s_key_h != S5_KEY_INVALID_HANDLE && s_api && s_api->key_set_active)
+            (void)s_api->key_set_active(s_key_h, 1);
+        s_picker_open = s_picker_open ? 0u : 1u;
         if (s_picker_open) {
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
@@ -5503,12 +5611,13 @@ int s5_plugin_init(const S5CoreApi *api) {
     if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
         return -1;
     s_api = api;
+    s_kv  = (api->kv_open_self) ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
-    /* Discover all physically present SD *.S5L files (up to 256, zero missing slots!) */
+    /* Discover all physically present SD *.S5L files (up to 256) and restore active LUT by filename */
     scan_sd_luts();
-    s_mode = (s_catalog_cnt > 0u) ? 1 : MODE_OFF;
+    lut17_restore_active_lut_kv();
     apply_current_mode();
 
     /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (zero global inline hooks!) */
@@ -5528,7 +5637,8 @@ int s5_plugin_init(const S5CoreApi *api) {
         return -2;
     static const S5PhotoEffectSpec photo_spec = {
         .plugin_fourcc = FOURCC_LUT17,
-        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12,
+        .flags         = S5_PHOTO_FLAG_DECIMATED_NV16 | S5_PHOTO_FLAG_NV12 |
+                         S5_PHOTO_FLAG_96MP_JPEG | S5_PHOTO_FLAG_HIGHRES_JPEG,
         .min_w         = 1024u,
         .min_h         = 512u,
         .ctx           = 0,
@@ -5559,6 +5669,8 @@ int s5_plugin_init(const S5CoreApi *api) {
     static S5UiItemSpec it_mode = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_INT,
+        .flags = S5_UI_FLAG_HIGHLIGHT_ON,
         .label = "当前LUT",
         .enum_labels = s_lut_labels, .enum_count = 1u,
         .ctx = &s_mode, .get_val = get_i32, .set_val = set_mode, .format_val = format_mode,

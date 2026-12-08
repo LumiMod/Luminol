@@ -50,6 +50,12 @@ def win_to_wsl_path(p: Path) -> str:
     return s.replace("\\", "/")
 
 
+def _require(cond: bool, msg: str) -> None:
+    """Safety gate that CANNOT be stripped by `python3 -O` / `PYTHONOPTIMIZE=1`."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     strip = resolve_arm_tool(arm_bin, "arm-none-eabi-strip")
@@ -72,9 +78,9 @@ def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
     subprocess.run(cmd, check=True)
     subprocess.run([strip, str(out_elf)], check=True)
     raw = out_elf.read_bytes()
-    assert raw[:4] == b"\x7fELF", "s5netd not an ELF!"
+    _require(len(raw) >= 52 and raw[:4] == b"\x7fELF", "s5netd not an ELF!")
     e_flags = struct.unpack_from("<I", raw, 36)[0]
-    assert e_flags == 0x05000200, f"Unexpected ARM ELF e_flags=0x{e_flags:08X} (expected 0x05000200)"
+    _require(e_flags == 0x05000200, f"Unexpected ARM ELF e_flags=0x{e_flags:08X} (expected 0x05000200)")
     print(f"[PASS] Compiled static zero-glibc ARMv7 Linux s5netd: {len(raw)} B (e_flags=0x{e_flags:08X})")
     return raw
 
@@ -93,20 +99,25 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     ]
     subprocess.run(cmd, check=True)
     raw = out_ko.read_bytes()
-    assert raw[:4] == b"\x7fELF", "s5_sae.ko not an ELF!"
-    assert b"vermagic=3.18.18 SMP mod_unload ARMv7 \x00" in raw, "s5_sae.ko missing exact Linux 3.18.18 vermagic!"
-    assert b"license=GPL\x00" in raw, "s5_sae.ko missing license=GPL!"
+    _require(raw[:4] == b"\x7fELF", "s5_sae.ko not an ELF!")
+    _require(b"vermagic=3.18.18 SMP mod_unload ARMv7 \x00" in raw, "s5_sae.ko missing exact Linux 3.18.18 vermagic!")
+    _require(b"license=GPL\x00" in raw, "s5_sae.ko missing license=GPL!")
     undef = sorted(
         line.split()[-1]
         for line in subprocess.check_output([nm, "-u", str(out_ko)], text=True).splitlines()
         if line.strip()
     )
-    assert undef == ["kallsyms_lookup_name", "printk"], f"Unexpected s5_sae.ko imports: {undef}"
+    _require(undef == ["kallsyms_lookup_name", "printk"], f"Unexpected s5_sae.ko imports: {undef}")
     print(f"[PASS] Compiled Linux 3.18.18 WPA3-SAE companion module s5_sae.ko: {len(raw)} B (imports={undef})")
     return raw
 
 
 def download_hostapd_sae(url: str, dst: Path, expected_sha256: str | None) -> Path:
+    if not expected_sha256 or len(expected_sha256.strip()) != 64:
+        raise RuntimeError(
+            "Refusing unverified remote download of hostapd_sae: "
+            "pass a 64-hex --hostapd-sae-sha256 <SHA256> (or set S5_HOSTAPD_SAE_SHA256)."
+        )
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(".tmp")
     print(f"[INFO] Downloading hostapd_sae from {url} -> {dst} ...")
@@ -114,9 +125,8 @@ def download_hostapd_sae(url: str, dst: Path, expected_sha256: str | None) -> Pa
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = resp.read()
     got_sha = hashlib.sha256(data).hexdigest()
-    if expected_sha256:
-        want = expected_sha256.strip().lower()
-        assert got_sha == want, f"hostapd_sae SHA-256 mismatch: got {got_sha}, expected {want}"
+    want = expected_sha256.strip().lower()
+    _require(got_sha == want, f"hostapd_sae SHA-256 mismatch: got {got_sha}, expected {want}")
     tmp.write_bytes(data)
     os.chmod(tmp, 0o755)
     tmp.replace(dst)
@@ -134,12 +144,12 @@ def resolve_hostapd_sae(
         print("[INFO] --no-hostapd-sae set: building WPA2-PSK-only rootfs1 (+3 files; stock hostapd fallback)")
         return None
     if cli_path is not None:
-        assert cli_path.is_file(), f"Specified --hostapd-sae not found: {cli_path}"
+        _require(cli_path.is_file(), f"Specified --hostapd-sae not found: {cli_path}")
         return cli_path
     env_path = os.environ.get("S5_HOSTAPD_SAE", "").strip()
     if env_path:
         p = Path(env_path)
-        assert p.is_file(), f"S5_HOSTAPD_SAE not found: {p}"
+        _require(p.is_file(), f"S5_HOSTAPD_SAE not found: {p}")
         return p
     if DEFAULT_HOSTAPD_CACHE.is_file():
         return DEFAULT_HOSTAPD_CACHE
@@ -151,20 +161,28 @@ def resolve_hostapd_sae(
         "[INFO] Optional WPA3-SAE binary build/hostapd_sae not found; packing +3 files "
         "(s5netd falls back to stock /usr/pvc/bin/hostapd WPA2-PSK).\n"
         "       To enable WPA3-SAE, either:\n"
-        "         - pass --hostapd-sae-url <URL> (or set S5_HOSTAPD_SAE_URL) to auto-download, or\n"
+        "         - pass --hostapd-sae-url <URL> --hostapd-sae-sha256 <SHA256> to auto-download, or\n"
         "         - run linux/build_hostapd_sae.sh to build build/hostapd_sae reproducibly from source."
     )
     return None
 
 
 def verify_hostapd_sae(bin_path: Path) -> None:
-    assert bin_path.is_file(), f"Missing static hostapd_sae at {bin_path}"
+    _require(bin_path.is_file(), f"Missing static hostapd_sae at {bin_path}")
     raw = bin_path.read_bytes()
-    assert raw[:4] == b"\x7fELF", "hostapd_sae not an ELF!"
-    e_type = struct.unpack_from("<H", raw, 16)[0]
+    _require(len(raw) >= 52 and raw[:4] == b"\x7fELF", "hostapd_sae not an ELF!")
+    _require(raw[4] == 1 and raw[5] == 1, f"hostapd_sae must be ELF32 little-endian (class={raw[4]}, data={raw[5]})")
+    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+    e_phoff = struct.unpack_from("<I", raw, 28)[0]
     e_flags = struct.unpack_from("<I", raw, 36)[0]
-    assert e_type == 2, f"hostapd_sae must be static ET_EXEC (got e_type={e_type})"
-    assert e_flags == 0x05000200, f"Unexpected hostapd_sae e_flags=0x{e_flags:08X} (expected 0x05000200)"
+    e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
+    _require(e_type == 2, f"hostapd_sae must be static ET_EXEC (got e_type={e_type})")
+    _require(e_machine == 40, f"hostapd_sae must be ARM (EM_ARM=40, got e_machine={e_machine})")
+    _require(e_flags == 0x05000200, f"Unexpected hostapd_sae e_flags=0x{e_flags:08X} (expected 0x05000200)")
+    _require(e_phentsize >= 32 and e_phoff + e_phentsize * e_phnum <= len(raw), "hostapd_sae has corrupt ELF program headers")
+    for i in range(e_phnum):
+        p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+        _require(p_type not in (2, 3), f"hostapd_sae is dynamically linked (found PT_DYNAMIC/PT_INTERP p_type={p_type})!")
     print(f"[PASS] Verified static soft-float ARMv7 hostapd_sae: {len(raw):,} B (e_flags=0x{e_flags:08X})")
 
 
@@ -244,9 +262,10 @@ cp "$WORK/after.txt" {q_aft}
                 subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
 
         raw_sqfs = out_rfs1.read_bytes()
-        assert raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!"
-        assert len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096, (
-            f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}"
+        _require(raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!")
+        _require(
+            len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096,
+            f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}",
         )
 
         before_map = parse_unsquashfs_ll(before_p.read_text(encoding="utf-8", errors="replace"))
@@ -256,8 +275,8 @@ cp "$WORK/after.txt" {q_aft}
     added   = sorted(set(after_map) - set(before_map))
     changed = sorted(k for k in (set(before_map) & set(after_map)) if before_map[k] != after_map[k])
 
-    assert not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}"
-    assert not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}"
+    _require(not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}")
+    _require(not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}")
     expected_added = [
         "squashfs-root/etc/init.d/S99-s5netd",
         "squashfs-root/usr/pvc/bin/s5_sae.ko",
@@ -266,11 +285,11 @@ cp "$WORK/after.txt" {q_aft}
     if hostapd_sae_bin is not None:
         expected_added.append("squashfs-root/usr/pvc/bin/hostapd_sae")
         expected_added.sort()
-    assert added == expected_added, f"ABORT: Unexpected added entries: {added}"
+    _require(added == expected_added, f"ABORT: Unexpected added entries: {added}")
 
     # Verify critical device nodes preserved verbatim
     for dev in ("squashfs-root/dev/icc2", "squashfs-root/dev/icsm", "squashfs-root/dev/mem", "squashfs-root/dev/wmtWifi"):
-        assert dev in after_map and after_map[dev].startswith("c"), f"Missing char device node {dev}!"
+        _require(dev in after_map and after_map[dev].startswith("c"), f"Missing char device node {dev}!")
 
     # Pad with 0xFF to exact 3,145,728 B (matches stock NAND partition layout + 4B tail version slot)
     padded = raw_sqfs + b"\xff" * (ROOTFS1_EXACT_SIZE - len(raw_sqfs))

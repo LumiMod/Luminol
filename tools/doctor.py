@@ -172,15 +172,23 @@ def _check_artifacts() -> list[dict]:
             else:
                 add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free)")
 
-    # 4. Built .s5p plugins + LIST.TXT consistency
+    # 4. Built .s5p plugins + LIST.TXT consistency (case-insensitive for FAT32 .S5P)
     mods_dir = DEVKIT_ROOT / "out" / "mods"
-    s5ps = sorted(mods_dir.glob("*.s5p")) if mods_dir.is_dir() else []
+    s5ps = (
+        sorted(
+            (p for p in mods_dir.iterdir() if p.is_file() and p.suffix.lower() == ".s5p"),
+            key=lambda p: p.name.lower(),
+        )
+        if mods_dir.is_dir()
+        else []
+    )
     if not s5ps:
         add("artifacts.plugins", "SKIP", "out/mods/*.s5p not built yet")
     else:
         bad: list[str] = []
         bss_warns: list[str] = []
         total_arena_est = 0
+        s5p_names_lower = {p.name.lower() for p in s5ps}
         for p in s5ps:
             if not FAT32_83_STEM_RE.match(p.stem):
                 bad.append(f"{p.name}: non-8.3")
@@ -207,7 +215,7 @@ def _check_artifacts() -> list[dict]:
                 entry = line.strip()
                 if not entry or entry.startswith("#"):
                     continue
-                if not (mods_dir / entry).is_file():
+                if entry.lower() not in s5p_names_lower:
                     bad.append(f"LIST.TXT references missing {entry}")
         if bad:
             add("artifacts.plugins", "FAIL", "; ".join(bad))

@@ -46,7 +46,9 @@
 
 > **[!IMPORTANT] 刷机前硬件检查清单**
 > 1. 使用**原厂电池且电量 ≥ 80%**（刷写期间严禁断电、拔电池或拔 SD 卡）。
-> 2. 准备一张 FAT32（`<= 32 GB`）或 exFAT SD 卡用于**卡槽 1**；**严禁任何 SD 卡根目录存在 `MC801e.upd`**。
+> 2. 准备一张干净的 FAT32（`<= 32 GB`）或 exFAT SD 卡用于**卡槽 1**：
+>    - **严禁任何 SD 卡根目录存在 `MC801e.upd`**；
+>    - **保持卡槽 1 根目录简洁（建议根目录条目 `<= 16` 个且无 macOS `._*` / `.Spotlight-*` 杂文件）**：松下原厂固件更新器仅扫描根目录靠前的有限目录项，根目录堆满杂文件或 AppleDouble `._S5___V30.BIN` 可能导致相机“找不到固件更新”（macOS 用户弹窗前可运行 `dot_clean /Volumes/<SD>`）。
 > 3. USB 服务模式空闲约 **4–7 分钟** 会自动关机，操作时尽量连续完成。
 
 ### 第 1 步：进入 USB 服务模式并强制备份 512 KiB 活体 EEPROM
@@ -71,6 +73,10 @@
 ```bash
 # 一键完成 Safe-Updater v2.1 --strict 核验 + 8.3 命名 S5___V30.BIN + 90 MB 读回 SHA-256 + S5_DK.BIN + MODS/
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card
+
+# 如需刷入含 CPU3 网络/蓝牙桥接的 S5___V29_DEVKIT_NET.bin（自动附加 --allow-partition rootfs1）：
+python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card \
+  --firmware out/S5___V29_DEVKIT_NET.bin --net-firmware
 
 # 如需默认同时启用自定义提示音插件 sfx.s5p（3 插件共占 ~73 KB / 1,012 KiB 3 段式竞技场，大缓冲走 16 MiB 动态 DRAM 堆）：
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card --enable-sfx
@@ -98,7 +104,7 @@ python3 tools/s5_usb_deploy.py unlock-flash \
 2. 必须存在 `./my_s5_eeprom_backup/eeprom_backup_manifest.json` 且现场重算所有备份文件 SHA-256 完全匹配；
 3. 现场核验机身版本确为 MC801 V2.90（`0x0290`）且 `0x866924F4` 指令合法。
 
-解锁仅修改易失性 RAM（全部 2 字节对齐 RMW + 逐半字读回验证，原值保存在 `unlock_snapshot.json`）：
+解锁仅修改易失性 RAM（先只读采齐 13 处原值并原子落盘 `unlock_snapshot.json`，再执行 2 字节对齐 RMW + 逐半字读回验证；`restore-ram` 同样按掩码 RMW 恢复，不覆写同字内其他 RTOS 标志位）：
 - `0x8631801A = 1`：首次跳过 ECDSA 验签；
 - `0x8631801C = 1`：松下官方 `0x0681E99E` 菜单版本门覆写开关（Phase C 仅回保 `eep_fix` 扇区 `0xBF/0xFF`，不涉及 `0xC0` 扇区，刷后重启自动归零；搭配 `0x0300` 外壳 `S5___V30.BIN` 双重保险）；
 - 清零 `0x066924F2..0x06692554` 全部 7 道菜单灰显门控 + 置 `0x88A749BE = 4` + 置 `0x866924F4 = 0x2104`。

@@ -679,6 +679,12 @@ static void shto_run_power_off_close(void) {
     if (live_sw_rc != 0u) {
         g_shto_diag.last_reason = reason;
         g_shto_diag.last_rc     = live_sw_rc;
+        /* Switch flipped back ON during pre-actuation warmup: preserve ARMED for next real power-off */
+        if (live_sw_rc == SHTO_RC_SKIP_AUTO_OFF) {
+            shto_log_diag();
+            (void)__sync_bool_compare_and_swap(&s_state, SHTO_ST_RUNNING, SHTO_ST_ARMED);
+            return;
+        }
         goto finish;
     }
     if (!shto_battery_safe(&vbatt)) {
@@ -886,8 +892,10 @@ static void shto_run_power_off_close(void) {
         /* Hard electrical shutoff, then sample physical switches (strictly SW0=0, SW1=0, SW2=0) */
         mshut_force_all_outputs_off();
         sw_after = mshut_sample_switches(&open_after, &sw_after_ok);
-        if (!sw_after_ok || rd_u8(VA_MSHUT_INVALID_U8) != 0u)
+        if (!sw_after_ok || rd_u8(VA_MSHUT_INVALID_U8) != 0u) {
             had_err = 1;
+            mshut_emergency_abort();
+        }
     }
 
     g_shto_diag.last_sw_after  = sw_after;

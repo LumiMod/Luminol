@@ -36,6 +36,8 @@
 #define S5_NET_SHM_PHYS_ADDR      0x87A00000u
 #define S5_NET_SHM_SIZE           0x00060000u /* 384 KiB */
 #define S5_NET_SHM_HDR_SIZE       0x00001000u /*   4 KiB header */
+#define S5_NET_BOOT_MARKER_OFF    0x00000FFCu /* Last 4 B of 4 KiB hdr: written once by s5netd at boot */
+#define S5_NET_BOOT_MARKER_MAGIC  0x544E584Cu /* "LXNT" (CPU3 Linux s5netd presence marker) */
 #define S5_NET_RTOS_SCRATCH_OFF   0x00001000u /*   4 KiB RTOS RX staging */
 #define S5_NET_TX_RING_OFF        0x00002000u /* RTOS -> Linux (56 KiB) */
 #define S5_NET_TX_RING_CAP        (56u * 1024u)
@@ -78,6 +80,8 @@
 #define S5_NET_ERR_NOT_FOUND      (-4)
 #define S5_NET_ERR_IO             (-5)
 #define S5_NET_ERR_AGAIN          (-6)
+#define S5_NET_ERR_BUSY           (-7)
+#define S5_NET_ERR_NO_DAEMON      (-8) /* CPU3 s5netd absent: plain DEVKIT_BASE firmware detected */
 
 /* ICC doorbell opcodes (16-byte packet sent over /dev/icc2) */
 #define S5_NET_ICC_ENABLE         1u
@@ -130,6 +134,16 @@ typedef struct {
     volatile uint32_t zc_rx_pkts;
     volatile uint8_t  zc_tx_owner[S5_NET_ZC_TX_SLOTS]; /* RTOS: 0->1->2, Linux: 2->0 */
     volatile uint8_t  zc_rx_owner[S5_NET_ZC_RX_SLOTS]; /* Linux: 0->1->2, RTOS: 2->0 */
+
+    /* Actual active SoftAP telemetry published by Linux s5netd (0 = inactive/unknown).
+     * Strictly appended inside the 4 KiB header so v2 offsets stay 100% compatible. */
+    volatile uint8_t  ap_band;     /* 0 = none, 2 = 2.4 GHz, 5 = 5 GHz */
+    volatile uint8_t  ap_channel;  /* Actual active channel (e.g. 6, 36, 149) */
+    volatile uint8_t  ap_bw_mhz;   /* 20 / 40 / 80 */
+    volatile uint8_t  ap_sec;      /* 0 = open, 1 = WPA2-PSK, 2 = WPA2/WPA3-Trans, 3 = WPA3-SAE */
+    volatile uint8_t  ap_state;    /* 0 = idle/off, 1 = starting, 2 = ready, 3 = failed */
+    volatile int8_t   ap_err;      /* Last AP startup errno (negative, 0 = ok) */
+    uint8_t           ap_pad[2];
 } S5NetShmHdr;
 
 /* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */
@@ -172,7 +186,7 @@ typedef struct {
 #define S5_NET_WIFI_MODE_AP       1u
 
 /* S5NetWifiCtrlReq.flags */
-#define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0) /* Force stock WPA2-PSK instead of auto WPA3-SAE */
+#define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */
@@ -288,7 +302,9 @@ typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
 
 /* Core runtime API (implemented in sdk/src/s5_net.c) */
 void s5_net_init(void);
+void s5_net_prepare_shutdown(void);
 void s5_net_shutdown(void);
+void s5_net_release_owner(int32_t owner_slot);
 int  s5_net_set_enabled(int enable);
 int  s5_net_is_enabled(void);
 int  s5_net_get_status(S5NetStatus *out);

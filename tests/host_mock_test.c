@@ -16,6 +16,10 @@
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
 #include "../plugins/lumixlab_inc/s5_lab_ble_codec.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../plugins/lumixlab_inc/s5_lab_http.h"
+#pragma GCC diagnostic pop
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -246,6 +250,7 @@ uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v)
 void     s5_fw_vg_seti(uint32_t p, int32_t v) { (void)p; (void)v; }
 int32_t  s5_fw_vg_geti(uint32_t p) { (void)p; return 1; }
 void     s5_fw_vg_setfv(uint32_t p, int32_t c, const uint32_t *v) { (void)p; (void)c; (void)v; }
+void     s5_fw_vg_getfv(uint32_t p, int32_t c, uint32_t *v) { (void)p; if (v) for (int32_t i = 0; i < c; ++i) v[i] = 0u; }
 void     s5_fw_vg_clear(int32_t x, int32_t y, int32_t w, int32_t h) { (void)x; (void)y; (void)w; (void)h; }
 void     s5_fw_commit_ui(void) { v_commit_calls++; }
 void     s5_fw_key_dispatch(uint32_t *ev) { (void)ev; }
@@ -889,22 +894,44 @@ static void test_net_and_stream_fs(void) {
     int32_t ztmp = -1;
     assert(s5_net_zc_tx_alloc(&ztmp) == NULL && ztmp == -1);
 
-    /* 3. Enable -> ICC ENABLE kick, listen -> TX frame, simulated Linux accept/data/close -> callbacks */
+    /* 2B. Issue #68/#76 regression: cap ICC_ENABLE retries when linux_ready == 0
+     *     so a non-NET base NEVER exhausts cpu_iccdrv's 8-slot global icc_localbuf! */
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
     S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u && hdr->linux_ready == 0u);
+    for (int i = 0; i < 500; ++i) (void)s5_net_poll();
+    assert(v_icc_kicks == 3u); /* 1 initial + max 2 retries << 8-slot global icc_localbuf */
+    /* Foolproof guard: absent s5netd auto-tripped no_daemon fuse cleanly to 0-overhead OFF */
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+    S5NetStatus nd_st;
+    assert(s5_net_get_status(&nd_st) == S5_NET_ERR_NO_DAEMON);
+    /* Disabling while already auto-disabled must NOT push an orphaned ICC_DISABLE */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(v_icc_kicks == 3u);
+    /* Subsequent enable attempts fast-refuse with 0 ICC kicks until s5netd is present */
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_icc_kicks == 3u);
+
+    /* 3. Simulate DEVKIT_NET boot marker -> Enable -> ICC ENABLE kick, listen -> TX frame */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    v_icc_kicks = 0u;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
+    /* Queuing a frame before linux_ready == 1 must not kick ICC; transitioning 0->1 kicks once! */
+    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
+    assert(lid == 0 && hdr->tx_frames == 1u && v_icc_kicks == 1u);
     hdr->linux_ready = 1u;
     hdr->wifi_up = 1u;
     hdr->ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
     strcpy(hdr->if_name, "wlan0");
+    (void)s5_net_poll();
+    assert(v_icc_kicks == 2u && v_icc_last_op == S5_NET_ICC_KICK);
 
     S5NetStatus st;
     assert(s5_net_get_status(&st) == S5_NET_OK);
     assert(st.enabled == 1u && st.linux_ready == 1u && st.wifi_up == 1u && st.ipv4_be == 0x0136A8C0u);
-
-    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
-    assert(lid == 0 && hdr->tx_frames == 1u);
 
     /* Inject ACCEPT_EV + RECV_DATA + CONN_CLOSED from simulated Linux into RX ring */
     s_net_test_cid = -1; s_net_test_rx_len = 0u; s_net_test_closed = 0;
@@ -1133,6 +1160,27 @@ static void test_net_and_stream_fs(void) {
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     s5_net_shutdown();
     assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+
+    /* 5. Plain DEVKIT_BASE foolproof guard: clearing boot marker + polling without s5netd re-trips fuse */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    hdr->linux_ready = 0u;
+    uint32_t kicks_before = v_icc_kicks;
+    for (int t = 0; t < 310 && s5_net_is_enabled(); ++t) {
+        (void)s5_net_poll();
+    }
+    assert(s5_net_is_enabled() == 0);
+    assert(hdr->rtos_enabled == 0u);
+    assert(v_icc_kicks - kicks_before == 2u);
+    assert(s5_net_get_status(&nd_st) == S5_NET_ERR_NO_DAEMON);
+    assert(nd_st.enabled == 0u && nd_st.linux_ready == 0u);
+    uint32_t kicks_locked = v_icc_kicks;
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_icc_kicks == kicks_locked);
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    s5_net_shutdown();
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
 }
 
 /* Mock Plugin Manager hooks for host DevLink transport tests (full ARMv7 .s5p hot-reload tested in L2 QEMU!) */
@@ -1501,6 +1549,7 @@ static void build_mock_cdu_param(uint8_t buf[0x80], uint32_t ch, uint32_t y_addr
     s5_wr_u32le(buf + 0x24u, h);
     s5_wr_u32le(buf + 0x28u, ys);
     s5_wr_u32le(buf + 0x2Cu, cs);
+    s5_wr_u32le(buf + 0x44u, fmt_48);
     s5_wr_u32le(buf + 0x48u, fmt_48);
     s5_wr_u32le(buf + 0x58u, size_limit);
     s5_wr_u32le(buf + 0x74u, max_bytes);
@@ -1617,6 +1666,84 @@ static void mock_photo_exif_dyn_cb(void *ctx, char *out_note, uint32_t cap) {
     if (dc->omit || !dc->text)
         return;
     snprintf(out_note, cap, "%s", dc->text);
+}
+
+/* Real V2.90 aspect-ratio layouts, including the nominal 4:3 LL height. */
+static void test_highres_jpeg_layouts(void) {
+    const struct { uint32_t w, h, pitch, estimate_h; } layouts[] = {
+        {10656u, 8000u, 14592u, 2672u},
+        {12000u, 6736u, 14592u, 2248u},
+        {8000u, 8000u, 10496u, 2672u},
+        {7552u, 5662u, 10496u, 1888u},
+        {7552u, 5664u, 10496u, 1888u},
+        {8496u, 4784u, 10496u, 1600u},
+        {5664u, 5664u, 6400u, 1888u},
+    };
+    uint8_t param[0x80];
+    S5CduRawInfo raw;
+    S5CduFrame frame;
+    for (uint32_t i = 0u; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        uint32_t w = layouts[i].w, h = layouts[i].h, pitch = layouts[i].pitch;
+        uint32_t pitch3 = pitch * 3u;
+        uint32_t phase0_h = (h + 2u) / 3u;
+        for (uint32_t bank = 0u; bank < 2u; ++bank) {
+            uint32_t y = bank ? 0x40000000u : 0x30000000u;
+            uint32_t c = y + pitch * h + 128u;
+            S5CduTracker tracker = { 0 };
+            S5CduPlan plan;
+            uint8_t visits[8000] = { 0 };
+            build_mock_cdu_param(param, bank, y, c, w, layouts[i].estimate_h,
+                                 pitch3, pitch3, 1u, 1u, UINT32_MAX);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_96MP_JPEG);
+            assert(raw.hires_step == 0u);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+            assert(raw.hires_flags == S5_PHOTO_FLAG_HIGHRES_JPEG && raw.est_k == 3u);
+            assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_OK);
+            assert(frame.bake_h == phase0_h && frame.y_cached == !bank && frame.c_cached == !bank);
+            assert(frame.y_va == (y | (bank ? 0x80000000u : 0u)));
+            assert(frame.c_va == (c | (bank ? 0x80000000u : 0u)));
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_BAKE_EST && plan.slice_count == 1u);
+            assert(plan.phys_h == (w == 7552u ? 5662u : h));
+            for (uint32_t row = 0u; row < plan.slices[0].h; ++row)
+                visits[row * 3u]++;
+            s5_cdu_commit_pass(&tracker, &frame, &plan, 1u, 0x1234u);
+
+            build_mock_cdu_param(param, bank, y, c, w, h, pitch, pitch, 1u, 0u, 0x01800000u);
+            s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+            assert(raw.hires_height == h && raw.hires_step == 1u);
+            assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_OK);
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_BAKE_REMAINDER && plan.phys_h == h);
+            for (uint32_t s = 0u; s < plan.slice_count; ++s) {
+                const S5CduSlice *slice = &plan.slices[s];
+                for (uint32_t row = 0u; row < slice->h; ++row) {
+                    uint32_t physical = slice->phys_row0 + row * slice->phys_step;
+                    assert(physical < h);
+                    visits[physical]++;
+                }
+            }
+            for (uint32_t row = 0u; row < h; ++row)
+                assert(visits[row] == 1u);
+            s5_cdu_commit_pass(&tracker, &frame, &plan, 1u, 0x1234u);
+            s5_cdu_plan_pass(&tracker, &frame, 1u, 1, NULL, NULL, &plan);
+            assert(plan.action == S5_CDU_ACT_SKIP_DUP);
+        }
+    }
+
+    /* A synthetic tight 1:1 XL pitch must bypass both passes, including padded estimate rows. */
+    build_mock_cdu_param(param, 0u, 0x30000000u, 0x38000000u, 8000u, 2672u,
+                         24192u, 24192u, 1u, 1u, UINT32_MAX);
+    s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+    assert(raw.hires_step == 0u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_ERR_GEOM);
+
+    /* Each plane is checked through its final row before either estimate plane is written. */
+    build_mock_cdu_param(param, 0u, 0x30000000u, 0x30000000u + 7998u * 10496u + 8000u,
+                         8000u, 2672u, 31488u, 31488u, 1u, 1u, UINT32_MAX);
+    s5_cdu_decode_raw_for_effects(param, &raw, S5_PHOTO_FLAG_HIGHRES_JPEG);
+    assert(raw.hires_step == 3u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &frame) == S5_CDU_MAP_ERR_ADDR);
 }
 
 static void test_photo_pipeline_sdk(void) {
@@ -1857,6 +1984,65 @@ static void test_photo_pipeline_sdk(void) {
 
     s5_photo_test_cdu_dispatch('B', ph_buf);
     assert(pctx.calls_a == 2u && pctx.calls_b == 1u); /* Exact retry skipped! */
+
+    /* XL 3:2: real V2.90 padded pitch, rate-control clamp, and opt-in per effect. */
+    const uint32_t xl_y = 0x30000000u, xl_c = 0x36F54080u;
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 2672u, 43776u, 43776u, 1u, 1u, 0xFFFFFFFFu);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+
+    MockPhotoEffectCtx xl_ctx = { 0 };
+    S5PhotoEffectSpec xl_spec = spec_a;
+    xl_spec.flags |= S5_PHOTO_FLAG_96MP_JPEG;
+    xl_spec.ctx = &xl_ctx;
+    S5PhotoHandle hx = s5_photo_register(&xl_spec);
+    assert(hx >= 0);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 1u && xl_ctx.last_action_a == S5_PHOTO_ACT_BAKE_EST);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(raw.est_k == 3u && raw.nat_stride == 14592u);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 2667u && fr.c_h == 2667u);
+    assert(s5_cdu_validate_and_map(&raw, 1024u, 512u, &fr) == S5_CDU_MAP_ERR_GEOM);
+
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 8000u, 14592u, 14592u, 1u, 1u, 12368896u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 2u && xl_ctx.last_action_a == S5_PHOTO_ACT_BAKE_REMAINDER &&
+           xl_ctx.last_step_a == 3u && xl_ctx.last_slices_a == 2u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(xl_ctx.calls_a == 2u && pctx.calls_a == 2u && pctx.calls_b == 1u);
+    assert(s5_photo_unregister(hx) == 0);
+
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.bake_h == 8000u && fr.y_cached == 1 && fr.c_cached == 1);
+    s5_wr_u32le(ph_buf + 0x08u, xl_y + 32u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    s5_wr_u32le(ph_buf + 0x08u, 0x3F000000u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    build_mock_cdu_param(ph_buf, 0u, xl_y, xl_c, 12000u, 8000u, 12032u, 12032u, 1u, 1u, 12368896u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_GEOM);
+
+    /* A subsequent RAW+FINE capture used the same geometry in uncached Bank 1. */
+    build_mock_cdu_param(ph_buf, 0u, 0x40000000u, 0x46F54080u,
+                         12000u, 8000u, 14592u, 14592u, 1u, 0u, 21609984u);
+    s5_cdu_decode_raw(ph_buf, &raw);
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.y_va == 0xC0000000u && fr.c_va == 0xC6F54080u && !fr.y_cached && !fr.c_cached);
+    raw.c_addr = 0xC6F54080u; /* Already an uncached alias. */
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    assert(fr.c_va == 0xC6F54080u && !fr.c_cached);
+
+    raw.c_addr = 0x80000000u - fr.c_bytes;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_OK);
+    raw.y_addr = raw.c_addr - 32u;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
+    raw.y_addr = 0x40000000u;
+    raw.c_addr += 32u;
+    assert(s5_cdu_validate_and_map_hires(&raw, 1024u, 512u, 1, &fr) == S5_CDU_MAP_ERR_ADDR);
 
     /* Active refcount -> 0 triggers 0-overhead bypass */
     assert(s5_photo_set_active(ha, 0) == 0);
@@ -2260,10 +2446,19 @@ typedef struct {
     int      steps_mask;
     int      conn_ev_cnt;
     uint16_t eff_mtu;
+    uint16_t last_l2_cid;
+    uint8_t  last_cmd[16];
+    uint32_t last_cmd_len;
 } LabBleTestCtx;
 
 static int lab_ble_test_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
     LabBleTestCtx *c = (LabBleTestCtx *)io_ctx;
+    if (len >= 4u && pkt[0] == 0x01u) {
+        assert(len <= sizeof(c->last_cmd));
+        memcpy(c->last_cmd, pkt, len);
+        c->last_cmd_len = len;
+        return 0;
+    }
     assert(len >= 5u && pkt[0] == 0x02u);
     uint16_t hf = (uint16_t)pkt[1] | ((uint16_t)pkt[2] << 8);
     uint8_t pb = (uint8_t)((hf >> 12) & 0x03u);
@@ -2274,7 +2469,8 @@ static int lab_ble_test_hci_tx(void *io_ctx, const uint8_t *pkt, uint32_t len) {
         assert(dlen >= 4u);
         uint16_t l2_len = (uint16_t)pkt[5] | ((uint16_t)pkt[6] << 8);
         uint16_t l2_cid = (uint16_t)pkt[7] | ((uint16_t)pkt[8] << 8);
-        assert(l2_cid == 0x0004u);
+        assert(l2_cid == 0x0004u || l2_cid == 0x0006u);
+        c->last_l2_cid = l2_cid;
         c->l2_exp = 4u + l2_len;
         assert(c->l2_exp <= sizeof(c->l2_buf) && dlen <= sizeof(c->l2_buf));
         memcpy(c->l2_buf, pkt + 5u, dlen);
@@ -2448,6 +2644,31 @@ static void test_ble_gatt_lumix_lab(void) {
     uint8_t ap_up = 0x01u;
     assert(s5_gatt_notify(&g, 5u, &ap_up, 1u) == 0);
     assert(ctx.last_att[0] == S5_ATT_OP_NOTIFY && s5_gatt_rd16(ctx.last_att + 1u) == g.char_val_handles[4] && ctx.last_att[3] == 0x01u);
+
+    /* Issue #79 regression: GATT 0x2A05 Service Changed CCCD (0x0007) read/write,
+     * LE Long Term Key Request (0x3E/0x05) -> Negative Reply (0x201B), and
+     * L2CAP SMP (CID 0x0006) -> Pairing Failed (0x05, 0x05). */
+    uint8_t sc_rd[3] = { S5_ATT_OP_READ_REQ, 0x07u, 0x00u };
+    lab_ble_inject_att(&g, 0x0040u, sc_rd, 3u);
+    assert(ctx.last_att[0] == S5_ATT_OP_READ_RSP && ctx.last_att_len == 3u && ctx.last_att[1] == 0u && ctx.last_att[2] == 0u);
+    uint8_t sc_wr[5] = { S5_ATT_OP_WRITE_REQ, 0x07u, 0x00u, 0x02u, 0x00u };
+    lab_ble_inject_att(&g, 0x0040u, sc_wr, 5u);
+    assert(ctx.last_att[0] == S5_ATT_OP_WRITE_RSP && ctx.last_att_len == 1u);
+
+    uint8_t ev_ltk[16] = { 0x04u, 0x3Eu, 0x0Du, 0x05u, 0x40u, 0x00u };
+    s5_gatt_on_hci_rx(&g, ev_ltk, sizeof(ev_ltk));
+    assert(ctx.last_cmd_len == 6u && ctx.last_cmd[0] == 0x01u &&
+           ctx.last_cmd[1] == 0x1Bu && ctx.last_cmd[2] == 0x20u &&
+           ctx.last_cmd[4] == 0x40u && ctx.last_cmd[5] == 0x00u);
+
+    uint8_t smp_acl[5u + 4u + 7u] = {
+        0x02u, 0x40u, 0x20u, 11u, 0x00u,
+        7u, 0x00u, 0x06u, 0x00u, /* L2CAP len=7, CID=0x0006 (SMP) */
+        0x01u, 0x04u, 0x00u, 0x01u, 0x10u, 0x07u, 0x07u /* SMP Pairing Request */
+    };
+    s5_gatt_on_hci_rx(&g, smp_acl, sizeof(smp_acl));
+    assert(ctx.last_l2_cid == 0x0006u && ctx.last_att_len == 2u &&
+           ctx.last_att[0] == 0x05u && ctx.last_att[1] == 0x05u);
 
     uint8_t ev_disc[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
     s5_gatt_on_hci_rx(&g, ev_disc, sizeof(ev_disc));
@@ -2659,8 +2880,719 @@ static void test_key_service(void) {
     assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 1u);
     assert(s5_key_unregister(h_lp) == S5_OK);
 
+    /* 9. Remote physical key injection (0x9D0C PHYS_KEY SPSC queue + signed dial detents + abort) */
+    uint8_t init_latched[0x58];
+    memset(init_latched, 0, sizeof(init_latched));
+    init_latched[0x30] = 0x53u; /* mode/drive switches must survive */
+    init_latched[0x04] = 0x80u; /* stale b0 trig edge must be scrubbed */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(3u, 0x10u, 0u) == S5_ERR_INVAL);
+    assert(s5_key_remote_press(0u, 0u, 0u) == S5_ERR_INVAL);
+    assert(s5_key_remote_pending() == 0u);
+    /* Fill 16-slot SPSC ring -> 17th must return S5_ERR_BUSY */
+    for (uint32_t i = 0u; i < S5_KEY_REMOTE_QUEUE; ++i)
+        assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x10u, 1u) == S5_OK);
+    assert(s5_key_remote_pending() == S5_KEY_REMOTE_QUEUE);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x10u, 1u) == S5_ERR_BUSY);
+    /* Abort before any tick clears all 16 queued items cleanly */
+    s5_key_remote_abort();
+    s5_key_remote_tick(10u);
+    assert(s5_key_remote_pending() == 0u);
+    /* Verify MENU/SET hold_ms=60 + signed dial deltas (fdial_r=+1, fdial_l=-1, cdial_l=-1, rdial_r=+1) */
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 60u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000002u, 0u) == S5_OK); /* fdial_r */
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000001u, 0u) == S5_OK); /* fdial_l */
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x04000000u, 0u) == S5_OK); /* cdial_l */
+    assert(s5_key_remote_press(S5_KEY_BANK_B1, 0x00000008u, 0u) == S5_OK); /* rdial_r */
+    uint32_t rnow = 100u;
+    for (int i = 0; i < 40; ++i) {
+        s5_key_remote_tick(rnow);
+        rnow += 20u;
+    }
+    assert(s5_key_remote_pending() == 0u);
+    uint8_t rpkts[32][0x58];
+    uint32_t rcnt = s5_key_test_remote_get(rpkts, 32u);
+    assert(rcnt == 12u); /* 4 MENU (0/20/40/60ms) + 2*4 dials */
+    for (uint32_t i = 0u; i < rcnt; ++i) {
+        assert(rpkts[i][0x30] == 0x53u);
+        assert((rpkts[i][0x04] & 0x80u) == 0u);
+    }
+    assert((int8_t)rpkts[4][0x41] == 1);   /* fdial_r = +1 */
+    assert((int8_t)rpkts[6][0x41] == -1);  /* fdial_l = -1 */
+    assert((int8_t)rpkts[8][0x3F] == -1);  /* cdial_l = -1 */
+    assert((int8_t)rpkts[10][0x42] == 1);  /* rdial_r = +1 */
+    /* Real-hardware 30 ms uiTSK cadence: hold_ms=1200 must release right at ~1200 ms (NOT 1800 ms!) */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000400u, 1200u) == S5_OK);
+    uint32_t t_start = rnow;
+    while (s5_key_remote_pending() != 0u) {
+        s5_key_remote_tick(rnow);
+        rnow += 30u;
+    }
+    uint32_t dt_real = rnow - t_start;
+    assert(dt_real >= 1200u && dt_real <= 1350u);
+    /* Mid-hold abort must emit a clean release packet instead of leaving held bit stuck */
+    s5_key_test_remote_reset(init_latched);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000300u, 5000u) == S5_OK);
+    assert(s5_key_remote_press(S5_KEY_BANK_B0, 0x00000010u, 40u) == S5_OK);
+    s5_key_remote_tick(rnow); rnow += 20u; /* trig+held for shutter */
+    s5_key_remote_abort();
+    s5_key_remote_tick(rnow); rnow += 20u; /* immediate rel for shutter; queued menu dropped */
+    for (int i = 0; i < 6; ++i) { s5_key_remote_tick(rnow); rnow += 20u; }
+    assert(s5_key_remote_pending() == 0u);
+    rcnt = s5_key_test_remote_get(rpkts, 32u);
+    assert(rcnt == 2u);
+    uint32_t rel_held = 0u, rel_edge = 0u;
+    memcpy(&rel_held, &rpkts[1][0], 4u);
+    memcpy(&rel_edge, &rpkts[1][12], 4u);
+    assert((rel_held & 0x300u) == 0u && (rel_edge & 0x300u) == 0x300u);
+
     s5_key_shutdown();
     assert(s5_key_has_active_hooks() == 0);
+    assert(s5_key_remote_pending() == 0u);
+}
+
+/* ==================== LUMIX Lab TLS Resumption & Gallery Tests ==================== */
+
+typedef struct {
+    uint8_t  tx[4096];
+    uint32_t tx_len;
+    uint8_t  app_rx[512];
+    uint32_t app_rx_len;
+} MockLabTlsPipe;
+
+static int mock_lab_tls_raw_tx(void *ctx, int32_t conn_id, const void *data, uint32_t len) {
+    (void)conn_id;
+    MockLabTlsPipe *p = (MockLabTlsPipe *)ctx;
+    assert(p->tx_len + len <= sizeof(p->tx));
+    memcpy(p->tx + p->tx_len, data, len);
+    p->tx_len += len;
+    return (int)len;
+}
+
+static void mock_lab_tls_app_rx(void *ctx, int32_t slot, const uint8_t *pt, uint32_t len) {
+    (void)slot;
+    MockLabTlsPipe *p = (MockLabTlsPipe *)ctx;
+    assert(p->app_rx_len + len <= sizeof(p->app_rx));
+    memcpy(p->app_rx + p->app_rx_len, pt, len);
+    p->app_rx_len += len;
+}
+
+static uint32_t build_mock_client_hello_ex(uint8_t *rec, const uint8_t cli_rand[32],
+                                           const uint8_t *sid, uint8_t sid_len, int with_ems) {
+    uint32_t pos = 5u;
+    uint32_t ext_len = 5u + (with_ems ? 4u : 0u);
+    uint32_t body_len = 2u + 32u + 1u + sid_len + 2u + 4u + 2u + 2u + ext_len;
+    rec[pos++] = 0x01u; /* ClientHello */
+    ltls_wr24be(rec + pos, body_len); pos += 3u;
+    rec[pos++] = 0x03u; rec[pos++] = 0x03u; /* TLS 1.2 */
+    memcpy(rec + pos, cli_rand, 32u); pos += 32u;
+    rec[pos++] = sid_len;
+    if (sid_len > 0u) { memcpy(rec + pos, sid, sid_len); pos += sid_len; }
+    ltls_wr16be(rec + pos, 4u); pos += 2u;
+    ltls_wr16be(rec + pos, 0xCCA9u); pos += 2u; /* ECDHE_ECDSA_CHACHA20_POLY1305 */
+    ltls_wr16be(rec + pos, 0x00FFu); pos += 2u; /* SCSV */
+    rec[pos++] = 1u; rec[pos++] = 0u; /* compression: null */
+    ltls_wr16be(rec + pos, (uint16_t)ext_len); pos += 2u;
+    ltls_wr16be(rec + pos, 0xFF01u); pos += 2u;
+    ltls_wr16be(rec + pos, 1u); pos += 2u;
+    rec[pos++] = 0u;
+    if (with_ems) {
+        ltls_wr16be(rec + pos, 0x0017u); pos += 2u; /* RFC 7627 Extended Master Secret */
+        ltls_wr16be(rec + pos, 0u); pos += 2u;
+    }
+
+    rec[0] = LAB_TLS_REC_HS;
+    rec[1] = 0x03u; rec[2] = 0x03u;
+    ltls_wr16be(rec + 3u, (uint16_t)(pos - 5u));
+    return pos;
+}
+
+static uint32_t build_mock_client_hello(uint8_t *rec, const uint8_t cli_rand[32],
+                                        const uint8_t *sid, uint8_t sid_len) {
+    return build_mock_client_hello_ex(rec, cli_rand, sid, sid_len, 0);
+}
+
+static int host_p256_parse_der_int(const uint8_t *buf, uint32_t len, uint32_t out[8]) {
+    if (len == 0u || len > 33u) return -1;
+    if (len == 33u) {
+        if (buf[0] != 0x00u || (buf[1] & 0x80u) == 0u) return -1;
+        buf++; len--;
+    } else if (buf[0] == 0x00u && len > 1u && (buf[1] & 0x80u) == 0u) {
+        return -1;
+    }
+    uint8_t be[32];
+    memset(be, 0, sizeof(be));
+    memcpy(be + (32u - len), buf, len);
+    for (uint32_t i = 0u; i < 8u; ++i) out[i] = ltls_rd32be(be + (7u - i) * 4u);
+    return 0;
+}
+
+static void host_p256_verify_der(const uint8_t digest[32], const uint8_t *der, uint32_t der_len) {
+    assert(der_len >= 8u && der_len <= 72u);
+    assert(der[0] == 0x30u && (uint32_t)der[1] + 2u == der_len);
+    assert(der[2] == 0x02u);
+    uint32_t rlen = der[3];
+    assert(rlen >= 1u && rlen <= 33u && 4u + rlen + 2u <= der_len && der[4u + rlen] == 0x02u);
+    uint32_t slen = der[5u + rlen];
+    assert(slen >= 1u && slen <= 33u && 6u + rlen + slen == der_len);
+
+    uint32_t r[8], s[8], z[8], one[8];
+    assert(host_p256_parse_der_int(der + 4u, rlen, r) == 0);
+    assert(host_p256_parse_der_int(der + 6u + rlen, slen, s) == 0);
+    assert(!p256_is_zero(r) && !p256_ge(r, k_p256_n));
+    assert(!p256_is_zero(s) && !p256_ge(s, k_p256_n));
+    /* Low-S canonical check: s <= n/2 */
+    assert(p256_ge(k_p256_n_half, s));
+
+    memset(one, 0, sizeof(one));
+    one[0] = 1u;
+    for (uint32_t i = 0u; i < 8u; ++i) z[i] = ltls_rd32be(digest + (7u - i) * 4u);
+    if (p256_ge(z, k_p256_n)) (void)p256_raw_sub(z, z, k_p256_n);
+
+    /* w = s^-1 mod n; u1 = z*w mod n; u2 = r*w mod n */
+    uint32_t sm[8], w[8], zm[8], rm[8], u1[8], u2[8], t[8];
+    p256_mont_mul(sm, s, k_p256_n_r2, k_p256_n, LAB_P256_N_N0);
+    p256_mont_pow(w, sm, k_p256_n_m2, k_p256_n, k_p256_n_r, LAB_P256_N_N0);
+    p256_mont_mul(zm, z, k_p256_n_r2, k_p256_n, LAB_P256_N_N0);
+    p256_mont_mul(rm, r, k_p256_n_r2, k_p256_n, LAB_P256_N_N0);
+    p256_mont_mul(t, zm, w, k_p256_n, LAB_P256_N_N0);
+    p256_mont_mul(u1, t, one, k_p256_n, LAB_P256_N_N0);
+    p256_mont_mul(t, rm, w, k_p256_n, LAB_P256_N_N0);
+    p256_mont_mul(u2, t, one, k_p256_n, LAB_P256_N_N0);
+
+    /* R = u1*G + u2*Q in Jacobian Montgomery coordinates */
+    uint32_t qxm[8], qym[8], X[8], Y[8], Z[8];
+    p256_mont_mul(qxm, k_lab_tls_ec_qx, k_p256_p_r2, k_p256_p, LAB_P256_P_N0);
+    p256_mont_mul(qym, k_lab_tls_ec_qy, k_p256_p_r2, k_p256_p, LAB_P256_P_N0);
+    memset(X, 0, sizeof(X)); memset(Y, 0, sizeof(Y)); memset(Z, 0, sizeof(Z));
+    for (int bit = 255; bit >= 0; --bit) {
+        p256_jac_dbl(X, Y, Z);
+        if ((u1[bit >> 5] >> (bit & 31)) & 1u)
+            p256_jac_madd(X, Y, Z, k_lab_p256_g_mont[0][0], k_lab_p256_g_mont[0][1]);
+        if ((u2[bit >> 5] >> (bit & 31)) & 1u)
+            p256_jac_madd(X, Y, Z, qxm, qym);
+    }
+    assert(!p256_is_zero(Z));
+    uint32_t zinv[8], zinv2[8], xm[8], x[8];
+    p256_mont_pow(zinv, Z, k_p256_p_m2, k_p256_p, k_p256_p_r, LAB_P256_P_N0);
+    p256_mont_mul(zinv2, zinv, zinv, k_p256_p, LAB_P256_P_N0);
+    p256_mont_mul(xm, X, zinv2, k_p256_p, LAB_P256_P_N0);
+    p256_mont_mul(x, xm, one, k_p256_p, LAB_P256_P_N0);
+    if (p256_ge(x, k_p256_n)) (void)p256_raw_sub(x, x, k_p256_n);
+    assert(memcmp(x, r, sizeof(x)) == 0);
+}
+
+static void client_encrypt_rec(const uint8_t key[32], const uint8_t iv[12], uint64_t *seq,
+                               uint8_t rtype, const uint8_t *pt, uint32_t pt_len, uint8_t *out) {
+    uint8_t nonce[12], aad[13];
+    ltls_make_nonce(iv, *seq, nonce);
+    ltls_wr64be(aad, *seq);
+    aad[8] = rtype; aad[9] = 0x03u; aad[10] = 0x03u;
+    ltls_wr16be(aad + 11u, (uint16_t)pt_len);
+    out[0] = rtype; out[1] = 0x03u; out[2] = 0x03u;
+    ltls_wr16be(out + 3u, (uint16_t)(pt_len + 16u));
+    ltls_chacha20_xor(key, 1u, nonce, pt, out + 5u, pt_len);
+    ltls_aead_tag(key, nonce, aad, out + 5u, pt_len, out + 5u + pt_len);
+    (*seq)++;
+}
+
+static void client_decrypt_rec(const uint8_t key[32], const uint8_t iv[12], uint64_t *seq,
+                               const uint8_t *rec, uint32_t rec_len, uint8_t *pt_out, uint32_t *pt_len) {
+    assert(rec_len >= 21u);
+    uint8_t rtype = rec[0];
+    uint32_t body_len = ltls_rd16be(rec + 3u);
+    assert(5u + body_len == rec_len && body_len >= 16u);
+    uint32_t plen = body_len - 16u;
+    uint8_t nonce[12], aad[13], tag[16];
+    ltls_make_nonce(iv, *seq, nonce);
+    ltls_wr64be(aad, *seq);
+    aad[8] = rtype; aad[9] = 0x03u; aad[10] = 0x03u;
+    ltls_wr16be(aad + 11u, (uint16_t)plen);
+    ltls_aead_tag(key, nonce, aad, rec + 5u, plen, tag);
+    assert(memcmp(tag, rec + 5u + plen, 16u) == 0);
+    ltls_chacha20_xor(key, 1u, nonce, rec + 5u, pt_out, plen);
+    (*seq)++;
+    *pt_len = plen;
+}
+
+static void test_lab_tls_resumption(void) {
+    lab_tls_sess_cache_clear();
+
+    /* 1. Verify ECDSA P-256 scalar mul (d*G == Qx) & DER signature structure */
+    uint32_t chk_qx[8];
+    assert(p256_scalar_mul_g_x(chk_qx, k_lab_tls_ec_d) == 0);
+    assert(memcmp(chk_qx, k_lab_tls_ec_qx, sizeof(chk_qx)) == 0);
+
+    uint8_t test_dig[32], test_seed[32], test_sig[72];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        test_dig[i]  = (uint8_t)(0xA0u + i);
+        test_seed[i] = (uint8_t)(0x55u ^ i);
+    }
+    uint32_t test_sig_len = ltls_ecdsa_p256_sign_sha256(test_dig, test_seed, test_sig);
+    host_p256_verify_der(test_dig, test_sig, test_sig_len);
+
+    /* 2. Full TLS 1.2 handshake -> caches 32B session_id -> exchanges encrypted app data */
+    LabTlsConn c1;
+    MockLabTlsPipe p1;
+    memset(&p1, 0, sizeof(p1));
+    lab_tls_conn_reset(&c1, 1);
+
+    uint8_t cli_rand1[32], ch1[128];
+    for (uint32_t i = 0u; i < 32u; ++i) cli_rand1[i] = (uint8_t)(0x11u + i);
+    uint32_t ch1_len = build_mock_client_hello(ch1, cli_rand1, NULL, 0u);
+
+    LabSha256 hs1;
+    ltls_sha256_init(&hs1);
+    ltls_sha256_update(&hs1, ch1 + 5u, ch1_len - 5u);
+
+    assert(lab_tls_on_rx(&c1, 0, ch1, ch1_len, 0x101u, mock_lab_tls_raw_tx, &p1, mock_lab_tls_app_rx, &p1) == 0);
+    assert(c1.state == LAB_TLS_ST_WAIT_CKE && c1.resumed == 0u);
+    assert(p1.tx_len > 500u && p1.tx[0] == LAB_TLS_REC_HS);
+
+    uint32_t srv_flight_len = ltls_rd16be(p1.tx + 3u);
+    assert(5u + srv_flight_len == p1.tx_len);
+    ltls_sha256_update(&hs1, p1.tx + 5u, srv_flight_len);
+
+    /* Parse ServerHello -> extract srv_rand1, sid1, and walk to ServerKeyExchange for srv_pub */
+    const uint8_t *sp = p1.tx + 5u;
+    assert(sp[0] == 0x02u);
+    uint32_t sh_len = ltls_rd24be(sp + 1u);
+    uint8_t srv_rand1[32], sid1[LAB_TLS_SID_LEN];
+    memcpy(srv_rand1, sp + 6u, 32u);
+    assert(sp[38] == LAB_TLS_SID_LEN);
+    memcpy(sid1, sp + 39u, LAB_TLS_SID_LEN);
+    sp += 4u + sh_len;
+    assert(sp[0] == 0x0Bu); /* Certificate */
+    sp += 4u + ltls_rd24be(sp + 1u);
+    assert(sp[0] == 0x0Cu); /* ServerKeyExchange */
+    assert(sp[4] == 0x03u && sp[5] == 0x00u && sp[6] == 0x1Du && sp[7] == 32u);
+    uint8_t srv_pub[32];
+    memcpy(srv_pub, sp + 8u, 32u);
+    assert(sp[40] == 0x04u && sp[41] == 0x03u); /* ecdsa_secp256r1_sha256 */
+    uint32_t ske_sig_len = ltls_rd16be(sp + 42u);
+    {
+        LabSha256 skeh;
+        uint8_t ske_dig[32];
+        ltls_sha256_init(&skeh);
+        ltls_sha256_update(&skeh, cli_rand1, 32u);
+        ltls_sha256_update(&skeh, srv_rand1, 32u);
+        ltls_sha256_update(&skeh, sp + 4u, 36u);
+        ltls_sha256_final(&skeh, ske_dig);
+        host_p256_verify_der(ske_dig, sp + 44u, ske_sig_len);
+    }
+
+    /* Client X25519 + master_secret + keys */
+    static const uint8_t k_x25519_base[32] = { 9u };
+    uint8_t cli_priv[32], cli_pub[32], pms[32], ms1[48];
+    for (uint32_t i = 0u; i < 32u; ++i) cli_priv[i] = (uint8_t)(0x42u + i);
+    ltls_x25519(cli_pub, cli_priv, k_x25519_base);
+    ltls_x25519(pms, cli_priv, srv_pub);
+
+    uint8_t seed[64], kb[88];
+    memcpy(seed, cli_rand1, 32u); memcpy(seed + 32u, srv_rand1, 32u);
+    ltls_prf_sha256(pms, 32u, "master secret", seed, 64u, ms1, 48u);
+    memcpy(seed, srv_rand1, 32u); memcpy(seed + 32u, cli_rand1, 32u);
+    ltls_prf_sha256(ms1, 48u, "key expansion", seed, 64u, kb, 88u);
+    uint8_t *ck1 = kb, *sk1 = kb + 32u, *civ1 = kb + 64u, *siv1 = kb + 76u;
+    uint64_t cseq1 = 0u, sseq1 = 0u;
+
+    /* Send CKE + CCS + ClientFinished */
+    uint8_t cke[42];
+    cke[0] = LAB_TLS_REC_HS; cke[1] = 0x03u; cke[2] = 0x03u; ltls_wr16be(cke + 3u, 37u);
+    cke[5] = 0x10u; ltls_wr24be(cke + 6u, 33u); cke[9] = 32u;
+    memcpy(cke + 10u, cli_pub, 32u);
+    ltls_sha256_update(&hs1, cke + 5u, 37u);
+
+    uint8_t dig1[32], cfin1[16], cfin1_rec[37];
+    ltls_sha256_final(&hs1, dig1);
+    cfin1[0] = 0x14u; ltls_wr24be(cfin1 + 1u, 12u);
+    ltls_prf_sha256(ms1, 48u, "client finished", dig1, 32u, cfin1 + 4u, 12u);
+    ltls_sha256_update(&hs1, cfin1, 16u);
+    client_encrypt_rec(ck1, civ1, &cseq1, LAB_TLS_REC_HS, cfin1, 16u, cfin1_rec);
+
+    uint8_t ccs[6] = { LAB_TLS_REC_CCS, 0x03u, 0x03u, 0x00u, 0x01u, 0x01u };
+    p1.tx_len = 0u;
+    assert(lab_tls_on_rx(&c1, 0, cke, sizeof(cke), 0u, mock_lab_tls_raw_tx, &p1, mock_lab_tls_app_rx, &p1) == 0);
+    assert(lab_tls_on_rx(&c1, 0, ccs, sizeof(ccs), 0u, mock_lab_tls_raw_tx, &p1, mock_lab_tls_app_rx, &p1) == 0);
+    assert(lab_tls_on_rx(&c1, 0, cfin1_rec, sizeof(cfin1_rec), 0u, mock_lab_tls_raw_tx, &p1, mock_lab_tls_app_rx, &p1) == 0);
+    assert(c1.state == LAB_TLS_ST_APP && p1.tx_len == 43u && p1.tx[0] == LAB_TLS_REC_CCS);
+
+    uint8_t dec_sfin[32], exp_sfin[12];
+    uint32_t dec_len = 0u;
+    client_decrypt_rec(sk1, siv1, &sseq1, p1.tx + 6u, 37u, dec_sfin, &dec_len);
+    ltls_sha256_final(&hs1, dig1);
+    ltls_prf_sha256(ms1, 48u, "server finished", dig1, 32u, exp_sfin, 12u);
+    assert(dec_len == 16u && dec_sfin[0] == 0x14u && memcmp(dec_sfin + 4u, exp_sfin, 12u) == 0);
+
+    /* 3. Abbreviated TLS 1.2 Session ID Resumption on fresh connection c2 (zero RSA/X25519!) */
+    LabTlsConn c2;
+    MockLabTlsPipe p2;
+    memset(&p2, 0, sizeof(p2));
+    lab_tls_conn_reset(&c2, 2);
+
+    uint8_t cli_rand2[32], ch2[128];
+    for (uint32_t i = 0u; i < 32u; ++i) cli_rand2[i] = (uint8_t)(0x77u + i);
+    uint32_t ch2_len = build_mock_client_hello(ch2, cli_rand2, sid1, LAB_TLS_SID_LEN);
+
+    LabSha256 hs2;
+    ltls_sha256_init(&hs2);
+    ltls_sha256_update(&hs2, ch2 + 5u, ch2_len - 5u);
+
+    assert(lab_tls_on_rx(&c2, 1, ch2, ch2_len, 0x202u, mock_lab_tls_raw_tx, &p2, mock_lab_tls_app_rx, &p2) == 0);
+    assert(c2.state == LAB_TLS_ST_WAIT_CCS && c2.resumed == 1u);
+    assert(p2.tx_len < 200u && p2.tx[0] == LAB_TLS_REC_HS);
+
+    /* Parse resumed ServerHello + CCS + encrypted ServerFinished */
+    uint32_t rsh_rec_len = ltls_rd16be(p2.tx + 3u);
+    uint8_t srv_rand2[32];
+    assert(p2.tx[5] == 0x02u && p2.tx[5u + 38u] == LAB_TLS_SID_LEN);
+    assert(memcmp(p2.tx + 5u + 39u, sid1, LAB_TLS_SID_LEN) == 0);
+    memcpy(srv_rand2, p2.tx + 5u + 6u, 32u);
+    ltls_sha256_update(&hs2, p2.tx + 5u, rsh_rec_len);
+
+    uint32_t ccs_off = 5u + rsh_rec_len;
+    assert(p2.tx[ccs_off] == LAB_TLS_REC_CCS && ccs_off + 6u + 37u == p2.tx_len);
+
+    /* Derive resumed keys from cached ms1 + fresh randoms */
+    uint8_t kb2[88];
+    memcpy(seed, srv_rand2, 32u); memcpy(seed + 32u, cli_rand2, 32u);
+    ltls_prf_sha256(ms1, 48u, "key expansion", seed, 64u, kb2, 88u);
+    uint8_t *ck2 = kb2, *sk2 = kb2 + 32u, *civ2 = kb2 + 64u, *siv2 = kb2 + 76u;
+    uint64_t cseq2 = 0u, sseq2 = 0u;
+
+    client_decrypt_rec(sk2, siv2, &sseq2, p2.tx + ccs_off + 6u, 37u, dec_sfin, &dec_len);
+    uint8_t dig2[32];
+    ltls_sha256_final(&hs2, dig2);
+    ltls_prf_sha256(ms1, 48u, "server finished", dig2, 32u, exp_sfin, 12u);
+    assert(dec_len == 16u && dec_sfin[0] == 0x14u && memcmp(dec_sfin + 4u, exp_sfin, 12u) == 0);
+    ltls_sha256_update(&hs2, dec_sfin, 16u);
+
+    /* Send Client CCS + ClientFinished -> server enters APP state */
+    uint8_t cfin2[16], cfin2_rec[37];
+    ltls_sha256_final(&hs2, dig2);
+    cfin2[0] = 0x14u; ltls_wr24be(cfin2 + 1u, 12u);
+    ltls_prf_sha256(ms1, 48u, "client finished", dig2, 32u, cfin2 + 4u, 12u);
+    client_encrypt_rec(ck2, civ2, &cseq2, LAB_TLS_REC_HS, cfin2, 16u, cfin2_rec);
+
+    p2.tx_len = 0u;
+    assert(lab_tls_on_rx(&c2, 1, ccs, sizeof(ccs), 0u, mock_lab_tls_raw_tx, &p2, mock_lab_tls_app_rx, &p2) == 0);
+    assert(lab_tls_on_rx(&c2, 1, cfin2_rec, sizeof(cfin2_rec), 0u, mock_lab_tls_raw_tx, &p2, mock_lab_tls_app_rx, &p2) == 0);
+    assert(c2.state == LAB_TLS_ST_APP && p2.tx_len == 0u);
+
+    /* Exchange encrypted HTTP payload over resumed session */
+    const char *req_s = "POST /media/gallery/thumbnail";
+    uint8_t app_rec[128];
+    client_encrypt_rec(ck2, civ2, &cseq2, LAB_TLS_REC_APP, (const uint8_t *)req_s, (uint32_t)strlen(req_s), app_rec);
+    assert(lab_tls_on_rx(&c2, 1, app_rec, 5u + (uint32_t)strlen(req_s) + 16u, 0u,
+                         mock_lab_tls_raw_tx, &p2, mock_lab_tls_app_rx, &p2) == 0);
+    assert(p2.app_rx_len == strlen(req_s) && memcmp(p2.app_rx, req_s, p2.app_rx_len) == 0);
+
+    const char *rsp_s = "HTTP/1.1 200 OK\r\n";
+    assert(lab_tls_send_enc(&c2, LAB_TLS_REC_APP, (const uint8_t *)rsp_s, (uint32_t)strlen(rsp_s), mock_lab_tls_raw_tx, &p2) == 0);
+    uint8_t dec_app[64];
+    client_decrypt_rec(sk2, siv2, &sseq2, p2.tx, p2.tx_len, dec_app, &dec_len);
+    assert(dec_len == strlen(rsp_s) && memcmp(dec_app, rsp_s, dec_len) == 0);
+
+    /* Verify clean close_notify returns +1 (not fatal -1) */
+    uint8_t cn_pt[2] = { 1u, 0u }; /* warning, close_notify */
+    uint8_t cn_rec[32];
+    client_encrypt_rec(ck2, civ2, &cseq2, LAB_TLS_REC_ALERT, cn_pt, 2u, cn_rec);
+    assert(lab_tls_on_rx(&c2, 1, cn_rec, 5u + 2u + 16u, 0u,
+                         mock_lab_tls_raw_tx, &p2, mock_lab_tls_app_rx, &p2) == 1);
+    assert(c2.state == LAB_TLS_ST_CLOSED);
+
+    /* 4. Unknown SID falls back cleanly to full handshake */
+    LabTlsConn c3;
+    MockLabTlsPipe p3;
+    memset(&p3, 0, sizeof(p3));
+    lab_tls_conn_reset(&c3, 3);
+    uint8_t bad_sid[LAB_TLS_SID_LEN];
+    memset(bad_sid, 0xEE, sizeof(bad_sid));
+    uint32_t ch3_len = build_mock_client_hello(ch2, cli_rand2, bad_sid, LAB_TLS_SID_LEN);
+    assert(lab_tls_on_rx(&c3, 2, ch2, ch3_len, 0x303u, mock_lab_tls_raw_tx, &p3, mock_lab_tls_app_rx, &p3) == 0);
+    assert(c3.state == LAB_TLS_ST_WAIT_CKE && c3.resumed == 0u && p3.tx_len > 500u);
+
+    /* 5. RFC 7627 Extended Master Secret (0x0017): full handshake, EMS resumption, and EMS-mismatch rejection */
+    LabTlsConn ce1;
+    MockLabTlsPipe pe1;
+    memset(&pe1, 0, sizeof(pe1));
+    lab_tls_conn_reset(&ce1, 4);
+    uint8_t erand1[32], ech1[128];
+    for (uint32_t i = 0u; i < 32u; ++i) erand1[i] = (uint8_t)(0x91u + i);
+    uint32_t ech1_len = build_mock_client_hello_ex(ech1, erand1, NULL, 0u, 1);
+    LabSha256 hse;
+    ltls_sha256_init(&hse);
+    ltls_sha256_update(&hse, ech1 + 5u, ech1_len - 5u);
+    assert(lab_tls_on_rx(&ce1, 0, ech1, ech1_len, 0x404u, mock_lab_tls_raw_tx, &pe1, mock_lab_tls_app_rx, &pe1) == 0);
+    assert(ce1.state == LAB_TLS_ST_WAIT_CKE && ce1.has_ems == 1u);
+    uint32_t ef_len = ltls_rd16be(pe1.tx + 3u);
+    ltls_sha256_update(&hse, pe1.tx + 5u, ef_len);
+    const uint8_t *ep = pe1.tx + 5u;
+    uint8_t esrv_rand[32], esid[LAB_TLS_SID_LEN], esrv_pub[32];
+    memcpy(esrv_rand, ep + 6u, 32u);
+    memcpy(esid, ep + 39u, LAB_TLS_SID_LEN);
+    ep += 4u + ltls_rd24be(ep + 1u);
+    ep += 4u + ltls_rd24be(ep + 1u);
+    memcpy(esrv_pub, ep + 8u, 32u);
+    uint8_t epms[32], ems[48], ekb[88];
+    ltls_x25519(epms, cli_priv, esrv_pub);
+    ltls_sha256_update(&hse, cke + 5u, 37u);
+    LabSha256 hse_snap = hse;
+    uint8_t esess_hash[32];
+    ltls_sha256_final(&hse_snap, esess_hash);
+    ltls_prf_sha256(epms, 32u, "extended master secret", esess_hash, 32u, ems, 48u);
+    memcpy(seed, esrv_rand, 32u); memcpy(seed + 32u, erand1, 32u);
+    ltls_prf_sha256(ems, 48u, "key expansion", seed, 64u, ekb, 88u);
+    uint64_t ecseq = 0u;
+    uint8_t ecfin[16], ecfin_rec[37];
+    ecfin[0] = 0x14u; ltls_wr24be(ecfin + 1u, 12u);
+    ltls_prf_sha256(ems, 48u, "client finished", esess_hash, 32u, ecfin + 4u, 12u);
+    client_encrypt_rec(ekb, ekb + 64u, &ecseq, LAB_TLS_REC_HS, ecfin, 16u, ecfin_rec);
+    pe1.tx_len = 0u;
+    assert(lab_tls_on_rx(&ce1, 0, cke, sizeof(cke), 0u, mock_lab_tls_raw_tx, &pe1, mock_lab_tls_app_rx, &pe1) == 0);
+    assert(lab_tls_on_rx(&ce1, 0, ccs, sizeof(ccs), 0u, mock_lab_tls_raw_tx, &pe1, mock_lab_tls_app_rx, &pe1) == 0);
+    assert(lab_tls_on_rx(&ce1, 0, ecfin_rec, sizeof(ecfin_rec), 0u, mock_lab_tls_raw_tx, &pe1, mock_lab_tls_app_rx, &pe1) == 0);
+    assert(ce1.state == LAB_TLS_ST_APP);
+
+    /* EMS session resumes with EMS=1, MUST NOT resume with EMS=0 */
+    LabTlsConn ce2;
+    MockLabTlsPipe pe2;
+    memset(&pe2, 0, sizeof(pe2));
+    lab_tls_conn_reset(&ce2, 5);
+    uint32_t ech_noems = build_mock_client_hello_ex(ech1, cli_rand2, esid, LAB_TLS_SID_LEN, 0);
+    assert(lab_tls_on_rx(&ce2, 0, ech1, ech_noems, 0x505u, mock_lab_tls_raw_tx, &pe2, mock_lab_tls_app_rx, &pe2) == 0);
+    assert(ce2.resumed == 0u && ce2.state == LAB_TLS_ST_WAIT_CKE);
+
+    memset(&pe2, 0, sizeof(pe2));
+    lab_tls_conn_reset(&ce2, 6);
+    uint32_t ech_ems = build_mock_client_hello_ex(ech1, cli_rand2, esid, LAB_TLS_SID_LEN, 1);
+    assert(lab_tls_on_rx(&ce2, 0, ech1, ech_ems, 0x606u, mock_lab_tls_raw_tx, &pe2, mock_lab_tls_app_rx, &pe2) == 0);
+    assert(ce2.resumed == 1u && ce2.has_ems == 1u && ce2.state == LAB_TLS_ST_WAIT_CCS);
+}
+
+typedef struct {
+    const char *path;
+    const uint8_t *data;
+    uint32_t len;
+} MockGalFile;
+
+static MockGalFile g_mgal_files[2];
+static uint32_t    g_mgal_pos[2];
+
+static int mgal_dir_list(const char *path, s5_dir_cb cb, void *ctx) {
+    S5DirEntry e;
+    memset(&e, 0, sizeof(e));
+    if (strcmp(path, "A:\\DCIM") == 0) {
+        strcpy(e.name, "100_PANA");
+        e.attr = S5_DIR_ATTR_DIR;
+        cb(&e, ctx);
+        return 1;
+    }
+    if (strcmp(path, "A:\\DCIM\\100_PANA") == 0) {
+        strcpy(e.name, "P1000001.JPG");
+        e.size = g_mgal_files[0].len;
+        e.year = 2026u; e.month = 12u; e.day = 5u; e.hour = 10u; e.minute = 0u; e.second = 1u;
+        cb(&e, ctx);
+        strcpy(e.name, "P1000002.MP4");
+        e.size = g_mgal_files[1].len;
+        e.year = 2026u; e.month = 12u; e.day = 5u; e.hour = 10u; e.minute = 0u; e.second = 2u;
+        cb(&e, ctx);
+        return 2;
+    }
+    return 0;
+}
+
+static int mgal_file_open(const char *path, uint32_t mode, uint32_t *out_fd) {
+    (void)mode;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        if (strcmp(path, g_mgal_files[i].path) == 0) {
+            g_mgal_pos[i] = 0u;
+            *out_fd = i + 1u;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static uint32_t mgal_file_read(uint32_t fd, void *buf, uint32_t size) {
+    if (fd < 1u || fd > 2u) return 0u;
+    uint32_t idx = fd - 1u;
+    uint32_t rem = (g_mgal_pos[idx] < g_mgal_files[idx].len) ? (g_mgal_files[idx].len - g_mgal_pos[idx]) : 0u;
+    uint32_t n = (size < rem) ? size : rem;
+    if (n > 0u) {
+        memcpy(buf, g_mgal_files[idx].data + g_mgal_pos[idx], n);
+        g_mgal_pos[idx] += n;
+    }
+    return n;
+}
+
+static int mgal_file_seek(uint32_t fd, int32_t offset, uint32_t origin) {
+    if (fd < 1u || fd > 2u || origin != S5_SEEK_SET || offset < 0) return -1;
+    uint32_t idx = fd - 1u;
+    if ((uint32_t)offset > g_mgal_files[idx].len) return -1;
+    g_mgal_pos[idx] = (uint32_t)offset;
+    return 0;
+}
+
+static void mgal_file_close(uint32_t fd) { (void)fd; }
+
+static uint32_t make_synthetic_thumb_jpeg(uint8_t *dst, uint8_t fill_byte) {
+    /* Minimal valid SOI + APP0 + SOS + 64B entropy + EOI = 80 bytes */
+    uint32_t p = 0u;
+    dst[p++] = 0xFFu; dst[p++] = 0xD8u;
+    dst[p++] = 0xFFu; dst[p++] = 0xE0u; dst[p++] = 0x00u; dst[p++] = 0x04u; dst[p++] = 'J'; dst[p++] = 'F';
+    dst[p++] = 0xFFu; dst[p++] = 0xDAu; dst[p++] = 0x00u; dst[p++] = 0x04u; dst[p++] = 0x01u; dst[p++] = 0x00u;
+    for (uint32_t i = 0u; i < 64u; ++i) dst[p++] = fill_byte;
+    dst[p++] = 0xFFu; dst[p++] = 0xD9u;
+    return p;
+}
+
+static void test_lab_gallery_video_and_thumb(void) {
+    /* 1. Synthetic P1000001.JPG with APP1 EXIF IFD1 pointing to offset 20480 (beyond 16 KiB fast header!) */
+    static uint8_t jpg_buf[24576];
+    memset(jpg_buf, 0, sizeof(jpg_buf));
+    uint8_t jpg_th[96];
+    uint32_t jpg_th_len = make_synthetic_thumb_jpeg(jpg_th, 0x33u);
+    const uint32_t thumb_file_off = 20480u;
+    jpg_buf[0] = 0xFFu; jpg_buf[1] = 0xD8u;
+    jpg_buf[2] = 0xFFu; jpg_buf[3] = 0xE1u;
+    jpg_buf[4] = 0x60u; jpg_buf[5] = 0x00u; /* APP1 seglen > 16 KiB (simulates large MakerNote) */
+    memcpy(jpg_buf + 6u, "Exif\0\0", 6u);
+    const uint32_t tiff = 12u;
+    jpg_buf[tiff + 0u] = 'I'; jpg_buf[tiff + 1u] = 'I';
+    s5_wr_u16le(jpg_buf + tiff + 2u, 42u);
+    s5_wr_u32le(jpg_buf + tiff + 4u, 8u);   /* IFD0 at tiff+8 */
+    s5_wr_u16le(jpg_buf + tiff + 8u, 0u);   /* 0 IFD0 entries */
+    s5_wr_u32le(jpg_buf + tiff + 10u, 20u); /* IFD1 at tiff+20 */
+    s5_wr_u16le(jpg_buf + tiff + 20u, 2u);  /* 2 IFD1 entries: 0x0201 + 0x0202 */
+    s5_wr_u16le(jpg_buf + tiff + 22u, 0x0201u);
+    s5_wr_u32le(jpg_buf + tiff + 30u, thumb_file_off - tiff);
+    s5_wr_u16le(jpg_buf + tiff + 34u, 0x0202u);
+    s5_wr_u32le(jpg_buf + tiff + 42u, jpg_th_len);
+    memcpy(jpg_buf + thumb_file_off, jpg_th, jpg_th_len);
+
+    /* 2. Synthetic P1000002.MP4: ftyp(16) + mdat(8192) + moov(mvhd 10s + trak/tkhd 3840x2160 + udta/PANA thumb) */
+    static uint8_t mp4_buf[12288];
+    memset(mp4_buf, 0, sizeof(mp4_buf));
+    uint8_t vid_th[96];
+    uint32_t vid_th_len = make_synthetic_thumb_jpeg(vid_th, 0x55u);
+    uint32_t p = 0u;
+    ltls_wr32be(mp4_buf + p, 16u); memcpy(mp4_buf + p + 4u, "ftypisom", 8u); p += 16u;
+    ltls_wr32be(mp4_buf + p, 8192u); memcpy(mp4_buf + p + 4u, "mdat", 4u); p += 8192u;
+    uint32_t moov_off = p;
+    memcpy(mp4_buf + p + 4u, "moov", 4u); p += 8u;
+    /* mvhd v0 (108 B): timescale=1000 @ +16, duration=10000 @ +20 -> 10s */
+    ltls_wr32be(mp4_buf + p, 108u); memcpy(mp4_buf + p + 4u, "mvhd", 4u);
+    ltls_wr32be(mp4_buf + p + 20u, 1000u);
+    ltls_wr32be(mp4_buf + p + 24u, 10000u);
+    p += 108u;
+    /* trak(100B) -> tkhd v0 (92 B): width=3840.0 @ +80, height=2160.0 @ +84 (from "tkhd") */
+    ltls_wr32be(mp4_buf + p, 100u); memcpy(mp4_buf + p + 4u, "trak", 4u); p += 8u;
+    ltls_wr32be(mp4_buf + p, 92u);  memcpy(mp4_buf + p + 4u, "tkhd", 4u);
+    ltls_wr16be(mp4_buf + p + 4u + 80u, 3840u);
+    ltls_wr16be(mp4_buf + p + 4u + 84u, 2160u);
+    p += 92u;
+    /* udta/PANA embedded thumbnail JPEG */
+    memcpy(mp4_buf + p + 4u, "udta", 4u);
+    memcpy(mp4_buf + p + 12u, "PANA", 4u);
+    memcpy(mp4_buf + p + 24u, vid_th, vid_th_len);
+    ltls_wr32be(mp4_buf + p, 24u + vid_th_len);
+    p += 24u + vid_th_len;
+    ltls_wr32be(mp4_buf + moov_off, p - moov_off);
+
+    g_mgal_files[0].path = "A:\\DCIM\\100_PANA\\P1000001.JPG";
+    g_mgal_files[0].data = jpg_buf;
+    g_mgal_files[0].len  = sizeof(jpg_buf);
+    g_mgal_files[1].path = "A:\\DCIM\\100_PANA\\P1000002.MP4";
+    g_mgal_files[1].data = mp4_buf;
+    g_mgal_files[1].len  = p;
+
+    S5CoreApi api;
+    memset(&api, 0, sizeof(api));
+    api.dir_list   = mgal_dir_list;
+    api.file_open  = mgal_file_open;
+    api.file_read  = mgal_file_read;
+    api.file_seek  = mgal_file_seek;
+    api.file_close = mgal_file_close;
+
+    LabGalState gal;
+    memset(&gal, 0, sizeof(gal));
+    gal.api          = &api;
+    gal.scanned_slot = 0xFFu;
+    lab_gal_scan(&gal, 1);
+    assert(gal.item_count == 2u);
+    assert(gal.items[0].type == LAB_GAL_TYPE_JPG && strcmp(gal.items[0].base, "P1000001") == 0);
+    assert(gal.items[1].type == LAB_GAL_TYPE_MP4 && strcmp(gal.items[1].base, "P1000002") == 0);
+
+    /* Verify fast 16 KiB EXIF seek for JPG + moov/udta/PANA thumb for MP4 */
+    static uint8_t th_out[65536];
+    uint32_t jlen = lab_gal_extract_exif_thumb(&gal, gal.items[0].obj_id, th_out, sizeof(th_out));
+    assert(jlen == jpg_th_len && memcmp(th_out, jpg_th, jpg_th_len) == 0);
+    uint32_t vlen = lab_gal_extract_exif_thumb(&gal, gal.items[1].obj_id, th_out, sizeof(th_out));
+    assert(vlen == vid_th_len && memcmp(th_out, vid_th, vid_th_len) == 0);
+
+    /* Verify MP4 mvhd duration + tkhd 4K resolution + 32-bit bitrate + binary 601B entry */
+    uint32_t vdur = lab_gal_probe_vid_dur(&gal, &gal.items[1]);
+    assert(vdur == 10u && gal.items[1].vid_w == 3840u && gal.items[1].vid_h == 2160u);
+    assert(lab_gal_calc_vid_bitrate(&gal.items[1], vdur) == 1000000u); /* min clamp */
+    LabGalItem big_vid = gal.items[1];
+    big_vid.jpg_size = 35000000u; /* 35 MB / 10 s = 28 Mbps */
+    assert(lab_gal_calc_vid_bitrate(&big_vid, 10u) == 28000000u);
+
+    uint8_t ent_v[LAB_GAL_ENTRY_601], ent_j[LAB_GAL_ENTRY_601];
+    lab_gal_write_entry(&gal, ent_v, sizeof(ent_v), &gal.items[1], 0);
+    lab_gal_write_entry(&gal, ent_j, sizeof(ent_j), &gal.items[0], 0);
+    assert(ent_v[37] == LAB_GAL_TYPE_MP4 && s5_rd_u32le(ent_v + 57u) == 1000000u);
+    assert(s5_rd_u32le(ent_v + 75u) == ((3840u << 16) | 2160u) && ent_v[84u + 515u] == 0u);
+    assert(ent_j[37] == LAB_GAL_TYPE_JPG && s5_rd_u32le(ent_j + 57u) == 0u && ent_j[84u + 515u] == 1u);
+
+    /* Verify HTTP JSON gallery item output for MP4 (iPhone LUMIX Lab compatibility) */
+    static LabHttpServer h;
+    memset(&h, 0, sizeof(h));
+    h.api = &api;
+    h.gal = &gal;
+    uint8_t jbuf[1024];
+    uint32_t jpos = 0u;
+    lht_append_gal_item_json(&h, jbuf, &jpos, sizeof(jbuf) - 1u, &gal.items[1]);
+    jbuf[jpos] = '\0';
+    assert(strstr((const char *)jbuf, "\"OriginalFileName\":\"P1000002.MP4\"") != NULL);
+    assert(strstr((const char *)jbuf, "\"Type\":4,") != NULL);
+    assert(strstr((const char *)jbuf, "\"Time\":\"000010\"") != NULL);
+    assert(strstr((const char *)jbuf, "\"Resolution\":\"3840x2160\"") != NULL);
+    assert(strstr((const char *)jbuf, "\"Orientation\":0,") != NULL);
+    assert(strstr((const char *)jbuf, "\"BitRate\":\"1000000\",") != NULL);
+
+    /* Verify 32-slot thumbnail LRU cache hit, RW2/scan_gen invalidation, and eviction */
+    uint8_t tc_out[128];
+    lht_tcache_put(&h, gal.items[0].obj_id, &gal.items[0], jpg_th, jpg_th_len);
+    assert(lht_tcache_get(&h, gal.items[0].obj_id, &gal.items[0], tc_out, sizeof(tc_out)) == jpg_th_len);
+    assert(memcmp(tc_out, jpg_th, jpg_th_len) == 0);
+    LabGalItem changed = gal.items[0];
+    changed.jpg_size += 1u;
+    assert(lht_tcache_get(&h, changed.obj_id, &changed, tc_out, sizeof(tc_out)) == 0u);
+    /* RAW-only (.RW2) items share jpg_size==0: raw_size and scan_gen must prevent false hits */
+    LabGalItem rw2_a;
+    memset(&rw2_a, 0, sizeof(rw2_a));
+    rw2_a.obj_id = 42u; rw2_a.type = LAB_GAL_TYPE_RAW; rw2_a.has_raw = 1u; rw2_a.raw_size = 33000000u;
+    lht_tcache_put(&h, rw2_a.obj_id, &rw2_a, jpg_th, jpg_th_len);
+    assert(lht_tcache_get(&h, rw2_a.obj_id, &rw2_a, tc_out, sizeof(tc_out)) == jpg_th_len);
+    LabGalItem rw2_b = rw2_a;
+    rw2_b.raw_size = 34000000u;
+    assert(lht_tcache_get(&h, rw2_b.obj_id, &rw2_b, tc_out, sizeof(tc_out)) == 0u);
+    gal.slot_cache[0].scan_gen++;
+    assert(lht_tcache_get(&h, rw2_a.obj_id, &rw2_a, tc_out, sizeof(tc_out)) == 0u);
+    /* Oversized replacement invalidates any prior cached entry for that obj_id */
+    lht_tcache_put(&h, rw2_a.obj_id, &rw2_a, jpg_th, jpg_th_len);
+    assert(lht_tcache_get(&h, rw2_a.obj_id, &rw2_a, tc_out, sizeof(tc_out)) == jpg_th_len);
+    lht_tcache_put(&h, rw2_a.obj_id, &rw2_a, jpg_th, LAB_HTTP_TCACHE_MAX + 1u);
+    assert(lht_tcache_get(&h, rw2_a.obj_id, &rw2_a, tc_out, sizeof(tc_out)) == 0u);
+    for (uint32_t i = 0u; i < LAB_HTTP_TCACHE_SLOTS + 4u; ++i) {
+        LabGalItem fake = gal.items[0];
+        fake.obj_id = 500u + i;
+        lht_tcache_put(&h, fake.obj_id, &fake, jpg_th, jpg_th_len);
+    }
+    assert(lht_tcache_get(&h, gal.items[0].obj_id, &gal.items[0], tc_out, sizeof(tc_out)) == 0u);
 }
 
 int main(void) {
@@ -2670,11 +3602,14 @@ int main(void) {
     test_net_and_stream_fs();
     test_devlink_and_ownership();
     test_heap_service();
+    test_highres_jpeg_layouts();
     test_photo_pipeline_sdk();
     test_dir_list();
     test_key_service();
     test_ble_gatt_generic();
     test_ble_gatt_lumix_lab();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT (Generic + LUMIX Lab)\n");
+    test_lab_tls_resumption();
+    test_lab_gallery_video_and_thumb();
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;
 }

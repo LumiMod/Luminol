@@ -225,6 +225,24 @@ static void diso_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     int32_t bh = 30;
     int32_t bx = vp_w - bw - 18;
 
+    /* Avoid colliding with active Hardware Waveform/Vectorscope placed at top-right */
+    uint32_t wfm_type = s5_mmio_rd32(0x08A9D564u);
+    if (wfm_type == 1u || wfm_type == 2u) {
+        int32_t wx = (int32_t)s5_mmio_rd32(0x08A9D568u);
+        int32_t wy = (int32_t)s5_mmio_rd32(0x08A9D56Cu);
+        int32_t ww = (int32_t)s5_mmio_rd32(0x08A9D570u);
+        int32_t wh = (int32_t)s5_mmio_rd32(0x08A9D574u);
+        if (ww > 0 && wh > 0 &&
+            bx < wx + ww && bx + bw > wx &&
+            cur_y < wy + wh && cur_y + bh > wy) {
+            int32_t below = wy + wh + 8;
+            if (below + bh <= vp_h - 12)
+                cur_y = below;
+            else if (wx - bw - 12 >= 12)
+                bx = wx - bw - 12;
+        }
+    }
+
     s_api->gfx_fill_rrect(bx, cur_y, bw, bh, 4, RGBA_PILL_BG);
     s_api->gfx_fill_rrect(bx, cur_y, 4, bh, 2, acc);
     s_api->gfx_fill_rrect(bx - 1, cur_y - 1, bw + 2, 1, 0, RGBA_PILL_BD);
@@ -263,6 +281,8 @@ static void diso_set_mode(void *ctx, int32_t v) {
 static void diso_set_badge(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     diso_sync_hud();
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
 }
 
 static void diso_fmt_live_telemetry(void *ctx, char *buf, uint32_t cap) {

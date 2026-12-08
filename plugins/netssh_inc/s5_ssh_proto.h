@@ -103,7 +103,7 @@ static inline uint32_t ssh_now_ms(void) {
     static uint32_t s_host_ms = 1000u;
     return s_host_ms++;
 #else
-    return *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    return *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 #endif
 }
 
@@ -227,6 +227,15 @@ static int ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, in
     while (len > 0u) {
         uint32_t chunk = (len > S5_WIRE_MAX_PAYLOAD) ? S5_WIRE_MAX_PAYLOAD : len;
         int rc = wire_send_frame(srv, ftype, p, chunk);
+        if (rc == -3) {
+            /* Brief bounded yield retry when TX ring is momentarily full */
+            for (uint32_t tries = 0u; tries < 20u && rc == -3; ++tries) {
+#ifndef S5_HOST_TEST
+                __asm__ volatile("yield" ::: "memory");
+#endif
+                rc = wire_send_frame(srv, ftype, p, chunk);
+            }
+        }
         if (rc != 0) return rc;
         p += chunk;
         len -= chunk;

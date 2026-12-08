@@ -29,7 +29,14 @@ def main() -> None:
     ap.add_argument("dst", type=Path, help="Output .S5B file (e.g. 01.S5B)")
     args = ap.parse_args()
 
-    img = Image.open(args.src).convert("RGB")
+    stem, ext = args.dst.stem, args.dst.suffix.lstrip(".")
+    if not (1 <= len(stem) <= 8 and len(ext) <= 3 and all(c.isalnum() or c in "_-" for c in stem + ext)):
+        print(
+            f"[WARN] Output filename '{args.dst.name}' violates strict FAT32 8.3 (<=8 stem, <=3 ext)! "
+            f"Use e.g. 01.S5B..08.S5B for camera SD card."
+        )
+
+    img = ImageOps.exif_transpose(Image.open(args.src)).convert("RGB")
     img = ImageOps.fit(img, (BG_W, BG_H), method=Image.Resampling.LANCZOS)
     rgb = img.tobytes()
     out = bytearray(BG_W * BG_H * 2)
@@ -42,6 +49,7 @@ def main() -> None:
         j += 2
 
     hdr = struct.pack("<IHHII", S5_BG_MAGIC, BG_W, BG_H, S5_BG_FMT_RGB565, 0)
+    args.dst.parent.mkdir(parents=True, exist_ok=True)
     args.dst.write_bytes(hdr + bytes(out))
     print(f"[OK] Generated {args.dst} ({BG_W}x{BG_H} RGB565, {len(hdr) + len(out):,} B -> 1.42 MiB PB3 cave)")
 

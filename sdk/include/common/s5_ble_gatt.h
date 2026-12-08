@@ -21,8 +21,8 @@
 
 #include <stdint.h>
 
-#define S5_GATT_MAX_CHARS          24u
-#define S5_GATT_MAX_ATTRS          80u
+#define S5_GATT_MAX_CHARS          40u
+#define S5_GATT_MAX_ATTRS          132u
 #define S5_GATT_MAX_PDU            200u
 #define S5_GATT_SERVER_MTU         185u
 #define S5_GATT_DEFAULT_ACL_MTU    27u
@@ -230,8 +230,12 @@ static inline void s5_gatt_init(S5GattServer *g,
     s5_gatt_add_attr(g, 0x0002u, 0u,      0x2A00u, 0xFFFFu, S5_GATTR_CHAR_DECL_16, S5_GATT_PROP_READ, 0x0003u);
     s5_gatt_add_attr(g, 0x0003u, 0u,      0x2A00u, 0xFFFFu, S5_GATTR_CHAR_VAL_16, S5_GATT_PROP_READ, 0u);
 
-    /* 2. Standard GATT Service (0x1801): handle 0x0004 */
-    s5_gatt_add_attr(g, 0x0004u, 0x0004u, 0x1801u, 0xFFFFu, S5_GATTR_PRI_SVC_16, 0u, 0u);
+    /* 2. Standard GATT Service (0x1801) with Service Changed (0x2A05): handles 0x0004..0x0007
+     *    Helps iOS/Android invalidate cached LUMIX Sync GATT handles cleanly. */
+    s5_gatt_add_attr(g, 0x0004u, 0x0007u, 0x1801u, 0xFFFFu, S5_GATTR_PRI_SVC_16, 0u, 0u);
+    s5_gatt_add_attr(g, 0x0005u, 0u,      0x2A05u, 0xFFFFu, S5_GATTR_CHAR_DECL_16, S5_GATT_PROP_INDICATE, 0x0006u);
+    s5_gatt_add_attr(g, 0x0006u, 0u,      0x2A05u, 0xFFFFu, S5_GATTR_CHAR_VAL_16, S5_GATT_PROP_INDICATE, 0u);
+    s5_gatt_add_attr(g, 0x0007u, 0u,      0x2902u, 0xFFFFu, S5_GATTR_CCCD, S5_GATT_PROP_READ | S5_GATT_PROP_WRITE, 0u);
 
     /* 3. Primary 128-bit Vendor Service starting at 0x0010 */
     uint32_t svc_attr_idx = g->num_attrs;
@@ -259,13 +263,14 @@ static inline void s5_gatt_init(S5GattServer *g,
 
 /* ========================== L2CAP / HCI ACL TX ============================= */
 
-static __attribute__((noinline, unused)) int s5_gatt_send_att(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+static __attribute__((noinline, unused)) int s5_gatt_send_l2cap(S5GattServer *g, uint16_t cid,
+                                                                 const uint8_t *pdu, uint32_t len) {
     if (!g || !g->connected || !g->hci_send || !pdu || len == 0u || len > S5_GATT_MAX_PDU)
         return -1;
 
     uint8_t l2cap[4u + S5_GATT_MAX_PDU];
     s5_gatt_wr16(l2cap + 0u, (uint16_t)len);
-    s5_gatt_wr16(l2cap + 2u, 0x0004u); /* L2CAP Fixed CID 0x0004 = ATT */
+    s5_gatt_wr16(l2cap + 2u, cid);
     s5_gatt_memcpy(l2cap + 4u, pdu, len);
 
     uint32_t total = 4u + len;
@@ -290,8 +295,12 @@ static __attribute__((noinline, unused)) int s5_gatt_send_att(S5GattServer *g, c
             return -1;
         off += chunk;
     }
-    g->tx_att_pkts++;
+    if (cid == 0x0004u) g->tx_att_pkts++;
     return 0;
+}
+
+static inline int s5_gatt_send_att(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
+    return s5_gatt_send_l2cap(g, 0x0004u, pdu, len);
 }
 
 static inline void s5_gatt_send_err(S5GattServer *g, uint8_t req_op, uint16_t handle, uint8_t err) {
@@ -371,9 +380,10 @@ static inline uint32_t s5_gatt_read_attr_val(S5GattServer *g, const S5GattAttr *
         }
         return n;
     }
-    if (a->kind == S5_GATTR_CCCD && a->char_idx < g->num_chars) {
+    if (a->kind == S5_GATTR_CCCD) {
         if (cap < 2u) return 0u;
-        s5_gatt_wr16(out, g->char_cccd[a->char_idx]);
+        uint16_t v = (a->char_idx < g->num_chars) ? g->char_cccd[a->char_idx] : 0u;
+        s5_gatt_wr16(out, v);
         return 2u;
     }
     if (a->kind == S5_GATTR_CHAR_VAL_128 && a->char_idx < g->num_chars && g->on_read) {
@@ -581,8 +591,9 @@ static __attribute__((noinline, unused)) void s5_gatt_handle_write(S5GattServer 
     const uint8_t *wdata = pdu + 3u;
     uint32_t wlen = len - 3u;
 
-    if (a->kind == S5_GATTR_CCCD && a->char_idx < g->num_chars) {
-        if (wlen >= 2u) g->char_cccd[a->char_idx] = s5_gatt_rd16(wdata);
+    if (a->kind == S5_GATTR_CCCD) {
+        if (a->char_idx < g->num_chars && wlen >= 2u)
+            g->char_cccd[a->char_idx] = s5_gatt_rd16(wdata);
         if (!is_cmd) {
             uint8_t rsp[1] = { S5_ATT_OP_WRITE_RSP };
             (void)s5_gatt_send_att(g, rsp, 1u);
@@ -678,6 +689,23 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
             }
             return;
         }
+        /* LE Meta Event (0x3E), Subevent 0x05 (LE Long Term Key Request):
+         * If phone holds an old LUMIX Sync bond for the same Public BD_ADDR, reply with
+         * HCI_LE_Long_Term_Key_Request_Negative_Reply (0x201B) so the phone cleanly drops
+         * the stale LTK instead of timing out the connection! */
+        if (evt == 0x3Eu && elen >= 13u && p[0] == 0x05u) {
+            uint16_t hnd = s5_gatt_rd16(p + 1u) & 0x0FFFu;
+            if (g->hci_send) {
+                uint8_t cmd[6];
+                cmd[0] = 0x01u; /* HCI Command */
+                cmd[1] = 0x1Bu; cmd[2] = 0x20u; /* 0x201B LE LTK Request Negative Reply */
+                cmd[3] = 0x02u;
+                cmd[4] = (uint8_t)(hnd & 0xFFu);
+                cmd[5] = (uint8_t)((hnd >> 8) & 0xFFu);
+                (void)g->hci_send(g->io_ctx, cmd, 6u);
+            }
+            return;
+        }
         /* Disconnection Complete (0x05) */
         if (evt == 0x05u && elen >= 4u && p[0] == 0x00u) {
             uint16_t hnd = s5_gatt_rd16(p + 1u) & 0x0FFFu;
@@ -706,7 +734,11 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
         const uint8_t *pay = pkt + 5u;
 
         if (pb == 0x02u || pb == 0x00u) {
-            if (dlen < 4u) return;
+            if (dlen < 4u) {
+                g->rx_expected = 0u;
+                g->rx_got      = 0u;
+                return;
+            }
             uint16_t l2_len = s5_gatt_rd16(pay + 0u);
             uint16_t l2_cid = s5_gatt_rd16(pay + 2u);
             if (l2_len == 0u || l2_len > S5_GATT_MAX_PDU) {
@@ -734,8 +766,16 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
             uint16_t plen = g->rx_expected;
             g->rx_expected = 0u;
             g->rx_got      = 0u;
-            if (cid == 0x0004u)
+            if (cid == 0x0004u) {
                 s5_gatt_handle_att(g, g->rx_pdu, plen);
+            } else if (cid == 0x0006u && plen >= 1u) {
+                /* L2CAP SMP (CID 0x0006): reject Pairing Request cleanly with Pairing Failed
+                 * (0x05, reason 0x05 = Pairing Not Supported) instead of silently timing out! */
+                if (g->rx_pdu[0] != 0x05u) {
+                    uint8_t smp_fail[2] = { 0x05u, 0x05u };
+                    (void)s5_gatt_send_l2cap(g, 0x0006u, smp_fail, 2u);
+                }
+            }
         }
     }
 }

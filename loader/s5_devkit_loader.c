@@ -41,6 +41,7 @@ static void ldr_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     __asm__ volatile(
         "mcr p15, 0, %0, c7, c1, 0\n\t" /* ICIALLUIS */
         "mcr p15, 0, %0, c7, c5, 0\n\t" /* ICIALLU   */
+        "mcr p15, 0, %0, c7, c1, 6\n\t" /* BPIALLIS  */
         "mcr p15, 0, %0, c7, c5, 6\n\t" /* BPIALL    */
         "dsb sy\n\t"
         "isb"
@@ -90,13 +91,14 @@ static uint32_t ldr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
 }
 
 static void ldr_try_bootstrap(void) {
-    volatile S5BootstrapEnv *env = ldr_get_env();
-    if (env->loaded || env->safe_mode)
+    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    if (env->magic == S5_DK_ENV_MAGIC && (env->loaded || env->safe_mode))
         return;
 
     volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
     if (__sync_lock_test_and_set(lock, 1u) != 0u)
         return;
+    env = ldr_get_env();
     if (env->loaded || env->safe_mode) {
         __sync_lock_release(lock);
         return;

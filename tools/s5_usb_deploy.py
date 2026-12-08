@@ -310,7 +310,8 @@ class QemuSvcTransport(BaseServiceTransport):
             self._sock = None
 
     def _recv_exact(self, size: int) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise RuntimeError("QEMU pvc03v service socket is not open")
         out = bytearray()
         while len(out) < size:
             chunk = self._sock.recv(size - len(out))
@@ -320,7 +321,8 @@ class QemuSvcTransport(BaseServiceTransport):
         return bytes(out)
 
     def exchange(self, frame: bytes, allow_write: bool = False) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise RuntimeError("QEMU pvc03v service socket is not open")
         kind, size = _validate_request(frame, allow_write)
         self._sock.sendall(frame)
         reply = self._recv_exact(size)
@@ -356,6 +358,7 @@ class UsbServiceTransport(BaseServiceTransport):
         self._usb_core, self._usb_util = _import_pyusb()
         self.dev = None
         self._claimed = False
+        self._intf_num = 0
 
     def open(self) -> "UsbServiceTransport":
         devs = list(self._usb_core.find(find_all=True, idVendor=VID, idProduct=PID) or [])
@@ -385,6 +388,7 @@ class UsbServiceTransport(BaseServiceTransport):
             pass
         self._usb_util.claim_interface(dev, intf.bInterfaceNumber)
         self.dev = dev
+        self._intf_num = intf.bInterfaceNumber
         self._claimed = True
         return self
 
@@ -392,7 +396,7 @@ class UsbServiceTransport(BaseServiceTransport):
         if self.dev is not None:
             if self._claimed:
                 try:
-                    self._usb_util.release_interface(self.dev, 0)
+                    self._usb_util.release_interface(self.dev, self._intf_num)
                 except self._usb_core.USBError:
                     pass
                 self._claimed = False
@@ -400,13 +404,15 @@ class UsbServiceTransport(BaseServiceTransport):
             self.dev = None
 
     def _prepare(self, index: int) -> None:
-        assert self.dev is not None
+        if self.dev is None:
+            raise RuntimeError("USB service device is not open")
         n = self.dev.ctrl_transfer(0x40, 0, 0, index, b"", timeout=self.timeout_ms)
         if n not in (0, None):
             raise RuntimeError(f"unexpected prepare({index}) reply length: {n}")
 
     def exchange(self, frame: bytes, allow_write: bool = False) -> bytes:
-        assert self.dev is not None
+        if self.dev is None:
+            raise RuntimeError("USB service device is not open")
         kind, size = _validate_request(frame, allow_write)
         self._prepare(0)
         written = self.dev.write(EP_OUT, frame, timeout=self.timeout_ms)
@@ -484,9 +490,27 @@ def probe_camera(svc: BaseServiceTransport) -> dict[str, Any]:
     }
 
 
+EXPECTED_BACKUP_SIZES: dict[str, int] = {
+    "eep_live_512k": EEPROM_LIVE_SIZE,
+    "eep_ow_a": 128 * 1024,
+    "eep_ow_b": 128 * 1024,
+    "eep_adj": 128 * 1024,
+    "eep_fix": 128 * 1024,
+    "eep_act": 4 * 1024,
+}
+
+EEPROM_LIVE_SLICES: dict[str, tuple[int, int]] = {
+    "eep_ow_a": (0x00000, 0x20000),
+    "eep_ow_b": (0x20000, 0x40000),
+    "eep_adj":  (0x40000, 0x60000),
+    "eep_fix":  (0x60000, 0x80000),
+}
+
+
 def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str, Any] | None]:
     errors: list[str] = []
-    mpath = backup_dir / MANIFEST_NAME
+    backup_root = backup_dir.resolve()
+    mpath = backup_root / MANIFEST_NAME
     if not mpath.is_file():
         return False, [f"Missing {mpath} — run `backup-eeprom --out-dir {backup_dir}` first!"], None
 
@@ -507,6 +531,7 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         if req_key not in files:
             errors.append(f"Manifest missing required backup entry '{req_key}'")
 
+    resolved_paths: dict[str, Path] = {}
     for key, info in files.items():
         if not isinstance(info, dict):
             errors.append(f"Malformed entry '{key}' in manifest")
@@ -514,12 +539,22 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         fname = info.get("filename")
         exp_size = info.get("size_bytes")
         exp_sha = info.get("sha256")
-        if not fname or not isinstance(exp_size, int) or not isinstance(exp_sha, str):
+        if not isinstance(fname, str) or not fname or not isinstance(exp_size, int) or not isinstance(exp_sha, str):
             errors.append(f"Incomplete metadata for '{key}'")
             continue
-        fpath = backup_dir / fname
+        if Path(fname).name != fname or fname in (".", ".."):
+            errors.append(f"Invalid backup filename for '{key}': {fname!r} (must be a plain basename)")
+            continue
+        fpath = (backup_root / fname).resolve()
+        if not fpath.is_relative_to(backup_root) or fpath == backup_root:
+            errors.append(f"Path traversal rejected for '{key}': {fname!r}")
+            continue
         if not fpath.is_file():
             errors.append(f"Missing backup file: {fpath}")
+            continue
+        req_exact = EXPECTED_BACKUP_SIZES.get(key)
+        if req_exact is not None and exp_size != req_exact:
+            errors.append(f"Manifest size for '{key}' is {exp_size}, expected exact {req_exact} B")
             continue
         actual_size = fpath.stat().st_size
         if actual_size != exp_size:
@@ -528,11 +563,23 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         actual_sha = sha256_file(fpath)
         if actual_sha != exp_sha:
             errors.append(f"SHA-256 mismatch for {fname}: expected {exp_sha}, got {actual_sha}")
+            continue
+        resolved_paths[key] = fpath
 
-    if "eep_adj" in files and not errors:
-        adj_path = backup_dir / files["eep_adj"]["filename"]
-        if _non_trivial_bytes(adj_path.read_bytes()) == 0:
-            errors.append(f"{adj_path.name} is all 0x00/0xFF — backup looks invalid!")
+    if not errors:
+        live_bytes = resolved_paths["eep_live_512k"].read_bytes()
+        for key, (lo, hi) in EEPROM_LIVE_SLICES.items():
+            if key in resolved_paths:
+                slice_bytes = resolved_paths[key].read_bytes()
+                if slice_bytes != live_bytes[lo:hi]:
+                    errors.append(
+                        f"Slice mismatch: {resolved_paths[key].name} does not match "
+                        f"eep_live_512k.bin[0x{lo:05X}:0x{hi:05X}]"
+                    )
+        for non_empty_key in ("eep_adj", "eep_fix"):
+            data = resolved_paths[non_empty_key].read_bytes()
+            if _non_trivial_bytes(data) == 0:
+                errors.append(f"{resolved_paths[non_empty_key].name} is all 0x00/0xFF — backup looks invalid!")
 
     return (len(errors) == 0), errors, manifest
 
@@ -633,7 +680,8 @@ def cmd_backup_eeprom(args: argparse.Namespace) -> int:
     }
     for name, addr, size, fname, desc in EEPROM_REGIONS:
         blob = slices[name]
-        assert len(blob) == size
+        if len(blob) != size:
+            raise RuntimeError(f"Internal slice size mismatch for {name}: {len(blob)} != {size}")
         p = out_dir / fname
         p.write_bytes(blob)
         files_meta[name] = {
@@ -705,11 +753,12 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
                 f"(expected 0x{ORIG_MENU_INSN:04X} or 0x{UNLOCKED_MENU_INSN:04X})."
             )
 
-        # Preserve original stock values before mutating RAM (do not clobber an earlier stock snapshot!)
+        # 1) Read ALL 13 original halfwords purely read-only FIRST, and atomically persist
+        #    unlock_snapshot.json BEFORE issuing the very first 0x9C write!
         snapshot_entries: list[dict[str, Any]] = []
-        applied: list[dict[str, Any]] = []
         for key, addr, mask, target, desc in UNLOCK_OPS:
-            old_val, new_val = svc.rmw_halfword(addr, mask, target)
+            old_val = svc.read_halfword(addr)
+            new_val = (old_val & (~mask & 0xFFFF)) | (target & mask)
             snapshot_entries.append({
                 "key": key,
                 "addr": f"0x{addr:08X}",
@@ -718,6 +767,30 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
                 "new_u16": f"0x{new_val:04X}",
                 "desc": desc,
             })
+
+        snapshot_saved = False
+        if not snap_path.exists() or args.overwrite_snapshot:
+            snap_doc = {
+                "schema_version": 1,
+                "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "transport": pre["transport"],
+                "body_ver_0": pre["body_ver_0"],
+                "backup_manifest": str(backup_dir / MANIFEST_NAME),
+                "entries": snapshot_entries,
+            }
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_snap = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
+            with tmp_snap.open("w", encoding="utf-8") as f:
+                f.write(json.dumps(snap_doc, indent=2) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_snap, snap_path)
+            snapshot_saved = True
+
+        # 2) Apply the 13 RMW writes now that the pre-mutation recovery snapshot is safely on disk
+        applied: list[dict[str, Any]] = []
+        for key, addr, mask, target, _desc in UNLOCK_OPS:
+            old_val, new_val = svc.rmw_halfword(addr, mask, target)
             applied.append({
                 "key": key,
                 "addr": f"0x{addr:08X}",
@@ -729,20 +802,6 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
         post = probe_camera(svc)
         if not post["all_unlocked"]:
             raise SystemExit("ERROR: Post-unlock read-back verification failed! Some flags did not stick.")
-
-    snapshot_saved = False
-    if not snap_path.exists() or args.overwrite_snapshot:
-        snap_doc = {
-            "schema_version": 1,
-            "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "transport": pre["transport"],
-            "body_ver_0": pre["body_ver_0"],
-            "backup_manifest": str(backup_dir / MANIFEST_NAME),
-            "entries": snapshot_entries,
-        }
-        snap_path.parent.mkdir(parents=True, exist_ok=True)
-        snap_path.write_text(json.dumps(snap_doc, indent=2) + "\n", encoding="utf-8")
-        snapshot_saved = True
 
     result = {
         "ok": True,
@@ -792,19 +851,20 @@ def cmd_restore_ram(args: argparse.Namespace) -> int:
         raise SystemExit(f"Invalid snapshot entries in {snap_path}")
 
     restored: list[dict[str, Any]] = []
-    # Restore in reverse order (opcode/menu first, switches last)
+    # Restore in reverse order (opcode/menu first, switches last), preserving unmasked sibling bits!
     with open_transport(args) as svc:
         for ent in reversed(entries):
             addr = int(ent["addr"], 16)
-            orig_u16 = int(ent["orig_u16"], 16)
-            before = svc.read_halfword(addr)
-            after = svc.write_halfword(addr, orig_u16, verify=True)
+            mask = int(ent.get("mask", "0xFFFF"), 16) & 0xFFFF
+            orig_u16 = int(ent["orig_u16"], 16) & 0xFFFF
+            before, after = svc.rmw_halfword(addr, mask, orig_u16 & mask)
             restored.append({
                 "key": ent["key"],
                 "addr": ent["addr"],
+                "mask": f"0x{mask:04X}",
                 "before": f"0x{before:04X}",
                 "after": f"0x{after:04X}",
-                "ok": after == orig_u16,
+                "ok": (after & mask) == (orig_u16 & mask),
             })
 
     if args.json:

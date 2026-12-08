@@ -353,6 +353,10 @@ static uint32_t ui_next_utf8(const uint8_t **pp) {
         cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu); *pp = p + 2;
     } else if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
         cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); *pp = p + 3;
+    } else if ((p[0] & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+        cp = ((uint32_t)(p[0] & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+             ((uint32_t)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+        *pp = p + 4;
     } else {
         cp = 0x20u; *pp = p + 1;
     }
@@ -1272,15 +1276,21 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 36, dy + 16, dw - 56, 0, dlg->title);
     ui_fill_solid_rect(surf_h, dx + 18, dy + 62, dw - 36, 1, C_DIVIDER_HI);
 
-    /* 4. Multi-line Message Body (up to 3 lines split on '\n', overflow-safe) */
+    /* 4. Multi-line Message Body (up to 3 lines split on '\n', UTF-8 boundary safe) */
     const char *p = dlg->message;
     int32_t line_y = dy + 78;
     for (int line = 0; line < 3 && p && *p; ++line) {
-        char lbuf[96];
+        char lbuf[S5_UI_DIALOG_MSG_MAX];
         uint32_t n = 0u;
         while (*p && *p != '\n' && n + 1u < sizeof(lbuf)) {
             if (*p != '\r') lbuf[n++] = *p;
             p++;
+        }
+        /* Avoid splitting mid-UTF-8 codepoint if truncated before '\n' */
+        if (*p && *p != '\n' && (((uint8_t)*p & 0xC0u) == 0x80u) && n > 0u) {
+            while (n > 0u && (((uint8_t)lbuf[n - 1u] & 0xC0u) == 0x80u)) n--;
+            if (n > 0u && ((uint8_t)lbuf[n - 1u] >= 0xC0u)) n--;
+            while (*p && *p != '\n') p++;
         }
         lbuf[n] = '\0';
         if (*p == '\n') p++;
@@ -1343,11 +1353,16 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_BLACK);
     s5_fw_vg_clear(0, 0, surf_w, surf_h);
 
-    /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
+    /* 2. Top Header Bar (y=0..64) — "Luminol" on root or Subpage title when drilled in */
     int32_t hdr_h = 64;
     ui_fill_solid_rect(surf_h, 0, hdr_h, vp_w, 1, C_DIVIDER_HI);
     ui_fill_solid_rect(surf_h, 20, 17, 5, 30, C_HIGHLIGHT);
-    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "Luminol");
+    const char *hdr_title = "Luminol";
+    if (depth > 1u) {
+        const char *st = s5_ui_get_page_title(cur_page);
+        if (st && st[0]) hdr_title = st;
+    }
+    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, vp_w - 160, 0, hdr_title);
 
     /* Header right: dynamic page counter */
     uint32_t total_pages = (total_items == 0u) ? 1u : ((total_items + S5_UI_ROWS_PER_PAGE - 1u) / S5_UI_ROWS_PER_PAGE);
@@ -1541,24 +1556,27 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             ? ((inner_h * (int32_t)S5_UI_ROWS_PER_PAGE) / (int32_t)total_items)
             : 110;
         if (thumb_h < 48) thumb_h = 48;
-        int32_t thumb_y = 76 + ((inner_h - thumb_h) * (int32_t)cursor) / (int32_t)(total_items - 1u);
+        uint32_t cur_clamped = (cursor < total_items) ? cursor : (total_items - 1u);
+        int32_t thumb_y = 76 + ((inner_h - thumb_h) * (int32_t)cur_clamped) / (int32_t)(total_items - 1u);
         ui_fill_solid_rect(surf_h, vp_w - 20, thumb_y, 6, thumb_h, C_THUMB);
     }
+}
 
-    /* 7. Optional Floating Toast Banner (shown ONLY when active; NO permanent bottom button bar!) */
-    const char *toast = s5_ui_get_active_toast();
-    if (toast) {
-        int32_t tw = s5_ui_gfx_measure_text(1u, toast) + 32;
-        if (tw > rw) tw = rw;
-        int32_t tx = rx + (rw - tw) / 2;
-        if (tx < 16) tx = 16;
-        int32_t ty = vp_h - 48;
-        ui_set_solid(g_ui_state.paint_fill, C_TOAST_BG);
-        ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
-        s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
-        ui_draw_rrect(surf_h, tx, ty, tw, 38, 6, VG_FILL_PATH | VG_STROKE_PATH);
-        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 1u, tx + 16, ty + 6, tw - 32, 0, toast);
-    }
+/* Standalone Floating Toast Banner — renders above Control Panel, HUDs, Dialogs, AND closed-panel Live View! */
+static void ui_render_toast(int32_t vp_w, int32_t vp_h, int32_t surf_h, const char *toast) {
+    if (!toast || !toast[0]) return;
+    int32_t max_w = vp_w - 48;
+    if (max_w < 160) max_w = 160;
+    int32_t tw = s5_ui_gfx_measure_text(1u, toast) + 32;
+    if (tw > max_w) tw = max_w;
+    int32_t tx = (vp_w - tw) / 2;
+    if (tx < 16) tx = 16;
+    int32_t ty = vp_h - 48;
+    ui_set_solid(g_ui_state.paint_fill, C_TOAST_BG);
+    ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
+    ui_draw_rrect(surf_h, tx, ty, tw, 38, 6, VG_FILL_PATH | VG_STROKE_PATH);
+    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 1u, tx + 16, ty + 6, tw - 32, 0, toast);
 }
 
 /* Query the physically visible scanout viewport inside the EGL surface from Panasonic postboot1
@@ -1621,9 +1639,13 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 
 /* ========================= EGL SWAP ENTRYPOINT (COMPLETE STATE SAVE/RESTORE) ========================= */
 
+static S5UiDialogView s_render_dlg_snap;
+static char           s_render_toast_snap[S5_UI_TOAST_MAX];
+
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
-    const S5UiDialogView *dlg = s5_ui_get_active_dialog();
-    if (!g_ui_state.visible && !dlg && !s5_ui_has_active_huds())
+    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
+    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
+    if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
         return;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
@@ -1756,14 +1778,17 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         goto out_restore;
     }
 
-    /* 3. Render Control Panel or active HUDs, then float Modal Dialog Popup on top! */
+    /* 3. Render Control Panel or active HUDs, then float Modal Dialog & Toast on top! */
     if (g_ui_state.visible)
         ui_render_panel(vp_w, vp_h, surf_w, surf_h);
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
-    if (dlg)
-        ui_render_dialog(vp_w, vp_h, surf_w, surf_h, dlg);
+    if (has_dlg)
+        ui_render_dialog(vp_w, vp_h, surf_w, surf_h, &s_render_dlg_snap);
+
+    if (has_toast)
+        ui_render_toast(vp_w, vp_h, surf_h, s_render_toast_snap);
 
     if (ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf) == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
         ui_reset_gpu_handles();

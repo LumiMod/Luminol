@@ -28,8 +28,14 @@ uint32_t s5_crc32_fast(const uint8_t *buf, uint32_t len) {
 
 static void fs_io_lock(void) {
 #ifndef S5_HOST_TEST
+    uint32_t spins = 0u;
     while (__sync_lock_test_and_set(&s_fs_io_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
+        if (++spins >= 512u) {
+            spins = 0u;
+            (void)s5_fw_rtos_dly_tsk(1u);
+        } else {
+            __asm__ volatile("yield" ::: "memory");
+        }
     }
     __asm__ volatile("dmb sy" ::: "memory");
 #else
@@ -48,8 +54,14 @@ static void fs_io_unlock(void) {
 
 static void log_lock_acquire(void) {
 #ifndef S5_HOST_TEST
+    uint32_t spins = 0u;
     while (__sync_lock_test_and_set(&s_log_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
+        if (++spins >= 512u) {
+            spins = 0u;
+            (void)s5_fw_rtos_dly_tsk(1u);
+        } else {
+            __asm__ volatile("yield" ::: "memory");
+        }
     }
     __asm__ volatile("dmb sy" ::: "memory");
 #else
@@ -162,7 +174,7 @@ static uint32_t u8_to_ieee754_norm(uint8_t v) {
     if (v == 0u) return 0x00000000u;
     if (v == 255u) return 0x3F800000u;
     uint32_t m = (uint32_t)v;
-    int exp = 127 - 8;
+    int exp = 127 - 1;
     while ((m & 0x80u) == 0u) {
         m <<= 1;
         exp--;
@@ -176,10 +188,13 @@ void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
         u8_to_ieee754_norm(r), u8_to_ieee754_norm(g),
         u8_to_ieee754_norm(b), u8_to_ieee754_norm(a),
     };
+    uint32_t prev_clear[4] = { 0u, 0u, 0u, 0u };
     int32_t prev = s5_fw_vg_geti(0x1131u); /* VG_SCISSORING = 0x1131 */
+    s5_fw_vg_getfv(0x1121u, 4, prev_clear);
     if (prev != 0) s5_fw_vg_seti(0x1131u, 0);
     s5_fw_vg_setfv(0x1121u, 4, color);
     s5_fw_vg_clear(x, y, w, h);
+    s5_fw_vg_setfv(0x1121u, 4, prev_clear);
     if (prev != 0) s5_fw_vg_seti(0x1131u, prev);
 }
 
@@ -515,7 +530,12 @@ static int dir_fw_cb(const uint8_t *raw128, const uintptr_t *info) {
     ent.minute = dir_rd16(raw128 + 0x64u);
     ent.second = dir_rd16(raw128 + 0x66u);
     br->count++;
-    return br->cb(&ent, br->ctx) ? 1 : 0;
+    /* Release s_fs_io_lock while executing user callback so callbacks can safely
+     * open/read files or recurse s5_dir_list() without self-deadlocking! */
+    fs_io_unlock();
+    int cont = br->cb(&ent, br->ctx) ? 1 : 0;
+    fs_io_lock();
+    return cont;
 }
 
 int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {

@@ -51,8 +51,14 @@ static const char *const KV_PATHS[2][2] = {
 
 static void kv_lock_acquire(void) {
 #ifndef S5_HOST_TEST
+    uint32_t spins = 0u;
     while (__sync_lock_test_and_set(&s_kv_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
+        if (++spins >= 512u) {
+            spins = 0u;
+            (void)s5_fw_rtos_dly_tsk(1u);
+        } else {
+            __asm__ volatile("yield" ::: "memory");
+        }
     }
     __asm__ volatile("dmb sy" ::: "memory");
 #else
@@ -358,6 +364,7 @@ static int kv_validate_wire(const uint8_t *buf, uint32_t len, uint32_t *out_gen)
     /* Structural walk to guarantee safe decoding */
     uint32_t off = S5_KV_HDR_BYTES;
     uint32_t seen_entries = 0u;
+    uint32_t total_pool_bytes = 0u;
     for (uint32_t m = 0u; m < mod_cnt; ++m) {
         if (off + S5_KV_MOD_HDR_BYTES > body_end) return 0;
         uint8_t nlen = buf[off + 0u];
@@ -378,7 +385,11 @@ static int kv_validate_wire(const uint8_t *buf, uint32_t len, uint32_t *out_gen)
             if (klen == 0u || klen >= S5_KV_KEY_MAX) return 0;
             if (vtype < S5_KV_I32 || vtype > S5_KV_BLOB) return 0;
             if (vlen > S5_KV_MAX_VAL_BYTES) return 0;
+            if ((vtype == S5_KV_I32 || vtype == S5_KV_U32) && vlen != 4u) return 0;
+            if (vtype == S5_KV_I64 && vlen != 8u) return 0;
             if ((uint32_t)klen + (uint32_t)vlen > sec_end - off) return 0;
+            if (vlen > S5_KV_POOL_BYTES - total_pool_bytes) return 0;
+            total_pool_bytes += vlen;
             off += (uint32_t)klen + (uint32_t)vlen;
             seen_entries++;
         }
@@ -738,8 +749,10 @@ static int kv_set_raw(S5KvHandle h, const char *key, uint8_t val_type,
 int s5_kv_get_i32(S5KvHandle h, const char *key, int32_t *out_val) {
     if (!out_val) return S5_KV_ERR_INVAL;
     uint8_t buf[4];
-    int rc = kv_get_raw(h, key, S5_KV_I32, buf, sizeof(buf), 0);
+    uint32_t got = 0u;
+    int rc = kv_get_raw(h, key, S5_KV_I32, buf, sizeof(buf), &got);
     if (rc != S5_KV_OK) return rc;
+    if (got != sizeof(buf)) return S5_KV_ERR_TYPE;
     *out_val = (int32_t)kv_rd32(buf);
     return S5_KV_OK;
 }
@@ -753,8 +766,10 @@ int s5_kv_set_i32(S5KvHandle h, const char *key, int32_t val) {
 int s5_kv_get_u32(S5KvHandle h, const char *key, uint32_t *out_val) {
     if (!out_val) return S5_KV_ERR_INVAL;
     uint8_t buf[4];
-    int rc = kv_get_raw(h, key, S5_KV_U32, buf, sizeof(buf), 0);
+    uint32_t got = 0u;
+    int rc = kv_get_raw(h, key, S5_KV_U32, buf, sizeof(buf), &got);
     if (rc != S5_KV_OK) return rc;
+    if (got != sizeof(buf)) return S5_KV_ERR_TYPE;
     *out_val = kv_rd32(buf);
     return S5_KV_OK;
 }
@@ -768,8 +783,10 @@ int s5_kv_set_u32(S5KvHandle h, const char *key, uint32_t val) {
 int s5_kv_get_i64(S5KvHandle h, const char *key, int64_t *out_val) {
     if (!out_val) return S5_KV_ERR_INVAL;
     uint8_t buf[8];
-    int rc = kv_get_raw(h, key, S5_KV_I64, buf, sizeof(buf), 0);
+    uint32_t got = 0u;
+    int rc = kv_get_raw(h, key, S5_KV_I64, buf, sizeof(buf), &got);
     if (rc != S5_KV_OK) return rc;
+    if (got != sizeof(buf)) return S5_KV_ERR_TYPE;
     uint64_t lo = (uint64_t)kv_rd32(buf);
     uint64_t hi = (uint64_t)kv_rd32(buf + 4u);
     *out_val = (int64_t)(lo | (hi << 32));

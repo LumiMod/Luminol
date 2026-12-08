@@ -566,17 +566,21 @@ class OpenVGCanvas:
         Image.fromarray(u8).convert("RGB").save(path)
 
 
-def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A003E00, trap: int = 0x0A003F00) -> None:
+def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A003E00,
+                      trap: int = 0x0A003F00, *, bank1_alias: bool = False) -> None:
     """Configure authentic Panasonic DC-S5 V2.9 Cortex-A7 MMU + VFPv4-D32/NEON boot state:
     - 0x00000000..0x7FFFFFFF : 1:1 Cached Normal WB-WA (Low-VA runtime domain: 03_program, 05_postboot1, 07_postboot3)
     - 0x80000000..0x8FFFFFFF : Non-Cacheable High-VA alias -> PA 0x00000000..0x0FFFFFFF (matches real S5 bit-31 mirror!)
     - 0x90000000..0xFFFFFFFF : 1:1 Cached Normal WB-WA (high DRAM DMA buffers)
     - CPACR = 0x00F00000 (CP10/11 full access, ASEDIS=0, D32DIS=0) & FPEXC = 0x40000000 (EN=1),
       matching real DC-S5 V2.9 hardware verified via NEON.LOG!
+    Set bank1_alias for image tests that need real Bank 1 translation and no low alias.
     """
     l1 = bytearray(4096 * 4)
     for i in range(4096):
-        if 0x800 <= i < 0x900:
+        if bank1_alias and 0x400 <= i < 0x800:
+            continue
+        if 0x800 <= i < 0x900 or (bank1_alias and i >= 0xC00):
             # High-VA Non-Cacheable alias (TEX=001, C=0, B=0, AP=011, S=1 -> 0x00011C02)
             pa = (i - 0x800) << 20
             struct.pack_into("<I", l1, i * 4, pa | 0x00011C02)

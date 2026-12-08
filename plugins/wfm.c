@@ -463,22 +463,28 @@ static void wfm_on_deinit(void) {
     s_last_type  = 0u;
     s5_dmb_sy();
 
+    int removed = 0;
     if (s_api && s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(s_hk_wfm_upd);
         s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
         s_next_wfm_upd = 0;
         s_pb1_hooked   = 0u;
+        removed = 1;
     }
     if (s_api && s_hk_wfm_cfg != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(s_hk_wfm_cfg);
         s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
         s_next_wfm_cfg = 0;
+        removed = 1;
     }
     if (s_api && s_hk_vsc_cfg != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(s_hk_vsc_cfg);
         s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
         s_next_vsc_cfg = 0;
+        removed = 1;
     }
+    if (removed && s_api && s_api->yield_ms)
+        s_api->yield_ms(40u);
 }
 
 /* ============================================================================
@@ -593,6 +599,10 @@ static void wfm_act_refresh(void *ctx) {
         s_api->ui_toast("等待 05_postboot1 就绪", 1500u);
     else if (s_wfm_mode == WFM_MODE_OFF)
         s_api->ui_toast("硬件波形图已关闭", 1500u);
+    else if (s_scope_gate == WFM_GATE_VIDEO_ONLY &&
+             (wfm_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) == 0u &&
+             wfm_rd8(VA_OSD_MOVIE_REC) != 1u)
+        s_api->ui_toast("已同步(当前拍照模式，切视频显示)", 1800u);
     else
         s_api->ui_toast("已同步，退出菜单即显示波形图", 1500u);
 }

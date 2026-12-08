@@ -19,6 +19,7 @@
 #include "common/s5_common.h"
 
 #define LAB_GAL_HEAP_CAP       4096u /* 4,096 items (~180 KiB in 16 MiB DRAM heap) */
+#define LAB_GAL_SD2_ID_BASE    100000u /* Globally unique SD2 ImageId namespace (100001+) */
 #define LAB_GAL_FALLBACK_CAP   64u   /* Tiny static fallback if heap_alloc unavailable */
 #define LAB_GAL_MAX_DIRS       64u
 #define LAB_GAL_ENTRY_601      601u  /* p205s6/C2218v.java:68-95 */
@@ -47,23 +48,42 @@ typedef struct {
     uint8_t  has_jpg;
     uint8_t  has_raw;
     uint8_t  dir_idx;         /* Index into g->dirs[], or LAB_GAL_DIR_ROOT */
+    uint8_t  is_hsp;          /* 1 if HLG Photo (.HSP) */
+    uint16_t vid_dur_s;       /* Cached MP4/MOV duration in seconds */
+    uint16_t vid_w;           /* Cached MP4/MOV tkhd width (0 = unprobed) */
+    uint16_t vid_h;           /* Cached MP4/MOV tkhd height (0 = unprobed) */
+    uint8_t  vid_dur_valid;   /* 1 once vid_dur_s/vid_w/vid_h have been probed */
+    uint8_t  pad_gal;
     char     base[16];        /* Stem without extension (e.g. "P1000001") */
-} LabGalItem; /* 44 B -> 4096 items = 180,224 B in DRAM heap */
+} LabGalItem; /* 52 B -> 4096 items = 212,992 B in DRAM heap */
+
+typedef struct {
+    LabGalItem      *items;
+    uint32_t         item_cap;
+    uint32_t         item_count;
+    uint32_t         dir_count;
+    uint32_t         last_scan_ms;
+    uint32_t         scan_gen;
+    uint8_t          scanned;
+    uint8_t          on_heap;
+    uint8_t          pad_sc[2];
+    char             dirs[LAB_GAL_MAX_DIRS][16];
+} LabGalSlotCache;
 
 typedef struct {
     const S5CoreApi *api;
-    uint8_t          cur_slot;        /* 0=SD1 (A:), 1=SD2 (B:) */
+    uint8_t          cur_slot;        /* Active scanned slot: 0=SD1 (A:), 1=SD2 (B:) */
     uint8_t          scanned_slot;    /* 0xFF = not scanned */
     uint8_t          items_on_heap;
-    uint8_t          pad0;
+    uint8_t          ui_cur_slot;     /* User-selected gallery slot (preserved across cross-SD downloads!) */
     uint32_t         item_count;
     uint32_t         item_cap;
+    uint32_t         last_scan_ms;    /* SYSTIM_MS of last full scan (avoids back-to-back rescans) */
     LabGalItem      *items;
     LabGalItem       fallback_items[LAB_GAL_FALLBACK_CAP];
 
-    /* Directory list during DCIM scan */
-    uint32_t         dir_count;
-    char             dirs[LAB_GAL_MAX_DIRS][16];
+    /* Independent dual-slot SD1 + SD2 caches (0 ms SD1<->SD2 switching!) */
+    LabGalSlotCache  slot_cache[2];
     uint32_t         scan_dir_idx;
 
     /* Selected object for 0x9916 -> 0x9917 */
@@ -98,44 +118,84 @@ static inline int lab_g_strcmp_ci(const char *a, const char *b) {
     return (int)(unsigned char)lab_g_upper(a[i]) - (int)(unsigned char)lab_g_upper(b[i]);
 }
 
+static void lab_gal_bind_slot(LabGalState *g, uint8_t slot) {
+    if (!g) return;
+    slot = (slot == 1u) ? 1u : 0u;
+    g->cur_slot = slot;
+    LabGalSlotCache *sc = &g->slot_cache[slot];
+    g->items         = sc->items;
+    g->item_cap      = sc->item_cap;
+    g->item_count    = sc->item_count;
+    g->last_scan_ms  = sc->last_scan_ms;
+    g->items_on_heap = sc->on_heap;
+    g->scanned_slot  = (sc->scanned && sc->items) ? slot : 0xFFu;
+}
+
 static void lab_gal_free(LabGalState *g) {
     if (!g) return;
-    if (g->items_on_heap && g->items && g->api && g->api->heap_free)
-        g->api->heap_free(g->items);
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        LabGalSlotCache *sc = &g->slot_cache[s];
+        if (sc->on_heap && sc->items && g->api && g->api->heap_free)
+            g->api->heap_free(sc->items);
+        sc->items        = 0;
+        sc->item_cap     = 0u;
+        sc->item_count   = 0u;
+        sc->dir_count    = 0u;
+        sc->last_scan_ms = 0u;
+        sc->scanned      = 0u;
+        sc->on_heap      = 0u;
+    }
     g->items         = 0;
     g->item_cap      = 0u;
     g->item_count    = 0u;
+    g->last_scan_ms  = 0u;
     g->items_on_heap = 0u;
     g->scanned_slot  = 0xFFu;
 }
 
 static int lab_gal_ensure_buf(LabGalState *g) {
     if (!g) return -1;
-    if (g->items && g->item_cap > 0u) return 0;
+    uint8_t slot = (g->cur_slot == 1u) ? 1u : 0u;
+    LabGalSlotCache *sc = &g->slot_cache[slot];
+    if (sc->items && sc->item_cap > 0u) {
+        lab_gal_bind_slot(g, slot);
+        return 0;
+    }
     if (g->api && g->api->heap_alloc) {
         LabGalItem *p = (LabGalItem *)g->api->heap_alloc(LAB_GAL_HEAP_CAP * (uint32_t)sizeof(LabGalItem), 64u);
         if (p) {
-            g->items         = p;
-            g->item_cap      = LAB_GAL_HEAP_CAP;
-            g->items_on_heap = 1u;
+            sc->items    = p;
+            sc->item_cap = LAB_GAL_HEAP_CAP;
+            sc->on_heap  = 1u;
+            lab_gal_bind_slot(g, slot);
             return 0;
         }
     }
-    g->items         = g->fallback_items;
-    g->item_cap      = LAB_GAL_FALLBACK_CAP;
-    g->items_on_heap = 0u;
+    /* Static fallback (host tests without heap): invalidate sibling if it shares fallback_items */
+    LabGalSlotCache *other = &g->slot_cache[slot ^ 1u];
+    if (!other->on_heap && other->items == g->fallback_items) {
+        other->items      = 0;
+        other->item_cap   = 0u;
+        other->item_count = 0u;
+        other->scanned    = 0u;
+    }
+    sc->items    = g->fallback_items;
+    sc->item_cap = LAB_GAL_FALLBACK_CAP;
+    sc->on_heap  = 0u;
+    lab_gal_bind_slot(g, slot);
     return 0;
 }
 
 static void lab_gal_build_path(const LabGalState *g, char out[56], const LabGalItem *it, int want_raw) {
     uint32_t p = 0u;
-    out[p++] = (it->slot_idx == 1u) ? 'B' : 'A';
+    uint8_t slot = (it->slot_idx == 1u) ? 1u : 0u;
+    out[p++] = (slot == 1u) ? 'B' : 'A';
     out[p++] = ':';
     out[p++] = '\\';
     out[p++] = 'D'; out[p++] = 'C'; out[p++] = 'I'; out[p++] = 'M';
     out[p++] = '\\';
-    if (g && it->dir_idx != LAB_GAL_DIR_ROOT && it->dir_idx < g->dir_count) {
-        const char *dn = g->dirs[it->dir_idx];
+    if (g && it->dir_idx != LAB_GAL_DIR_ROOT && it->dir_idx < g->slot_cache[slot].dir_count) {
+        const char *dn = g->slot_cache[slot].dirs[it->dir_idx];
         for (uint32_t i = 0u; dn[i] && p < 30u; ++i) out[p++] = dn[i];
         out[p++] = '\\';
     }
@@ -147,6 +207,8 @@ static void lab_gal_build_path(const LabGalState *g, char out[56], const LabGalI
         out[p++] = 'M'; out[p++] = 'O'; out[p++] = 'V';
     } else if (want_raw) {
         out[p++] = 'R'; out[p++] = 'W'; out[p++] = '2';
+    } else if (it->is_hsp) {
+        out[p++] = 'H'; out[p++] = 'S'; out[p++] = 'P';
     } else {
         out[p++] = 'J'; out[p++] = 'P'; out[p++] = 'G';
     }
@@ -159,12 +221,13 @@ static int lab_gal_dcim_dir_cb(const S5DirEntry *e, void *ctx) {
     LabGalState *g = (LabGalState *)ctx;
     if (!e || !g) return 1;
     if (e->name[0] == '.') return 1;
+    LabGalSlotCache *sc = &g->slot_cache[(g->cur_slot == 1u) ? 1u : 0u];
     if (e->attr & S5_DIR_ATTR_DIR) {
-        if (g->dir_count >= LAB_GAL_MAX_DIRS) return 1;
+        if (sc->dir_count >= LAB_GAL_MAX_DIRS) return 1;
         uint32_t i = 0u;
-        while (e->name[i] && i < 15u) { g->dirs[g->dir_count][i] = e->name[i]; i++; }
-        g->dirs[g->dir_count][i] = '\0';
-        g->dir_count++;
+        while (e->name[i] && i < 15u) { sc->dirs[sc->dir_count][i] = e->name[i]; i++; }
+        sc->dirs[sc->dir_count][i] = '\0';
+        sc->dir_count++;
         return 1;
     }
     /* Also accept media files placed directly inside X:\DCIM\ */
@@ -184,10 +247,12 @@ static int lab_gal_file_cb(const S5DirEntry *e, void *ctx) {
     char c2 = lab_g_upper(e->name[n - 2u]);
     char c3 = lab_g_upper(e->name[n - 1u]);
     int is_jpg = (c1 == 'J' && c2 == 'P' && c3 == 'G');
+    int is_hsp = (c1 == 'H' && c2 == 'S' && c3 == 'P');
     int is_rw2 = (c1 == 'R' && c2 == 'W' && c3 == '2');
     int is_mp4 = (c1 == 'M' && c2 == 'P' && c3 == '4');
     int is_mov = (c1 == 'M' && c2 == 'O' && c3 == 'V');
-    if (!is_jpg && !is_rw2 && !is_mp4 && !is_mov) return 1;
+    if (!is_jpg && !is_hsp && !is_rw2 && !is_mp4 && !is_mov) return 1;
+    int is_still = (is_jpg || is_hsp);
 
     char base[16];
     uint32_t bl = n - 4u;
@@ -196,15 +261,15 @@ static int lab_gal_file_cb(const S5DirEntry *e, void *ctx) {
     base[bl] = '\0';
 
     uint8_t cur_didx = (uint8_t)g->scan_dir_idx;
-    if (is_jpg || is_rw2) {
-        /* Backward scan merges adjacent RAW+JPG pairs in O(1) while stopping at dir boundary! */
+    if (is_still || is_rw2) {
+        /* Backward scan merges adjacent RAW+JPG/HSP pairs in O(1) while stopping at dir boundary! */
         for (uint32_t i = g->item_count; i > 0u; --i) {
             LabGalItem *it = &g->items[i - 1u];
             if (it->dir_idx != cur_didx) break;
             if (it->type == LAB_GAL_TYPE_MP4 || it->type == LAB_GAL_TYPE_MOV) continue;
             if (lab_g_streq_ci(it->base, base)) {
-                if (is_jpg) { it->has_jpg = 1u; it->jpg_size = (uint32_t)e->size; }
-                if (is_rw2) { it->has_raw = 1u; it->raw_size = (uint32_t)e->size; }
+                if (is_still) { it->has_jpg = 1u; it->is_hsp = (uint8_t)is_hsp; it->jpg_size = (uint32_t)e->size; }
+                if (is_rw2)   { it->has_raw = 1u; it->raw_size = (uint32_t)e->size; }
                 if (it->year < 2000u && e->year >= 2000u && e->year <= 2099u) {
                     it->year   = e->year;
                     it->month  = (uint8_t)e->month;
@@ -222,17 +287,23 @@ static int lab_gal_file_cb(const S5DirEntry *e, void *ctx) {
     if (g->item_count >= g->item_cap) return 0;
 
     LabGalItem *it = &g->items[g->item_count++];
-    it->obj_id   = g->item_count;
-    it->slot_idx = g->cur_slot;
-    it->dir_idx  = cur_didx;
-    it->has_jpg  = (uint8_t)is_jpg;
-    it->has_raw  = (uint8_t)is_rw2;
-    it->jpg_size = (is_jpg || is_mp4 || is_mov) ? (uint32_t)e->size : 0u;
-    it->raw_size = is_rw2 ? (uint32_t)e->size : 0u;
-    it->type     = is_mp4 ? LAB_GAL_TYPE_MP4
-                 : is_mov ? LAB_GAL_TYPE_MOV
-                 : is_rw2 ? LAB_GAL_TYPE_RAW
-                          : LAB_GAL_TYPE_JPG;
+    it->obj_id        = ((g->cur_slot == 1u) ? LAB_GAL_SD2_ID_BASE : 0u) + g->item_count;
+    it->slot_idx      = g->cur_slot;
+    it->dir_idx       = cur_didx;
+    it->has_jpg       = (uint8_t)is_still;
+    it->has_raw       = (uint8_t)is_rw2;
+    it->is_hsp        = (uint8_t)is_hsp;
+    it->vid_dur_s     = 0u;
+    it->vid_w         = 0u;
+    it->vid_h         = 0u;
+    it->vid_dur_valid = 0u;
+    it->pad_gal       = 0u;
+    it->jpg_size      = (is_still || is_mp4 || is_mov) ? (uint32_t)e->size : 0u;
+    it->raw_size      = is_rw2 ? (uint32_t)e->size : 0u;
+    it->type          = is_mp4 ? LAB_GAL_TYPE_MP4
+                      : is_mov ? LAB_GAL_TYPE_MOV
+                      : is_rw2 ? LAB_GAL_TYPE_RAW
+                               : LAB_GAL_TYPE_JPG;
     it->year     = e->year;
     it->month    = (uint8_t)e->month;
     it->day      = (uint8_t)e->day;
@@ -262,8 +333,9 @@ static int lab_gal_item_cmp(const LabGalItem *a, const LabGalItem *b) {
 
 /* In-place Shell sort by real timestamp ascending (zero recursion, <2 ms for 4096 items) */
 static void lab_gal_sort_chronological(LabGalState *g) {
+    uint32_t id_base = (g && g->cur_slot == 1u) ? LAB_GAL_SD2_ID_BASE : 0u;
     if (!g || !g->items || g->item_count < 2u) {
-        if (g && g->items && g->item_count == 1u) g->items[0].obj_id = 1u;
+        if (g && g->items && g->item_count == 1u) g->items[0].obj_id = id_base + 1u;
         return;
     }
     static const uint16_t k_gaps[8] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
@@ -282,20 +354,26 @@ static void lab_gal_sort_chronological(LabGalState *g) {
         }
     }
     for (uint32_t i = 0u; i < n; ++i)
-        g->items[i].obj_id = i + 1u;
+        g->items[i].obj_id = id_base + i + 1u;
 }
 
 static void lab_gal_scan(LabGalState *g, int force) {
     if (!g || !g->api || !g->api->dir_list) return;
-    if (!force && g->scanned_slot == g->cur_slot && g->items) return;
+    uint8_t slot = (g->cur_slot == 1u) ? 1u : 0u;
+    LabGalSlotCache *sc = &g->slot_cache[slot];
+    if (!force && sc->scanned && sc->items) {
+        lab_gal_bind_slot(g, slot);
+        return;
+    }
     if (lab_gal_ensure_buf(g) != 0) return;
 
     g->item_count   = 0u;
-    g->dir_count    = 0u;
-    g->scanned_slot = g->cur_slot;
+    sc->item_count  = 0u;
+    sc->dir_count   = 0u;
+    sc->scanned     = 0u;
 
     char root[12];
-    root[0] = (g->cur_slot == 1u) ? 'B' : 'A';
+    root[0] = (slot == 1u) ? 'B' : 'A';
     root[1] = ':'; root[2] = '\\';
     root[3] = 'D'; root[4] = 'C'; root[5] = 'I'; root[6] = 'M';
     root[7] = '\0';
@@ -303,35 +381,70 @@ static void lab_gal_scan(LabGalState *g, int force) {
     (void)g->api->dir_list(root, lab_gal_dcim_dir_cb, g);
 
     /* Sort DCIM subdirectories ascending (100_PANA < 101_PANA < ...) */
-    for (uint32_t i = 1u; i < g->dir_count; ++i) {
+    for (uint32_t i = 1u; i < sc->dir_count; ++i) {
         char key[16];
-        for (uint32_t k = 0u; k < 16u; ++k) key[k] = g->dirs[i][k];
+        for (uint32_t k = 0u; k < 16u; ++k) key[k] = sc->dirs[i][k];
         uint32_t j = i;
-        while (j > 0u && lab_g_strcmp_ci(g->dirs[j - 1u], key) > 0) {
-            for (uint32_t k = 0u; k < 16u; ++k) g->dirs[j][k] = g->dirs[j - 1u][k];
+        while (j > 0u && lab_g_strcmp_ci(sc->dirs[j - 1u], key) > 0) {
+            for (uint32_t k = 0u; k < 16u; ++k) sc->dirs[j][k] = sc->dirs[j - 1u][k];
             j--;
         }
-        for (uint32_t k = 0u; k < 16u; ++k) g->dirs[j][k] = key[k];
+        for (uint32_t k = 0u; k < 16u; ++k) sc->dirs[j][k] = key[k];
     }
 
-    for (uint32_t d = 0u; d < g->dir_count && g->item_count < g->item_cap; ++d) {
+    for (uint32_t d = 0u; d < sc->dir_count && g->item_count < g->item_cap; ++d) {
         g->scan_dir_idx = d;
         char sub[32];
         uint32_t p = 0u;
         for (uint32_t k = 0u; root[k]; ++k) sub[p++] = root[k];
         sub[p++] = '\\';
-        for (uint32_t k = 0u; g->dirs[d][k] && p + 1u < sizeof(sub); ++k) sub[p++] = g->dirs[d][k];
+        for (uint32_t k = 0u; sc->dirs[d][k] && p + 1u < sizeof(sub); ++k) sub[p++] = sc->dirs[d][k];
         sub[p] = '\0';
         (void)g->api->dir_list(sub, lab_gal_file_cb, g);
     }
 
     /* Sort all discovered items chronologically ascending (newest at tail!) */
     lab_gal_sort_chronological(g);
+    sc->item_count = g->item_count;
+    sc->scanned    = 1u;
+    sc->scan_gen++;
+#ifndef S5_HOST_TEST
+    sc->last_scan_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#else
+    sc->last_scan_ms = 1u;
+#endif
+    lab_gal_bind_slot(g, slot);
 }
 
-static const LabGalItem *lab_gal_find(const LabGalState *g, uint32_t obj_id) {
-    if (!g || !g->items || obj_id == 0u || obj_id > g->item_count) return 0;
-    return &g->items[obj_id - 1u];
+static void lab_gal_scan_if_stale(LabGalState *g, uint32_t now_ms, uint32_t max_age_ms) {
+    if (!g) return;
+    uint8_t slot = (g->cur_slot == 1u) ? 1u : 0u;
+    LabGalSlotCache *sc = &g->slot_cache[slot];
+    if (sc->scanned && sc->items &&
+        now_ms != 0u && sc->last_scan_ms != 0u &&
+        (now_ms - sc->last_scan_ms) < max_age_ms) {
+        lab_gal_bind_slot(g, slot);
+        return;
+    }
+    lab_gal_scan(g, 1);
+}
+
+/* Globally unique cross-SD1/SD2 lookup: LUMIX Lab official app allows multi-selecting
+ * items across SD1 & SD2 and calls /media/image without switching /media/gallery/current-sd
+ * back, so SD2 uses obj_id = 100001+ and lab_gal_find() hits slot_cache[want_slot] in O(1)! */
+static const LabGalItem *lab_gal_find(LabGalState *g, uint32_t obj_id) {
+    if (!g || obj_id == 0u) return 0;
+    uint8_t want_slot = (obj_id > LAB_GAL_SD2_ID_BASE) ? 1u : 0u;
+    uint32_t local_id = (want_slot == 1u) ? (obj_id - LAB_GAL_SD2_ID_BASE) : obj_id;
+    LabGalSlotCache *sc = &g->slot_cache[want_slot];
+    if (!sc->scanned || !sc->items) {
+        g->cur_slot = want_slot;
+        lab_gal_scan(g, 0);
+    } else if (g->cur_slot != want_slot) {
+        lab_gal_bind_slot(g, want_slot);
+    }
+    if (!sc->items || local_id == 0u || local_id > sc->item_count) return 0;
+    return &sc->items[local_id - 1u];
 }
 
 /* Decode LUMIX Lab A6/r.java:q0 date filter (2x big-endian ASCII u32: "YYYY" + "MMDD") */
@@ -405,30 +518,20 @@ static inline uint32_t lab_gal_rd_u32be(const uint8_t *p) {
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
-/* Read real MP4/MOV duration in seconds from top-level ftyp -> moov -> mvhd (first 192 B). */
-static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it) {
-    if (!g || !g->api || !g->api->file_open || !it) return 1u;
-    char path[56];
-    lab_gal_build_path(g, path, it, 0);
-    uint32_t fd = 0u;
-    if (g->api->file_open(path, S5_FOPEN_READ, &fd) != 0) return 1u;
-    uint8_t hdr[192];
-    int32_t nr = g->api->file_read(fd, hdr, sizeof(hdr));
-    g->api->file_close(fd);
-    if (nr < 64) return 1u;
-    uint32_t n = (uint32_t)nr;
+/* Read real MP4/MOV duration in seconds by walking top-level MP4/MOV boxes
+ * (supports both fast-start moov-before-mdat AND camera-recorded moov-after-mdat). */
+static uint32_t lab_gal_parse_mvhd_buf(const uint8_t *buf, uint32_t n) {
     for (uint32_t i = 4u; i + 28u <= n; ++i) {
-        if (hdr[i] == 'm' && hdr[i + 1u] == 'v' && hdr[i + 2u] == 'h' && hdr[i + 3u] == 'd') {
-            uint8_t ver = hdr[i + 4u];
+        if (buf[i] == 'm' && buf[i + 1u] == 'v' && buf[i + 2u] == 'h' && buf[i + 3u] == 'd') {
+            uint8_t ver = buf[i + 4u];
             uint32_t ts = 0u, dur = 0u;
             if (ver == 0u && i + 24u <= n) {
-                ts  = lab_gal_rd_u32be(hdr + i + 16u);
-                dur = lab_gal_rd_u32be(hdr + i + 20u);
+                ts  = lab_gal_rd_u32be(buf + i + 16u);
+                dur = lab_gal_rd_u32be(buf + i + 20u);
             } else if (ver == 1u && i + 36u <= n) {
-                ts = lab_gal_rd_u32be(hdr + i + 24u);
-                uint32_t dhi = lab_gal_rd_u32be(hdr + i + 28u);
-                uint32_t dlo = lab_gal_rd_u32be(hdr + i + 32u);
-                /* Reduce 64-bit dur if dhi != 0 without pulling 64-bit soft-div */
+                ts = lab_gal_rd_u32be(buf + i + 24u);
+                uint32_t dhi = lab_gal_rd_u32be(buf + i + 28u);
+                uint32_t dlo = lab_gal_rd_u32be(buf + i + 32u);
                 while (dhi != 0u && ts > 1u) {
                     dlo = (dlo >> 1) | (dhi << 31);
                     dhi >>= 1;
@@ -443,7 +546,102 @@ static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it
             break;
         }
     }
-    return 1u;
+    return 0u;
+}
+
+static inline uint16_t lab_gal_rd_u16be(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+/* Parse tkhd box inside moov slice to extract real video width x height (fixed-point 16.16) */
+static void lab_gal_parse_tkhd_buf(const uint8_t *buf, uint32_t n, uint16_t *out_w, uint16_t *out_h) {
+    if (!out_w || !out_h) return;
+    for (uint32_t i = 4u; i + 88u <= n; ++i) {
+        if (buf[i] == 't' && buf[i + 1u] == 'k' && buf[i + 2u] == 'h' && buf[i + 3u] == 'd') {
+            uint8_t ver = buf[i + 4u];
+            uint32_t w_off = (ver == 1u) ? (i + 92u) : (i + 80u);
+            if (ver <= 1u && w_off + 8u <= n) {
+                uint16_t w = lab_gal_rd_u16be(buf + w_off);
+                uint16_t h = lab_gal_rd_u16be(buf + w_off + 4u);
+                if (w >= 160u && w <= 8192u && h >= 120u && h <= 8192u) {
+                    *out_w = w;
+                    *out_h = h;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static uint32_t lab_gal_calc_vid_bitrate(const LabGalItem *it, uint32_t dur_s) {
+    if (!it || it->jpg_size == 0u || dur_s == 0u) return 28000000u;
+    uint32_t bps = it->jpg_size / dur_s;
+    bps = (bps > 50000000u) ? 400000000u : (bps * 8u);
+    if (bps < 1000000u) bps = 1000000u;
+    return bps;
+}
+
+static uint32_t lab_gal_probe_vid_dur(const LabGalState *g, const LabGalItem *it) {
+    if (!g || !g->api || !g->api->file_open || !it) return 1u;
+    if (it->vid_dur_valid) return (it->vid_dur_s > 0u) ? (uint32_t)it->vid_dur_s : 1u;
+    char path[56];
+    lab_gal_build_path(g, path, it, 0);
+    uint32_t fd = 0u;
+    uint32_t result = 1u;
+    uint16_t vw = 0u, vh = 0u;
+    if (g->api->file_open(path, S5_FOPEN_READ, &fd) == 0) {
+        uint8_t hdr[288];
+        int32_t nr = g->api->file_read(fd, hdr, sizeof(hdr));
+        uint32_t parsed = (nr >= 64) ? lab_gal_parse_mvhd_buf(hdr, (uint32_t)nr) : 0u;
+        if (parsed > 0u)
+            lab_gal_parse_tkhd_buf(hdr, (uint32_t)nr, &vw, &vh);
+        if (parsed == 0u && g->api->file_seek && it->jpg_size > 0u && it->jpg_size <= 0x7FFFFFFFu) {
+            /* Walk top-level MP4/MOV boxes to locate moov after mdat */
+            uint32_t off = 0u;
+            for (uint32_t step = 0u; step < 32u && off + 8u <= it->jpg_size; ++step) {
+                if (g->api->file_seek(fd, (int32_t)off, S5_SEEK_SET) != 0) break;
+                uint8_t bh[16];
+                int32_t bnr = g->api->file_read(fd, bh, 16u);
+                if (bnr < 8) break;
+                uint32_t bsz = lab_gal_rd_u32be(bh);
+                if (bh[4] == 'm' && bh[5] == 'o' && bh[6] == 'o' && bh[7] == 'v') {
+                    if (g->api->file_seek(fd, (int32_t)(off + 8u), S5_SEEK_SET) == 0) {
+                        int32_t mnr = g->api->file_read(fd, hdr, sizeof(hdr));
+                        if (mnr >= 32) {
+                            parsed = lab_gal_parse_mvhd_buf(hdr, (uint32_t)mnr);
+                            lab_gal_parse_tkhd_buf(hdr, (uint32_t)mnr, &vw, &vh);
+                        }
+                    }
+                    break;
+                }
+                if (bsz == 1u && bnr >= 16) {
+                    /* 64-bit extended box size */
+                    uint32_t hi = lab_gal_rd_u32be(bh + 8u);
+                    uint32_t lo = lab_gal_rd_u32be(bh + 12u);
+                    if (hi != 0u || lo < 16u || lo > it->jpg_size - off) break;
+                    off += lo;
+                } else if (bsz >= 8u && bsz <= it->jpg_size - off) {
+                    off += bsz;
+                } else {
+                    break;
+                }
+            }
+        }
+        g->api->file_close(fd);
+        if (parsed > 0u) result = parsed;
+    }
+    /* Cache duration + resolution on the mutable LabGalItem inside g->slot_cache[slot].items[] */
+    uint8_t slot = (it->obj_id > LAB_GAL_SD2_ID_BASE) ? 1u : 0u;
+    uint32_t local_id = (slot == 1u) ? (it->obj_id - LAB_GAL_SD2_ID_BASE) : it->obj_id;
+    const LabGalSlotCache *sc = &g->slot_cache[slot];
+    if (sc->items && local_id >= 1u && local_id <= sc->item_count &&
+        &sc->items[local_id - 1u] == it) {
+        sc->items[local_id - 1u].vid_dur_s     = (result > 65535u) ? 65535u : (uint16_t)result;
+        sc->items[local_id - 1u].vid_w         = vw;
+        sc->items[local_id - 1u].vid_h         = vh;
+        sc->items[local_id - 1u].vid_dur_valid = 1u;
+    }
+    return result;
 }
 
 static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
@@ -457,6 +655,7 @@ static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
     e[4u + fp++] = '.';
     if (it->type == LAB_GAL_TYPE_MP4)      { e[4u + fp++] = 'M'; e[4u + fp++] = 'P'; e[4u + fp++] = '4'; }
     else if (it->type == LAB_GAL_TYPE_MOV) { e[4u + fp++] = 'M'; e[4u + fp++] = 'O'; e[4u + fp++] = 'V'; }
+    else if (it->is_hsp)                   { e[4u + fp++] = 'H'; e[4u + fp++] = 'S'; e[4u + fp++] = 'P'; }
     else if (it->has_jpg)                  { e[4u + fp++] = 'J'; e[4u + fp++] = 'P'; e[4u + fp++] = 'G'; }
     else                                   { e[4u + fp++] = 'R'; e[4u + fp++] = 'W'; e[4u + fp++] = '2'; }
 
@@ -465,13 +664,13 @@ static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
     lab_gal_format_date17(e + 39u, it);
     e[56] = it->slot_idx;    /* 0=SD1, 1=SD2 */
     int is_vid = (it->type == LAB_GAL_TYPE_MP4 || it->type == LAB_GAL_TYPE_MOV);
-    s5_wr_u32le(e + 57u, is_vid ? 28000000u : 0u); /* bitRate */
+    uint32_t vsecs = is_vid ? lab_gal_probe_vid_dur(g, it) : 0u;
+    s5_wr_u32le(e + 57u, is_vid ? lab_gal_calc_vid_bitrate(it, vsecs) : 0u); /* bitRate */
     for (uint32_t k = 0u; k < 6u; ++k) e[61u + k] = (uint8_t)'0';
     if (is_vid) {
-        uint32_t secs = lab_gal_probe_vid_dur(g, it);
-        uint32_t hh = secs / 3600u;
-        uint32_t mm = (secs % 3600u) / 60u;
-        uint32_t ss = secs % 60u;
+        uint32_t hh = vsecs / 3600u;
+        uint32_t mm = (vsecs % 3600u) / 60u;
+        uint32_t ss = vsecs % 60u;
         if (hh > 99u) hh = 99u;
         lab_gal_wr2(e + 61u, hh);
         lab_gal_wr2(e + 63u, mm);
@@ -479,7 +678,9 @@ static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
     }
     s5_wr_u32le(e + 67u, it->jpg_size);
     s5_wr_u32le(e + 71u, it->raw_size);
-    s5_wr_u32le(e + 75u, is_vid ? ((1920u << 16) | 1080u) : ((6000u << 16) | 4000u));
+    uint32_t vw = (is_vid && it->vid_w > 0u && it->vid_h > 0u) ? (uint32_t)it->vid_w : 1920u;
+    uint32_t vh = (is_vid && it->vid_w > 0u && it->vid_h > 0u) ? (uint32_t)it->vid_h : 1080u;
+    s5_wr_u32le(e + 75u, is_vid ? ((vw << 16) | vh) : ((6000u << 16) | 4000u));
 
     uint32_t off_ps = is_select_596 ? 79u : 84u;
     if (!is_select_596) {
@@ -488,7 +689,7 @@ static void lab_gal_write_entry(const LabGalState *g, uint8_t *e, uint32_t esz,
     }
     s5_wr_u16le(e + off_ps, 0u); /* photoStyle */
     e[off_ps + 514u] = 0u; /* hiresoMode */
-    e[off_ps + 515u] = 1u; /* orientation */
+    e[off_ps + 515u] = is_vid ? 0u : 1u; /* orientation */
     e[off_ps + 516u] = 0u; /* synthesis */
 }
 
@@ -649,7 +850,6 @@ static uint32_t lab_gal_measure_jpeg(const uint8_t *buf, uint32_t n) {
 static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
                                            uint8_t *out, uint32_t cap) {
     if (!g || !g->api || !g->api->file_open || !out || cap < 4096u) return 0u;
-    lab_gal_scan(g, 0);
     const LabGalItem *it = lab_gal_find(g, obj_id);
     if (!it) return 0u;
     int is_vid = (it->type == LAB_GAL_TYPE_MP4 || it->type == LAB_GAL_TYPE_MOV);
@@ -720,17 +920,18 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
         }
         for (uint32_t i = scan_from; i + 64u < n; ++i) {
             if (out[i] == 0xFFu && out[i + 1u] == 0xD8u && out[i + 2u] == 0xFFu) {
-                /* If PANA embedded a full Exif JPEG, extract its clean IFD1 or full JPEG */
-                uint32_t jlen = lab_gal_measure_jpeg(out + i, n - i);
-                if (jlen >= 64u) {
-                    for (uint32_t k = 0u; k < jlen; ++k) out[k] = out[i + k];
-                    return jlen;
-                }
+                /* Prefer compact inner EXIF IFD1 thumbnail (~8-15 KiB) BEFORE full preview JPEG
+                 * so 65-128 KiB udta/PANA preview JPEGs never get rejected as >65 KiB! */
                 uint32_t rel_off = 0u, rel_len = 0u;
                 if (lab_gal_find_exif_ifd1(out + i, n - i, &rel_off, &rel_len) &&
-                    rel_off <= n - i && rel_len <= (n - i) - rel_off) {
+                    rel_off <= n - i && rel_len >= 64u && rel_len <= (n - i) - rel_off && rel_len <= 65000u) {
                     for (uint32_t k = 0u; k < rel_len; ++k) out[k] = out[i + rel_off + k];
                     return rel_len;
+                }
+                uint32_t jlen = lab_gal_measure_jpeg(out + i, n - i);
+                if (jlen >= 64u && jlen <= 65000u) {
+                    for (uint32_t k = 0u; k < jlen; ++k) out[k] = out[i + k];
+                    return jlen;
                 }
             }
         }
@@ -738,7 +939,11 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
     }
 
     uint32_t rcap = (cap > 131072u) ? 131072u : cap;
-    int32_t nr = g->api->file_read(fd, out, rcap);
+    /* Fast path for regular JPEG/HSP: read 1 single 16 KiB s_dma_buf chunk first!
+     * IFD0/IFD1 tags sit near the front; if Panasonic MakerNote pushes thumbnail data
+     * past 16 KiB, we seek directly to thumb_abs_off instead of reading 128 KiB of MakerNote! */
+    uint32_t first_cap = (!open_raw && rcap > 16384u) ? 16384u : rcap;
+    int32_t nr = g->api->file_read(fd, out, first_cap);
     if (nr < 32) {
         g->api->file_close(fd);
         return 0u;
@@ -780,7 +985,12 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
             uint32_t base_off = jfr_off;
             const uint8_t *jptr = 0;
             uint32_t javail = 0u;
-            if (jfr_off <= n && n - jfr_off >= 64u) {
+            /* Fix Issue #79 RW2 upper-half truncation: if JpgFromRaw starts inside the
+             * upper half of the 128 KiB buffer (leaving < 64 KiB of tail while the file
+             * continues past n), seek to jfr_off and read a full fresh chunk so the
+             * inner APP1 + IFD1 thumbnail is NEVER truncated! */
+            int need_seek = (jfr_off > n) || ((n - jfr_off) < 65536u && n == rcap);
+            if (!need_seek && jfr_off <= n && n - jfr_off >= 64u) {
                 jptr = out + jfr_off;
                 javail = n - jfr_off;
             } else if (jfr_off <= 0x7FFFFFFFu && g->api->file_seek &&
@@ -791,6 +1001,9 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
                     javail = (uint32_t)jn;
                     base_off = jfr_off;
                 }
+            } else if (jfr_off <= n && n - jfr_off >= 64u) {
+                jptr = out + jfr_off;
+                javail = n - jfr_off;
             }
             if (jptr && javail >= 64u) {
                 /* Prefer clean inner EXIF IFD1 thumbnail (always ~8-15 KiB!) */
@@ -806,7 +1019,9 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
                                g->api->file_seek(fd, (int32_t)(base_off + rel_off), S5_SEEK_SET) == 0) {
                         int32_t tn = g->api->file_read(fd, out, rel_len);
                         g->api->file_close(fd);
-                        if (tn > 0) return (uint32_t)tn;
+                        if (tn == (int32_t)rel_len && tn >= 64 &&
+                            out[0] == 0xFFu && out[1] == 0xD8u)
+                            return (uint32_t)tn;
                         return 0u;
                     }
                 }
@@ -827,10 +1042,23 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
         return 0u;
     }
 
-    /* 3. JPEG (.JPG): extract EXIF APP1 IFD1 thumbnail */
+    /* 3. JPEG/HSP: extract EXIF APP1 IFD1 thumbnail
+     *    - Fast 16 KiB hit: if IFD1 table is already parsed and thumb data sits past 16 KiB,
+     *      seek straight to thumb_abs_off and read only thumb_len (avoids reading MakerNote!).
+     *    - Only extend read up to 64 KiB (max JPEG APP1 size) when IFD1 table itself sits >16 KiB. */
     uint32_t thumb_abs_off = 0u, thumb_len = 0u;
-    if (lab_gal_find_exif_ifd1(out, n, &thumb_abs_off, &thumb_len) &&
-        thumb_abs_off > 0u && thumb_len >= 64u && thumb_len <= cap) {
+    int found_ifd1 = lab_gal_find_exif_ifd1(out, n, &thumb_abs_off, &thumb_len);
+    if (!found_ifd1 && n == first_cap && n < rcap) {
+        uint32_t ext_cap = (rcap > 65536u) ? 65536u : rcap;
+        if (ext_cap > n) {
+            int32_t nr2 = g->api->file_read(fd, out + n, ext_cap - n);
+            if (nr2 > 0) {
+                n += (uint32_t)nr2;
+                found_ifd1 = lab_gal_find_exif_ifd1(out, n, &thumb_abs_off, &thumb_len);
+            }
+        }
+    }
+    if (found_ifd1 && thumb_abs_off > 0u && thumb_len >= 64u && thumb_len <= cap) {
         if (thumb_abs_off <= n && thumb_len <= n - thumb_abs_off) {
             for (uint32_t i = 0u; i < thumb_len; ++i)
                 out[i] = out[thumb_abs_off + i];
@@ -840,7 +1068,9 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
                    g->api->file_seek(fd, (int32_t)thumb_abs_off, S5_SEEK_SET) == 0) {
             int32_t tn = g->api->file_read(fd, out, thumb_len);
             g->api->file_close(fd);
-            if (tn > 0) return (uint32_t)tn;
+            if (tn == (int32_t)thumb_len && tn >= 64 &&
+                out[0] == 0xFFu && out[1] == 0xD8u)
+                return (uint32_t)tn;
             return 0u;
         }
     }

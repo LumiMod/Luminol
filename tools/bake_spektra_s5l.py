@@ -41,6 +41,7 @@ from bake_s5l import (
     S5L_VERSION,
     S5L33_TOTAL_SIZE,
     inspect_s5l,
+    truncate_utf8,
     verify_83_path,
 )
 
@@ -227,8 +228,9 @@ def bake_spektra_s5l(
 
     body = beef_block + ycbcr_block
     crc = zlib.crc32(body) & 0xFFFFFFFF
-    disp_title = (title or f"SPK {film}")[:23]
-    title_b = disp_title.encode("utf-8")[:23]
+    disp_title = title or f"SPK {film}"
+    title_b = truncate_utf8(disp_title, 23)
+    disp_title = title_b.decode("utf-8")
     title_padded = title_b + b"\x00" * (24 - len(title_b))
     ycbcr_flag = S5L_FLAG_YCBCR17 if grid_size == 17 else S5L_FLAG_YCBCR33
     hdr = struct.pack(
@@ -242,7 +244,8 @@ def bake_spektra_s5l(
     )
     blob = hdr + body
     expected = S5L_TOTAL_SIZE if grid_size == 17 else S5L33_TOTAL_SIZE
-    assert len(blob) == expected
+    if len(blob) != expected:
+        raise RuntimeError(f"S5L output size mismatch: {len(blob)} != {expected}")
     dt_ms = (time.perf_counter() - t0) * 1000.0
     return blob, {
         "film": film,

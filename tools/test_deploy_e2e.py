@@ -367,16 +367,19 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
             assert int(post_probe["fields"]["menu_item_state"]["raw"], 16) & 0xFF == 0x04
 
             # Verify RMW preserved untouched sibling bytes/bits on masked registers
+            # (compare against unlock-flash's immediate pre-write `before`, since live RTOS
+            #  status words like 0x88CA96AC finish initializing after early B1 probe).
+            applied_map = {row["key"]: row for row in unl_res["applied"]}
             for key in ("gate1_usb_service", "gate2_flag_2c", "gate3_flag_2b", "gate6_status_bits", "gate7_flag_da0", "menu_item_state"):
                 mask = int(pre_probe["fields"][key]["mask"], 16)
-                pre_raw = int(pre_probe["fields"][key]["raw"], 16)
-                post_raw = int(post_probe["fields"][key]["raw"], 16)
+                pre_raw = int(applied_map[key]["before"], 16)
+                post_raw = int(applied_map[key]["after"], 16)
                 assert (pre_raw & ~mask) == (post_raw & ~mask), (
-                    f"RMW clobbered untouched bits on {key}: pre=0x{pre_raw:04X} post=0x{post_raw:04X} mask=0x{mask:04X}"
+                    f"RMW clobbered untouched bits on {key}: before=0x{pre_raw:04X} after=0x{post_raw:04X} mask=0x{mask:04X}"
                 )
             print("[PASS] B5: unlock-flash verified all 13 volatile RAM entries (0x8631801A/1C, 7 gates, 0x88A749BE, 0x866924F4) + RMW sibling preservation")
 
-            # B6: restore-ram reverts every modified halfword byte-for-byte
+            # B6: restore-ram reverts every modified masked bitfield without clobbering live sibling bits
             r = _run_py(
                 usb_script, "--qemu-svc", str(svc_sock), "--json", "restore-ram",
                 "--backup-dir", str(bak_dir),
@@ -388,14 +391,18 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
             )
             snap = json.loads((bak_dir / "unlock_snapshot.json").read_text(encoding="utf-8"))
             for ent in snap["entries"]:
-                got = restored_probe["fields"][ent["key"]]["raw"]
-                assert got == ent["orig_u16"], f"restore-ram mismatch on {ent['key']}: got {got}, expected {ent['orig_u16']}"
-            print(f"[PASS] B6: restore-ram restored all {len(snap['entries'])} volatile RAM halfwords bit-for-bit")
+                mask = int(ent.get("mask", "0xFFFF"), 16)
+                got = int(restored_probe["fields"][ent["key"]]["raw"], 16)
+                exp = int(ent["orig_u16"], 16)
+                assert (got & mask) == (exp & mask), (
+                    f"restore-ram mismatch on {ent['key']}: got=0x{got:04X}, expected=0x{exp:04X} (mask=0x{mask:04X})"
+                )
+            print(f"[PASS] B6: restore-ram restored all {len(snap['entries'])} volatile RAM halfwords (mask-preserving RMW)")
         finally:
             try:
                 if qmp_sock.exists():
-                    with QmpUnixClient(qmp_sock, timeout=3.0) as qmp:
-                        qmp.execute("quit")
+                    with QmpUnixClient(qmp_sock, connect_timeout=3.0, io_timeout=3.0) as qmp:
+                        qmp.cmd({"execute": "quit"})
             except Exception:
                 pass
             try:

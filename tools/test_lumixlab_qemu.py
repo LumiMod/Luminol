@@ -710,8 +710,14 @@ def main() -> None:
             assert rc_222 == 0x2001 and struct.unpack_from("<II", d222, 0) == (0x02000222, 52)
             assert rc_22a == 0x2001 and struct.unpack_from("<II", d22a, 0) == (0x0200022A, 11 * 25)
 
-            assert ptp.transact(0x9403, (0x02000011,), data_out=struct.pack("<IIH", 0x02000011, 2, 11))[0] == 0x2001
-            assert g.rmem(VA_PHOTO_STYLE, 1) == b"\x0B"
+            # Verify bidirectional PTP PhotoStyle ID <-> DC-S5 native 0x08CC1864 mapping!
+            assert ptp.transact(0x9403, (0x02000011,), data_out=struct.pack("<IIH", 0x02000011, 2, 0x0028))[0] == 0x2001
+            assert g.rmem(VA_PHOTO_STYLE, 1) == b"\x0A", f"V-Log PTP 0x28 must map to S5 0x0A, got {g.rmem(VA_PHOTO_STYLE, 1).hex()}"
+            # Unmapped DC-S9-only 0x0031 MUST NOT corrupt 0x08CC1864
+            assert ptp.transact(0x9403, (0x02000011,), data_out=struct.pack("<IIH", 0x02000011, 2, 0x0031))[0] == 0x2001
+            assert g.rmem(VA_PHOTO_STYLE, 1) == b"\x0A"
+            rc_ps1, _, ps1 = ptp.transact(0x9402, (0x02000010,))
+            assert rc_ps1 == 0x2001 and struct.pack("<IIH", 0x02000011, 2, 0x0028) in ps1
             assert ptp.transact(0x9403, (0x020001F3,), data_out=struct.pack("<IIH", 0x020001F3, 2, 1))[0] == 0x2001
             assert ptp.transact(0x9403, (0x020001FB,), data_out=struct.pack("<IIH", 0x020001FB, 2, 0))[0] == 0x2001
             assert ptp.transact(0x9403, (0x020001F9,), data_out=struct.pack("<IIH", 0x020001F9, 2, 80))[0] == 0x2001
@@ -753,6 +759,24 @@ def main() -> None:
             assert rsp_fp2 and rsp_fp2[0][0] == 0x0D and len(rsp_fp2[0]) == 9
             ble_cert_fp = (rsp_fp1[0][1:] + rsp_fp2[0][1:]).decode("ascii")
             assert len(ble_cert_fp) == 64
+
+            # Verify FUNCTION_LEVEL (0x001E) == 0x01 (no fake Wi-Fi Remote PhotoStyle) and LENS_FW (0x0037) == "256"
+            rsp_fl = ble_send_att(struct.pack("<BH", 0x0A, 0x001E))
+            assert rsp_fl and rsp_fl[0] == b"\x0B\x01", f"Expected FUNCTION_LEVEL 0x01, got {rsp_fl}"
+            rsp_lfw = ble_send_att(struct.pack("<BH", 0x0A, 0x0037))
+            assert rsp_lfw and rsp_lfw[0] == b"\x0B256", f"Expected LENS_FW '256', got {rsp_lfw}"
+
+            # Verify SET_WIFI_FREQUENCY_BAND (0x0044) <-> READ_WIFI_FREQUENCY_BAND (0x002B)
+            # and AUTO_TRANSFER_START_CMD (0x0048) -> clean OFF state!
+            ble_send_att(struct.pack("<BH", 0x52, 0x0044) + b"\x01")  # Switch to 2.4GHz
+            rsp_b1 = ble_send_att(struct.pack("<BH", 0x0A, 0x002B))
+            assert rsp_b1 and rsp_b1[0] == b"\x0B\x01", f"Expected 2.4GHz (0x01), got {rsp_b1}"
+            ble_send_att(struct.pack("<BH", 0x52, 0x0044) + b"\x02")  # Switch back to 5GHz
+            rsp_b2 = ble_send_att(struct.pack("<BH", 0x0A, 0x002B))
+            assert rsp_b2 and rsp_b2[0] == b"\x0B\x02", f"Expected 5GHz (0x02), got {rsp_b2}"
+            ble_send_att(struct.pack("<BH", 0x52, 0x0048) + b"\x01")  # Auto-transfer start cmd -> stays OFF (0x02)
+            rsp_ax = ble_send_att(struct.pack("<BH", 0x0A, 0x003B))
+            assert rsp_ax and rsp_ax[0] == b"\x0B\x02", f"Expected auto-xfer 0x02, got {rsp_ax}"
 
             # 6b. Write BLE ACTION_MODE = 0x01 (handle 0x003F) -> trigger heartbeat -> verify WIFI_CTRL(AP) & LISTEN_REQ(:443)
             ble_send_att(struct.pack("<BH", 0x52, 0x003F) + b"\x01")
@@ -882,6 +906,14 @@ def main() -> None:
                             assert st == 200 and json.loads(bd)["Data"]["Result"] == 0
                         st, _, bd = do_post("/lut/info", b"{}")
                         assert st == 200 and json.loads(bd)["Data"]["DataList"][1]["LutName"] == "RouteC.v1"
+                        # Visibility toggle uses official "Visibility" key (not "Selectable")
+                        st, _, bd = do_post("/lut/set-display-setting", b'{"LutId":2,"Visibility":0}')
+                        assert st == 200 and json.loads(bd)["Data"]["Result"] == 0
+                        st, _, bd = do_post("/lut/info", b"{}")
+                        assert st == 200 and json.loads(bd)["Data"]["DataList"][1]["Visibility"] == 0, "Visibility=0 ignored!"
+                        # Unsupported /photostyle/* must return 404 (never fake 200 Result:0)
+                        st_ps, _, _ = do_post("/photostyle/get-setting", b"{}")
+                        assert st_ps == 404, f"Expected 404 for /photostyle/*, got {st_ps}"
                         st, _, lf = do_post("/lut/file", b'{"LutId":2}')
                         assert st == 200 and lf == wifi_lut
                         # Delete slot 2 -> MUST truncate SD file so next /lut/info does NOT resurrect it!

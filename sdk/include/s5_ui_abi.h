@@ -25,7 +25,7 @@
 #define S5_UI_CFG_VERSION         1u
 
 #define S5_UI_MAX_PAGES           40u
-#define S5_UI_MAX_ITEMS          192u
+#define S5_UI_MAX_ITEMS          240u        /* <= 255: preserves uint8_t item_count ABI */
 #define S5_UI_MAX_HUDS           16u
 #define S5_UI_NAV_DEPTH           3u
 #define S5_UI_ROWS_PER_PAGE       7u         /* No bottom footer bar -> 7 crisp rows fit cleanly */
@@ -375,12 +375,14 @@ void       s5_ui_close(int save_cfg);
 
 /* Input & Dynamic Refresh entrypoints (also directly callable by tests) */
 int        s5_ui_handle_key(uint32_t key);
-void       s5_ui_inject_key(uint32_t key);
+int        s5_ui_inject_key(uint32_t key);
 int        s5_ui_drain_injected_key(void);
 void       s5_ui_on_poll_tick(uint32_t elapsed_ms);
 int        s5_ui_cfg_load(void);
+int        s5_ui_cfg_load_owner(int32_t owner_slot);
 int        s5_ui_cfg_save(void);
 void       s5_ui_reset_defaults(void);
+void       s5_ui_refresh_system_pages(void);
 
 /* Renderer entrypoints (implemented in s5_ui_render.c) */
 void       s5_ui_ensure_cjk_font(void);
@@ -400,7 +402,9 @@ uint32_t    s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, ui
 const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item);
 void        s5_ui_format_item_value(S5UiHandle item, char *buf, uint32_t max_len, int *out_is_active);
 const char           *s5_ui_get_active_toast(void);
+int                   s5_ui_snapshot_toast(char *out_buf, uint32_t max_len);
 const S5UiDialogView *s5_ui_get_active_dialog(void);
+int                   s5_ui_snapshot_dialog(S5UiDialogView *out_dlg);
 void                  s5_ui_render_active_huds(int32_t surf_w, int32_t surf_h);
 int         s5_ui_has_active_huds(void);
 
