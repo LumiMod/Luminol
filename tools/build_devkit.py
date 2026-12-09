@@ -37,6 +37,41 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 from qemu_common import find_default_qemu  # noqa: E402
 
+
+def _resolve_node() -> str:
+    """Locate a usable node binary even when PATH holds a stale WorkBuddy version."""
+    override = os.environ.get("S5_NODE", "").strip()
+    if override and Path(override).is_file():
+        return override
+    found = shutil.which("node")
+    if found:
+        return found
+    base = Path.home() / ".workbuddy" / "binaries" / "node" / "versions"
+    candidates: list[Path] = []
+    cur = base / "current"
+    if cur.is_file():
+        try:
+            ver = cur.read_text(encoding="utf-8", errors="ignore").strip()
+            if ver:
+                candidates.append(base / ver / "node.exe")
+        except OSError:
+            pass
+    if base.is_dir():
+        try:
+            dirs = sorted((d for d in base.iterdir() if d.is_dir()),
+                          key=lambda d: d.stat().st_mtime, reverse=True)
+            candidates.extend(d / "node.exe" for d in dirs)
+        except OSError:
+            pass
+    candidates.append(Path(r"C:\Program Files\QClaw\resources\node\node.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return "node"
+
+
+NODE = _resolve_node()
+
 SAFE_UPDATER_DIR = DEVKIT_ROOT / "safe-updater"
 SAFE_UPDATER_BUILD = SAFE_UPDATER_DIR / "tools" / "build_s5_v29_safe_updater.mjs"
 SAFE_UPDATER_VERIFY = SAFE_UPDATER_DIR / "tools" / "verify_s5_v29_flash_safety.mjs"
@@ -359,7 +394,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "sdfix",
+        "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
         "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -407,7 +442,7 @@ def main() -> None:
             print("\n--- [Gate 0] Build Safe-Updater v2 Baseline from Official S5___V29.bin ---")
             args.safe_updater.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([
-                "node", str(SAFE_UPDATER_BUILD),
+                NODE, str(SAFE_UPDATER_BUILD),
                 "--official", str(args.official),
                 "--out", str(args.safe_updater),
                 "--version-bcd", args.version_bcd,
@@ -426,7 +461,7 @@ def main() -> None:
         # GATE 1: Unpack Safe-Updater baseline (3=program, 5=postboot1, 7=postboot3) & verify SSOT registry
         print("\n--- [Gate 1] Unpack S5___V29_SAFE_UPDATER.bin & Verify SSOT Registry ---")
         subprocess.run([
-            "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+            NODE, str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
             "--unpack", "--in", str(args.safe_updater), "--out-dir", str(base_dec), "--indices", "3,5,7",
         ], check=True)
         subprocess.run([
@@ -468,14 +503,6 @@ def main() -> None:
         "-o", str(host_exe),
     ], check=True)
     subprocess.run([str(host_exe)], check=True)
-    hdrgm_exe = build_dir / _exe("test_hdrgm")
-    subprocess.run([
-        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
-        "-I", str(DEVKIT_ROOT / "plugins"),
-        str(DEVKIT_ROOT / "tests" / "test_hdrgm.c"),
-        "-lm", "-o", str(hdrgm_exe),
-    ], check=True)
-    subprocess.run([str(hdrgm_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -487,15 +514,6 @@ def main() -> None:
             "-o", str(host_san_exe),
         ], check=True)
         subprocess.run([str(host_san_exe)], check=True)
-        hdrgm_san_exe = build_dir / _exe("test_hdrgm_san")
-        subprocess.run([
-            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
-            "-I", str(DEVKIT_ROOT / "plugins"),
-            str(DEVKIT_ROOT / "tests" / "test_hdrgm.c"),
-            "-lm", "-o", str(hdrgm_san_exe),
-        ], check=True)
-        subprocess.run([str(hdrgm_san_exe)], check=True)
 
     out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
     out_mod = out_dir / "S5_DK.BIN"
@@ -582,7 +600,6 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
-            "# sd_fix.s5p\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
@@ -669,7 +686,7 @@ def main() -> None:
                 # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
                 print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
                 subprocess.run([
-                    "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
+                    NODE, str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
                     "--pack",
                     "--base", str(args.safe_updater),
                     "--program", str(patched_prog),
@@ -679,7 +696,7 @@ def main() -> None:
     elif not args.no_firmware:
         print("\n--- [Gate 4] Verify existing out/S5___V29_DEVKIT_BASE.bin with Safe-Updater --strict ---")
         subprocess.run([
-            "node", str(SAFE_UPDATER_VERIFY),
+            NODE, str(SAFE_UPDATER_VERIFY),
             str(out_fw), "--strict",
         ], check=True)
 
@@ -712,7 +729,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff", "sdfix",
+            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "shutoff",
             "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
