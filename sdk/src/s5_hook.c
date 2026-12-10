@@ -51,8 +51,11 @@ static S5HookSite s_sites[S5_HOOK_MAX_SITES];
 static S5HookNode s_nodes[S5_HOOK_MAX_NODES];
 static uint8_t    s_low_pool_used[POOL_MAX_SLOTS];
 static uint8_t    s_high_pool_used[POOL_MAX_SLOTS];
+static uint32_t   s_low_pool_cursor  = 0u;
+static uint32_t   s_high_pool_cursor = 0u;
 static int32_t    s_hook_loading_owner = -1;
-static S5TaskMutex s_hook_lock = S5_TASK_MUTEX_INIT;
+static S5TaskMutex   s_hook_lock      = S5_TASK_MUTEX_INIT;
+static S5IrqSpinlock s_patch_irq_lock = S5_IRQ_SPINLOCK_INIT;
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_low_pool[POOL_MAX_SLOTS * TRAMP_SLOT_BYTES] __attribute__((aligned(4)));
@@ -81,7 +84,10 @@ static void write_next_slot(void **slot, void *val) {
 
 void s5_hook_init(void) {
     s5_mutex_init(&s_hook_lock);
+    s5_irq_lock_init(&s_patch_irq_lock);
     s_hook_loading_owner = -1;
+    s_low_pool_cursor    = 0u;
+    s_high_pool_cursor   = 0u;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
         s_sites[i].in_use = 0u;
         s_sites[i].head_node = -1;
@@ -185,9 +191,12 @@ static int thumb32_is_reloc_safe(uint16_t hw1, uint16_t hw2) {
     if ((hw1 & 0xF800u) == 0xF000u && (hw2 & 0x8000u) != 0u) return 0; /* B.W/BL/BLX */
     if ((hw1 & 0xFB5Fu) == 0xF20Fu) return 0; /* ADR.W */
     if ((hw1 & 0xFFF0u) == 0xE8D0u) return 0; /* TBB/TBH */
-    if ((hw1 & 0xFF1Fu) == 0xF81Fu) return 0; /* LDR.W [PC] */
+    if ((hw1 & 0xFE1Fu) == 0xF81Fu) return 0; /* LDR/LDRB/LDRH/LDRSB/LDRSH.W [PC] */
     if ((hw1 & 0xFE5Fu) == 0xE85Fu) return 0; /* LDRD [PC] */
+    if ((hw1 & 0xFF1Fu) == 0xED1Fu) return 0; /* VLDR [PC] */
     if ((hw1 & 0xFE50u) == 0xE810u && (hw1 & 0x0010u) && (hw2 & 0x8000u)) return 0; /* POP.W PC */
+    if ((hw1 & 0xFE10u) == 0xF810u && (hw2 & 0xF000u) == 0xF000u) return 0; /* LDR.W pc, ... */
+    if ((hw1 & 0xFE0Fu) == 0xEA0Fu) return 0; /* Data-proc Rd, PC, Rm (0xEA0F / 0xEB0F) */
     return 1;
 }
 
@@ -195,19 +204,27 @@ static int thumb32_is_reloc_safe(uint16_t hw1, uint16_t hw2) {
  * Site / Node / Trampoline Pool Management
  * ============================================================================ */
 
+static uint32_t normalize_redline_addr(uint32_t addr) {
+    /* High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF) maps to same physical DRAM as Low-VA */
+    return (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
+}
+
 static int find_site_exact(uint32_t target) {
+    uint32_t norm = normalize_redline_addr(target);
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
-        if (s_sites[i].in_use && s_sites[i].target_addr == target) return (int)i;
+        if (s_sites[i].in_use && normalize_redline_addr(s_sites[i].target_addr) == norm) return (int)i;
     return -1;
 }
 
 static int has_partial_overlap(uint32_t target, uint32_t len) {
-    uint32_t end = target + len;
+    uint32_t norm = normalize_redline_addr(target);
+    uint32_t end = norm + len;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
-        if (!s_sites[i].in_use || s_sites[i].target_addr == target) continue;
-        uint32_t lo = s_sites[i].target_addr;
+        if (!s_sites[i].in_use) continue;
+        uint32_t lo = normalize_redline_addr(s_sites[i].target_addr);
+        if (lo == norm) continue;
         uint32_t hi = lo + s_sites[i].patch_len;
-        if (target < hi && end > lo) return 1;
+        if (norm < hi && end > lo) return 1;
     }
     return 0;
 }
@@ -227,10 +244,14 @@ static int alloc_node(void) {
 static int alloc_tramp_slot(uint32_t near_addr, uint8_t *out_dom, int16_t *out_idx, uint32_t *out_va) {
     uint8_t dom = (near_addr >= 0x80000000u) ? 2u : 1u;
     uint8_t *used = (dom == 2u) ? s_high_pool_used : s_low_pool_used;
+    uint32_t *cursor = (dom == 2u) ? &s_high_pool_cursor : &s_low_pool_cursor;
     uint32_t base = (dom == 2u) ? S5_HIGH_TRAMP_POOL_ADDR : S5_LOW_TRAMP_POOL_ADDR;
-    for (uint32_t i = 0u; i < POOL_MAX_SLOTS; ++i) {
+    /* Round-robin FIFO allocation avoids immediately overwriting recently freed trampoline slots */
+    for (uint32_t step = 0u; step < POOL_MAX_SLOTS; ++step) {
+        uint32_t i = (*cursor + step) % POOL_MAX_SLOTS;
         if (!used[i]) {
             used[i] = 1u;
+            *cursor = (i + 1u) % POOL_MAX_SLOTS;
             *out_dom = dom;
             *out_idx = (int16_t)i;
             *out_va  = base + i * TRAMP_SLOT_BYTES;
@@ -291,6 +312,16 @@ static void emit_abs_thumb_jump(volatile uint16_t *dst, uint32_t target_va) {
     }
 }
 
+#ifndef S5_HOST_TEST
+static void hook_sync_patched_va(uint32_t va, uint32_t len) {
+    /* When patching High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF),
+     * clean+invalidate the Low-VA cached alias so D-cache & I-cache stay coherent. */
+    if (va >= 0x80000000u && va < 0xC0000000u)
+        s5_dcache_clean_inv(va - 0x80000000u, len);
+    s5_icache_sync_smp(va, len);
+}
+#endif
+
 /* Redirect site S's entry patch (or far-jump relay) to `head_fn`.
  * Always uses the trampoline's Entry A (slot+0) relay for far targets (> +-16 MiB)
  * or direct 4-byte BL/B.W when within +-16 MiB. */
@@ -314,20 +345,23 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
             return S5_HOOK_ERR_RANGE;
         volatile uint16_t *tp = tramp_ptr(s->pool_domain, s->tramp_idx, s->tramp_addr);
         emit_abs_thumb_jump(&tp[0], head_va);
-        s5_icache_sync_smp(s->tramp_addr, 8u);
+        hook_sync_patched_va(s->tramp_addr, 8u);
     }
 
     if (s->patch_len == 4u && (target_va & 3u) == 0u) {
         /* Single-copy atomic 32-bit aligned Thumb-2 branch write on Cortex-A7 (zero torn halfwords) */
         *(volatile uint32_t *)(uintptr_t)target_va = ((uint32_t)hw2 << 16) | (uint32_t)hw1;
     } else {
+        uint32_t irq_flags = s5_irq_lock_acquire(&s_patch_irq_lock);
         volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)target_va;
         dst[0] = hw1;
         dst[1] = hw2;
         if (s->kind == S5_HOOK_KIND_INLINE && s->patch_len == 6u)
             dst[2] = 0xBF00u;
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+        s5_irq_lock_release(&s_patch_irq_lock, irq_flags);
     }
-    s5_icache_sync_smp(target_va, s->patch_len);
+    hook_sync_patched_va(target_va, s->patch_len);
     return S5_HOOK_OK;
 #endif
 }
@@ -381,11 +415,6 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
 /* ============================================================================
  * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
  * ============================================================================ */
-
-static uint32_t normalize_redline_addr(uint32_t addr) {
-    /* High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF) maps to same physical DRAM as Low-VA */
-    return (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
-}
 
 static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
@@ -639,12 +668,15 @@ static int hook_remove_unlocked(S5HookId id) {
                             | ((uint32_t)s->orig_bytes[3] << 24);
             *(volatile uint32_t *)(uintptr_t)s->target_addr = orig_w;
         } else {
+            uint32_t irq_flags = s5_irq_lock_acquire(&s_patch_irq_lock);
             volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
             uint32_t hw_n = (uint32_t)s->patch_len / 2u;
             for (uint32_t i = 0u; i < hw_n; ++i)
                 dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
+            __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+            s5_irq_lock_release(&s_patch_irq_lock, irq_flags);
         }
-        s5_icache_sync_smp(s->target_addr, s->patch_len);
+        hook_sync_patched_va(s->target_addr, s->patch_len);
 #endif
         free_tramp_slot(s->pool_domain, s->tramp_idx);
         s->in_use = 0u;
@@ -664,6 +696,14 @@ void s5_hook_remove_all(void) {
     for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
         if (s_nodes[i].in_use) (void)hook_remove_unlocked((S5HookId)i);
     hook_lock_release();
+}
+
+void s5_hook_remove_all_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_hook_lock, 1024u);
+    for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
+        if (s_nodes[i].in_use) (void)hook_remove_unlocked((S5HookId)i);
+    if (got_lock)
+        hook_lock_release();
 }
 
 uint32_t s5_hook_remove_owner(int32_t owner_slot) {

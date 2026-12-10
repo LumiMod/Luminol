@@ -254,7 +254,7 @@ def generate_all(reg: dict, out_dir: Path) -> None:
          "hi": f"0x{parse_hex(mm['loader_code']['addr']) + parse_hex(mm['loader_code']['size']):08X}"},
     ]
     rl_lines = [
-        "/* AUTO-GENERATED Runtime Dynamic-Hook Firewall (14 Ch4 regions + Safe-Updater Gate + Loader) */",
+        f"/* AUTO-GENERATED Runtime Dynamic-Hook Firewall ({len(all_protected)} protected regions + Safe-Updater Gate + Loader) */",
         "#ifndef S5_REDLINES_H",
         "#define S5_REDLINES_H",
         "#include <stdint.h>",
@@ -267,6 +267,10 @@ def generate_all(reg: dict, out_dir: Path) -> None:
     rl_lines += [
         "};",
         "static inline int s5_addr_is_protected(uint32_t addr, uint32_t len) {",
+        "    if (len == 0u) return 0;",
+        "    /* Normalize Bank-0 High-VA uncached alias (0x80000000..0xBFFFFFFF) to Low-VA */",
+        "    if (addr >= 0x80000000u && addr < 0xC0000000u) addr -= 0x80000000u;",
+        "    if (addr > 0xFFFFFFFFu - len) return 1; /* Fail-closed on u32 wraparound */",
         "    uint32_t end = addr + len;",
         "    for (uint32_t i = 0; i < S5_PROTECTED_RANGE_COUNT; ++i) {",
         "        if (addr < S5_PROTECTED_RANGES[i].hi && end > S5_PROTECTED_RANGES[i].lo) return 1;",

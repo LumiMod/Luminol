@@ -8,6 +8,7 @@
  */
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
+#include "s5_plugin_abi.h"
 #include "s5_sdk.h"
 
 #define S5_KV_HDR_BYTES      32u
@@ -669,6 +670,16 @@ void s5_kv_shutdown(void) {
     kv_lock_release();
 }
 
+void s5_kv_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_kv_lock, 1024u);
+    kv_reset_ram_store();
+    /* In dram_sleep power-off, skip s5_heap_free(); Core tears down the entire slab next. */
+    s_entries = 0;
+    s_pool    = 0;
+    if (got_lock)
+        kv_lock_release();
+}
+
 void s5_kv_init(uint8_t preferred_drive) {
     kv_lock_acquire();
 
@@ -759,12 +770,19 @@ int s5_kv_prune_disabled(const char *const *enabled_raw_names, uint32_t enabled_
 
     /* Strategy A double-slot atomic scrub:
      * Write gen+1 to inactive slot first; once committed, write gen+2 to the other slot
-     * so BOTH S5_UD_A.BIN and S5_UD_B.BIN on SD card contain 0 bytes of disabled mod data! */
+     * so BOTH S5_UD_A.BIN and S5_UD_B.BIN on SD card contain 0 bytes of disabled mod data!
+     * Record initial drive so we also detect failover and avoid leaving stale data on Drive A. */
     if (pruned_mods > 0u) {
+        uint8_t orig_drv = (g_kv_state.drive_idx <= 1u) ? g_kv_state.drive_idx : 0u;
         uint8_t first_slot = (g_kv_state.active_slot == 1u) ? 2u : 1u;
         uint8_t second_slot = (first_slot == 1u) ? 2u : 1u;
         if (kv_flush_single_slot_unlocked(first_slot) == S5_KV_OK) {
             (void)kv_flush_single_slot_unlocked(second_slot);
+            if (g_kv_state.drive_idx != orig_drv) {
+                /* Best-effort remove stale KV on original drive so it cannot resurrect on next boot */
+                (void)s5_file_unlink(KV_PATHS[orig_drv][0]);
+                (void)s5_file_unlink(KV_PATHS[orig_drv][1]);
+            }
         }
     }
 
@@ -775,12 +793,24 @@ int s5_kv_prune_disabled(const char *const *enabled_raw_names, uint32_t enabled_
 /* ========================= PUBLIC PLUGIN KV API ========================= */
 
 S5KvHandle s5_kv_open_self(void) {
+    char norm[S5_KV_NAME_MAX];
+    norm[0] = '\0';
+#ifndef S5_HOST_TEST
+    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    const char *pc_name = s5_plugin_find_name_by_pc(caller_pc);
+    if (pc_name && pc_name[0]) {
+        s5_kv_normalize_mod_name(pc_name, norm, sizeof(norm));
+        if (norm[0] == '_' && norm[1] == '_')
+            norm[0] = '\0';
+    }
+#endif
     kv_lock_acquire();
-    if (!s_has_loading_mod || !s_loading_mod[0]) {
+    const char *target = norm[0] ? norm : (s_has_loading_mod && s_loading_mod[0] ? s_loading_mod : 0);
+    if (!target) {
         kv_lock_release();
         return S5_KV_INVALID_HANDLE;
     }
-    int32_t idx = kv_find_or_create_mod_unlocked(s_loading_mod, 0u);
+    int32_t idx = kv_find_or_create_mod_unlocked(target, 0u);
     kv_lock_release();
     return (idx >= 0) ? (S5KvHandle)idx : S5_KV_INVALID_HANDLE;
 }

@@ -59,6 +59,17 @@ void s5_service_shutdown(void) {
     s5_mutex_unlock(&s_svc_lock);
 }
 
+void s5_service_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_svc_lock, 1024u);
+    for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
+        s_svcs[i].used          = 0u;
+        s_svcs[i].vtable        = 0;
+        s_svcs[i].consumer_mask = 0u;
+    }
+    if (got_lock)
+        s5_mutex_unlock(&s_svc_lock);
+}
+
 void s5_service_set_loading_owner(int32_t owner_slot) {
     s5_mutex_lock(&s_svc_lock);
     s_svc_loading_owner = owner_slot;

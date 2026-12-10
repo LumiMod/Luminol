@@ -388,6 +388,22 @@ static void test_hook_engine(void) {
     assert(s5_hook_test_thumb32_safe(0xF8DFu, 0x1010u) == 0);
     assert(s5_hook_test_thumb32_safe(0xE8DFu, 0xF000u) == 0);
     assert(s5_hook_test_thumb32_safe(0xE8BDu, 0x81F0u) == 0);
+    assert(s5_hook_test_thumb32_safe(0xED9Fu, 0x0A00u) == 0); /* VLDR [PC] */
+    assert(s5_hook_test_thumb32_safe(0xF99Fu, 0x0010u) == 0); /* LDRSB.W [PC] */
+    assert(s5_hook_test_thumb32_safe(0xF9BFu, 0x0010u) == 0); /* LDRSH.W [PC] */
+    assert(s5_hook_test_thumb32_safe(0xF85Du, 0xFB04u) == 0); /* LDR.W pc, [sp], #4 */
+    assert(s5_hook_test_thumb32_safe(0xEB0Fu, 0x0001u) == 0); /* ADD.W r0, pc, r1 */
+
+    /* Redline firewall bit-31 normalization, u32 wraparound, and new protected regions */
+    assert(s5_addr_is_protected(0x862A0000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x00000000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x06270000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x066BFE9Au, 4u) == 1);
+    assert(s5_addr_is_protected(0x07FE7000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x8F000000u, 4u) == 1);
+    assert(s5_addr_is_protected(0xFFFFFFFCu, 8u) == 1);
+    assert(s5_addr_is_protected(0x066C0038u, 4u) == 0);
+    assert(s5_addr_is_protected(0x06475632u, 4u) == 0);
 
     s5_hook_init();
     S5HookId id_a = -1, id_b = -1, id_c = -1, id_bad = -1;
@@ -398,11 +414,13 @@ static void test_hook_engine(void) {
 
     s_next_a = fn_stock;
     assert(s5_hook_inline(0x064C3CDAu, (void *)fn_a, &id_a, (void **)&s_next_a) == S5_HOOK_OK);
-    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_b, &id_b, (void **)&s_next_b) == S5_HOOK_OK);
+    /* Bank-0 High-VA alias (0x864C3CDA) must chain onto the SAME site (1 site, 2 nodes), never clobber! */
+    assert(s5_hook_inline(0x864C3CDAu, (void *)fn_b, &id_b, (void **)&s_next_b) == S5_HOOK_OK);
     assert(s5_hook_inline(0x064C3CDAu, (void *)fn_c, &id_c, (void **)&s_next_c) == S5_HOOK_OK);
     assert(s5_hook_site_count() == 1u && s5_hook_active_count() == 3u);
     assert(s5_hook_bl(0x064C3CDAu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
     assert(s5_hook_inline(0x064C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x864C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
 
     trace_reset(); assert(fn_a(0) == 107); assert(strcmp(g_trace, "ABC*") == 0);
     assert(s5_hook_remove(id_b) == S5_HOOK_OK);
@@ -2820,6 +2838,10 @@ static void test_key_service(void) {
     assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_LIVEVIEW && st.is_live_shooting == 1u);
     assert(s5_is_live_shooting_view() == 1);
     s5_key_test_set_screen(0x5020u, 1u, 1u, 0u, 0u, 1u, 1u);
+    assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_MENU && st.is_live_shooting == 0u);
+    s5_key_test_set_screen(0x5020u, 1u, 0u, 0u, 0u, 1u, 1u); /* USB/HDMI non-busy -> OTHER, not MENU */
+    assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_OTHER && st.is_live_shooting == 0u);
+    s5_key_test_set_screen(0x7000u, 1u, 0u, 0u, 0u, 1u, 1u); /* Setup menu -> MENU */
     assert(s5_key_get_screen_state(&st) == S5_KEY_SCOPE_MENU && st.is_live_shooting == 0u);
     assert(s5_is_live_shooting_view() == 0);
     s5_key_test_set_screen(0x3001u, 2u, 0u, 0u, 0u, 1u, 2u);

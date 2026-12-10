@@ -428,24 +428,17 @@ static void cn_lang_on_config_ready(const S5PluginCtx *ctx) {
 
 static void cn_lang_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
-    (void)reason;
     s_deinit = 1u;
     __asm__ volatile("dsb sy" ::: "memory");
 
-    if (s_pb1_timer != S5_SCHED_INVALID_HANDLE && s_sched && s_sched->del_timer) {
-        (void)s_sched->del_timer(s_pb1_timer);
-        s_pb1_timer = S5_SCHED_INVALID_HANDLE;
-    }
-    if (s_hook) {
-        if (s_hk_set_lang != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_set_lang);
-            s_hk_set_lang = S5_HOOK_INVALID_ID;
-        }
-        if (s_hk_init_lang != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_init_lang);
-            s_hk_init_lang = S5_HOOK_INVALID_ID;
-        }
-    }
+    /* On S5_DEINIT_UNLOAD, Core already detached timers & hooks owned by cn_lang;
+     * on S5_DEINIT_POWER_OFF, Core runs s5_sched_shutdown_poweroff() & s5_hook_remove_all_poweroff().
+     * Clear local handles only (never remove stale IDs!). */
+    s_pb1_timer      = S5_SCHED_INVALID_HANDLE;
+    s_hk_set_lang    = S5_HOOK_INVALID_ID;
+    s_hk_init_lang   = S5_HOOK_INVALID_ID;
+    if (reason == S5_DEINIT_UNLOAD && s_sys && s_sys->yield_ms)
+        s_sys->yield_ms(10u);
     s_next_set_lang  = 0;
     s_next_init_lang = 0;
 }

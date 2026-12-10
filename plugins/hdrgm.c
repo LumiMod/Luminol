@@ -1136,6 +1136,13 @@ static void hdrgm_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     s_enabled     = 0;
     s5_dsb_sy();
 
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): never sleep via yield_ms or free heap! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_kick_timer = S5_SCHED_INVALID_HANDLE;
+        s_photo_h    = S5_PHOTO_INVALID_HANDLE;
+        return;
+    }
+
     if (s_kick_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
         (void)s_api->sched_del_timer(s_kick_timer);
         s_kick_timer = S5_SCHED_INVALID_HANDLE;
@@ -1145,11 +1152,8 @@ static void hdrgm_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
 
-    /* Always drain bg worker before s5_heap_shutdown() / plugin code reclaim (interrupts in <5 ms).
-     * NEVER free s_slab if worker failed to reach TTS_DMT! */
-    uint32_t wait_ms = (reason == S5_DEINIT_POWER_OFF) ? 300u : 2500u;
-    int dormant = hdrgm_bg_wait_dormant(wait_ms);
-    if (dormant && reason != S5_DEINIT_POWER_OFF) {
+    /* On S5_DEINIT_UNLOAD, drain bg worker before arena zeroing; NEVER free s_slab if not dormant! */
+    if (hdrgm_bg_wait_dormant(2500u)) {
         hdrgm_free_slab();
     }
 }

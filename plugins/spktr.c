@@ -3713,13 +3713,27 @@ static void spktr_on_deinit(s5_deinit_reason_t reason) {
     s_opt_cache_valid      = 0u;
     s5_dmb_sy();
 
-    /* 0. Explicitly remove all lazily-installed EXIF / 10-bit HSP hooks before draining */
-    if (s_api && s_api->hook_remove) {
-        if (s_exif_hook_id >= 0)     { (void)s_api->hook_remove(s_exif_hook_id);     s_exif_hook_id     = -1; }
-        if (s_hsp_hook_id >= 0)      { (void)s_api->hook_remove(s_hsp_hook_id);      s_hsp_hook_id      = -1; }
-        if (s_hsp_conv_hook_id >= 0) { (void)s_api->hook_remove(s_hsp_conv_hook_id); s_hsp_conv_hook_id = -1; }
-        if (s_hsp_send_hook_id >= 0) { (void)s_api->hook_remove(s_hsp_send_hook_id); s_hsp_send_hook_id = -1; }
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM slot restore only —
+     * NEVER call hook_remove, SMP shutdown, AVIO IPC (0x066AE6BD), yield_ms, or heap_free! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_exif_hook_id     = -1;
+        s_hsp_hook_id      = -1;
+        s_hsp_conv_hook_id = -1;
+        s_hsp_send_hook_id = -1;
+        s_photo_h          = S5_PHOTO_INVALID_HANDLE;
+        s_vlog_hud         = S5_UI_INVALID_HANDLE;
+        s5_lv_lut_restore_slot1(&s_lv);
+        s_lv.applied       = 0u;
+        s5_dmb_sy();
+        return;
     }
+
+    /* 0. On S5_DEINIT_UNLOAD, Core (s5_plugin_mgr.c) already removed all hooks owned by this
+     *    plugin BEFORE invoking on_deinit; clear local IDs only (never remove stale IDs!). */
+    s_exif_hook_id     = -1;
+    s_hsp_hook_id      = -1;
+    s_hsp_conv_hook_id = -1;
+    s_hsp_send_hook_id = -1;
 
     /* 1. Detach from Core Photo Pipeline Service FIRST (drains in-flight CDU & drops DAG refcount!) */
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
@@ -3797,17 +3811,22 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
     s_kv = api->kv_open_self();
     load_cfg();
 
-    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (via common/s5_lv_lut.h) */
-    S5HookId id_hlg = 0, id_lv = 0, id_apply = 0;
+    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (with full rollback on error) */
+    S5HookId id_hlg = S5_HOOK_INVALID_ID, id_lv = S5_HOOK_INVALID_ID, id_apply = S5_HOOK_INVALID_ID;
     if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)(uintptr_t)hook_lv_hlg_gate,
                      &id_hlg, (void **)&s_orig_lv_hlg) != S5_HOOK_OK)
         return -4;
     if (api->hook_bl(S5_VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate,
-                     &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
+                     &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK) {
+        (void)api->hook_remove(id_hlg);
         return -5;
+    }
     if (api->hook_bl(S5_VA_LV_LUT_APPLY_CALL, (void *)(uintptr_t)hook_lv_lut_apply,
-                     &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK)
+                     &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK) {
+        (void)api->hook_remove(id_lv);
+        (void)api->hook_remove(id_hlg);
         return -6;
+    }
 
     /* Register with Core Photo Processing Pipeline Service (CDU A/B, Still-DAG Kahn, LRU, EXIF 0x0131) */
     static const S5PhotoEffectSpec photo_spec = {
@@ -3820,8 +3839,12 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
         .on_exif       = spktr_on_exif,
     };
     s_photo_h = api->photo_register(&photo_spec);
-    if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
+    if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
+        (void)api->hook_remove(id_apply);
+        (void)api->hook_remove(id_lv);
+        (void)api->hook_remove(id_hlg);
         return -2;
+    }
 
     /* Best-effort EXIF ImageDescription (0x010E) + 10-bit HLG (.HSP) hooks on 07_postboot3/05_postboot1 */
     maybe_ensure_exif_hook();

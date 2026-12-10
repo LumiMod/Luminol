@@ -794,8 +794,9 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
         return S5_NET_ERR_INVAL;
     }
 
-    /* Normalize RTOS Low-VA Bank-0 (0x07A6../0x08A6..0x3FFF) & Bank-1 (0x4000..0x6FFF)
-     * to MN2WS0310 physical bus DRAM address (0x80000000..0xFFFE0000) for CPU3 /dev/mem.
+    /* Normalize RTOS Low-VA Bank-0 (0x07A6../0x08A6..0x3FFF) and Bank-1 DRAM offsets
+     * (0x4000..0x6FFF -> bus PA 0xC000..0xEFFF) to MN2WS0310 physical bus DRAM address
+     * (0x80000000..0xFFFE0000) for CPU3 /dev/mem.
      * Hard-reject 0x70000000..0x7FFFFFFF (on-chip SRAM / GIC / MMIO). */
     uint32_t raw_addr = desc->phys_addr;
     if (raw_addr >= 0x70000000u && raw_addr < 0x80000000u) return S5_NET_ERR_INVAL;
@@ -805,9 +806,10 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
     if (!net_phys_range_allowed(bus_pa, desc->len)) return S5_NET_ERR_INVAL;
 
 #ifndef S5_HOST_TEST
-    /* Flush RTOS L1/L2 D-Cache for ALL cached Low-VA buffers (both Bank-0 0x07A6..0x3FFF
-     * and Bank-1 0x4000..0x6FFF) before CPU3 reads physical DRAM via /proc/s5_dma or /dev/mem! */
-    if (raw_addr < 0x70000000u)
+    /* Flush RTOS L1/L2 D-Cache ONLY for cached Low-VA Bank-0 DRAM (raw_addr < 0x40000000)!
+     * Per L1 MMU table, VA 0x40000000..0x6FFFFFFF is Non-shareable Device MMIO (NEVER DCCMVAC!),
+     * and Bank-1 DRAM (0xC0000000..0xFFFFFFFF) is mapped Normal Non-Cacheable (no flush needed). */
+    if (raw_addr < 0x40000000u)
         s5_dcache_clean(raw_addr, desc->len);
 #endif
     S5NetSendPhysDesc out = *desc;

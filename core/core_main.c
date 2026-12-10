@@ -6,7 +6,7 @@
  *   3. Unified Cooperative Scheduler & Deferred Work Engine (s5_sched.c)
  *   4. Dynamic UI Framework (s5_ui_mgr.c + s5_ui_render.c)
  *   5. Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P3", s5_plugin_mgr.c)
- *   6. Core safety self-tests (16-region firewall & Thumb-2 PC-relative rejector)
+ *   6. Core safety self-tests (hardware redline firewall & Thumb-2 PC-relative rejector)
  */
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
@@ -20,6 +20,8 @@
 #define VA_CH4_PROTECTED        0x063C8BE2u /* Ch4 early boot -> MUST block (-2) */
 #define VA_SAFE_UPDATER_GATE    0x070F8000u /* Safe-To-Flash gate -> MUST block (-2) */
 #define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu /* Sole dram_sleep / power-off entry in 03_program.bin */
+#define VA_POFF_PRE_FLUSH_A     0x066C0038u /* BL 0x066BFE9A (pre-EEPROM / pre-SD-unmount shutdown) */
+#define VA_POFF_PRE_FLUSH_B     0x066C114Eu /* BL 0x066BFE9A (S6 pre-EEPROM / pre-SD-unmount shutdown) */
 
 typedef struct {
     uint32_t magic;
@@ -235,13 +237,38 @@ static void core_register_services(void) {
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
 static S5HookId                 s_hk_power_off   = S5_HOOK_INVALID_ID;
+static S5HookId                 s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
+static S5HookId                 s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
 static void                   (*s_next_power_off)(void) = 0;
+static uint32_t               (*s_next_pre_poff_a)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) = 0;
+static uint32_t               (*s_next_pre_poff_b)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) = 0;
 static volatile uint32_t        s_powering_off   = 0u;
+static volatile uint32_t        s_pre_poff_done  = 0u;
 
 static void dummy_stub(void) {}
 
-/* Intercept 0x0644F9BE (s5_fw_power_off_dram_sleep):
- * Tear down all dynamic hooks & notify plugins with S5_DEINIT_POWER_OFF (fast RAM path),
+/* Pre-power-off flush (runs at BL 0x066BFE9A BEFORE EEPROM NAND commit & BEFORE SD unmount):
+ * safely closes any active DevLink FILE_WRITE stream and flushes dirty KV to SD while mounted. */
+static void core_pre_power_off_flush(void) {
+    if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
+        return;
+    s5_devlink_flush_pre_poweroff();
+    if (g_kv_state.initialized && g_kv_state.dirty)
+        (void)s5_kv_flush();
+}
+
+static uint32_t core_hook_pre_poff_a(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    core_pre_power_off_flush();
+    return s_next_pre_poff_a ? s_next_pre_poff_a(r0, r1, r2, r3) : 0u;
+}
+
+static uint32_t core_hook_pre_poff_b(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    core_pre_power_off_flush();
+    return s_next_pre_poff_b ? s_next_pre_poff_b(r0, r1, r2, r3) : 0u;
+}
+
+/* Intercept 0x0644F9BE (s5_fw_power_off_dram_sleep, runs AFTER SD unmount):
+ * Strictly non-blocking pure-RAM teardown (ZERO FS calls, ZERO yield_ms, ZERO unbounded mutexes),
  * then clear env->loaded = 0 so Stage-1 reloads cleanly on next power-ON. */
 static void core_hook_power_off(void) {
     void (*orig_tramp)(void) = s_next_power_off;
@@ -249,19 +276,23 @@ static void core_hook_power_off(void) {
         uint32_t t0 = s5_sys_tick_ms();
         s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
         s5_net_prepare_shutdown();
-        s5_sched_shutdown();
-        s5_devlink_shutdown();
-        s5_ui_shutdown();
+        s5_sched_shutdown_poweroff();
+        s5_devlink_shutdown_poweroff();
+        s5_ui_shutdown_poweroff();
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
-        s5_service_shutdown();
+        s5_service_shutdown_poweroff();
         s5_net_shutdown();
         s5_key_shutdown();
-        s5_photo_shutdown();
-        s5_hook_remove_all();
-        s5_kv_shutdown();
-        s5_heap_shutdown();
-        s_hk_power_off = S5_HOOK_INVALID_ID;
-        s_next_power_off = 0;
+        s5_photo_shutdown_poweroff();
+        s5_hook_remove_all_poweroff();
+        s5_kv_shutdown_poweroff();
+        s5_heap_shutdown_poweroff();
+        s_hk_power_off  = S5_HOOK_INVALID_ID;
+        s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
+        s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
+        s_next_power_off  = 0;
+        s_next_pre_poff_a = 0;
+        s_next_pre_poff_b = 0;
 
         char pline[48];
         uint32_t ppos = 0u;
@@ -299,8 +330,12 @@ int core_shutdown(void) {
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_heap_shutdown();
-    s_hk_power_off = S5_HOOK_INVALID_ID;
-    s_next_power_off = 0;
+    s_hk_power_off  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
+    s_next_power_off  = 0;
+    s_next_pre_poff_a = 0;
+    s_next_pre_poff_b = 0;
     return (int)s5_hook_active_count();
 }
 
@@ -309,20 +344,25 @@ static void core_cold_reboot(void) {
     s5_log_str("[core] cold_reboot requested\n");
     (void)s5_ui_cfg_save();
     (void)s5_kv_flush();
+    s5_devlink_flush_pre_poweroff();
     s5_net_prepare_shutdown();
-    s5_sched_shutdown();
-    s5_devlink_shutdown();
-    s5_ui_shutdown();
+    s5_sched_shutdown_poweroff();
+    s5_devlink_shutdown_poweroff();
+    s5_ui_shutdown_poweroff();
     s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
-    s5_service_shutdown();
+    s5_service_shutdown_poweroff();
     s5_net_shutdown();
     s5_key_shutdown();
-    s5_photo_shutdown();
-    s5_hook_remove_all();
-    s5_kv_shutdown();
-    s5_heap_shutdown();
-    s_hk_power_off = S5_HOOK_INVALID_ID;
-    s_next_power_off = 0;
+    s5_photo_shutdown_poweroff();
+    s5_hook_remove_all_poweroff();
+    s5_kv_shutdown_poweroff();
+    s5_heap_shutdown_poweroff();
+    s_hk_power_off  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
+    s_next_power_off  = 0;
+    s_next_pre_poff_a = 0;
+    s_next_pre_poff_b = 0;
 #ifndef S5_HOST_TEST
     volatile uint8_t *warm_flag = (volatile uint8_t *)(uintptr_t)0x70029CF4u;
     *warm_flag = 0u;
@@ -332,15 +372,17 @@ static void core_cold_reboot(void) {
 }
 
 static void core_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
-    while (*s && *pos + 1u < cap) buf[(*pos)++] = *s++;
-    buf[*pos] = '\0';
+    if (!buf || !pos || !s || cap == 0u) return;
+    while (*s && *pos < cap - 1u) buf[(*pos)++] = *s++;
+    if (*pos < cap) buf[*pos] = '\0';
 }
 
 static void core_append_hex8(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
+    if (!buf || !pos || cap == 0u) return;
     static const char HEX[] = "0123456789ABCDEF";
-    for (int sh = 28; sh >= 0 && *pos + 1u < cap; sh -= 4)
+    for (int sh = 28; sh >= 0 && *pos < cap - 1u; sh -= 4)
         buf[(*pos)++] = HEX[(v >> sh) & 0xFu];
-    buf[*pos] = '\0';
+    if (*pos < cap) buf[*pos] = '\0';
 }
 
 #ifndef S5_HOST_TEST
@@ -413,8 +455,13 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     uint32_t t_entry = s5_sys_tick_ms();
     s_boot_env       = env;
     s_powering_off   = 0u;
+    s_pre_poff_done  = 0u;
     s_hk_power_off   = S5_HOOK_INVALID_ID;
-    s_next_power_off = 0;
+    s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
+    s_next_power_off  = 0;
+    s_next_pre_poff_a = 0;
+    s_next_pre_poff_b = 0;
 
     {
         volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
@@ -463,6 +510,10 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
 
     uint32_t ms_sub = s5_sys_tick_ms() - t_sub0;
 
+    /* 0. Reserve physical key poll gate (0x06642F5C) as HEAD BEFORE any plugin loads,
+     *    preserving ui_hook_phys_poll_gate's naked `add r0, sp, #0x48` invariant! */
+    s5_ui_install_phys_gate_hook();
+
     /* 1. Load plugins explicitly listed in LIST.TXT (Stage 1: on_register) */
     uint32_t t_plg0 = s5_sys_tick_ms();
     g_core_state.plugins_loaded = s5_plugin_mgr_load_list();
@@ -474,10 +525,14 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_plugin_notify_config_ready();
     uint32_t ms_cfg = s5_sys_tick_ms() - t_cfg0;
 
-    /* 3. Install DevLink USB-C PTP hook (after boot plugin load & config-ready!), UI hooks & power-off hook */
+    /* 3. Install DevLink USB-C PTP hook, remaining UI hooks, pre-poff flush & dram_sleep hook */
     uint32_t t_hk0 = s5_sys_tick_ms();
     s5_devlink_init();
     s5_ui_install_hooks();
+    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
+                     &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
+    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,
+                     &s_hk_pre_poff_b, (void **)&s_next_pre_poff_b);
     (void)s5_hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)core_hook_power_off,
                          &s_hk_power_off, (void **)&s_next_power_off);
     uint32_t ms_hk = s5_sys_tick_ms() - t_hk0;

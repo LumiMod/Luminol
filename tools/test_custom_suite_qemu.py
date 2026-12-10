@@ -85,6 +85,10 @@ VA_POFF_S4_BL      = 0x066C0D9C
 VA_POFF_S6_MOV     = 0x066C113A
 VA_POFF_S6_BL      = 0x066C113C
 VA_POFF_SAVE_FN    = 0x06839C02
+VA_POFF_NS46_BL    = 0x066C0038
+VA_POFF_FLUSH_FN   = 0x066BFE9A
+VA_EEP_ASYNC_BL    = 0x06475632
+VA_EEP_ASYNC_FN    = 0x068323E6
 
 VA_UI_HEARTBEAT_BL = 0x06475E62
 VA_VA_MODE_U8      = 0x08AA0CA7
@@ -170,6 +174,7 @@ def main() -> None:
         stock_hb_bl      = stock_prog(VA_UI_HEARTBEAT_BL)
         stock_poff_s4_bl = stock_prog(VA_POFF_S4_BL)
         stock_poff_s6_bl = stock_prog(VA_POFF_S6_BL)
+        stock_eep_async  = stock_prog(VA_EEP_ASYNC_BL)
         stock_pb1_wfm_bl = pb1_bytes[VA_PB1_WFM_BL - 0x07267000 : VA_PB1_WFM_BL - 0x07267000 + 4]
 
         loads = [
@@ -250,6 +255,12 @@ def main() -> None:
                 poff_save_log.append((gdb.rreg(0), struct.unpack("<I", gdb.rmem(VA_DISO_WORD, 4))[0]))
                 gdb.wreg(0, 0)
 
+            eep_flush_log: list[int] = []
+
+            def hle_eep_flush(gdb: vq.GDB) -> None:
+                eep_flush_log.append(struct.unpack("<I", gdb.rmem(VA_DISO_WORD, 4))[0])
+                gdb.wreg(0, 0)
+
             h[VA_WFM_SET_CFG]    = hle_wfm_set_cfg
             h[VA_VSC_SET_CFG]    = hle_vsc_set_cfg
             h[VA_WFM_SET_RECT]   = hle_nop_ret0
@@ -257,11 +268,16 @@ def main() -> None:
             h[VA_WFM_DIS_HELPER] = hle_nop_ret0
             h[VA_VSC_DIS_HELPER] = hle_nop_ret0
             h[VA_POFF_SAVE_FN]   = hle_poff_save
+            h[VA_POFF_FLUSH_FN]  = hle_eep_flush
+            h[VA_EEP_ASYNC_FN]   = hle_eep_flush
             h[0x066C1C46]        = hle_nop_ret1
             h[0x064502F4]        = hle_nop_ret1
             g.wmem(0x08CC4B76, bytes([1]))
 
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_UI_HEARTBEAT_BL + 4, VA_POFF_S4_BL + 4, VA_POFF_S6_BL + 4]:
+            for a in list(h) + [
+                0x064759CA, 0x06642F60, 0x0685942E, VA_UI_HEARTBEAT_BL + 4,
+                VA_POFF_S4_BL + 4, VA_POFF_S6_BL + 4, VA_POFF_NS46_BL + 4, VA_EEP_ASYNC_BL + 4,
+            ]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -533,12 +549,39 @@ def main() -> None:
             assert poff_save_log == [(8, 0xBB220F03)], (
                 f"S6 hook MUST restore 0x063029D0 to 0xBB220F03 BEFORE 0x06839C02(8), got {poff_save_log}"
             )
+            # Verify Runtime Async EEPROM Task (0x06475632 -> BL 0x068323E6):
+            # MUST restore stock nibbles BEFORE 0x068323E6 writes NAND, then re-apply HIGH lock afterwards!
+            assert g.rmem(VA_EEP_ASYNC_BL, 4) != stock_eep_async, "dualiso MUST hook async EEPROM BL 0x06475632!"
+            open_tab(4)
+            key(K_CENTER); key(0)  # AUTO -> LOW
+            key(K_CENTER); key(0)  # LOW -> HIGH
+            key(K_BACK)
+            eep_flush_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xCC332D25))
+            vq.run_thumb(g, VA_EEP_ASYNC_BL, 0x0A002FF0, {VA_EEP_ASYNC_BL + 4}, h)
+            assert eep_flush_log == [0xCC330D05], (
+                f"Async EEPROM hook MUST restore 0x063029D0 to 0xCC330D05 BEFORE 0x068323E6, got {[hex(x) for x in eep_flush_log]}"
+            )
+            w_reapplied = struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0]
+            assert w_reapplied == 0xCC332D25, (
+                f"Async EEPROM hook MUST re-apply HIGH lock (0xCC332D25) after 0x068323E6 returns, got 0x{w_reapplied:08X}"
+            )
+            # Verify Non-S4/S6 Shutdown Flush (0x066C0038 -> BL 0x066BFE9A): permanent restore!
+            eep_flush_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xDD442C27))
+            vq.run_thumb(g, VA_POFF_NS46_BL, 0x0A002FF0, {VA_POFF_NS46_BL + 4}, h)
+            assert eep_flush_log == [0xDD440C07], (
+                f"Non-S4/S6 hook MUST restore 0x063029D0 to 0xDD440C07 BEFORE 0x066BFE9A, got {[hex(x) for x in eep_flush_log]}"
+            )
+            assert struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0] == 0xDD440C07, (
+                "Non-S4/S6 shutdown hook MUST permanently restore stock nibbles!"
+            )
             # Re-lock to LOW and mutate live low nibbles again before Test 6 unload/dram_sleep restore check!
             open_tab(4)
             key(K_CENTER); key(0)  # AUTO -> LOW
             key(K_BACK)
             g.wmem(VA_DISO_WORD, struct.pack("<I", 0xEEFF1E19))
-            print("[PASS] Test 4 (dualiso.s5p): 32-bit CAS + HIGH!L/LOW!H alarm + S4/S6 pre-EEPROM-flush restore OK")
+            print("[PASS] Test 4 (dualiso.s5p): 32-bit CAS + HIGH!L/LOW!H alarm + 4-site S4/S6/NS46/Async-EEP restore OK")
 
             # ------------------------------------------------------------------
             # Test 5: wfm.s5p — WFM_MODE_OFF Passthrough + Active 50% Opacity Override
@@ -586,6 +629,7 @@ def main() -> None:
             )
             assert g.rmem(VA_POFF_S4_BL, 4) == stock_poff_s4_bl, "dualiso S4 hook not restored on unload!"
             assert g.rmem(VA_POFF_S6_BL, 4) == stock_poff_s6_bl, "dualiso S6 hook not restored on unload!"
+            assert g.rmem(VA_EEP_ASYNC_BL, 4) == stock_eep_async, "dualiso async EEPROM hook not restored on unload!"
 
             unload_plugin("wfm.s5p")
             assert g.rmem(VA_PB1_WFM_BL, 4) == stock_pb1_wfm_bl, "0x0727BEC2 not restored!"

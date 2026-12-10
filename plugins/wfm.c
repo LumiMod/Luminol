@@ -455,8 +455,9 @@ static uint32_t wfm_bl_set_vsc_cfg(uint32_t ch, uint8_t *cfg) {
 
 static void wfm_on_deinit(int allow_yield) {
     /* Pure-RAM idempotent teardown: ZERO RTOS IPC / SD I/O (safe inside dram_sleep!).
-     * Core automatically clears HUDs on shutdown/unload, and restoring 0x0727BEC2 to
-     * stock BL 0x0733E5C8 returns full hardware WFM ownership to Panasonic firmware. */
+     * On S5_DEINIT_UNLOAD, Core already removed all plugin hooks BEFORE on_deinit;
+     * on S5_DEINIT_POWER_OFF, Core runs s5_hook_remove_all_poweroff() right afterwards.
+     * Clear local hook IDs only so we never remove reallocated hook IDs! */
     s_deinited   = 1u;
     s_wfm_mode   = WFM_MODE_OFF;
     s_hw_active  = 0u;
@@ -465,27 +466,14 @@ static void wfm_on_deinit(int allow_yield) {
     s_last_type  = 0u;
     s5_dmb_sy();
 
-    int removed = 0;
-    if (s_hook && s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_upd);
-        s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
-        s_next_wfm_upd = 0;
-        s_pb1_hooked   = 0u;
-        removed = 1;
-    }
-    if (s_hook && s_hk_wfm_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_cfg);
-        s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
-        s_next_wfm_cfg = 0;
-        removed = 1;
-    }
-    if (s_hook && s_hk_vsc_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_vsc_cfg);
-        s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
-        s_next_vsc_cfg = 0;
-        removed = 1;
-    }
-    if (allow_yield && removed && s_sys && s_sys->yield_ms)
+    s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
+    s_next_wfm_upd = 0;
+    s_pb1_hooked   = 0u;
+    s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+    s_next_wfm_cfg = 0;
+    s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+    s_next_vsc_cfg = 0;
+    if (allow_yield && s_sys && s_sys->yield_ms)
         s_sys->yield_ms(40u);
 }
 
