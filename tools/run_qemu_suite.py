@@ -11,6 +11,7 @@ Suites:
     - hdrgm    : tools/test_hdrgm_qemu.py        (3 ABI v3 ISO 21496-1 Gain Map HDR lifecycle + 2-pass tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
+    - timelapse: tools/test_timelapse_qemu.py    (native still exposure and release timing)
     - shutoff  : tools/test_shutoff_qemu.py      (6 power-off shutter curtain close tests)
     - sdfix    : tools/test_sdfix_qemu.py        (6 SD driver speed & playback UHS-II guard tests)
     - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
@@ -69,6 +70,7 @@ SUITE_META = (
     ("hdrgm",  "L2", " ~4s", "3 ABI v3 ISO 21496-1 Gain Map HDR (hdrgm.s5p) boot + V-Log 2-pass + unload/poweroff tests"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
+    ("timelapse", "L2", " ~4s", "Time Lapse Shot menu, native release and recording AE"),
     ("shutoff","L2", " ~8s", "6 Power-Off Shutter Curtain Close (Off/Once/Always KV, real stock MSHUT, guards, teardown) tests"),
     ("burst",  "L2", " ~5s", "7 E-Shutter burst unlock (0/1/2/stock VD) + telemetry + BURST.LOG + hot-unload/reload tests"),
     ("sdfix",  "L2", " ~3s", "6 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, playback UHS-II guard, Wi-Fi UHS-II, unload) tests"),
@@ -87,7 +89,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -160,6 +162,7 @@ def _save_failure_bundle(
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
+            "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
             "neontst.s5p": _sha256_if_exists(mods_dir / "neontst.s5p"),
@@ -195,6 +198,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "flash":
         return [sys.executable, str(TOOLS_DIR / "test_flash_qemu.py"), *common]
+    if suite == "timelapse":
+        return [sys.executable, str(TOOLS_DIR / "test_timelapse_qemu.py"), *common]
     if suite == "shutoff":
         return [sys.executable, str(TOOLS_DIR / "test_shutoff_qemu.py"), *common]
     if suite == "burst":

@@ -416,7 +416,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
+        "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse", "shutoff", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -533,6 +533,13 @@ def main() -> None:
         "-lm", "-o", str(hdrgm_exe),
     ], check=True)
     subprocess.run([str(hdrgm_exe)], check=True)
+    timelapse_test_src = str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c")
+    timelapse_exe = build_dir / _exe("test_timelapse_ae")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        timelapse_test_src, "-o", str(timelapse_exe),
+    ], check=True)
+    subprocess.run([str(timelapse_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -553,6 +560,13 @@ def main() -> None:
             "-lm", "-o", str(hdrgm_san_exe),
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
+        timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            timelapse_test_src, "-o", str(timelapse_san_exe),
+        ], check=True)
+        subprocess.run([str(timelapse_san_exe)], check=True)
 
     internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
     legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
@@ -642,6 +656,7 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
+            "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
@@ -813,7 +828,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
+            "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse", "shutoff", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
