@@ -3,7 +3,7 @@
 
 Generates from registry/s5_v29.json:
   - sdk/include/generated/s5_fw_api.h         (typed C API for both ARMv7 target & Host Mock HAL)
-  - sdk/include/generated/s5_redlines.h       (14-region Channel-4 firewall + 0x070F8000 safe-updater lock)
+  - sdk/include/generated/s5_redlines.h       (55-region runtime firewall + 0x070F8000 safe-updater lock)
   - sdk/include/generated/s5_fw_syms.S        (ELF STT_FUNC typed Thumb-2 symbol bindings — prevents GNU ld ARM BLX bug!)
   - sdk/include/generated/s5_loader.ld        (Stage-1 loader @ 0x070FA000, strictly disjoint from 0x070F8000 gate!)
   - sdk/include/generated/s5_pb3_bridge.ld    (Cross-domain postboot3 stub @ 0x879F7900)
@@ -71,7 +71,7 @@ def verify_memory_map(reg: dict) -> tuple[bool, list[str]]:
 
 
 def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
-    from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+    from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 
     md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
     domains = reg["target"]["domains"]
@@ -132,7 +132,8 @@ def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
                 mnem = f"{insns[0].mnemonic} {insns[0].op_str}" if insns else "?"
                 lines.append(f"[PASS] Hook '{h['id']}' @ 0x{addr:08X} -> verified prologue [{mnem}]")
 
-    # 4. Verify all Thumb function symbols decode cleanly
+    # 4. Verify all function symbols decode cleanly in their declared ISA (thumb or arm)
+    md_arm = Cs(CS_ARCH_ARM, CS_MODE_ARM)
     sym_ok = 0
     for s in reg["symbols"]:
         if s["kind"] != "func":
@@ -142,10 +143,11 @@ def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
         dinfo = domains[dom]
         base = parse_hex(dinfo["high_va"] if addr >= 0x80000000 else dinfo["low_va"])
         off = addr - base
-        insns = list(md.disasm(bins[dom][off:off + 16], addr))
+        dis = md_arm if s.get("isa") == "arm" else md
+        insns = list(dis.disasm(bins[dom][off:off + 16], addr))
         if not insns:
             ok = False
-            lines.append(f"[FAIL] Symbol '{s['name']}' @ 0x{addr:08X}: failed Thumb-2 decode!")
+            lines.append(f"[FAIL] Symbol '{s['name']}' @ 0x{addr:08X}: failed {s.get('isa', 'thumb')} decode!")
         else:
             sym_ok += 1
     lines.append(f"[PASS] Verified {sym_ok}/{sym_ok} function symbols & {len(reg['hooks'])}/{len(reg['hooks'])} hooks against Safe-Updater baseline")

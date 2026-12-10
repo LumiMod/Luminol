@@ -139,6 +139,7 @@ def main() -> int:
             "PVC03V_SKIP_CONSOLE": "1",
             "PVC03V_SKIP_SVC_WAIT": "1",
             "PVC03V_NAND_LOG_PROGRAM": "1",
+            "PVC03V_NAND_LOG_ERASE": "1",
             "PVC03V_DRIVE_DIAL": "670",
             "PVC03V_BATTERY_ADC": "0x380",
             "PVC03V_LIVEVIEW_TEST_PATTERN": "1",
@@ -216,10 +217,12 @@ def main() -> int:
                     proc.kill()
                     proc.wait()
 
-        # 4. Audit NAND write trace (0 PROGRAM) & optional AVIO audio capture header
+        # 4. Audit NAND write/erase trace (0 PROGRAM, 0 ERASE) & AVIO 48 kHz WAV capture header
         err_txt = stderr_log.read_text(encoding="utf-8", errors="replace")
         prog_hits = [ln for ln in err_txt.splitlines() if "PROGRAM page=" in ln]
+        erase_hits = [ln for ln in err_txt.splitlines() if "ERASE block=" in ln or "ERASE page=" in ln]
         assert len(prog_hits) == 0, f"Unexpected NAND PROGRAM during full-chain boot: {prog_hits[:5]}"
+        assert len(erase_hits) == 0, f"Unexpected NAND ERASE during full-chain boot: {erase_hits[:5]}"
         wav_files = sorted(td_path.glob("avio_audio*.wav"))
         wav_bytes = 0
         for wf in wav_files:
@@ -227,6 +230,8 @@ def main() -> int:
             assert len(raw_w) >= 44 and raw_w[:4] == b"RIFF" and raw_w[8:12] == b"WAVE", (
                 f"Invalid captured AVIO WAV file {wf.name}: len={len(raw_w)}"
             )
+            sr = struct.unpack_from("<I", raw_w, 24)[0]
+            assert sr == 48000, f"Expected 48000 Hz AVIO WAV in {wf.name}, got {sr} Hz"
             wav_bytes += len(raw_w)
 
     dt = time.perf_counter() - t0
@@ -236,7 +241,7 @@ def main() -> int:
         f"960x640 UI ready in {boot_s:.1f}s (bright={boot_bright}), "
         f"live DRAM anchors {len(LIVE_DRAM_ANCHORS)}/{len(LIVE_DRAM_ANCHORS)} intact, "
         f"CTL 0x7F03E000 OK (drive=670, batt=0x380), MENU/SET transition diff={diff_px:,} px, "
-        f"AVIO WAV={len(wav_files)} ({wav_bytes} B), NAND PROGRAM=0 -> {args.out_png}"
+        f"AVIO WAV={len(wav_files)} ({wav_bytes} B @ 48 kHz), NAND PROGRAM=0 ERASE=0 -> {args.out_png}"
     )
     return 0
 

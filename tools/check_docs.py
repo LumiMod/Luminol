@@ -138,7 +138,10 @@ def check_facts() -> list[str]:
         (r"44,?100\s*Hz", "incorrect audio sample rate 44,100 Hz (DC-S5 native PCM audio is 48,000 Hz)"),
         (r"\bBearSSL\b", "retired TLS library 'BearSSL' (lumixlab uses freestanding RFC 8439 + P-256 TLS 1.2)"),
         (r"\bplg_list\b", "nonexistent netssh command 'plg_list' (use 'status' or 'mods')"),
-        (r"0x08AB6398[^\n]{0,40}(?:tick|SYSTIM|毫秒|1\s*ms)", "misidentified 0x08AB6398 as tick counter (1 ms SYSTIM tick is 0x08AB6394; 0x08AB6398 is IRQ nesting depth)"),
+        (r"0x08AB6398[^\n]{0,40}(?:tick|SYSTIM|毫秒|1\s*ms|中断嵌套)", "misidentified 0x08AB6398 (1 ms SYSTIM tick is 0x08AB6394; 0x08AB6398 is ThreadX _tx_thread_preempt_disable; real per-core IRQ nesting depth is 0x000209C0[0..2])"),
+        (r"twai_sem[^\n]{0,60}-31\b", "incorrect twai_sem timeout code -31 (real uITRON 4.0 E_TMOUT from 0x0677BACC mvn r4,#0x31 is -50)"),
+        (r"0x066C1958[^\n]{0,40}(?:机型码|model_id)", "misidentified 0x066C1958 as model_id (0x066C1958 is gui_get_screen_state reading OSDMD 0x08A9288C; real MC801 getter is 0x067FF130)"),
+        (r"0x00F00140[^\n]{0,30}(?:缓冲|VA)", "misidentified 0x00F00140 as a shared buffer VA (it is packed {u16 width=320, u16 height=240} in koutei DYC0 header)"),
     )
     for p in docs:
         rel_posix = p.relative_to(DEVKIT_ROOT).as_posix()

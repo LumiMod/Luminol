@@ -4,7 +4,7 @@
 Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - 47/48 partitions are 0-byte diff from official S5___V29.bin (07_postboot3.bin is UNTOUCHED in NAND!).
   - ONLY [3]program contains:
-      1. 0x068C7274 -> 0x070F8000 (1,340 B lumix-s5-safe-updater In-Camera Gate — 100% untouched!)
+      1. 0x068C7274 -> 0x070F8000 (5,224 B lumix-s5-safe-updater v2.1 In-Camera Gate — 100% untouched!)
       2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
       3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
   - SD Card Deployment:
@@ -232,7 +232,7 @@ def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_fpu: bo
     max_stk = 0
     for p in su_files:
         if not p.is_file():
-            continue
+            raise RuntimeError(f"[{label}] Stack Gate FAILED: missing .su file {p.name}")
         for line in p.read_text(encoding="utf-8").splitlines():
             parts = line.split("\t")
             if len(parts) >= 3:
@@ -407,7 +407,7 @@ def main() -> None:
     )
     plugin_test_suites = [
         "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-        "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -763,7 +763,7 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:

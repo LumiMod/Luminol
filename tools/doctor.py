@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fast preflight doctor for lumix-s5-devkit (< 1s, never launches QEMU or writes workspace).
 
-Checks toolchain health, QEMU (L2 HLE & L3 pvc03v) availability, font pack risk,
+Checks toolchain health, QEMU (L2 HLE & L3 pvc03v) availability, font backend status,
 built artifact integrity (S5___V29_DEVKIT_BASE.bin, S5_DK.BIN, *.s5p, LIST.TXT),
-MOD_CODE 1 MiB headroom, FAT32 8.3 compliance, and documentation integrity.
+MOD_CODE 256 KiB headroom, FAT32 8.3 compliance, and documentation integrity.
 
 Exit codes:
   0 = no FAIL checks (PASS / WARN / SKIP allowed)
@@ -279,9 +279,7 @@ def main() -> int:
         )
         hints: list[str] = []
         for r in results:
-            if r["name"] == "env.font" and r["status"] == "WARN":
-                hints.append("Pass a variable font to avoid 1 MiB overflow: python3 tools/build_devkit.py --font <NotoSansSC-VF.ttf>")
-            elif r["name"] == "env.qemu" and "L3(-M pvc03v)" not in r["detail"]:
+            if r["name"] == "env.qemu" and "L3(-M pvc03v)" not in r["detail"]:
                 hints.append("Enable L3 full-chain pvc03v testing: ./qemu/build_qemu.sh")
             elif r["name"] == "docs.integrity" and r["status"] == "FAIL":
                 hints.append("Inspect doc/link drift: python3 tools/check_docs.py")
