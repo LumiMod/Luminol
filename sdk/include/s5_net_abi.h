@@ -72,6 +72,11 @@
 #define S5_NET_UDP_FLAG_REUSEADDR (1u << 0)
 #define S5_NET_UDP_FLAG_BROADCAST (1u << 1)
 
+/* s5_net_set_enabled() modes */
+#define S5_NET_ENABLE_OFF         (0)
+#define S5_NET_ENABLE_SYNC        (1)  /* Interactive UI toggle: bounded synchronous daemon check */
+#define S5_NET_ENABLE_ASYNC       (2)  /* s5_sched / uiTSK: strictly non-blocking (0 dly_tsk) */
+
 /* Error codes */
 #define S5_NET_OK                 (0)
 #define S5_NET_ERR_DISABLED       (-1)

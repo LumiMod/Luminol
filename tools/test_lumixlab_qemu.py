@@ -40,6 +40,11 @@ MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin + 09_postboot5.
   7. Multi-Round Hot-Load / Hot-Unload (deinit) Atomic Restore + Zero Heap Leak + DevLink Alive:
      - Unloads lumixlab.s5p, verifies PID/Model/s5_net/heap (used_bytes==0, alloc_count==0) restored,
        re-loads & unloads a second round, and verifies DevLink 0x9D01 remains 100% functional!
+  8. BLE Auto-Sleep Wake Auto-Restore vs Physical Power Switch OFF Reset (Zero-Blocking Async):
+     - Verifies BLE ON -> AP ON -> AP OFF keeps BLE active; Auto-Sleep (0x0644F9BE reason=0x0008,
+       phys_sw=1) saves S5LB @ 0x07200040 (leaving 0x07200000 S5HP untouched); back-to-back sleep
+       inside 2s window re-persists S5LB; non-blocking 3-step async wake restore uses 0 dly_tsk on
+       uiTSK; stock BT busy skips restore; Physical Power Switch OFF clears S5LB -> stays OFF!
 """
 
 from __future__ import annotations
@@ -428,6 +433,10 @@ def main() -> None:
             icc_ops: list[int] = []
             mt6630_ops: list[tuple] = []
             g.wmem(0x0C11BC5C, struct.pack("<I", 0))      # Stock NETMW refcount = 0 (Wi-Fi/BT OFF)
+            g.wmem(0x08CC5F00, struct.pack("<I", 0x0BF00081)) # Stock BT menu OFF (bit 1 == 0)
+            g.wmem(0x08AA1130, struct.pack("<I", 0))      # POFF_REASON = 0 (awake)
+            g.wmem(0x08CA96AC, struct.pack("<I", 1))      # Physical Power Switch = ON (bit 0 == 1)
+            g.wmem(0x07200040, b"\x00" * 64)              # S5_MM_LAB_SLEEP_BASE clean at cold boot
             g.wmem(0x7C30A610, struct.pack("<I", 0xFF))   # SDIO0 pad ctrl before init
             g.wmem(0x7C30AB44, struct.pack("<II", 0, 0))  # SDIO0 drv before init
 
@@ -1209,7 +1218,159 @@ def main() -> None:
             assert rc_dl2 == 0x2001 and pay_dl2[:4] == b"DLNK"
             print("[PASS] QEMU Test 7 (2-Round Hot-Load/Unload Atomic Restore + 0B Heap Leak): PID/Model restored, s5_net off, heap used=0/allocs=0, DevLink 0x9D01 intact!")
 
-    print(f"[DONE] ALL 7/7 LUMIX Lab (lumixlab.s5p) Route B + Route C Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
+            # ------------------------------------------------------------------
+            # Test 8: Auto-Sleep (dram_sleep reason=0x0008, phys_sw=1) Zero-Blocking Async BLE Wake
+            #         vs Physical Power Switch OFF (reason=0x01, phys_sw=0) & Stock BT Busy Guard!
+            # ------------------------------------------------------------------
+            VA_LAB_SLEEP = 0x07200040
+            VA_POFF_RSN  = 0x08AA1130
+            VA_PHYS_SW   = 0x08CA96AC
+            VA_STOCK_BT  = 0x08CC5F00
+            s5hp_canary  = bytes.fromhex("53354850112233445566778899aabbccddeeff00")
+
+            def decode_hb_fn() -> int:
+                hb_bl_cur = g.rmem(0x06475E62, 4)
+                hw1, hw2 = struct.unpack("<HH", hb_bl_cur)
+                S = (hw1 >> 10) & 1; imm10 = hw1 & 0x3FF; J1 = (hw2 >> 13) & 1; J2 = (hw2 >> 11) & 1; imm11 = hw2 & 0x7FF
+                disp = (S << 24) | ((1 ^ (J1 ^ S)) << 23) | ((1 ^ (J2 ^ S)) << 22) | (imm10 << 12) | (imm11 << 1)
+                if S: disp -= (1 << 25)
+                return (0x06475E62 + 4 + disp) | 1
+
+            # Warm-boot fresh with lumixlab.s5p loaded (simulating clean post-power-on state)
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x01))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x00))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0
+            g.wmem(0x07200000, s5hp_canary)
+
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00081))
+            g.wmem(0x08AB6394,  struct.pack("<I", 200000))
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            # 8A. BLE ON -> AP ON -> AP OFF: BLE must STAY active (preserve_ble=1, no s5_net leak)
+            shm_pop_tx(g)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key(0)
+            send_key(0x08)   # Row 1: "BLE自动配对广播"
+            send_key(0)
+            send_key(K_SET)  # Toggle BLE ON (s_ble_manual = 1)
+            send_key(0)
+            send_key(0x08)   # Row 2: "独立热点"
+            send_key(0)
+            send_key(K_SET)  # Toggle AP ON
+            send_key(0)
+            send_key(K_SET)  # Toggle AP OFF -> MUST preserve manual BLE (rtos_enabled stays 1!)
+            send_key(0)
+            send_key(0x2000) # Close menu
+            adv_m = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW]
+            assert len(adv_m) >= 1, "Manual BLE toggle ON failed to emit BT_ADV_RAW!"
+            assert struct.unpack("<I", g.rmem(VA_SHM + 8, 4))[0] == 1, "AP OFF tore down manually-enabled BLE!"
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0, "0x07200040 must remain 0 while awake!"
+
+            # 8B. Real-HW Economy Auto-Sleep (0x0644F9BE reason=0x0008, phys_sw=1) -> saves S5LB @ 0x07200040, S5HP untouched!
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x0008))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            sl_magic, sl_flags, sl_res, sl_crc = struct.unpack("<4I", g.rmem(VA_LAB_SLEEP, 16))
+            assert sl_magic == 0x424C3553 and (sl_flags & 1) == 1 and sl_res == 0 and sl_crc != 0, (
+                f"Auto-Sleep failed to persist S5LB @ 0x07200040: {(hex(sl_magic), sl_flags, sl_res, hex(sl_crc))}"
+            )
+            assert g.rmem(0x07200000, 20) == s5hp_canary, "S5HP canary @ 0x07200000 clobbered!"
+
+            # 8C. Wake Boot #3 -> immediately sleep AGAIN within 2s pending window -> S5LB MUST re-persist!
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(0x08AB6394,  struct.pack("<I", 204000))
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0, "0x07200040 not one-shot consumed!"
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x0008))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0x424C3553, "Back-to-back Auto-Sleep dropped S5LB!"
+
+            # 8D. Wake Boot #4 -> Non-blocking 3-step async MT6630 wake restore with ZERO dly_tsk on uiTSK!
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(0x08AB6394,  struct.pack("<I", 205000))
+            # Clear stale linux_ready in SHM (simulating pre-power-off graceful shutdown)
+            g.wmem(VA_SHM + 12, struct.pack("<I", 0))
+            shm_pop_tx(g)
+            mt6630_ops.clear()
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0
+            assert not mt6630_ops, "BLE must not open synchronously during boot!"
+            hb_fn2 = decode_hb_fn()
+            dly_before = _counts.get("dly_tsk", 0)
+            # Before 2000 ms settle (t=206000) -> still deferred
+            g.wmem(0x08AB6394, struct.pack("<I", 206000))
+            vq.run_thumb(g, hb_fn2, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert not mt6630_ops, "BLE woke prematurely (<2000 ms)!"
+            # At t=207500 (>= 2000 ms) -> Stage 1 (gpio=1, pwr=1) with ZERO dly_tsk!
+            g.wmem(0x08AB6394, struct.pack("<I", 207500))
+            vq.run_thumb(g, hb_fn2, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert mt6630_ops == [("gpio", 0x10000, 1), ("pwr", 1)], f"Expected async Stage 1 only, got {mt6630_ops}"
+            # At t=207560 (+60 ms >= 50 ms) -> Stage 2 (gpio=0) via s5_net_poll!
+            g.wmem(0x08AB6394, struct.pack("<I", 207560))
+            pump_poll()
+            assert mt6630_ops == [("gpio", 0x10000, 1), ("pwr", 1), ("gpio", 0x10000, 0)], f"Bad async Stage 2: {mt6630_ops}"
+            # At t=207730 (+170 ms >= 155 ms) -> Stage 3 (SDIO0 + BT_CTRL(1)) then hb_fn2 flushes BT_ADV_RAW!
+            g.wmem(0x08AB6394, struct.pack("<I", 207730))
+            pump_poll()
+            vq.run_thumb(g, hb_fn2, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert _counts.get("dly_tsk", 0) == dly_before, (
+                f"Async BLE wake blocked uiTSK with dly_tsk! delta={_counts.get('dly_tsk', 0) - dly_before}"
+            )
+            adv_w = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW]
+            assert len(adv_w) >= 1, "Async BLE wake failed to flush deferred BT_ADV_RAW after Stage 3!"
+
+            # 8E. Stock BT busy (0x08CC5F00 bit 1 == 1) on wake MUST skip BLE restore cleanly!
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x0008))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0x424C3553
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00083)) # Stock BT ON!
+            g.wmem(VA_SHM + 12, struct.pack("<I", 0))
+            g.wmem(0x08AB6394,  struct.pack("<I", 210000))
+            shm_pop_tx(g)
+            mt6630_ops.clear()
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            g.wmem(0x08AB6394, struct.pack("<I", 213000))
+            vq.run_thumb(g, decode_hb_fn(), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert not mt6630_ops and not [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW], (
+                "BLE wake did not skip when stock BT was ON!"
+            )
+
+            # 8F. Physical Power Switch OFF (reason=0x01, phys_sw=0) MUST clear 0x07200040 -> BLE stays OFF!
+            g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00081))
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x01))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x00))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0, "Physical Power-Off leaked S5LB record!"
+            assert g.rmem(0x07200000, 20) == s5hp_canary, "S5HP canary clobbered after Power-Off!"
+
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(0x08AB6394,  struct.pack("<I", 215000))
+            shm_pop_tx(g)
+            mt6630_ops.clear()
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            g.wmem(0x08AB6394, struct.pack("<I", 219000))
+            vq.run_thumb(g, decode_hb_fn(), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert not mt6630_ops and not [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW], (
+                "BLE resurrected after Physical Power-Off!"
+            )
+            print("[PASS] QEMU Test 8 (BLE Auto-Sleep Zero-Blocking Async Wake vs Physical Power-Off & Stock BT Guard): AP OFF preserves BLE, 0 dly_tsk 3-step async MT6630 OK, S5HP canary intact, Stock BT skipped, Power Switch OFF stays OFF!")
+
+    print(f"[DONE] ALL 8/8 LUMIX Lab (lumixlab.s5p) Route B + Route C Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

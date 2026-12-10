@@ -1,6 +1,6 @@
 # Luminol 权威内存版图（Memory Map SSOT）
 
-> **单一真相源（SSOT）**：本页地址与尺寸严格对应 [`sdk/include/s5_memmap.h`](../../sdk/include/s5_memmap.h)（含 18 条编译期 `_Static_assert` 防重叠守卫）与 [`registry/s5_v29.json`](../../registry/s5_v29.json)。  
+> **单一真相源（SSOT）**：本页地址与尺寸严格对应 [`sdk/include/s5_memmap.h`](../../sdk/include/s5_memmap.h)（含 21 条编译期 `_Static_assert` 防重叠守卫）与 [`registry/s5_v29.json`](../../registry/s5_v29.json)。  
 > 修改任何内存分区时，**必须**同步更新 `sdk/include/s5_memmap.h`、`registry/s5_v29.json` 并运行 `python3 tools/sdkgen.py`。
 
 ---
@@ -18,7 +18,7 @@
 | `S5_MM_CORE_MOD` | `0x07100000..0x0713FFFF` | `256 KiB` | **Stage-2 Core (`A:\S5_DK.BIN`)** | 载荷 + `.bss <= 256 KiB`（v3 动态表后实占 `~129 KiB`，余量 `> 125 KiB`） |
 | `S5_MM_PLG_ARENA1` | `0x07140000..0x071BFFFF` | `512 KiB` | **Plugin Arena 1**（Core 尾洞回收） | 128 B 对齐，供大体积单插件与多插件共存 |
 | `S5_MM_DEVLINK_STAGE` | `0x071C0000..0x071FFFFF` | `256 KiB` | **DevLink USB-C PTP RX 暂存区** | 独占非竞技场区（单包热推送上限 `256 KiB - 32 B`） |
-| `S5_MM_APP_STATE` (`S5_APP_STATE_ADDR`) | `0x07200000..0x07201FFF` | `8 KiB` | **跨休眠持久控制区** (`+0x0000` `S5HP` 堆句柄守卫 / `+0x1000` `SVPT` 2,368 B 写一次不可变视频码控表) | 跨 `dram_sleep` 保留 |
+| `S5_MM_APP_STATE` (`S5_APP_STATE_ADDR`) | `0x07200000..0x07201FFF` | `8 KiB` | **跨休眠持久控制区** (`+0x0000` `S5HP` 堆句柄守卫 / `+0x0040` `S5LB` 64 B `lumixlab` 休眠唤醒 BLE 状态 / `+0x1000` `SVPT` 2,368 B 写一次不可变视频码控表) | 跨 `dram_sleep` 保留 |
 | `S5_MM_BOOT_GUARD` | `0x07202000..0x07203FFF` | `8 KiB` | **`S5BootGuard`** (`+0x00`) & **`4 KiB` 环形诊断日志** (`+0x40`) | 连续失败 2 次自动进 `safe_mode` |
 | `S5_MM_LOW_TRAMP` | `0x07204000..0x07204FFF` | `4 KiB` | **Low-VA Hook 跳板池**（`128 × 32 B`，匹配 `S5_HOOK_MAX_SITES = 128`） | 服务 `03_program` / `05_postboot1` |
 | `S5_MM_PLG_ARENA0` | `0x07205000..0x07266FFF` | `392 KiB` | **Plugin Arena 0**（主竞技场） | **3 段插件竞技场合计 `1,012 KiB`**（`1,036,288 B`），上限 `24` 插件 |

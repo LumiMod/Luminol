@@ -30,6 +30,7 @@
 /* s5_bt_set_enabled() flags */
 #define S5_BT_FLAG_NONE           0x00u /* Open /dev/stpbt (+ modprobe mtk_stp_bt if needed) */
 #define S5_BT_FLAG_FORCE_WMT      0x01u /* Also run /etc/init.d/netdevstart if WMT not up */
+#define S5_BT_FLAG_ASYNC_PWR      0x02u /* Drive MT6630 50+155 ms power-on non-blockingly via s5_net_poll */
 
 /* s5_bt_scan_start() mode */
 #define S5_BT_SCAN_MODE_BLE       0u    /* BLE passive/active LE advertising scan */

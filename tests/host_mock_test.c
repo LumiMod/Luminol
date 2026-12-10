@@ -23,6 +23,7 @@
 #include "../plugins/lumixlab_inc/s5_lab_http.h"
 #include "../plugins/lumixlab_inc/s5_lab_gps.h"
 #include "../plugins/lumixlab_inc/s5_lab_clk.h"
+#include "../plugins/lumixlab_inc/s5_lab_sleep.h"
 #pragma GCC diagnostic pop
 #include "../plugins/burst_inc/s5_burst_logic.h"
 
@@ -5238,6 +5239,113 @@ static void test_lab_clk_sync(void) {
     assert(lab_clk_has_work(&c) == 0 && c.has_ptp_local == 0u);
 }
 
+static void test_lab_ble_sleep_wake(void) {
+    memset(&s_lab_host_sleep_rec, 0, sizeof(s_lab_host_sleep_rec));
+    s_lab_host_poff_reason = 0u;
+    s_lab_host_phys_pwr_sw = LAB_PHYS_PWR_SW_ON_BIT;
+    s_lab_host_stock_bt    = 0u;
+    s_lab_host_stock_netmw = 0u;
+
+    /* 1. Auto-Sleep (0x0008 live Economy Sleep / 0x0402 / 0x0002 / 0x0003 & phys_sw bit0==1) with BLE ON + sd2 */
+    uint8_t sd2_out = 0u;
+    assert(lab_is_auto_sleep_poweroff(0x0008u, LAB_PHYS_PWR_SW_ON_BIT) == 1);
+    assert(lab_is_auto_sleep_poweroff(0x0402u, LAB_PHYS_PWR_SW_ON_BIT) == 1);
+    assert(lab_is_auto_sleep_poweroff(0x0002u, LAB_PHYS_PWR_SW_ON_BIT) == 1);
+    assert(lab_is_auto_sleep_poweroff(0x0003u, LAB_PHYS_PWR_SW_ON_BIT) == 1);
+    assert(lab_ble_sleep_on_poweroff(0, 1u, 1u, 0x0008u, LAB_PHYS_PWR_SW_ON_BIT) == 1);
+    assert(s_lab_host_sleep_rec.magic == LAB_BLE_SLEEP_MAGIC);
+    assert(s_lab_host_sleep_rec.flags == (LAB_BLE_SLEEP_F_ON | LAB_BLE_SLEEP_F_SD2));
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, &sd2_out) == 1 && sd2_out == 1u);
+    /* Must be one-shot consumed (slot zeroed immediately!) */
+    assert(s_lab_host_sleep_rec.magic == 0u && s_lab_host_sleep_rec.flags == 0u);
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, &sd2_out) == 0 && sd2_out == 0u);
+
+    /* 2. Auto-Sleep with BLE OFF -> clears slot, does NOT restore */
+    lab_ble_sleep_save_on(0, 0u);
+    assert(lab_ble_sleep_on_poweroff(0, 0u, 0u, 0x0008u, LAB_PHYS_PWR_SW_ON_BIT) == 0);
+    assert(s_lab_host_sleep_rec.magic == 0u);
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, 0) == 0);
+
+    /* 3. Physical Power Switch OFF / Low-Battery / Emergency / Forced S6 / Fault / Reset -> NEVER preserves BLE */
+    static const struct { uint32_t reason; uint32_t sw; } k_non_sleep[] = {
+        { LAB_POFF_REASON_SWITCH, 0u },
+        { LAB_POFF_REASON_SWITCH | LAB_POFF_REASON_AUTO_OFF, 0u },
+        { 0x0008u, 0u },                               /* Switch OFF even if reason==0x0008 */
+        { 0x0402u, 0u },                               /* Switch OFF even if reason==0x0402 */
+        { LAB_POFF_REASON_AUTO_OFF, 0u },              /* Switch OFF even if reason==0x0002 */
+        { LAB_POFF_REASON_SWITCH, LAB_PHYS_PWR_SW_ON_BIT },
+        { 0x00000004u, LAB_PHYS_PWR_SW_ON_BIT },       /* Low battery */
+        { 0x0000000Cu, LAB_PHYS_PWR_SW_ON_BIT },       /* Low battery + Eco timer */
+        { 0x00000010u, LAB_PHYS_PWR_SW_ON_BIT },       /* Emergency */
+        { 0x00000040u, LAB_PHYS_PWR_SW_ON_BIT },       /* Forced S6 */
+        { 0x00000080u, LAB_PHYS_PWR_SW_ON_BIT },       /* Fault / Overheat */
+        { 0x00000100u, LAB_PHYS_PWR_SW_ON_BIT },       /* Event #27 Reset */
+        { 0x00000400u, LAB_PHYS_PWR_SW_ON_BIT },       /* Pure 0x0400 without sleep req */
+        { 0x00000000u, LAB_PHYS_PWR_SW_ON_BIT },       /* Zero/unknown */
+    };
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_non_sleep) / sizeof(k_non_sleep[0])); ++i) {
+        lab_ble_sleep_save_on(0, 0u);
+        assert(lab_ble_sleep_on_poweroff(0, 1u, 0u, k_non_sleep[i].reason, k_non_sleep[i].sw) == 0);
+        assert(s_lab_host_sleep_rec.magic == 0u);
+    }
+
+    /* 4. 1-bit CRC32 tamper, non-zero reserved, unknown flag bit, or phys_sw OFF on boot -> rejected & cleared */
+    lab_ble_sleep_save_on(0, 0u);
+    s_lab_host_sleep_rec.crc32 ^= 0x01u;
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, 0) == 0);
+    assert(s_lab_host_sleep_rec.magic == 0u);
+
+    lab_ble_sleep_save_on(0, 0u);
+    s_lab_host_sleep_rec.reserved = 1u;
+    s_lab_host_sleep_rec.crc32 = lab_ble_sleep_crc32(&s_lab_host_sleep_rec);
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, 0) == 0);
+    assert(s_lab_host_sleep_rec.magic == 0u);
+
+    lab_ble_sleep_save_on(0, 0u);
+    s_lab_host_sleep_rec.flags |= 0x80000000u;
+    s_lab_host_sleep_rec.crc32 = lab_ble_sleep_crc32(&s_lab_host_sleep_rec);
+    assert(lab_ble_sleep_consume_on_boot(0, LAB_PHYS_PWR_SW_ON_BIT, 0) == 0);
+    assert(s_lab_host_sleep_rec.magic == 0u);
+
+    lab_ble_sleep_save_on(0, 0u);
+    assert(lab_ble_sleep_consume_on_boot(0, 0u, 0) == 0);
+    assert(s_lab_host_sleep_rec.magic == 0u);
+
+    /* 5. Deferred wake timer pacing, 0-ms backfill, 32-bit wraparound, retry exhaustion & stock radio guard */
+    LabBleWakeState w;
+    lab_ble_wake_arm(&w, 0u);
+    assert(w.pending == 1u && w.has_arm_ts == 0u);
+    assert(lab_ble_wake_due(&w, 0u) == 0);
+    assert(lab_ble_wake_due(&w, 1000u) == 0 && w.has_arm_ts == 1u && w.arm_ms == 1000u);
+    assert(lab_ble_wake_due(&w, 2999u) == 0);
+    assert(lab_ble_wake_due(&w, 3000u) == 1);
+
+    /* Retry backoff (6 attempts @ 1500 ms -> gives up) */
+    uint32_t t = 3000u;
+    for (uint32_t a = 1u; a < LAB_BLE_WAKE_MAX_TRIES; ++a) {
+        assert(lab_ble_wake_on_fail(&w, t) == 0 && w.pending == 1u);
+        assert(lab_ble_wake_due(&w, t + LAB_BLE_WAKE_RETRY_MS - 1u) == 0);
+        t += LAB_BLE_WAKE_RETRY_MS;
+        assert(lab_ble_wake_due(&w, t) == 1);
+    }
+    assert(lab_ble_wake_on_fail(&w, t) == 1 && w.pending == 0u);
+
+    /* 32-bit SYSTIM wraparound around UINT32_MAX */
+    lab_ble_wake_arm(&w, 0xFFFFF900u); /* 1792 ms before wrap */
+    assert(lab_ble_wake_due(&w, 0xFFFFFFF0u) == 0); /* +1776 ms < 2000 ms */
+    assert(lab_ble_wake_due(&w, 0x00000100u) == 1); /* +2048 ms >= 2000 ms */
+
+    /* Stock radio guard */
+    assert(lab_stock_radio_busy() == 0);
+    s_lab_host_stock_bt = 0x0BF00081u; /* bit 1 == 0 -> stock BT OFF */
+    assert(lab_stock_radio_busy() == 0);
+    s_lab_host_stock_bt = 0x0BF00083u; /* bit 1 == 1 -> stock BT ON */
+    assert(lab_stock_radio_busy() == 1);
+    s_lab_host_stock_bt = 0u;
+    s_lab_host_stock_netmw = 1u;
+    assert(lab_stock_radio_busy() == 1);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -5259,6 +5367,7 @@ int main(void) {
     test_lab_gallery_video_and_thumb();
     test_lab_gps_geotagging();
     test_lab_clk_sync();
+    test_lab_ble_sleep_wake();
     test_sched_and_sync();
     printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;

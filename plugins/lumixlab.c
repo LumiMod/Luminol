@@ -51,6 +51,7 @@ void *memset(void *dst, int c, size_t n) {
 #include "lumixlab_inc/s5_lab_gallery.h"
 #include "lumixlab_inc/s5_lab_style.h"
 #include "lumixlab_inc/s5_lab_http.h"
+#include "lumixlab_inc/s5_lab_sleep.h"
 
 #define FOURCC_LLAB                 0x42414C4Cu /* "LLAB" */
 #define VA_RTOS_SYSTIM_MS           0x08AB6394u /* 1,000 Hz 1 ms monotonic SYSTIM counter */
@@ -279,6 +280,11 @@ static uint32_t         s_ap_req_ms       = 0u;
 static uint8_t          s_deinited       = 0u;
 static uint8_t          s_ap_net_held    = 0u;
 static uint8_t          s_ble_manual     = 0u; /* 1 when user explicitly enabled BLE via OSD */
+static LabBleWakeState  s_ble_wake;            /* Deferred post-Auto-Sleep BLE restore state */
+
+static inline int lab_ble_keep_wanted(void) {
+    return (s_ble_manual || s_ble_wake.pending) ? 1 : 0;
+}
 static uint8_t          s_kv_dirty_pair  = 0u;
 static uint8_t          s_has_saved_uuid = 0u;
 static uint8_t          s_saved_uuid[16];
@@ -850,7 +856,10 @@ static void lab_finish_small_data_out(void) {
         }
         if (p1 == 0x53000032u) {
             /* PairingOperation -> ensure BLE advertising in Pairing Mode (0x03) */
-            (void)lab_ble_set_active(&s_ble, 1, 1u);
+            if (lab_ble_set_active(&s_ble, 1, 1u) == 0 && s_ble_wake.pending) {
+                s_ble_manual = 1u;
+                lab_ble_wake_reset(&s_ble_wake);
+            }
             lab_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
         }
@@ -859,8 +868,8 @@ static void lab_finish_small_data_out(void) {
             lab_copy_str(s_ble.paired_phone, sizeof(s_ble.paired_phone),
                          (const char *)(pay + 8u), len - 8u);
             s_kv_dirty_pair = 1u;
-            /* Pairing & USB handshake succeeded — release /dev/stpbt cleanly! */
-            if (s_ble.bt_active)
+            /* Pairing & USB handshake succeeded — release /dev/stpbt unless user manually kept BLE ON */
+            if (s_ble.bt_active && !lab_ble_keep_wanted())
                 (void)lab_ble_set_active(&s_ble, 0, 0u);
             lab_reply_now(S5_PTP_RC_OK, 0, 0u);
             return;
@@ -1623,7 +1632,7 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
                     s_ble.gps.kv_dirty != 0u ||
                     s_ble.gps.has_fix != 0u);
     int clk_work = lab_clk_has_work(&s_ble.clk);
-    if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active && !gps_work && !clk_work) || s_deinited) return;
+    if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active && !s_ble_wake.pending && !gps_work && !clk_work) || s_deinited) return;
 
     uint32_t hw = lab_now_ms();
 
@@ -1721,6 +1730,15 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         }
     }
 
+    /* Flush deferred BLE ADV_RAW as soon as async MT6630 stage 2 has pushed BT_CTRL(1) */
+    if (s_ble.bt_active && s_ble.adv_deferred && s_api && s_api->bt_get_status) {
+        S5BtStatus bst;
+        if (s_api->bt_get_status(&bst) == 0 && bst.enabled) {
+            s_ble.adv_deferred = 0u;
+            lab_ble_start_adv(&s_ble, s_ble.adv_pairing);
+        }
+    }
+
     if (hw != 0u && (hw - s_hb_last_ms) < 500u) {
         lab_state_unlock();
         return;
@@ -1776,6 +1794,36 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
             (void)lab_ble_notify_gps(&s_ble, 0x03u);
         }
     }
+    /* Deferred Auto-Sleep wake BLE restore (strictly non-blocking <= 1 ms on uiTSK:
+     * 0 dly_tsk via S5_NET_ENABLE_ASYNC + S5_BT_FLAG_ASYNC_PWR, 0 VFS probe via S5LB cached sd2) */
+    if (s_ble_wake.pending) {
+        if (s_ble.bt_active) {
+            s_ble_manual = 1u;
+            lab_ble_wake_reset(&s_ble_wake);
+        } else if (lab_ble_wake_due(&s_ble_wake, hw)) {
+            if (lab_stock_radio_busy()) {
+                lab_ble_wake_reset(&s_ble_wake);
+                if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake skipped (stock BT/WiFi)\n");
+            } else {
+                s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
+                uint8_t pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
+                int wrc = lab_ble_set_active_ex(&s_ble, 1, pair_mode, 1);
+                if (wrc == 0) {
+                    s_ble_manual = 1u;
+                    lab_ble_wake_reset(&s_ble_wake);
+                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake restored\n");
+                } else if (wrc == S5_NET_ERR_NO_DAEMON) {
+                    lab_ble_wake_reset(&s_ble_wake);
+                    lab_ble_sleep_clear(s_api);
+                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake skipped (no daemon)\n");
+                } else if (lab_ble_wake_on_fail(&s_ble_wake, hw)) {
+                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake gave up\n");
+                }
+            }
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                s_api->ui_invalidate();
+        }
+    }
     lab_ble_retry_open(hw);
     if (s_enable_lab)
         lab_ensure_hooks();
@@ -1786,14 +1834,17 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         int nrc = s_api->net_get_status(&nst);
         if (nrc == S5_NET_ERR_NO_DAEMON) {
             /* Plain DEVKIT_BASE auto-fuse tripped: cleanly roll back wireless toggles */
-            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held) {
+            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held || s_ble_wake.pending) {
                 lab_http_stop(&s_http);
                 s_enable_ap       = 0;
                 s_ap_net_held     = 0u;
                 s_ap_wait_restart = 0u;
                 s_ble_manual      = 0u;
-                s_ble.bt_active   = 0u;
-                s_ble.net_held    = 0u;
+                lab_ble_wake_reset(&s_ble_wake);
+                lab_ble_sleep_clear(s_api);
+                s_ble.bt_active    = 0u;
+                s_ble.adv_deferred = 0u;
+                s_ble.net_held     = 0u;
                 s_ble.ble_connected = 0u;
                 s_ble.ap_notified   = 0u;
                 lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_BLE);
@@ -1870,19 +1921,22 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
         s_ble.ap_notified = 0u;
         int wrc = s_api->net_wifi_ctrl(&req);
         if (wrc != S5_NET_OK) {
-            (void)lab_apply_ap_ex(0, had_ble || s_ble_manual);
+            (void)lab_apply_ap_ex(0, had_ble || lab_ble_keep_wanted());
             return (wrc == S5_NET_ERR_BUSY) ? -4 : -2;
         }
         if (!s_http) {
             s_http = lab_http_start(s_api, &s_gal, &s_lut);
             if (!s_http) {
-                (void)lab_apply_ap_ex(0, had_ble || s_ble_manual);
+                (void)lab_apply_ap_ex(0, had_ble || lab_ble_keep_wanted());
                 return -3;
             }
         }
         if (!s_ble.bt_active) {
             s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
-            (void)lab_ble_set_active(&s_ble, 1, s_ble.has_paired_uuid ? 0u : 1u);
+            if (lab_ble_set_active(&s_ble, 1, s_ble.has_paired_uuid ? 0u : 1u) == 0 && s_ble_wake.pending) {
+                s_ble_manual = 1u;
+                lab_ble_wake_reset(&s_ble_wake);
+            }
         }
         return 0;
     } else {
@@ -1908,10 +1962,35 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
 }
 
 static int lab_apply_ap(int enable) {
-    return lab_apply_ap_ex(enable, 0);
+    return lab_apply_ap_ex(enable, lab_ble_keep_wanted());
 }
 
 static void lab_restore_all(int is_poweroff, int remove_owned) {
+    /* Persist BLE wake-restore flag ONLY across Auto-Sleep (reason 0x0008/0x0002/0x0402 & phys switch ON)
+     * when the user had BLE enabled; clear unconditionally on physical Power Switch OFF,
+     * fault/low-battery shutdown, or hot-unload / cold-reboot. */
+    uint8_t keep_ble = (uint8_t)lab_ble_keep_wanted();
+    if (is_poweroff) {
+        uint32_t rsn = lab_read_poff_reason();
+        uint32_t sw  = lab_read_phys_pwr_sw();
+        int saved = lab_ble_sleep_on_poweroff(s_api, keep_ble, s_ble.sd2_present, rsn, sw);
+        if (keep_ble && s_api && s_api->log_str) {
+            static const char k_hx[] = "0123456789ABCDEF";
+            char msg[44];
+            msg[0]='['; msg[1]='l'; msg[2]='a'; msg[3]='b'; msg[4]=']'; msg[5]=' ';
+            msg[6]='p'; msg[7]='o'; msg[8]='f'; msg[9]='f'; msg[10]=' ';
+            msg[11]='r'; msg[12]='=';
+            msg[13]=k_hx[(rsn >> 12) & 15u]; msg[14]=k_hx[(rsn >> 8) & 15u];
+            msg[15]=k_hx[(rsn >> 4) & 15u];  msg[16]=k_hx[rsn & 15u];
+            msg[17]=' '; msg[18]='s'; msg[19]='='; msg[20]=k_hx[sw & 1u];
+            msg[21]=' '; msg[22]=saved ? 'S' : 'C'; msg[23]='\n'; msg[24]='\0';
+            s_api->log_str(msg);
+        }
+    } else {
+        lab_ble_sleep_clear(s_api);
+    }
+    s_ble_manual    = 0u;
+    lab_ble_wake_reset(&s_ble_wake);
     s_c222_armed    = 0u;
     s_ev_deferred   = 0u;
     s_ptp_last_ms   = 0u;
@@ -1954,6 +2033,7 @@ static void lab_restore_all(int is_poweroff, int remove_owned) {
         s_ble.gps.has_rx_ts  = 0u;
         s_ble.gps.pending_op = LAB_GPS_OP_NONE;
         s_ble.bt_active      = 0u;
+        s_ble.adv_deferred   = 0u;
         s_ble.net_held       = 0u;
     }
     lab_apply_model_spoof(0);
@@ -2012,7 +2092,7 @@ static int32_t lab_get_i32(void *ctx) {
 
 static int32_t lab_get_ble(void *ctx) {
     (void)ctx;
-    return s_ble.bt_active ? 1 : 0;
+    return (s_ble.bt_active || s_ble_wake.pending) ? 1 : 0;
 }
 
 static void lab_show_need_net_dialog(void) {
@@ -2035,24 +2115,30 @@ static void lab_show_need_net_dialog(void) {
 
 static void lab_set_enable(void *ctx, int32_t new_val) {
     (void)ctx;
-    s_enable_lab = new_val ? 1 : 0;
+    int en_val = new_val ? 1 : 0;
+    s_enable_lab = en_val;
     lab_ensure_hooks();
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
     if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
-        (void)s_api->kv_set_i32(s_kv, "en_lab", s_enable_lab);
+        (void)s_api->kv_set_i32(s_kv, "en_lab", en_val);
         if (s_api->kv_flush) (void)s_api->kv_flush();
     }
     int ble_warn = 0;
+    lab_state_lock_task();
     if (s_enable_lab) {
         /* Only open /dev/stpbt on interactive UI toggle (never silently on boot
          * during S5_DEVKIT.CFG restore, which collides with stock ./mtkbt!). */
         if (from_ui && !s_ble.has_paired_uuid && !s_ble.bt_active) {
             s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
             int brc = lab_ble_set_active(&s_ble, 1, 1u);
-            if (brc == S5_NET_ERR_NO_DAEMON)
+            if (brc == 0 && s_ble_wake.pending) {
+                s_ble_manual = 1u;
+                lab_ble_wake_reset(&s_ble_wake);
+            } else if (brc == S5_NET_ERR_NO_DAEMON) {
                 ble_warn = 2;
-            else if (brc != 0)
+            } else if (brc != 0) {
                 ble_warn = 1;
+            }
         }
     } else {
         /* Cleanly abort any in-flight USB-C file stream / LUT upload / deferred events */
@@ -2064,9 +2150,10 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
         lab_lut_cancel_upload(&s_lut);
         lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_USB);
         lab_clk_clear_ptp(&s_ble.clk, 1);
-        if (!s_enable_ap && !s_ble_manual)
+        if (!s_enable_ap && !lab_ble_keep_wanted())
             (void)lab_ble_set_active(&s_ble, 0, 0u);
     }
+    lab_state_unlock();
     if (from_ui) {
         s_api->ui_invalidate();
         if (ble_warn == 2)
@@ -2084,11 +2171,16 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
     s_ble_retries = 0u;
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
     if (want) {
+        uint8_t pair_mode = 0u;
+        int rc = 0;
+        lab_state_lock_task();
+        lab_ble_wake_reset(&s_ble_wake);
         s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
         s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
-        uint8_t pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
-        int rc = lab_ble_set_active(&s_ble, 1, pair_mode);
+        pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
+        rc = lab_ble_set_active(&s_ble, 1, pair_mode);
         if (rc == 0) s_ble_manual = 1u;
+        lab_state_unlock();
         if (from_ui) {
             s_api->ui_invalidate();
             if (rc == S5_NET_ERR_NO_DAEMON) {
@@ -2104,8 +2196,12 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
             }
         }
     } else {
+        lab_state_lock_task();
+        lab_ble_wake_reset(&s_ble_wake);
         s_ble_manual = 0u;
+        lab_ble_sleep_clear(s_api);
         (void)lab_ble_set_active(&s_ble, 0, 0u);
+        lab_state_unlock();
         if (from_ui) {
             s_api->ui_invalidate();
             s_api->ui_toast("lab.toast_ble_off", 1400u);
@@ -2116,9 +2212,11 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
 static void lab_set_ap(void *ctx, int32_t new_val) {
     (void)ctx;
     int want = new_val ? 1 : 0;
+    lab_state_lock_task();
     int rc = lab_apply_ap(want);
     if (want && rc != 0) {
         s_enable_ap = 0;
+        lab_state_unlock();
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             s_api->ui_invalidate();
             if (rc == S5_NET_ERR_NO_DAEMON)
@@ -2131,15 +2229,19 @@ static void lab_set_ap(void *ctx, int32_t new_val) {
         return;
     }
     s_enable_ap = want;
+    char ssid_snap[16];
+    lab_copy_str(ssid_snap, sizeof(ssid_snap), s_ble.wifi_ssid, 15u);
+    int is_5g = s_ap_5g;
+    lab_state_unlock();
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
         s_api->ui_invalidate();
-        if (s_enable_ap) {
+        if (want) {
             char msg[48];
             uint32_t mp = 0u;
             msg[0] = '\0';
             lab_append_str(msg, &mp, sizeof(msg),
-                S5_API_TR(s_api, s_ap_5g ? "lab.ap_5g_pfx" : "lab.ap_24g_pfx"));
-            lab_append_str(msg, &mp, sizeof(msg), s_ble.wifi_ssid);
+                S5_API_TR(s_api, is_5g ? "lab.ap_5g_pfx" : "lab.ap_24g_pfx"));
+            lab_append_str(msg, &mp, sizeof(msg), ssid_snap);
             s_api->ui_toast(msg, 1800u);
         } else {
             s_api->ui_toast("lab.toast_ap_off", 1800u);
@@ -2159,19 +2261,22 @@ static void lab_fmt_wifi_creds(void *ctx, char *buf, uint32_t cap) {
 
 static void lab_set_ap_5g(void *ctx, int32_t new_val) {
     (void)ctx;
-    s_ap_5g = new_val ? 1 : 0;
-    s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
+    int want_5g = new_val ? 1 : 0;
     int ap_ok = 1;
+    lab_state_lock_task();
+    s_ap_5g = want_5g;
+    s_ble.wifi_5g_en = s_ap_5g ? 1u : 0u;
     if (s_enable_ap && lab_apply_ap(1) != 0) {
         s_enable_ap = 0;
         ap_ok = 0;
     }
+    lab_state_unlock();
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
         s_api->ui_invalidate();
         if (!ap_ok)
             s_api->ui_toast("lab.toast_band_fail", 1800u);
         else
-            s_api->ui_toast(s_ap_5g ? "lab.toast_band_5g" : "lab.toast_band_24g", 1600u);
+            s_api->ui_toast(want_5g ? "lab.toast_band_5g" : "lab.toast_band_24g", 1600u);
     }
 }
 
@@ -2183,7 +2288,7 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
      * otherwise spinlock contention with uiTSK's SD write deadlocks the camera! */
     uint32_t p = 0u;
     buf[0] = '\0';
-    if (!s_enable_lab && !s_enable_ap && !s_ble.bt_active) {
+    if (!s_enable_lab && !s_enable_ap && !s_ble.bt_active && !s_ble_wake.pending) {
         S5NetStatus nst;
         if (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == S5_NET_ERR_NO_DAEMON) {
             lab_append_str(buf, &p, cap, S5_API_TR(s_api, "lab.st_usbc_only"));
@@ -2275,6 +2380,8 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
             if (p) lab_append_str(buf, &p, cap, " | ");
             lab_append_str(buf, &p, cap, S5_API_TR(s_api, "lab.st_ble_pairing"));
         }
+    } else if (s_ble_wake.pending) {
+        lab_append_str(buf, &p, cap, p ? " | BLE唤醒恢复中..." : "BLE唤醒恢复中...");
     } else if (s_ble.paired_phone[0]) {
         lab_append_str(buf, &p, cap, p ? " | " : "");
         lab_append_str(buf, &p, cap, s_ble.paired_phone);
@@ -2362,9 +2469,12 @@ static void lab_do_clear_pair(void) {
         (void)s_api->kv_del(s_kv, "pair_name");
         if (s_api->kv_flush) (void)s_api->kv_flush();
     }
+    lab_state_lock_task();
+    lab_ble_wake_reset(&s_ble_wake);
     s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
     int rc = lab_ble_set_active(&s_ble, 1, 1u);
     if (rc == 0) s_ble_manual = 1u;
+    lab_state_unlock();
     if (s_api) {
         s_api->ui_invalidate();
         if (rc == 0)
@@ -2431,6 +2541,7 @@ static int lab_on_register(const S5PluginCtx *ctx) {
     s_ap_wait_restart = 0u;
     s_ap_req_ms       = 0u;
     s_ble_manual      = 0u;
+    lab_ble_wake_reset(&s_ble_wake);
     s_hb_last_ms     = 0u;
     s_ptp_last_ms    = 0u;
     s_lab_state_lock = 0u;
@@ -2569,10 +2680,17 @@ static int lab_on_register(const S5PluginCtx *ctx) {
         }
     }
 
-    /* Do NOT auto-open /dev/stpbt at boot (prevents fighting stock ./mtkbt
+    /* Do NOT auto-open /dev/stpbt synchronously at boot (prevents fighting stock ./mtkbt
      * during boot and triggering Panasonic's ~50s BT watchdog System Error!).
-     * BLE opens on demand when the user toggles it ON or when Android sends
-     * 0x9415(0x53000032 PairingOperation). */
+     * Exception: if waking from Auto-Sleep (dram_sleep with reason 0x0008/0x0002/0x0402 & phys switch ON)
+     * where the user had manually enabled BLE before sleep, arm deferred uiTSK restore
+     * (2 s post-init settle + stock BT/NETMW check) and consume the one-shot DRAM record. */
+    uint8_t wake_sd2 = 0u;
+    if (lab_ble_sleep_consume_on_boot(api, lab_read_phys_pwr_sw(), &wake_sd2)) {
+        s_ble.sd2_present = wake_sd2;
+        lab_ble_wake_arm(&s_ble_wake, lab_now_ms());
+        if (api->log_str) api->log_str("[lab] BLE wake restore armed\n");
+    }
     if (api->trace_push) api->trace_push('X');
     S5_API_LOG(api, "[lumixlab] init ok (USB-C + BLE + 5GHz AP)\n");
     return 0;

@@ -80,6 +80,7 @@ typedef struct {
     uint8_t          wifi_band_dirty; /* 1 when phone wrote SET_WIFI_FREQUENCY_BAND */
     uint8_t          auto_xfer_setting; /* 0x01=ON, 0x02=OFF (default 0x02) */
     uint8_t          ra_step;         /* random-address ADV restart step (0 = idle) */
+    uint8_t          adv_deferred;    /* 1 while awaiting async MT6630 stage 2 -> BT_CTRL(1) */
 
     uint8_t          pub_mac[6];      /* MSB-first 6-byte BD_ADDR; pub_mac[2..5] = 4B PublicBTAddr */
     uint8_t          xor_key[4];      /* INITIAL_INFORM 4-byte scramble key */
@@ -564,6 +565,7 @@ static void lab_ble_ra_on_hci(LabBleState *b, const uint8_t *pkt, uint32_t len) 
 
 static void lab_ble_start_adv(LabBleState *b, uint8_t pairing_mode) {
     if (!b || !b->api || !b->api->bt_adv_raw || !b->bt_active) return;
+    b->adv_deferred = 0u;
     uint8_t adv[31];
     uint8_t sr[31];
     uint8_t adv_len = s5_lumix_build_adv_ind(adv, pairing_mode, b->pub_mac + 2u);
@@ -688,9 +690,10 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 
-static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
+static int lab_ble_set_active_ex(LabBleState *b, int enable, uint8_t pairing_mode, int async_mode) {
     if (!b || !b->api) return -1;
     if (!enable) {
+        b->adv_deferred = 0u;
         if (b->bt_active) {
             if (b->api->bt_adv_stop) (void)b->api->bt_adv_stop();
             if (b->api->bt_set_enabled) (void)b->api->bt_set_enabled(0, 0u);
@@ -726,7 +729,7 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
 
     int newly_held = 0;
     if (!b->net_held && b->api->net_set_enabled) {
-        int nrc = b->api->net_set_enabled(1);
+        int nrc = b->api->net_set_enabled(async_mode ? S5_NET_ENABLE_ASYNC : S5_NET_ENABLE_SYNC);
         if (nrc != S5_NET_OK)
             return nrc;
         b->net_held = 1u;
@@ -746,9 +749,11 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
     b->bt_active   = 1u;
     b->adv_pairing = pairing_mode ? 1u : 0u;
     if (!was_active && b->api->bt_set_enabled) {
-        int brc = b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+        uint32_t bt_flags = S5_BT_FLAG_FORCE_WMT | (async_mode ? S5_BT_FLAG_ASYNC_PWR : 0u);
+        int brc = b->api->bt_set_enabled(1, bt_flags);
         if (brc != S5_NET_OK) {
-            b->bt_active = 0u;
+            b->bt_active    = 0u;
+            b->adv_deferred = 0u;
             if (b->bt_cb_id >= 0 && b->api->bt_unregister_cb) {
                 (void)b->api->bt_unregister_cb(b->bt_cb_id);
                 b->bt_cb_id = -1;
@@ -769,10 +774,18 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
             0x13u /* Remote User Terminated Connection */
         };
         (void)b->api->bt_hci_send(disc, 7u);
+    } else if (async_mode && !was_active) {
+        /* Defer BT_ADV_RAW until s5_net_poll finishes async MT6630 stage 2 & pushes BT_CTRL(1) */
+        b->adv_deferred = 1u;
     } else {
+        b->adv_deferred = 0u;
         lab_ble_start_adv(b, b->adv_pairing);
     }
     return 0;
+}
+
+static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
+    return lab_ble_set_active_ex(b, enable, pairing_mode, 0);
 }
 
 #endif /* S5_LAB_BLE_H */

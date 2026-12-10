@@ -41,7 +41,9 @@
 #define S5_MM_DEVLINK_STAGE_SIZE   0x00040000u /* 256 KiB: USB-C PTP DevLink RX Staging */
 
 #define S5_MM_APP_STATE_BASE       0x07200000u
-#define S5_MM_APP_STATE_SIZE       0x00002000u /*   8 KiB: Warm-Persist Control (HeapPersistRec) */
+#define S5_MM_APP_STATE_SIZE       0x00002000u /*   8 KiB: Warm-Persist Control (HeapPersistRec + LabSleep + VP) */
+#define S5_MM_LAB_SLEEP_BASE       (S5_MM_APP_STATE_BASE + 0x0040u) /* 0x07200040: lumixlab BLE sleep-wake rec */
+#define S5_MM_LAB_SLEEP_SIZE       0x00000040u /*  64 B (1 cacheline, disjoint from +0x0000 S5HP & +0x1000 SVPT) */
 
 #define S5_MM_BOOT_GUARD_BASE      0x07202000u
 #define S5_MM_BOOT_GUARD_SIZE      0x00002000u /*   8 KiB: S5BootGuard (+0x00) & 4K Ring Log (+0x40) */
@@ -85,6 +87,9 @@ _Static_assert(S5_MM_CORE_MOD_BASE + S5_MM_CORE_MOD_SIZE <= S5_MM_PLG_ARENA1_BAS
 _Static_assert(S5_MM_PLG_ARENA1_BASE + S5_MM_PLG_ARENA1_SIZE <= S5_MM_DEVLINK_STAGE_BASE, "Arena1 overlaps DevLink");
 _Static_assert(S5_MM_DEVLINK_STAGE_BASE + S5_MM_DEVLINK_STAGE_SIZE <= S5_MM_APP_STATE_BASE, "DevLink overlaps AppState");
 _Static_assert(S5_MM_APP_STATE_BASE + S5_MM_APP_STATE_SIZE <= S5_MM_BOOT_GUARD_BASE, "AppState overlaps BootGuard");
+_Static_assert(S5_MM_LAB_SLEEP_BASE >= S5_MM_APP_STATE_BASE + 0x0040u, "LabSleep shares cacheline with S5HeapPersistRec");
+_Static_assert((S5_MM_LAB_SLEEP_BASE & 63u) == 0u, "LabSleep must be 64B cacheline-aligned");
+_Static_assert(S5_MM_LAB_SLEEP_BASE + S5_MM_LAB_SLEEP_SIZE <= S5_MM_APP_STATE_BASE + 0x1000u, "LabSleep overlaps v_patch SVPT");
 _Static_assert(S5_MM_BOOT_GUARD_BASE + S5_MM_BOOT_GUARD_SIZE <= S5_MM_LOW_TRAMP_BASE, "BootGuard overlaps LowTramp");
 _Static_assert(S5_MM_LOW_TRAMP_BASE + S5_MM_LOW_TRAMP_SIZE <= S5_MM_PLG_ARENA0_BASE, "LowTramp overlaps Arena0");
 _Static_assert(S5_MM_PLG_ARENA0_BASE + S5_MM_PLG_ARENA0_SIZE <= S5_MM_PROG_CAVE_HI, "Arena0 overflows prog cave");
