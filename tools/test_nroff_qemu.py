@@ -97,6 +97,11 @@ def read_diag(g: vq.GDB, va: int) -> dict:
     }
 
 
+def kv_entry_count(g: vq.GDB, va: int) -> int:
+    raw = g.rmem(va, 40)
+    return struct.unpack_from("<I", raw, 16)[0]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="L2 QEMU verification for nroff.s5p")
     ap.add_argument("--firmware", type=Path, required=True)
@@ -110,6 +115,7 @@ def main() -> None:
     core_syms = manifest["exported_symbols"]
     ledger_addr = int(core_syms["g_plugin_ledger"], 16)
     ui_state_addr = int(core_syms["g_ui_state"], 16)
+    kv_state_addr = int(core_syms["g_kv_state"], 16)
 
     nroff_s5p = args.mods_dir / "nroff.s5p"
     nroff_elf = DEVKIT_ROOT / "build" / "plg_nroff.elf"
@@ -172,7 +178,12 @@ def main() -> None:
             print("[PASS] 1. Boot default OFF: 12/12 stock halfwords, UI items registered")
 
             # 2. Set the persisted request, then run the boot-time apply hook.
+            kv_before = kv_entry_count(g, kv_state_addr)
             vq.run_thumb(g, set_en_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=1, lr=RET_TRAP)
+            kv_after = kv_entry_count(g, kv_state_addr)
+            assert kv_after > kv_before, (
+                f"nroff toggle did not persist to KV: {kv_before} -> {kv_after}"
+            )
             vq.run_thumb(g, ready_va, RET_TRAP, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
             d = read_diag(g, diag_va)
             assert d["enabled"] == 1 and d["applied"] == 1 and d["rc"] == RC_APPLIED, d

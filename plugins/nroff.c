@@ -75,6 +75,8 @@ static NrofDiag g_nrof_diag;
 static const S5SysSvc *s_sys = 0;
 static const S5UiSvc  *s_ui  = 0;
 static const S5KeySvc *s_key = 0;
+static const S5KvSvc  *s_kv  = 0;
+static S5KvHandle      s_kv_h = S5_KV_INVALID_HANDLE;
 static NrofCoreCtx     s_core;
 static int32_t         s_enabled = 0; /* persisted UI request, default OFF */
 static int32_t         s_applied = 0; /* patch currently present in RAM */
@@ -120,6 +122,17 @@ static int32_t nrof_get_enabled(void *ctx) {
     return s_enabled;
 }
 
+/* The generic UI save only runs when the menu is closed. A user may toggle the
+ * switch and then power off while the menu is still open, which used to throw
+ * the boot request away. Persist the same "_ui.1" key immediately so the next
+ * boot sees the request even in that path. */
+static void nrof_persist_enabled(int32_t v) {
+    if (!s_kv || !s_kv->set_i32 || s_kv_h == S5_KV_INVALID_HANDLE)
+        return;
+    if (s_kv->set_i32(s_kv_h, "_ui.1", v) == S5_KV_OK && s_kv->flush)
+        (void)s_kv->flush();
+}
+
 static void nrof_set_enabled(void *ctx, int32_t v) {
     (void)ctx;
     int32_t nv = (v != 0) ? 1 : 0;
@@ -128,6 +141,7 @@ static void nrof_set_enabled(void *ctx, int32_t v) {
 
     s_enabled = nv;
     g_nrof_diag.enabled = (uint32_t)nv;
+    nrof_persist_enabled(nv);
 
     if (s_ready && s_ui && s_ui->is_open && s_ui->is_open()) {
         s_ui->invalidate();
@@ -186,6 +200,8 @@ static int nrof_on_register(const S5PluginCtx *ctx) {
     s_sys = (const S5SysSvc *)ctx->query_service(S5_SVC_SYS, 1u);
     s_ui  = (const S5UiSvc  *)ctx->query_service(S5_SVC_UI,  1u);
     s_key = (const S5KeySvc *)ctx->query_service(S5_SVC_KEY, 1u);
+    s_kv  = (const S5KvSvc  *)ctx->query_service(S5_SVC_KV,  1u);
+    s_kv_h = (s_kv && s_kv->open_self) ? s_kv->open_self() : S5_KV_INVALID_HANDLE;
     if (!s_sys || !s_ui)
         return -1;
 
