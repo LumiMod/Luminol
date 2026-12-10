@@ -8,7 +8,7 @@ This repository uses a **two-tier QEMU verification strategy** — the two tiers
 
 | Layer | Machine | Speed | What It Verifies |
 | :--- | :--- | :---: | :--- |
-| **L2 Fast HLE (`tools/verify_qemu.py` + `test_*_qemu.py`)** | `-M none -cpu cortex-a7` (stock upstream QEMU) | ~2 min total | **16 suites (132 cases)**: `core`, `fdl_cjk`, `neon`, `vpatch`, `lut17` (17³/33³), `sfx` (28-slot 48 kHz WAV), `flash`, `shutoff`, `menubg`, `wfm`, `custom`, `lidareye`, `devlink`, `allplg` (14 plugins in 3-segment **1,012 KiB** arena + 16 MiB managed DRAM heap), `netssh`, `lumixlab` |
+| **L2 Fast HLE (`tools/verify_qemu.py` + `test_*_qemu.py`)** | `-M none -cpu cortex-a7` (stock upstream QEMU) | ~2 min total | **20 suites**: `core`, `fdl_cjk`, `neon`, `vpatch`, `lut17` (17³/33³), `hdrgm`, `sfx` (28-slot 48 kHz WAV), `flash`, `shutoff`, `burst`, `sdfix`, `menubg`, `cnlang`, `wfm`, `custom`, `lidareye`, `devlink`, `allplg` (18 plugins in 3-segment **1,012 KiB** arena + 16 MiB managed DRAM heap), `netssh`, `lumixlab` |
 | **L3 Full-Chain HW (`qemu/pvc03v.c` + `test_pvc03v_fullchain.py` + `test_deploy_e2e.py`)** | `-M pvc03v -smp 4` (QEMU 8.2.2 + `pvc03v.c`) | ~30 s cached | Full `loader1→loader2→loader3→program` cold boot of `out/S5___V29_DEVKIT_BASE.bin`, real RTOS scheduler & 287 tasks, 6 live DRAM anchors, DMP GPU rendering of native menus, ADC/GPIO button pipeline, live SVC EEPROM backup & RAM-unlock E2E, and **zero NAND `PROGRAM`/`ERASE` audit** |
 
 > [!NOTE]

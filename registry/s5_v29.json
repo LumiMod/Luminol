@@ -31,6 +31,8 @@
     }
   },
   "protected_regions": [
+    { "name": "low_vectors_threadx_smp",        "lo": "0x00000000", "hi": "0x00021000" },
+    { "name": "mmu_l1_page_tables",             "lo": "0x06270000", "hi": "0x06280000" },
     { "name": "rtos_boot_vectors_early",        "lo": "0x06280000", "hi": "0x063C88AE" },
     { "name": "uiTSK001_early_boot_ch4_gate",   "lo": "0x063C88AE", "hi": "0x063C9000" },
     { "name": "ch4_sd_mount_and_flash_launcher","lo": "0x063CA778", "hi": "0x063CA960" },
@@ -50,6 +52,7 @@
     { "name": "irq_c_dispatcher",               "lo": "0x065DD080", "hi": "0x065DD180" },
     { "name": "hw_reset_power_ctrl",            "lo": "0x066806C0", "hi": "0x06680740" },
     { "name": "libc_strcmp_arm",                "lo": "0x066BDD24", "hi": "0x066BDDF0" },
+    { "name": "poff_eeprom_flush_dispatch",     "lo": "0x066BFE9A", "hi": "0x066BFF46" },
     { "name": "libc_mem_cache_rtos_helpers",    "lo": "0x066C1A60", "hi": "0x066C2670" },
     { "name": "libc_memcmp",                    "lo": "0x0672D660", "hi": "0x0672D6C0" },
     { "name": "fs_close_and_open_fat_exfat",    "lo": "0x067DA140", "hi": "0x067DC2A0" },
@@ -77,7 +80,10 @@
     { "name": "rodata_crc32_sha256_pb_tbl",     "lo": "0x06F526B0", "hi": "0x06F52D70" },
     { "name": "rodata_ecdsa_keys_nand_map",     "lo": "0x06F53700", "hi": "0x06F538C0" },
     { "name": "data_init_pre_vidtbl",           "lo": "0x070879B8", "hi": "0x07089500" },
-    { "name": "data_init_post_vidtbl",          "lo": "0x07089800", "hi": "0x070DC95C" }
+    { "name": "data_init_post_vidtbl",          "lo": "0x07089800", "hi": "0x070DC95C" },
+    { "name": "pb1_veneer_island",              "lo": "0x073111F0", "hi": "0x07311E40" },
+    { "name": "osddata_vector_icons",           "lo": "0x07FE7000", "hi": "0x08A67000" },
+    { "name": "osdover_fdl_font_strings",       "lo": "0x0F000000", "hi": "0x0FA00000" }
   ],
   "symbols": [
     { "name": "s5_fw_fs_parse_path",      "domain": "program",   "addr": "0x06426DA6", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "const char *path, uint32_t *out_drv, const char **out_rel, uint16_t *out_flag", "group": "fs" },
@@ -157,6 +163,8 @@
     { "name": "s5_fw_rtos_dly_tsk",       "domain": "program",   "addr": "0x066C23E8", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t ms", "group": "rtos" },
     { "name": "s5_fw_rtos_sig_sem",       "domain": "program",   "addr": "0x066C2558", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t sem_id", "group": "rtos" },
     { "name": "s5_fw_rtos_snd_dtq",       "domain": "program",   "addr": "0x0657B7F4", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t dtq_id, uint32_t data", "group": "rtos" },
+    { "name": "s5_fw_rtos_psnd_dtq",      "domain": "program",   "addr": "0x0657B7F4", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t dtq_id, uint32_t data", "group": "rtos" },
+    { "name": "s5_fw_rtos_snd_dtq_blocking","domain": "program", "addr": "0x06738DE4", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t dtq_id, uint32_t data", "group": "rtos" },
     { "name": "s5_fw_rtos_rcv_dtq",       "domain": "program",   "addr": "0x066EE184", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t dtq_id, uint32_t *out_data", "group": "rtos" },
     { "name": "s5_fw_rtos_cre_tsk",       "domain": "program",   "addr": "0x063BF4AC", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "int32_t tid, const void *ctsk", "group": "rtos" },
     { "name": "s5_fw_rtos_set_tsk_aff",   "domain": "program",   "addr": "0x06479F66", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "int32_t tid, uint32_t mask", "group": "rtos" },
@@ -167,6 +175,8 @@
     { "name": "s5_fw_rtos_ter_tsk",       "domain": "program",   "addr": "0x0658E418", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "int32_t tid", "group": "rtos" },
     { "name": "s5_fw_sp804_read",         "domain": "program",   "addr": "0x0644D958", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t timer_idx", "group": "hw" },
     { "name": "s5_fw_model_id_get",       "domain": "program",   "addr": "0x066C1958", "isa": "thumb", "kind": "func", "ret": "uint16_t", "args": "void", "group": "hw" },
+    { "name": "s5_fw_gui_get_screen_state","domain": "program",  "addr": "0x066C1958", "isa": "thumb", "kind": "func", "ret": "uint16_t", "args": "void", "group": "ui" },
+    { "name": "s5_fw_model_id_mc801_get", "domain": "program",   "addr": "0x067FF130", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "void", "group": "hw" },
     { "name": "s5_fw_nand_read_cached",   "domain": "program",   "addr": "0x068099B6", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t nand_addr, void *dst, uint32_t size", "group": "hw" },
     { "name": "s5_fw_audio_play",         "domain": "program",   "addr": "0x06479B38", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint32_t sound_id, uint32_t vol", "group": "audio" },
     { "name": "s5_fw_audio_play_ex",      "domain": "program",   "addr": "0x0647994C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint32_t sound_id, uint32_t arg", "group": "audio" },
@@ -227,6 +237,9 @@
     { "name": "s5_var_rtos_tcb_tbl",      "domain": "dram_bss",  "addr": "0x08E15798", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "rtos" },
     { "name": "s5_var_drive_dial_adc",    "domain": "dram_bss",  "addr": "0x08E21132", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
     { "name": "s5_var_batt_mv10",         "domain": "program",   "addr": "0x062A9200", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
+    { "name": "s5_var_batt_adc",          "domain": "program",   "addr": "0x062A9200", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
+    { "name": "s5_var_ac_dc_adc",         "domain": "program",   "addr": "0x062A9218", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
+    { "name": "s5_var_grip_batt_adc",     "domain": "program",   "addr": "0x062A922C", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "hw" },
     { "name": "s5_var_shutter_count",     "domain": "program",   "addr": "0x062BF004", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "hw" },
     { "name": "s5_var_lens_force_flash",  "domain": "dram_bss",  "addr": "0x08AA96F4", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "hw" },
     { "name": "s5_var_high_cap_flag",     "domain": "dram_bss",  "addr": "0x08AB18AB", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "hw" },

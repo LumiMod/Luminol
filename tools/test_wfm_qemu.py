@@ -515,7 +515,13 @@ def main() -> None:
             g.wmem(VA_PB1_WFM_STUB,     stock_wfm_stub)
             g.wmem(VA_PB1_WFM_DISPATCH, stock_wfm_disp)
 
-            # Next passive render frame MUST self-heal 0x0727BEC2 hook, yet STILL draw 0 px while s_hw_active==0!
+            # Next uiTSK heartbeat tick MUST self-heal 0x0727BEC2 hook (outside OpenVG render pass!),
+            # and render_hud() MUST STILL draw 0 px while s_hw_active==0!
+            g.bp(0x06475E66)
+            g.wmem(0x08AB6394, struct.pack("<I", 2000))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            g.wmem(0x08AB6394, struct.pack("<I", 2300))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             render_hud()
             assert g.rmem(VA_PB1_WFM_CALLSITE, 4) != stock_wfm_bl, "PB1 lazy-load self-heal did NOT hook 0x0727BEC2!"
             assert canvas.path_draws == 0, f"Empty cyan box leaked while s_hw_active==0! draws={canvas.path_draws}"

@@ -4,7 +4,7 @@
 Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - 47/48 partitions are 0-byte diff from official S5___V29.bin (07_postboot3.bin is UNTOUCHED in NAND!).
   - ONLY [3]program contains:
-      1. 0x068C7274 -> 0x070F8000 (1,340 B lumix-s5-safe-updater In-Camera Gate — 100% untouched!)
+      1. 0x068C7274 -> 0x070F8000 (5,224 B lumix-s5-safe-updater v2.1 In-Camera Gate — 100% untouched!)
       2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
       3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
   - SD Card Deployment:
@@ -232,7 +232,7 @@ def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_fpu: bo
     max_stk = 0
     for p in su_files:
         if not p.is_file():
-            continue
+            raise RuntimeError(f"[{label}] Stack Gate FAILED: missing .su file {p.name}")
         for line in p.read_text(encoding="utf-8").splitlines():
             parts = line.split("\t")
             if len(parts) >= 3:
@@ -401,13 +401,23 @@ def main() -> None:
         help="Firmware-free CI/build mode: run Gate 1 (SSOT codegen), Gate 2 (host tests), and Gate 3 (ARMv7 Core/Plugins/Loader + static audits), skipping Gate 4/5",
     )
     ap.add_argument(
+        "--no-net",
+        action="store_true",
+        help="Skip [30] rootfs1 NET repack; produce internal RTOS-only build/S5___V29_DEVKIT_BASE.bin (for QEMU or hosts without squashfs-tools)",
+    )
+    ap.add_argument("--wsl-distro", default="Ubuntu-24.04", help="WSL distro used on Windows for NET rootfs1 SquashFS repack")
+    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Optional static ARMv7 hostapd_sae path for WPA3-SAE in S5___V29_DEVKIT_NET.bin")
+    ap.add_argument("--hostapd-sae-url", default=None, help="Optional URL to auto-download hostapd_sae into build/hostapd_sae")
+    ap.add_argument("--hostapd-sae-sha256", default=None, help="Expected 64-hex SHA-256 for --hostapd-sae-url")
+    ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files in rootfs1; stock hostapd WPA2-PSK fallback)")
+    ap.add_argument(
         "--sanitize-host",
         action="store_true",
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
         "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-        "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -544,7 +554,10 @@ def main() -> None:
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
 
-    out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
+    internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
+    legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
+    net_fw = out_dir / "S5___V29_DEVKIT_NET.bin"
+    out_fw = internal_base_fw if args.no_net else net_fw
     out_mod = out_dir / "S5_DK.BIN"
 
     if not args.verify_only:
@@ -632,8 +645,8 @@ def main() -> None:
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
-            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
-            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
+            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN)\n"
+            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
@@ -716,22 +729,60 @@ def main() -> None:
                 patched_prog = build_dir / "03_program_devkit.bin"
                 patched_prog.write_bytes(prog)
 
-                # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
-                print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
+                # GATE 4A: Pack internal 47/48-stock intermediate ROM (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
+                print("\n--- [Gate 4A] Pack Internal 47/48-Stock Intermediate ROM + Safe-Updater --strict ---")
                 subprocess.run([
                     "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
                     "--pack",
                     "--base", str(args.safe_updater),
                     "--program", str(patched_prog),
-                    "--out", str(out_fw),
+                    "--out", str(internal_base_fw),
                     "--version-bcd", args.version_bcd,
                 ], check=True)
-    elif not args.no_firmware:
-        print("\n--- [Gate 4] Verify existing out/S5___V29_DEVKIT_BASE.bin with Safe-Updater --strict ---")
-        subprocess.run([
-            "node", str(SAFE_UPDATER_VERIFY),
-            str(out_fw), "--strict",
-        ], check=True)
+
+                if args.no_net:
+                    out_fw = internal_base_fw
+                    print(f"[INFO] --no-net set: skipping [30] rootfs1 repack; using internal {internal_base_fw}")
+                else:
+                    # GATE 4B: Pack unified user-facing 46/48-stock S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1)
+                    print("\n--- [Gate 4B] Pack Unified S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1) + Safe-Updater --strict ---")
+                    net_cmd = [
+                        sys.executable, str(DEVKIT_ROOT / "tools" / "build_net_firmware.py"),
+                        "--base", str(internal_base_fw),
+                        "--out", str(net_fw),
+                        "--version-bcd", args.version_bcd,
+                        "--wsl-distro", args.wsl_distro,
+                    ]
+                    if args.arm_bin is not None:
+                        net_cmd.extend(["--arm-bin", str(args.arm_bin)])
+                    if args.hostapd_sae is not None:
+                        net_cmd.extend(["--hostapd-sae", str(args.hostapd_sae)])
+                    if args.hostapd_sae_url:
+                        net_cmd.extend(["--hostapd-sae-url", str(args.hostapd_sae_url)])
+                    if args.hostapd_sae_sha256:
+                        net_cmd.extend(["--hostapd-sae-sha256", str(args.hostapd_sae_sha256)])
+                    if args.no_hostapd_sae:
+                        net_cmd.append("--no-hostapd-sae")
+                    subprocess.run(net_cmd, check=True)
+                    out_fw = net_fw
+    if (args.verify_only or args.mod_only) and not args.no_firmware:
+        if args.no_net:
+            out_fw = internal_base_fw if internal_base_fw.is_file() else legacy_base_fw
+        elif net_fw.is_file():
+            out_fw = net_fw
+        elif internal_base_fw.is_file():
+            out_fw = internal_base_fw
+        elif legacy_base_fw.is_file():
+            out_fw = legacy_base_fw
+        else:
+            out_fw = net_fw
+
+    if args.verify_only and not args.no_firmware:
+        verify_cmd = ["node", str(SAFE_UPDATER_VERIFY), str(out_fw), "--strict"]
+        if "DEVKIT_NET" in out_fw.name.upper():
+            verify_cmd.extend(["--allow-partition", "rootfs1"])
+        print(f"\n--- [Gate 4] Verify existing {out_fw.name} with Safe-Updater --strict ---")
+        subprocess.run(verify_cmd, check=True)
 
     if args.no_firmware:
         dt = round(time.perf_counter() - t0, 2)
@@ -763,7 +814,7 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
@@ -784,9 +835,11 @@ def main() -> None:
         ], check=True)
 
     dt = round(time.perf_counter() - t0, 2)
+    is_net_fw = "DEVKIT_NET" in out_fw.name.upper()
+    stock_note = "46/48 partitions 0-byte diff (+rootfs1 NET bridge)" if is_net_fw else "47/48 partitions 0-byte diff (internal --no-net base)"
     print("\n========================================================================")
-    print(f" ALL 5/5 DEVKIT GATES PASSED in {dt}s! (47/48 partitions 0-byte diff)")
-    print(f"   DevKit Base Firmware : {out_fw}")
+    print(f" ALL 5/5 DEVKIT GATES PASSED in {dt}s! ({stock_note})")
+    print(f"   Luminol Base Firmware: {out_fw}")
     print(f"   SD Core Runtime      : {out_mod}")
     print(f"   SD Explicit Mods Dir : {mods_out_dir}")
     print("========================================================================")

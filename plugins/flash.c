@@ -269,9 +269,6 @@ static int32_t s_ttl_burst_en = 0; /* 0 = stock TTL per-shot metering, 1 = fast 
 static int32_t s_fn2_en       = 0;
 
 /* Hook handles */
-static S5HookId      s_id_pwr_off    = S5_HOOK_INVALID_ID;
-static pwr_off_fn_t  s_next_pwr_off  = 0;
-
 static S5HookId      s_id_f120_dfd   = S5_HOOK_INVALID_ID;
 static f120_dfd_fn_t s_next_f120_dfd = 0;
 static S5KeyHandle   s_id_f120_afon  = S5_KEY_INVALID_HANDLE;
@@ -309,25 +306,32 @@ static inline uint32_t mem_read_u32(uint32_t va) {
 }
 
 static void mem_write_u16_dual(uint32_t va, uint16_t val) {
+    /* Patch Bank-0 cached VA ONLY (never double-write Bank-0 + uncached alias over live code!) */
     uint32_t lo = va & 0x7FFFFFFFu;
-    uint32_t hi = va | 0x80000000u;
     *(volatile uint16_t *)(uintptr_t)lo = val;
+    __asm__ volatile("dsb sy" ::: "memory");
     if (s_api) s_api->dcache_clean_inv(lo, 2u);
-    *(volatile uint16_t *)(uintptr_t)hi = val;
     if (s_api) s_api->icache_sync_smp(lo, 2u);
 }
 
-/* Always write 32-bit values via two 16-bit halfwords (strictly alignment-safe on 0x86xxxxxx!) */
+/* Alignment-safe live Thumb-2 32-bit patch: single-copy atomic STR on 4n sites,
+ * IRQ-masked STRH pair on 4n+2 sites, Bank-0 VA only + D/I-cache SMP sync! */
 static void mem_write_u32_dual(uint32_t va, uint32_t val) {
     uint32_t lo = va & 0x7FFFFFFFu;
-    uint32_t hi = va | 0x80000000u;
-    uint16_t hw1 = (uint16_t)(val & 0xFFFFu);
-    uint16_t hw2 = (uint16_t)(val >> 16);
-    *(volatile uint16_t *)(uintptr_t)lo        = hw1;
-    *(volatile uint16_t *)(uintptr_t)(lo + 2u) = hw2;
+    if ((lo & 3u) == 0u) {
+        *(volatile uint32_t *)(uintptr_t)lo = val;
+    } else {
+        uint16_t hw1 = (uint16_t)(val & 0xFFFFu);
+        uint16_t hw2 = (uint16_t)(val >> 16);
+        uint32_t cpsr = 0u;
+        __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+        *(volatile uint16_t *)(uintptr_t)lo        = hw1;
+        *(volatile uint16_t *)(uintptr_t)(lo + 2u) = hw2;
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+        if ((cpsr & 0x80u) == 0u)
+            __asm__ volatile("cpsie i" ::: "memory");
+    }
     if (s_api) s_api->dcache_clean_inv(lo, 4u);
-    *(volatile uint16_t *)(uintptr_t)hi        = hw1;
-    *(volatile uint16_t *)(uintptr_t)(hi + 2u) = hw2;
     if (s_api) s_api->icache_sync_smp(lo, 4u);
 }
 
@@ -471,8 +475,10 @@ static uint32_t ttl_decide_core_c(uint32_t ctx_r4, uint32_t is_out6) {
     s_ttl.last_amb_max = (uint16_t)amb_max;
     s_ttl.last_bright  = (uint8_t)bright_cnt;
 
-    /* 2. Lens focus distance (mm), filter signed < 50 (0, 1..49, 0x80000000..0xFFFFFFFF) */
-    int32_t raw_dist = *(const volatile int32_t *)(uintptr_t)ADDR_FOCUS_DIST;
+    /* 2. Lens focus distance (mm): only valid when electronic L-mount lens is attached (0x090C66D4 != 0).
+     *    Filter signed < 50 (0, 1..49, 0x80000000..0xFFFFFFFF). */
+    uint8_t lens_mounted = *(const volatile uint8_t *)(uintptr_t)0x090C66D4u;
+    int32_t raw_dist = lens_mounted ? *(const volatile int32_t *)(uintptr_t)ADDR_FOCUS_DIST : 0;
     uint32_t dist_mm = (raw_dist < 50) ? 0u : (uint32_t)raw_dist;
     s_ttl.last_dist_mm = (dist_mm > 0xFFFFu) ? 0xFFFFu : (uint16_t)dist_mm;
 
@@ -1941,28 +1947,32 @@ static void flash_restore_all(int is_hot_unload) {
     s_ttl_burst_en = 0;
     s_fn2_en       = 0;
 
+    /* On S5_DEINIT_UNLOAD, Core (s5_plugin_mgr.c) already removed all hooks owned by flash
+     * BEFORE invoking on_deinit; on S5_DEINIT_POWER_OFF, Core runs s5_hook_remove_all_poweroff()
+     * immediately afterwards. Clear local hook IDs so we never call hook_remove() on stale IDs! */
+    s_id_f120_dfd   = S5_HOOK_INVALID_ID;
+    s_next_f120_dfd = 0;
+    s_id_ttl_uart   = S5_HOOK_INVALID_ID;
+    s_next_ttl_uart = 0;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        s_id_mb[i]   = S5_HOOK_INVALID_ID;
+        s_next_mb[i] = 0;
+    }
+    s_id_fn2_phys   = S5_HOOK_INVALID_ID;
+    s_next_fn2_phys = 0;
+    s_id_fn2_disp   = S5_HOOK_INVALID_ID;
+    s_next_fn2_disp = 0;
+
     (void)ttl_apply(TTL_MODE_OFF, 1, 1);
     (void)fps_policy_apply(FPS_MODE_STOCK60);
     (void)burst_hooks_sync();
     (void)fn2_apply(0);
 
     if (is_hot_unload) {
-        if (s_api && s_id_pwr_off != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_id_pwr_off);
-            s_id_pwr_off   = S5_HOOK_INVALID_ID;
-            s_next_pwr_off = 0;
-        }
         /* Allow any in-flight Core 0/1/2 callbacks to drain before Arena zeroing */
         if (s_api && s_api->yield_ms)
             s_api->yield_ms(40u);
     }
-}
-
-static void flash_hook_power_off(void) {
-    pwr_off_fn_t next_fn = s_next_pwr_off;
-    flash_restore_all(0);
-    if (next_fn)
-        next_fn();
 }
 
 /* ============================================================================
@@ -2585,14 +2595,7 @@ static int flash_on_register(const S5PluginCtx *ctx) {
     s_ttl.use_focus_dist = 1u;
     s_f120.active        = 0xFFu;
 
-    /* 1. Hook warm-reboot dram_sleep ahead of Core teardown (dual safety with on_deinit!) */
-    if (api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)flash_hook_power_off,
-                         &s_id_pwr_off, (void **)&s_next_pwr_off) != S5_HOOK_OK) {
-        api->log_str("[flash] ERR: failed to hook power_off dram_sleep\n");
-        return -2;
-    }
-
-    /* 2. Register Luminol UI Tab: "闪光灯优化" -> "功能开关" / "参数调校" / "运行状态" / "使用帮助" */
+    /* 1. Register Luminol UI Tab (power-off dram_sleep teardown runs via Core ABI v3 on_deinit) */
     S5UiHandle l1 = api->ui_add_l1_tab("闪光灯优化", FOURCC_FLSH);
     if (l1 < 0) return -10;
 

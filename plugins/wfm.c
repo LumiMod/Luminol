@@ -96,9 +96,11 @@ typedef uint32_t (*avio_set_cfg_fn)(uint32_t ch, uint8_t *cfg);
 /* ============================================================================
  * Compact Relocatable Plugin State (.bss < 160 B — zero heap, zero libc)
  * ============================================================================ */
-static const S5SysSvc  *s_sys          = 0;
-static const S5HookSvc *s_hook         = 0;
-static const S5UiSvc   *s_ui           = 0;
+static const S5SysSvc   *s_sys          = 0;
+static const S5HookSvc  *s_hook         = 0;
+static const S5UiSvc    *s_ui           = 0;
+static const S5SchedSvc *s_sched        = 0;
+static S5SchedHandle     s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
 static S5HookId         s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
 static pb1_wfm_upd_fn   s_next_wfm_upd = 0;
 static S5HookId         s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
@@ -372,6 +374,13 @@ static void wfm_ensure_pb1_hook(void) {
     }
 }
 
+static void wfm_pb1_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
+    if (s_deinited) return;
+    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
+        wfm_ensure_pb1_hook();
+}
+
 /* ============================================================================
  * Optional Exterior OpenVG Graticule & IRE/Crosshair Ticks HUD
  * ============================================================================ */
@@ -381,11 +390,8 @@ static void wfm_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (!s_ui || s_deinited)
         return;
 
-    /* PB1 lazy-load / DMA-reload automatic self-heal (zero extra wakeups: refresh_ms == 0) */
-    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
-        wfm_ensure_pb1_hook();
-
-    /* Never draw an empty cyan border box when PB1 isn't hooked or HW scope isn't active */
+    /* Pure read-only OpenVG render pass (PB1 lazy-load / DMA-reload self-heal runs on
+     * uiTSK via s_pb1_timer, never patching I-cache inside eglSwapBuffers!). */
     if (!s_pb1_hooked || !s_hw_active || !s_graticule || !s_ui->gfx_fill_rrect)
         return;
     if (!wfm_should_show())
@@ -455,8 +461,9 @@ static uint32_t wfm_bl_set_vsc_cfg(uint32_t ch, uint8_t *cfg) {
 
 static void wfm_on_deinit(int allow_yield) {
     /* Pure-RAM idempotent teardown: ZERO RTOS IPC / SD I/O (safe inside dram_sleep!).
-     * Core automatically clears HUDs on shutdown/unload, and restoring 0x0727BEC2 to
-     * stock BL 0x0733E5C8 returns full hardware WFM ownership to Panasonic firmware. */
+     * On S5_DEINIT_UNLOAD, Core already removed all plugin hooks BEFORE on_deinit;
+     * on S5_DEINIT_POWER_OFF, Core runs s5_hook_remove_all_poweroff() right afterwards.
+     * Clear local hook IDs only so we never remove reallocated hook IDs! */
     s_deinited   = 1u;
     s_wfm_mode   = WFM_MODE_OFF;
     s_hw_active  = 0u;
@@ -465,27 +472,15 @@ static void wfm_on_deinit(int allow_yield) {
     s_last_type  = 0u;
     s5_dmb_sy();
 
-    int removed = 0;
-    if (s_hook && s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_upd);
-        s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
-        s_next_wfm_upd = 0;
-        s_pb1_hooked   = 0u;
-        removed = 1;
-    }
-    if (s_hook && s_hk_wfm_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_cfg);
-        s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
-        s_next_wfm_cfg = 0;
-        removed = 1;
-    }
-    if (s_hook && s_hk_vsc_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_vsc_cfg);
-        s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
-        s_next_vsc_cfg = 0;
-        removed = 1;
-    }
-    if (allow_yield && removed && s_sys && s_sys->yield_ms)
+    s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
+    s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
+    s_next_wfm_upd = 0;
+    s_pb1_hooked   = 0u;
+    s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+    s_next_wfm_cfg = 0;
+    s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+    s_next_vsc_cfg = 0;
+    if (allow_yield && s_sys && s_sys->yield_ms)
         s_sys->yield_ms(40u);
 }
 
@@ -563,9 +558,6 @@ static void wfm_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
 
-    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
-        wfm_ensure_pb1_hook();
-
     if (!s_pb1_hooked) {
         s5_str_append(buf, &pos, cap, "等待PB1(");
         s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
@@ -616,11 +608,13 @@ static void wfm_act_refresh(void *ctx) {
 static int wfm_on_register(const S5PluginCtx *ctx) {
     if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
-    s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
-    s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
+    s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
+    s_hook  = (const S5HookSvc  *)ctx->query_service(S5_SVC_HOOK,  1u);
+    s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
+    s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
     if (!s_sys || !s_hook || !s_ui)
         return -1;
+    s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
     s_wfm_mode     = WFM_MODE_OFF;
     s_wfm_size     = WFM_SZ_MED;
     s_wfm_pos      = WFM_POS_BR;
@@ -647,6 +641,8 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
     wfm_ensure_pb1_hook();
     (void)s_hook->hook_bl(VA_AVIO_WFM_CFG_BL, (void *)wfm_bl_set_wfm_cfg, &s_hk_wfm_cfg, (void **)&s_next_wfm_cfg);
     (void)s_hook->hook_bl(VA_AVIO_VSC_CFG_BL, (void *)wfm_bl_set_vsc_cfg, &s_hk_vsc_cfg, (void **)&s_next_vsc_cfg);
+    if (s_sched && s_sched->add_timer)
+        s_pb1_timer = s_sched->add_timer(250u, wfm_pb1_timer_cb, 0);
 
     /* 2. Register passive OpenVG exterior graticule HUD (0% idle wakeups). */
     static const S5UiHudSpec hud_spec = {
@@ -664,6 +660,11 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
     /* 3. Register Luminol L1 tab ("波形图", 9 items; rows 0..4 match baseline order) */
     S5UiHandle l1 = s_ui->add_l1_tab("波形图", FOURCC_WFM);
     if (l1 < 0) {
+        if (s_pb1_timer != S5_SCHED_INVALID_HANDLE && s_sched && s_sched->del_timer)
+            (void)s_sched->del_timer(s_pb1_timer);
+        if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_upd);
+        if (s_hk_wfm_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_cfg);
+        if (s_hk_vsc_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_vsc_cfg);
         wfm_on_deinit(1);
         return -10;
     }
@@ -732,6 +733,11 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
 
     for (uint32_t i = 0u; i < 9u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0) {
+            if (s_pb1_timer != S5_SCHED_INVALID_HANDLE && s_sched && s_sched->del_timer)
+                (void)s_sched->del_timer(s_pb1_timer);
+            if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_upd);
+            if (s_hk_wfm_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_cfg);
+            if (s_hk_vsc_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_vsc_cfg);
             wfm_on_deinit(1);
             return -11;
         }

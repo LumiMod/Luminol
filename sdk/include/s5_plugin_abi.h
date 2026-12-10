@@ -402,7 +402,8 @@ int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s
                             uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
 int      s5_plugin_unload(const char *name);
 void     s5_plugin_deinit_all(s5_deinit_reason_t reason);
-int32_t  s5_plugin_find_owner_by_pc(uintptr_t pc);
+int32_t     s5_plugin_find_owner_by_pc(uintptr_t pc);
+const char *s5_plugin_find_name_by_pc(uintptr_t pc);
 uint32_t s5_plugin_arena_free_bytes(void);
 void     s5_plugin_trace_push(char tag);
 void     s5_plugin_trace_clear(void);

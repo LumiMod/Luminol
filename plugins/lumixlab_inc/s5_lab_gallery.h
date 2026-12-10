@@ -131,11 +131,11 @@ static void lab_gal_bind_slot(LabGalState *g, uint8_t slot) {
     g->scanned_slot  = (sc->scanned && sc->items) ? slot : 0xFFu;
 }
 
-static void lab_gal_free(LabGalState *g) {
+static void lab_gal_free_ex(LabGalState *g, int call_heap_free) {
     if (!g) return;
     for (uint32_t s = 0u; s < 2u; ++s) {
         LabGalSlotCache *sc = &g->slot_cache[s];
-        if (sc->on_heap && sc->items && g->api && g->api->heap_free)
+        if (call_heap_free && sc->on_heap && sc->items && g->api && g->api->heap_free)
             g->api->heap_free(sc->items);
         sc->items        = 0;
         sc->item_cap     = 0u;
@@ -151,6 +151,14 @@ static void lab_gal_free(LabGalState *g) {
     g->last_scan_ms  = 0u;
     g->items_on_heap = 0u;
     g->scanned_slot  = 0xFFu;
+}
+
+static void lab_gal_free(LabGalState *g) {
+    lab_gal_free_ex(g, 1);
+}
+
+static void lab_gal_reset_poweroff(LabGalState *g) {
+    lab_gal_free_ex(g, 0);
 }
 
 static int lab_gal_ensure_buf(LabGalState *g) {

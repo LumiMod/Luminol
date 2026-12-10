@@ -4,7 +4,7 @@
  * lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin!
  *
  * Guarantees:
- *   1. Preserves 0x068C7274 -> B.W 0x070F8000 and all 5,144 B of the Safe-To-Flash v2 gate intact.
+ *   1. Preserves 0x068C7274 -> B.W 0x070F8000 and all 5,224 B of the Safe-To-Flash v2.1 gate intact.
  *   2. Encrypts modified [3]program & [7]postboot3 with 5-round AES-128-CBC, updates table SHA-256
  *      and outer CRC32, round-trip decrypt verifies, then MANDATORILY runs
  *      safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict.

@@ -133,7 +133,8 @@ jobs:
         if: steps.cfg.outputs.run_full_gate == 'true'
         run: |
           python3 tools/build_devkit.py --official /tmp/S5___V29.bin --sanitize-host
-          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs build/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1
           python3 tools/doctor.py
           python3 tools/run_qemu_suite.py --tier l2 --skip-doctor
 
@@ -199,7 +200,7 @@ jobs:
             echo "- \`mod_manifest.json\`：Core 与插件构建元数据（体积、栈用量、CRC32/SHA-256 与导出符号表）。"
             echo "- \`SHA256SUMS.txt\`：全部发布文件的 SHA-256 校验清单（与本页附件 1:1 对应，可用 \`sha256sum -c SHA256SUMS.txt\` 校验）。"
             echo ""
-            echo "> **关于首次刷机底座固件（\`S5___V29_DEVKIT_BASE.bin\`）**：因底座包内包含 47/48 原厂专有分区，为遵守版权合规不在公开 Release 中分发。首次部署请在本地备好松下官方 \`S5___V29.bin\` 后运行 \`python3 tools/build_devkit.py --official <path/to/S5___V29.bin>\` 生成（详参 \`docs/user/install-and-rescue.md\`）。"
+            echo "> **关于首次刷机底座固件（\`S5___V29_DEVKIT_NET.bin\`）**：因底座包内包含 46/48 原厂专有分区，为遵守版权合规不在公开 Release 中分发。首次部署请在本地备好松下官方 \`S5___V29.bin\` 后运行 \`python3 tools/build_devkit.py --official <path/to/S5___V29.bin>\` 生成（详参 \`docs/user/install-and-rescue.md\`）。"
             echo ""
             if [ "$RUN_FULL_GATE" = "true" ]; then
               echo "- **发版校验**：已通过完整 5-Gate 底座构建、Safe-Updater v2.1 \`--strict\`、ASan/UBSan Host 单测与全量 L2 QEMU 回归。"
@@ -238,4 +239,4 @@ jobs:
 
       - name: Clean up temporary firmware binaries
         if: always() && steps.cfg.outputs.run_full_gate == 'true'
-        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin
+        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_NET.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin

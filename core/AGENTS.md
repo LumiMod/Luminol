@@ -19,7 +19,7 @@ Applies when editing `core/*` or `sdk/*`. Read [`../AGENTS.md`](../AGENTS.md) fi
    - All load-failure and unload rollback paths MUST go through unified `plg_release_all_owners()` (including `s5_net_release_owner`).
    - `s5_devlink_init()` runs AFTER `s5_plugin_mgr_load_list()` and `s5_plugin_notify_config_ready()`.
 6. **SoftFP ABI, Zero-BLX, Tight Stack**: Core compiles with `-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=softfp` (never `hard`, no `libm` calls); keep control/hot-path code lean and never introduce VLA or `> 1,024 B` stack frames in Core/SDK. Stage-1 Loader (`loader/`) stays Zero-FPU (`+nofp`).
-7. **Power-Off (`dram_sleep @ 0x0644F9BE`) Safety**: SD FS is already unmounted when `dram_sleep` fires. `core_shutdown()` and `*_shutdown()` MUST be pure-RAM (`0 ms`, zero SD I/O, zero RTOS semaphore waits).
+7. **Power-Off (`dram_sleep @ 0x0644F9BE`) Safety**: SD FS is already unmounted when `dram_sleep` fires. `core_hook_power_off()` and all `*_shutdown_poweroff()` paths MUST be strictly pure-RAM (`0 ms`, zero SD I/O, zero RTOS sleeps/semaphores, zero `heap_free` locks); normal hot-unload / cold-reboot uses `core_shutdown()` and `*_shutdown()` for full quiescing teardown.
 
 ## Mandatory Verification After Core/SDK Edits
 

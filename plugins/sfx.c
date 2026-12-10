@@ -80,9 +80,6 @@ typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
 static const S5CoreApi *s_api = 0;
 static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
 
-static S5HookId         s_hk_power_off   = S5_HOOK_INVALID_ID;
-static power_off_fn     s_next_power_off = 0;
-
 /* Single 4 KiB 64B-aligned (Cortex-A7 L1 D-Cache line) DMA streaming chunk buffer */
 static uint8_t          s_io_chunk[SFX_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
@@ -724,14 +721,8 @@ static void sfx_persist_now(int flush_if_open) {
 }
 
 /* ============================================================================
- * Lifecycle Hooks (Warm-Reboot dram_sleep + DevLink Hot-Unload deinit)
+ * Lifecycle Hooks (Warm-Reboot dram_sleep + DevLink Hot-Unload via Core ABI v3 on_deinit)
  * ============================================================================ */
-
-static void hook_sfx_power_off(void) {
-    sfx_restore_all_stock_ram(0);
-    if (s_next_power_off)
-        s_next_power_off();
-}
 
 /* ============================================================================
  * Declarative UI Callbacks
@@ -977,31 +968,7 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     /* 1. Snapshot stock 28-slot sound table (silence & PCM allocated lazily via Core DRAM heap) */
     sfx_snapshot_stock();
 
-    /* 1B. Restore pure-RAM persisted flags from unified A/B KV (0 SD I/O on boot critical path!
-     *     Persisted custom WAVs & auto-load scan are hydrated off-path via s5_sched in on_config_ready.) */
-    if (s_kv != S5_KV_INVALID_HANDLE) {
-        int32_t v = 0;
-        if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
-            s_mute_focus = v ? 1 : 0;
-        if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
-            s_auto_load = v ? 1 : 0;
-        uint32_t saved_mask = 0u;
-        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK)
-            s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
-        if (s_mute_focus) {
-            for (uint32_t id = 1u; id <= 3u; ++id)
-                sfx_sync_slot_hw(id);
-        }
-    }
-
-    /* 2. Hook 0x0644F9BE (dram_sleep) ahead of Core teardown to guarantee stock restore */
-    if (s_api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)hook_sfx_power_off,
-                           &s_hk_power_off, (void **)&s_next_power_off) != S5_HOOK_OK) {
-        s_api->log_str("[sfx] WARN: power_off hook failed\n");
-        return -2;
-    }
-
-    /* 4. Register Luminol UI tab: "提示音" -> "对焦与全局" / "28槽管理" */
+    /* 2. Register Luminol UI tab FIRST so UI failure never leaves mutated 0x06E35100 sound slots! */
     S5UiHandle l1 = s_api->ui_add_l1_tab("提示音", FOURCC_SFX);
     if (l1 < 0) return -10;
 
@@ -1079,6 +1046,23 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     for (uint32_t i = 0u; i < 5u; ++i) {
         if (s_api->ui_register_item(l2_slots, &slot_items[i]) < 0)
             return -21;
+    }
+
+    /* 3. Restore pure-RAM persisted flags from unified A/B KV AFTER UI registration succeeds
+     *    (warm-reboot dram_sleep teardown runs cleanly via Core ABI v3 on_deinit(S5_DEINIT_POWER_OFF)). */
+    if (s_kv != S5_KV_INVALID_HANDLE) {
+        int32_t v = 0;
+        if (api->kv_get_i32(s_kv, "_ui.1", &v) == S5_KV_OK)
+            s_mute_focus = v ? 1 : 0;
+        if (api->kv_get_i32(s_kv, "_ui.2", &v) == S5_KV_OK)
+            s_auto_load = v ? 1 : 0;
+        uint32_t saved_mask = 0u;
+        if (api->kv_get_u32(s_kv, "slots", &saved_mask) == S5_KV_OK)
+            s_slot_mask = saved_mask & ((1u << SFX_SLOT_COUNT) - 1u);
+        if (s_mute_focus) {
+            for (uint32_t id = 1u; id <= 3u; ++id)
+                sfx_sync_slot_hw(id);
+        }
     }
 
     s_api->trace_push('S');

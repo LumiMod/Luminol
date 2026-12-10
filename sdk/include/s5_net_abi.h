@@ -304,6 +304,7 @@ typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
 void s5_net_init(void);
 void s5_net_prepare_shutdown(void);
 void s5_net_shutdown(void);
+void s5_net_shutdown_poweroff(void);
 void s5_net_release_owner(int32_t owner_slot);
 int  s5_net_set_enabled(int enable);
 int  s5_net_is_enabled(void);

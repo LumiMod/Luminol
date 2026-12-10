@@ -13,7 +13,7 @@
  *            - 23 个不可解锁硬锁分区（loader1~3, storage, postboot2/4, dram_sleep, eep_*,
  *              history, lens_hist, fileinfo, ninsho_db, koutei_kao, wifi_info, menu_save, zboot, dtb, usbcharge）
  *            - 24 个受限分区（默认拦截；仅可通过 --allow-partition <name,...> 显式白名单放行，且强制校验头魔数/LOAD 段表）
- *       4. 03_program.bin 5 处更新器守卫 + 47 个核心保护区 (~1.97 MB，覆盖 RTOS 内核/IRQ/SMP、事件 125 生产者、
+ *       4. 03_program.bin 5 处更新器守卫 + 48 个核心保护区 (1,965,678 B，覆盖 RTOS 内核/IRQ/SMP、事件 125 生产者、
  *          Phase C 校准保活与 EEPROM 管理器/哨兵表、加解密/NAND/SD 驱动、.data 镜像与 24B 活代码缺口) +
  *          3 处必检开关 + 0x0681E9DE==0xE009 Bug 拦截 + 机内硬门禁完整性校验（默认强制，支持 --allow-no-gate 显式放行原厂门禁）。
  *
@@ -137,7 +137,7 @@ const V29_PARTITION_MAGIC_CHECKS = new Map([
   [44, { label: 'hm_d_nw_sng "CDNN" 魔数 (0x067E087C 强检)',       off: 0x00, bytes: Buffer.from('43444e4e', 'hex') }],
 ]);
 
-// 官方 V2.9 03_program.bin 中 47 个核心受保护代码/数据区间（合计 1,965,682 B）
+// 官方 V2.9 03_program.bin 中 48 个核心受保护代码/数据区间（合计 1,965,678 B）
 const V29_PROTECTED_PROGRAM_REGIONS = [
   { name: 'rtos_boot_vectors_pre_ver',        desc: 'ARM 异常向量、EEPROM 模板与早启动初始化 (0x063B0000 机身版本前)', lo: 0x06280000, hi: 0x063B0000, sha256: 'c651a8f9443a363b65ec831ba50da3550087e54ad2e2b287fbb33ce152e618c5' },
   { name: 'rtos_boot_early_post_ver',         desc: 'RTOS 早启动初始化 (0x063B0004 机身版本后)',                       lo: 0x063B0004, hi: 0x063C88AE, sha256: '64b7dd938d940b5319e10948898fa7c80f54909f1d9cd877374edd57f5971ad2' },
@@ -645,7 +645,7 @@ function main() {
     }
     if (guardOk) ok(`全部 ${V29_UPDATER_GUARDS.length} 处官方 V2.9 更新器结构守卫完整`);
 
-    // 3.2 核验全部 47 个核心受保护区间 (1,965,682 B)
+    // 3.2 核验全部 48 个核心受保护区间 (1,965,678 B)
     let protectedOk = 0;
     let protectedBytes = 0;
     for (const reg of V29_PROTECTED_PROGRAM_REGIONS) {

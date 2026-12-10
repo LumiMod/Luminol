@@ -1170,22 +1170,33 @@ static void vp_unhook_id(S5HookId *id) {
     }
 }
 
-static void vp_on_deinit_reason(s5_deinit_reason_t reason) {
+static void vp_on_deinit_reason(s5_deinit_reason_t reason, int remove_hooks) {
     /* 1. Stop new work immediately */
     s_committed      = 0u;
     s_deinited       = 1u;
     s_latched_br_idx = (uint32_t)VP_BR_200M;
     s5_dmb_sy();
 
-    /* 2. Disarm 3K Open Gate detours + heal timer + LV hook & remove all 6 base hooks FIRST
-     *    (keep s_next_* valid while draining any in-flight callbacks) */
-    vp_og3k_teardown_detours();
-    vp_unhook_id(&s_hk_limit);
-    vp_unhook_id(&s_hk_allow);
-    vp_unhook_id(&s_hk_menu);
-    vp_unhook_id(&s_hk_prof);
-    vp_unhook_id(&s_hk_rc12);
-    vp_unhook_id(&s_hk_bps);
+    /* 2. Disarm 3K Open Gate detours + heal timer + LV hook & detach base hooks FIRST.
+     *    On Core-driven S5_DEINIT_UNLOAD, s5_plugin_mgr.c ALREADY removed all plugin-owned
+     *    hooks BEFORE invoking on_deinit (remove_hooks == 0 -> clear local IDs only!).
+     *    On partial init-failure rollback (vp_on_deinit) or POWER_OFF, remove_hooks == 1. */
+    vp_og3k_teardown_detours(remove_hooks);
+    if (remove_hooks) {
+        vp_unhook_id(&s_hk_limit);
+        vp_unhook_id(&s_hk_allow);
+        vp_unhook_id(&s_hk_menu);
+        vp_unhook_id(&s_hk_prof);
+        vp_unhook_id(&s_hk_rc12);
+        vp_unhook_id(&s_hk_bps);
+    } else {
+        s_hk_limit = S5_HOOK_INVALID_ID;
+        s_hk_allow = S5_HOOK_INVALID_ID;
+        s_hk_menu  = S5_HOOK_INVALID_ID;
+        s_hk_prof  = S5_HOOK_INVALID_ID;
+        s_hk_rc12  = S5_HOOK_INVALID_ID;
+        s_hk_bps   = S5_HOOK_INVALID_ID;
+    }
     s_hooks_ok = 0u;
 
     /* 3. Bounded quiescence drain of in-flight hook callbacks.
@@ -1199,9 +1210,9 @@ static void vp_on_deinit_reason(s5_deinit_reason_t reason) {
                 s5_cpu_yield();
             s5_dmb_sy();
         }
-        /* One 2ms grace yield if any 3K Open Gate mid-function detour was active */
+        /* Grace yield if any 3K Open Gate mid-function detour was active */
         if (s_og3k_ever_touched && s_api && s_api->yield_ms)
-            s_api->yield_ms(2u);
+            s_api->yield_ms(10u);
     } else {
         for (uint32_t spin = 0u; s_active_cbs != 0u && spin < 65536u; ++spin) {
             s5_cpu_yield();
@@ -1211,8 +1222,13 @@ static void vp_on_deinit_reason(s5_deinit_reason_t reason) {
 
     /* 4. Restore touched firmware RAM state back to 100% stock ONLY when anchors & commit were valid.
      *    Re-sweep LV hook & heal timer after drain to prevent any late re-arm during POWER_OFF. */
-    vp_unhook_id(&s_hk_lv);
-    vp_og3k_update_heal_timer(0u);
+    if (remove_hooks) {
+        vp_unhook_id(&s_hk_lv);
+        vp_og3k_update_heal_timer(0u);
+    } else {
+        s_hk_lv = S5_HOOK_INVALID_ID;
+        s_og3k_heal_tmr = S5_SCHED_INVALID_HANDLE;
+    }
     if (s_core_valid) {
         vp_og3k_sync_state(2);
     }
@@ -1236,7 +1252,8 @@ static void vp_on_deinit_reason(s5_deinit_reason_t reason) {
 }
 
 static void vp_on_deinit(void) {
-    vp_on_deinit_reason(S5_DEINIT_UNLOAD);
+    /* Partial init-failure rollback: hooks were NOT yet detached by Core, so remove them now! */
+    vp_on_deinit_reason(S5_DEINIT_UNLOAD, 1);
 }
 
 /* ========================= Luminol Declarative UI Callbacks ========================= */
@@ -1693,7 +1710,9 @@ static int vp_on_register(const S5PluginCtx *ctx) {
 
 static void vp_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
-    vp_on_deinit_reason(reason);
+    /* Core already detached owned hooks/timers on S5_DEINIT_UNLOAD, and handles
+     * pure-RAM lock-free teardown on S5_DEINIT_POWER_OFF (dram_sleep). */
+    vp_on_deinit_reason(reason, 0);
 }
 
 static const S5PluginDesc g_vp_desc = {

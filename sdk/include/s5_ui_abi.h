@@ -351,11 +351,13 @@ int  s5_ui_is_cb_active(void);
 
 /* Internal Core <-> UI Manager API (linked into S5_DEVKIT.BIN) */
 void       s5_ui_init(void);
+void       s5_ui_install_phys_gate_hook(void);
 void       s5_ui_install_hooks(void);
 void       s5_ui_set_loading_owner(int32_t owner_slot);
 void       s5_ui_rollback_owner(int32_t owner_slot);
 void       s5_ui_finalize_boot(void);
 void       s5_ui_shutdown(void);
+void       s5_ui_shutdown_poweroff(void);
 
 S5UiHandle s5_ui_add_l1_tab(const char *title, uint32_t plugin_fourcc);
 S5UiHandle s5_ui_add_l2_tab(S5UiHandle l1_tab, const char *title);

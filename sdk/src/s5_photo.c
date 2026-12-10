@@ -412,11 +412,9 @@ static void photo_poll_heal_internal(int from_poll) {
         (void)s5_hook_remove(s_hk_exif_sw);
         s_hk_exif_sw = S5_HOOK_INVALID_ID;
     }
-    int32_t saved_owner = s_photo_loading_owner;
-    s5_hook_set_loading_owner(-1);
+    /* Core-owned hook: hook_resolve_owner() auto-assigns -1 without mutating s_hook_loading_owner */
     (void)s5_hook_bl(S5_VA_PB3_EXIF_SW_CALL, (void *)photo_hook_exif_sw,
                      &s_hk_exif_sw, (void **)&s_next_exif_sw);
-    s5_hook_set_loading_owner(saved_owner);
 #else
     (void)from_poll;
 #endif
@@ -505,6 +503,33 @@ void s5_photo_shutdown(void) {
     s_next_dag_alt    = 0;
     s_next_exif_sw    = 0;
     s5_cdu_lock_release(&s_cdu_lock);
+}
+
+void s5_photo_shutdown_poweroff(void) {
+    /* Non-blocking dram_sleep power-off teardown: bounded wait for idle ticket lock, zero yield_ms */
+    for (uint32_t sp = 0u; sp < 1024u && s_cdu_lock.now != s_cdu_lock.next; ++sp) {
+        s5_cpu_yield();
+    }
+    __builtin_memset(s_slots, 0, sizeof(s_slots));
+    s_active_count      = 0u;
+    s_dag_refcount      = 0u;
+    s_exif_cb_count     = 0u;
+    s_exif_sw_pub       = 0u;
+    s_exif_dyn_raw[0]   = '\0';
+    s_exif_dyn_clean[0] = '\0';
+    s5_dmb_sy();
+    s_pass._slot      = -1;
+    s_hooks_installed = 0u;
+    s_hk_cdu_a        = S5_HOOK_INVALID_ID;
+    s_hk_cdu_b        = S5_HOOK_INVALID_ID;
+    s_hk_dag_norm     = S5_HOOK_INVALID_ID;
+    s_hk_dag_alt      = S5_HOOK_INVALID_ID;
+    s_hk_exif_sw      = S5_HOOK_INVALID_ID;
+    s_next_cdu_a      = 0;
+    s_next_cdu_b      = 0;
+    s_next_dag_norm   = 0;
+    s_next_dag_alt    = 0;
+    s_next_exif_sw    = 0;
 }
 
 void s5_photo_set_loading_owner(int32_t owner_slot) {

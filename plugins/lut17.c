@@ -4268,7 +4268,7 @@ static void lut17_on_photo_pass(void *ctx, S5PhotoPass *pass) {
 
 /* Hot-unload & warm-reboot cleanup: signal unload -> detach Photo effect (drains CDU & drops DAG refcount) ->
  * drain any active UI reconfig/rebake -> shutdown SMP workers -> restore LV Slot 1 -> free heap if quiescent */
-static void lut17_on_deinit(void) {
+static void lut17_on_deinit(s5_deinit_reason_t reason) {
     s_unloading         = 1u;
     s_rescan_due        = 0u;
     s_enabled           = 0;
@@ -4278,6 +4278,21 @@ static void lut17_on_deinit(void) {
     s_smp.shutting_down = 1u;
     s_smp.running       = 0u;
     s5_dsb_sy();
+
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM slot restore only —
+     * NEVER sleep (yield_ms), join SMP workers, invoke AVIO IPC (0x066AE6BD), or call heap_free! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_hb_timer    = S5_SCHED_INVALID_HANDLE;
+        s_act_h       = S5_KEY_INVALID_HANDLE;
+        s_key_h       = S5_KEY_INVALID_HANDLE;
+        s_photo_h     = S5_PHOTO_INVALID_HANDLE;
+        s_lut_ready   = 0u;
+        s_lut_is_mono = 0u;
+        s5_lv_lut_restore_slot1(&s_lv);
+        s_lv.applied  = 0u;
+        s5_dmb_sy();
+        return;
+    }
 
     if (s_hb_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
         (void)s_api->sched_del_timer(s_hb_timer);
@@ -5830,8 +5845,8 @@ static void lut17_on_config_ready(const S5PluginCtx *ctx) {
 }
 
 static void lut17_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
-    (void)ctx; (void)reason;
-    lut17_on_deinit();
+    (void)ctx;
+    lut17_on_deinit(reason);
 }
 
 static const S5PluginDesc g_lut17_desc = {

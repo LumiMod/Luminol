@@ -518,7 +518,7 @@ static __attribute__((noinline)) int test_t12_hi_regs_rtos(int allow_yield) {
         "vstmia  r4!, {d24-d31}\n\t"
         "vpop    {d16-d31}\n\t"
         :: "r"(s_hi_in), "r"(s_hi_out), "r"(yield_fn)
-        : "r0", "r1", "r2", "r3", "r4", "ip", "lr", "cc", "memory"
+        : "r0", "r1", "r2", "r3", "r4", "ip", "lr", "q0", "q1", "q2", "q3", "cc", "memory"
     );
 
     uint32_t bad = 0u;
@@ -691,17 +691,18 @@ static volatile uint32_t s_run_busy = 0u;
 
 static void neontst_on_deinit(s5_deinit_reason_t reason) {
     s_pb3_armed = 0;
+    s_id_pb3    = S5_HOOK_INVALID_ID;
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_hook && s_id_pb3 != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_id_pb3);
-        s_id_pb3   = S5_HOOK_INVALID_ID;
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): NEVER call yield_ms or hook_remove! */
+    if (reason == S5_DEINIT_POWER_OFF) {
         s_next_pb3 = 0;
-        if (reason == S5_DEINIT_UNLOAD && s_sys && s_sys->yield_ms)
-            s_sys->yield_ms(40u);
+        return;
     }
+    /* On S5_DEINIT_UNLOAD, Core already removed s_id_pb3 via s5_hook_remove_owner() */
     for (uint32_t w = 0u; s_run_busy != 0u && w < 200u; w += 2u) {
         if (s_sys && s_sys->yield_ms) s_sys->yield_ms(2u);
     }
+    s_next_pb3 = 0;
 }
 
 static int neontst_pb3_hook(uint32_t image_id, unsigned char *desc) {
@@ -820,7 +821,6 @@ static void fmt_progress(void *ctx, char *buf, uint32_t cap) {
 
 static void fmt_regs(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    try_attach_pb3();
     uint32_t pos = 0u;
     if (!s_regs_valid) {
         str_append(buf, &pos, cap, "未探测 (运行T00)");
@@ -845,9 +845,7 @@ static int neontst_on_register(const S5PluginCtx *ctx) {
     if (!s_sys || !s_hook || !s_fs || !s_ui)
         return -1;
 
-    /* Best-effort attach to 07_postboot3 (does nothing until user arms s_pb3_armed!) */
-    try_attach_pb3();
-
+    /* Register UI FIRST so partial init failure never leaks PB3 hooks! */
     S5UiHandle l1 = s_ui->add_l1_tab("NEON测试", FOURCC_NEON);
     if (l1 < 0) return -2;
 
@@ -886,6 +884,9 @@ static int neontst_on_register(const S5PluginCtx *ctx) {
     if (s_ui->register_item(l1, &it_regs) < 0) return -13;
     if (s_ui->register_item(l1, &it_pb3)  < 0) return -14;
     if (s_ui->register_item(l1, &it_rst)  < 0) return -15;
+
+    /* Best-effort attach to 07_postboot3 AFTER UI succeeds (does nothing until armed!) */
+    try_attach_pb3();
 
     s_sys->log_str("[neontst] ready (Native ABI v3, crash-safe per-test SD log)\n");
     return 0;

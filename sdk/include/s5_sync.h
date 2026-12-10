@@ -66,6 +66,22 @@ static inline void s5_mutex_lock(S5TaskMutex *m) {
 #endif
 }
 
+static inline int s5_mutex_trylock_bounded(S5TaskMutex *m, uint32_t max_spins) {
+#ifndef S5_HOST_TEST
+    for (uint32_t i = 0u; i <= max_spins; ++i) {
+        if (__sync_lock_test_and_set(&m->locked, 1u) == 0u) {
+            s5_sync_dmb();
+            return 1;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return 0;
+#else
+    (void)m; (void)max_spins;
+    return 1;
+#endif
+}
+
 static inline void s5_mutex_unlock(S5TaskMutex *m) {
 #ifndef S5_HOST_TEST
     s5_sync_dmb();

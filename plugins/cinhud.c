@@ -41,7 +41,9 @@
 #define VA_LUT_SLOT_U8              0x08CC576Au
 #define VA_VA_LCD_EN_U8             0x08CC576Bu
 
-#define VA_BATT_ADC_U16             0x062A9200u /* u16: 10 mV / count */
+#define VA_BATT_ADC_U16             0x062A9200u /* u16: raw 10-bit SAR ADC (0..1023) body battery */
+#define VA_AC_DC_ADC_U16            0x062A9218u /* u16: raw 10-bit SAR ADC (>963 => AC/DC coupler) */
+#define VA_GRIP_BATT_ADC_U16        0x062A922Cu /* u16: raw 10-bit SAR ADC (0..1023) grip battery */
 #define VA_TEMP_MAIN_K_U16          0x062A9222u /* u16: Main/CMOS Kelvin fallback */
 #define VA_TEMP_BATT_K_U16          0x062A9226u /* u16: Body battery Kelvin */
 #define VA_TEMP_GRIP_K_U16          0x062A9230u /* u16: Grip battery Kelvin */
@@ -426,12 +428,22 @@ static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode, int is
 static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_vid, int is_rec) {
     if (vw < 64 || vh < 64)
         return;
-    /* 1. Battery voltage (10 mV/count @ 0x062A9200) */
-    uint16_t batt_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    /* 1. Power source: AC/DC coupler (0x062A9218 > 963), else max(body, grip) 10-bit SAR ADC (0..1023) */
+    uint16_t ac_raw   = s5_mmio_rd16(VA_AC_DC_ADC_U16);
+    uint16_t body_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    uint16_t grip_raw = s5_mmio_rd16(VA_GRIP_BATT_ADC_U16);
+    uint16_t batt_raw = body_raw;
+    if (grip_raw >= 400u && grip_raw <= 1023u &&
+        (batt_raw < 400u || batt_raw > 1023u || grip_raw > batt_raw))
+        batt_raw = grip_raw;
     char batt_str[8];
     uint8_t  batt_cid = S5_UI_COL_MUTED;
     uint32_t batt_dot = RGBA_DOT_MUTED;
-    if (batt_raw >= 400u && batt_raw <= 1200u) {
+    if (ac_raw > 963u && ac_raw <= 1023u) {
+        batt_str[0] = 'A'; batt_str[1] = 'C'; batt_str[2] = '\0';
+        batt_cid = S5_UI_COL_GREEN;
+        batt_dot = RGBA_DOT_GREEN;
+    } else if (batt_raw >= 400u && batt_raw <= 1023u) {
         uint32_t volts = batt_raw / 100u;
         uint32_t cvolts = batt_raw % 100u;
         uint32_t p = 0u;
