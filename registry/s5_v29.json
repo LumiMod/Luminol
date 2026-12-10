@@ -204,6 +204,13 @@
     { "name": "s5_fw_wlan_pwr_rail",      "domain": "program",   "addr": "0x06745B84", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t on", "group": "hw" },
     { "name": "s5_fw_icc_write",          "domain": "program",   "addr": "0x068DA728", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t dst_ch_id, const void *buf, uint32_t len, int32_t timeout", "group": "ipc" },
     { "name": "s5_fw_icc_reg_cb",         "domain": "program",   "addr": "0x068DA7B0", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t local_ch_id, void *cb", "group": "ipc" },
+    { "name": "s5_fw_gps_apply_16b",      "domain": "program",   "addr": "0x066F0D72", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "const uint8_t *pkt16", "group": "gps" },
+    { "name": "s5_fw_clock_set_dst",      "domain": "program",   "addr": "0x064642EA", "isa": "thumb", "kind": "func", "ret": "void",     "args": "uint8_t dst", "group": "clock" },
+    { "name": "s5_fw_clock_tz_to_area",   "domain": "program",   "addr": "0x06795AD8", "isa": "thumb", "kind": "func", "ret": "uint8_t",  "args": "int16_t tz_offset_min", "group": "clock" },
+    { "name": "s5_fw_clock_sync_exif_tz", "domain": "program",   "addr": "0x06795E7C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "clock" },
+    { "name": "s5_fw_clock_set_local",    "domain": "program",   "addr": "0x0685FF0E", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const void *dt12", "group": "clock" },
+    { "name": "s5_fw_clock_refresh_local","domain": "program",   "addr": "0x0686003C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "clock" },
+    { "name": "s5_fw_clock_set_utc",      "domain": "program",   "addr": "0x06860286", "isa": "thumb", "kind": "func", "ret": "void",     "args": "const void *dt12, uint8_t area_idx", "group": "clock" },
 
     { "name": "s5_fw_text_create_path",     "domain": "postboot1", "addr": "0x072A09B6", "isa": "thumb", "kind": "func", "ret": "uint32_t",         "args": "const uint8_t *desc, const char *utf8", "group": "gfx" },
     { "name": "s5_fw_text_release_path",    "domain": "postboot1", "addr": "0x072A09BE", "isa": "thumb", "kind": "func", "ret": "void",             "args": "uint32_t path", "group": "gfx" },
@@ -244,7 +251,12 @@
     { "name": "s5_var_lens_force_flash",  "domain": "dram_bss",  "addr": "0x08AA96F4", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "hw" },
     { "name": "s5_var_high_cap_flag",     "domain": "dram_bss",  "addr": "0x08AB18AB", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "hw" },
     { "name": "s5_var_sound_table",       "domain": "program",   "addr": "0x06E35100", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 224, "group": "audio" },
-    { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" }
+    { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" },
+    { "name": "s5_var_gps_valid",         "domain": "dram_bss",  "addr": "0x08CC1E7E", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "gps" },
+    { "name": "s5_var_home_area_ram",     "domain": "dram_bss",  "addr": "0x08CC637E", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "clock" },
+    { "name": "s5_var_home_dst_ram",      "domain": "dram_bss",  "addr": "0x08CC637F", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "clock" },
+    { "name": "s5_var_home_area_eep",     "domain": "program",   "addr": "0x062B08FE", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "clock" },
+    { "name": "s5_var_home_dst_eep",      "domain": "program",   "addr": "0x062B08FF", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "clock" }
   ],
   "hooks": [
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },

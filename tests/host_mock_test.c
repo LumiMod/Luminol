@@ -21,6 +21,8 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../plugins/lumixlab_inc/s5_lab_http.h"
+#include "../plugins/lumixlab_inc/s5_lab_gps.h"
+#include "../plugins/lumixlab_inc/s5_lab_clk.h"
 #pragma GCC diagnostic pop
 #include "../plugins/burst_inc/s5_burst_logic.h"
 
@@ -4168,6 +4170,305 @@ static void test_burst_logic(void) {
     assert(s5_fw_rtos_twai_sem(0x138u, 0) == 0);
 }
 
+static void test_lab_gps_geotagging(void) {
+    LabGpsState g;
+    lab_gps_init(&g);
+    s_lab_gps_host_apply_calls = 0u;
+    s_lab_gps_host_clear_calls = 0u;
+    s_lab_gps_host_valid       = 0u;
+
+    /* 1. BLE 16B parser: Tokyo Station (35.6812362N, 139.7671248E, alt=12m) */
+    uint8_t ble_raw[16];
+    uint8_t out16[16] __attribute__((aligned(4)));
+    LabGpsFix fix;
+    s5_wr_u32le(ble_raw + 0u,  1450000000u);
+    s5_wr_u32le(ble_raw + 4u,  (uint32_t)356812362);
+    s5_wr_u32le(ble_raw + 8u,  (uint32_t)1397671248);
+    s5_wr_u16le(ble_raw + 12u, (uint16_t)12);
+    ble_raw[14] = 'A';
+    ble_raw[15] = 0xFFu; /* pad must be normalized to 0 */
+    assert(lab_gps_parse_ble16(ble_raw, 16u, out16, &fix) == 0);
+    assert(fix.epoch_sec == 1450000000u && fix.lat_1e7 == 356812362 &&
+           fix.lon_1e7 == 1397671248 && fix.alt_m == 12 && out16[14] == 'A' && out16[15] == 0u);
+
+    /* Reject truncated, status != 'A', Null Island (0,0), out-of-range, INT32_MIN, epoch wrap */
+    assert(lab_gps_parse_ble16(ble_raw, 15u, out16, &fix) < 0);
+    ble_raw[14] = 'V';
+    assert(lab_gps_parse_ble16(ble_raw, 16u, out16, &fix) < 0);
+    ble_raw[14] = 'A';
+    uint8_t null_island[16] = { 0 };
+    s5_wr_u32le(null_island + 0u, 1450000000u);
+    null_island[14] = 'A';
+    assert(lab_gps_parse_ble16(null_island, 16u, out16, &fix) < 0);
+
+    uint8_t bad_lat[16];
+    memcpy(bad_lat, ble_raw, 16u);
+    s5_wr_u32le(bad_lat + 4u, (uint32_t)900000001);
+    assert(lab_gps_parse_ble16(bad_lat, 16u, out16, &fix) < 0);
+    s5_wr_u32le(bad_lat + 4u, 0x80000000u); /* INT32_MIN */
+    assert(lab_gps_parse_ble16(bad_lat, 16u, out16, &fix) < 0);
+
+    uint8_t bad_lon[16];
+    memcpy(bad_lon, ble_raw, 16u);
+    s5_wr_u32le(bad_lon + 8u, (uint32_t)(-1800000001));
+    assert(lab_gps_parse_ble16(bad_lon, 16u, out16, &fix) < 0);
+
+    uint8_t bad_epoch[16];
+    memcpy(bad_epoch, ble_raw, 16u);
+    s5_wr_u32le(bad_epoch + 0u, LAB_GPS_EPOCH_MAX + 1u);
+    assert(lab_gps_parse_ble16(bad_epoch, 16u, out16, &fix) < 0);
+
+    /* Boundary values: (-90.0, -180.0) & epoch == LAB_GPS_EPOCH_MAX must succeed */
+    uint8_t edge[16];
+    s5_wr_u32le(edge + 0u, LAB_GPS_EPOCH_MAX);
+    s5_wr_u32le(edge + 4u, (uint32_t)(-LAB_GPS_LAT_MAX_1E7));
+    s5_wr_u32le(edge + 8u, (uint32_t)(-LAB_GPS_LON_MAX_1E7));
+    s5_wr_u16le(edge + 12u, (uint16_t)(int16_t)-50);
+    edge[14] = 'A';
+    edge[15] = 0u;
+    assert(lab_gps_parse_ble16(edge, 16u, out16, &fix) == 0);
+    assert(fix.lat_1e7 == -900000000 && fix.lon_1e7 == -1800000000 && fix.alt_m == -50);
+
+    /* 2. USB-C PTP 30B parser: '4' (network) -> 'A' normalization & 'V' rejection */
+    uint8_t ptp30[30];
+    memset(ptp30, 0, sizeof(ptp30));
+    s5_wr_u32le(ptp30 + 0u,  LAB_GPS_PTP_TAG_CHANGE);
+    s5_wr_u32le(ptp30 + 4u,  22u);
+    s5_wr_u16le(ptp30 + 8u,  0x0100u);
+    s5_wr_u32le(ptp30 + 12u, 1450000123u);
+    s5_wr_u32le(ptp30 + 16u, (uint32_t)(-338688197)); /* -33.8688197 S */
+    s5_wr_u32le(ptp30 + 20u, (uint32_t)(-1224194155)); /* -122.4194155 W */
+    s5_wr_u16le(ptp30 + 24u, (uint16_t)45);
+    s5_wr_u16le(ptp30 + 26u, 0x0034u); /* '4' = network fix */
+    assert(lab_gps_parse_ptp30(ptp30, 30u, out16, &fix) == 0);
+    assert(out16[14] == 'A' && out16[15] == 0u && fix.lat_1e7 == -338688197 && fix.lon_1e7 == -1224194155);
+    s5_wr_u16le(ptp30 + 26u, 0x0056u); /* 'V' = invalid */
+    assert(lab_gps_parse_ptp30(ptp30, 30u, out16, &fix) < 0);
+    s5_wr_u16le(ptp30 + 26u, 0x0041u);
+    assert(lab_gps_parse_ptp30(ptp30, 27u, out16, &fix) < 0); /* truncated */
+    s5_wr_u32le(ptp30 + 0u, 0xDEADBEEFu);
+    assert(lab_gps_parse_ptp30(ptp30, 30u, out16, &fix) < 0); /* bad tag */
+    s5_wr_u32le(ptp30 + 0u, LAB_GPS_PTP_TAG_CHANGE);
+    s5_wr_u32le(ptp30 + 4u, 23u); /* declared plen > len - 8 (22) -> truncated! */
+    assert(lab_gps_parse_ptp30(ptp30, 30u, out16, &fix) < 0);
+    s5_wr_u32le(ptp30 + 4u, 22u);
+
+    /* 3. State machine: staging rejected when disabled, accepted when enabled, source-scoped clear */
+    assert(lab_gps_stage_ble16(&g, ble_raw, 16u, 1000u) == -2);
+    assert(g.has_fix == 0u && s_lab_gps_host_apply_calls == 0u);
+
+    lab_gps_set_enabled_state(&g, 1u, 1u, 1u);
+    assert(g.enabled == 1u && g.notify_pending == 1u && g.kv_dirty == 1u);
+    /* Overwriting with queue_ble_notify=0 MUST clear any stale notify_pending! */
+    lab_gps_set_enabled_state(&g, 1u, 0u, 0u);
+    assert(g.notify_pending == 0u);
+
+    /* last_rx_ms == 0 must backfill via hw_now_ms so 150s/180s watchdog never stalls */
+    assert(lab_gps_stage_ble16(&g, ble_raw, 16u, 0u) == 0);
+    assert(g.has_rx_ts == 0u);
+    assert(lab_gps_service_pending_on_ui(&g, 1000u) == 1);
+    assert(g.has_fix == 1u && g.fw_dirty == 1u && g.has_rx_ts == 1u && g.last_rx_ms == 1000u);
+    assert(s_lab_gps_host_valid == 1u && s_lab_gps_host_apply_calls == 1u);
+
+    /* USB-scoped clear must NOT disturb an active BLE fix */
+    lab_gps_stage_clear(&g, LAB_GPS_SRC_USB);
+    assert(lab_gps_service_pending_on_ui(&g, 1100u) == 0);
+    assert(g.has_fix == 1u && s_lab_gps_host_valid == 1u);
+
+    /* Coordinate formatter checks (N/E, S/W, age, clock-ahead clamp to 0s, tiny buffer safety) */
+    char fbuf[64];
+    lab_gps_fmt_status(&g, 13000u, 1, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "35.6812N 139.7671E 12s") == 0);
+    /* now_ms < last_rx_ms (cross-core concurrent update) must clamp to 0s, never 999s */
+    lab_gps_fmt_status(&g, 999u, 1, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "35.6812N 139.7671E 0s") == 0);
+
+    /* Switch to USB-C Southern/Western fix */
+    assert(lab_gps_stage_ptp30(&g, ptp30, 30u, 20000u) == 0);
+    assert(lab_gps_service_pending_on_ui(&g, 20010u) == 1);
+    assert(g.source == LAB_GPS_SRC_USB);
+    lab_gps_fmt_status(&g, 25000u, 1, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "33.8688S 122.4194W 5s") == 0);
+
+    /* BLE-scoped clear must NOT disturb an active USB fix */
+    lab_gps_stage_clear(&g, LAB_GPS_SRC_BLE);
+    assert(lab_gps_service_pending_on_ui(&g, 25100u) == 0);
+    assert(g.has_fix == 1u);
+
+    /* Disable clears firmware cleanly */
+    lab_gps_set_enabled_state(&g, 0u, 1u, 1u);
+    assert(g.notify_pending == 2u);
+    assert(lab_gps_service_pending_on_ui(&g, 26000u) == 1);
+    assert(g.has_fix == 0u && g.fw_dirty == 0u && s_lab_gps_host_valid == 0u && s_lab_gps_host_clear_calls == 1u);
+
+    /* POWER_OFF pure-RAM clear path */
+    lab_gps_set_enabled_state(&g, 1u, 0u, 0u);
+    assert(lab_gps_stage_ble16(&g, ble_raw, 16u, 30000u) == 0);
+    assert(lab_gps_service_pending_on_ui(&g, 30010u) == 1);
+    assert(g.fw_dirty == 1u && s_lab_gps_host_valid == 1u);
+    lab_gps_fw_clear_poweroff();
+    assert(s_lab_gps_host_valid == 0u && s_lab_gps_host_clear_calls == 2u);
+
+    /* Tiny buffer must never overflow */
+    char tiny[6];
+    lab_gps_fmt_status(&g, 0u, 0, tiny, sizeof(tiny));
+    assert(tiny[5] == '\0');
+}
+
+static void test_lab_clk_sync(void) {
+    LabClkState c;
+    lab_clk_init(&c);
+    s_lab_clk_host_utc_calls   = 0u;
+    s_lab_clk_host_local_calls = 0u;
+    s_lab_clk_host_home_calls  = 0u;
+    s_lab_clk_host_area        = 0u;
+    s_lab_clk_host_dst         = 0u;
+    assert(c.enabled == 1u);
+
+    /* 1. BLE 10B LE parser: UTC+8 (+480, dst=0) & UTC-5 (-300 = 0xFED4, dst=1) & leap day */
+    uint8_t ble10[10];
+    LabClkDt12 dt;
+    int16_t tz = 0;
+    uint8_t dst = 0u;
+    s5_wr_u16le(ble10 + 0u, 2026u);
+    ble10[2] = 12u; ble10[3] = 10u; ble10[4] = 11u; ble10[5] = 45u; ble10[6] = 30u;
+    s5_wr_u16le(ble10 + 7u, (uint16_t)(int16_t)480);
+    ble10[9] = 0u;
+    assert(lab_clk_parse_ble10(ble10, 10u, &dt, &tz, &dst) == 0);
+    assert(dt.year == 2026u && dt.month == 12u && dt.day == 10u &&
+           dt.hour == 11u && dt.minute == 45u && dt.second == 30u &&
+           tz == 480 && dst == 0u);
+
+    /* Negative timezone (UTC-5 = -300 = 0xFED4 LE -> 0xD4, 0xFE) + leap year 2024-02-29 */
+    s5_wr_u16le(ble10 + 0u, 2024u);
+    ble10[2] = 2u; ble10[3] = 29u; ble10[4] = 23u; ble10[5] = 59u; ble10[6] = 59u;
+    s5_wr_u16le(ble10 + 7u, (uint16_t)(int16_t)-300);
+    ble10[9] = 1u;
+    assert(lab_clk_parse_ble10(ble10, 10u, &dt, &tz, &dst) == 0);
+    assert(dt.year == 2024u && dt.month == 2u && dt.day == 29u && tz == -300 && dst == 1u);
+
+    /* Reject truncated, out-of-range year, non-leap Feb 29, Apr 31, hh=24, tz out of range, dst=2 */
+    assert(lab_clk_parse_ble10(ble10, 9u, &dt, &tz, &dst) < 0);
+    uint8_t bad[10];
+    memcpy(bad, ble10, 10u); s5_wr_u16le(bad, 1999u); assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); s5_wr_u16le(bad, 2100u); assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); s5_wr_u16le(bad, 2026u); assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0); /* 2026-02-29 */
+    memcpy(bad, ble10, 10u); bad[2] = 4u; bad[3] = 31u; assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); bad[2] = 0u; assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); bad[2] = 13u; assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); bad[4] = 24u; assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); s5_wr_u16le(bad + 7u, (uint16_t)(int16_t)-721); assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); s5_wr_u16le(bad + 7u, (uint16_t)(int16_t)841); assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+    memcpy(bad, ble10, 10u); bad[9] = 2u; assert(lab_clk_parse_ble10(bad, 10u, &dt, &tz, &dst) < 0);
+
+    /* 2. USB-C PTP TimeSetting (20B) & HomeSetting (12B) parsers */
+    uint8_t ptp_t[20];
+    s5_wr_u32le(ptp_t + 0u,  LAB_CLK_PTP_PROP_TIME);
+    s5_wr_u32le(ptp_t + 4u,  12u);
+    s5_wr_u16le(ptp_t + 8u,  2026u);
+    s5_wr_u16le(ptp_t + 10u, 7u);
+    s5_wr_u16le(ptp_t + 12u, 4u);
+    s5_wr_u16le(ptp_t + 14u, 15u);
+    s5_wr_u16le(ptp_t + 16u, 30u);
+    s5_wr_u16le(ptp_t + 18u, 45u);
+    assert(lab_clk_parse_ptp_time20(ptp_t, 20u, &dt) == 0);
+    assert(dt.year == 2026u && dt.month == 7u && dt.day == 4u && dt.hour == 15u && dt.minute == 30u && dt.second == 45u);
+    assert(lab_clk_parse_ptp_time20(ptp_t, 19u, &dt) < 0);
+    s5_wr_u32le(ptp_t + 4u, 13u); /* vlen > len - 8 */
+    assert(lab_clk_parse_ptp_time20(ptp_t, 20u, &dt) < 0);
+    s5_wr_u32le(ptp_t + 4u, 12u);
+
+    uint8_t ptp_h[12];
+    uint8_t area = 0u;
+    s5_wr_u32le(ptp_h + 0u, LAB_CLK_PTP_PROP_HOME);
+    s5_wr_u32le(ptp_h + 4u, 4u);
+    s5_wr_u16le(ptp_h + 8u, 32u);
+    s5_wr_u16le(ptp_h + 10u, 1u);
+    assert(lab_clk_parse_ptp_home12(ptp_h, 12u, &area, &dst) == 0 && area == 32u && dst == 1u);
+    assert(lab_clk_parse_ptp_home12(ptp_h, 11u, &area, &dst) < 0);
+    s5_wr_u32le(ptp_h + 4u, 5u); /* vlen > len - 8 */
+    assert(lab_clk_parse_ptp_home12(ptp_h, 12u, &area, &dst) < 0);
+    s5_wr_u32le(ptp_h + 4u, 4u);
+    s5_wr_u16le(ptp_h + 8u, 39u); /* area > 38 */
+    assert(lab_clk_parse_ptp_home12(ptp_h, 12u, &area, &dst) < 0);
+    s5_wr_u16le(ptp_h + 8u, 32u);
+    s5_wr_u16le(ptp_h + 10u, 2u); /* dst > 1 */
+    assert(lab_clk_parse_ptp_home12(ptp_h, 12u, &area, &dst) < 0);
+    s5_wr_u16le(ptp_h + 10u, 1u);
+
+    /* 3. State machine: BLE stage -> uiTSK service -> sets notify_pending & sync_count */
+    s5_wr_u16le(ble10 + 0u, 2026u);
+    ble10[2] = 12u; ble10[3] = 10u; ble10[4] = 11u; ble10[5] = 45u; ble10[6] = 30u;
+    s5_wr_u16le(ble10 + 7u, (uint16_t)(int16_t)480);
+    ble10[9] = 0u;
+    assert(lab_clk_stage_ble10(&c, ble10, 10u) == 0 && lab_clk_has_work(&c) == 1);
+    assert(lab_clk_service_pending_on_ui(&c, 1000u) == 1u);
+    assert(s_lab_clk_host_home_calls == 1u && s_lab_clk_host_utc_calls == 1u);
+    assert(s_lab_clk_host_area == 13u && s_lab_clk_host_dst == 0u && c.notify_pending == 1u && c.sync_count == 1u);
+    c.notify_pending = 0u;
+
+    /* 4. Back-to-back USB-C TimeSetting + HomeSetting in same tick -> Home then Local ONCE */
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 2000u) == 0);
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 2050u) == 2u);
+    assert(s_lab_clk_host_home_calls == 2u && s_lab_clk_host_local_calls == 1u);
+    assert(s_lab_clk_host_area == 32u && s_lab_clk_host_dst == 1u && s_lab_clk_host_last_dt.hour == 15u);
+
+    /* 5. Sequential TimeSetting (tick 1) then HomeSetting 500 ms later (tick 2) -> re-applies local! */
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 5000u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 5010u) == 2u);
+    assert(s_lab_clk_host_local_calls == 2u);
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 5500u) == 2u);
+    assert(s_lab_clk_host_home_calls == 3u && s_lab_clk_host_local_calls == 3u);
+    /* Second standalone HomeSetting 100 ms later must NOT re-apply consumed last_ptp_local */
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 5600u) == 2u);
+    assert(s_lab_clk_host_home_calls == 4u && s_lab_clk_host_local_calls == 3u);
+
+    /* 6. HomeSetting > 5000 ms after TimeSetting must NOT re-apply stale local time */
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 10000u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 10010u) == 2u);
+    assert(s_lab_clk_host_local_calls == 4u);
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 16000u) == 2u);
+    assert(s_lab_clk_host_home_calls == 5u && s_lab_clk_host_local_calls == 4u);
+
+    /* 7. P1-2 regression: BLE sync supersedes earlier USB-C has_ptp_local so standalone
+     *    HomeSetting within 5s does NOT replay old USB-C local time over fresh BLE clock */
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 20000u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 20010u) == 2u);
+    assert(c.has_ptp_local == 1u && s_lab_clk_host_local_calls == 5u);
+    assert(lab_clk_stage_ble10(&c, ble10, 10u) == 0);
+    assert(c.has_ptp_local == 0u);
+    assert(lab_clk_service_pending_on_ui(&c, 20500u) == 1u);
+    c.notify_pending = 0u;
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    assert(lab_clk_service_pending_on_ui(&c, 21000u) == 2u);
+    assert(s_lab_clk_host_local_calls == 5u); /* NOT replayed! */
+
+    /* 8. lab_clk_clear_ptp(0/1) & lab_clk_clear_poweroff */
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 22000u) == 0);
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == 0);
+    lab_clk_clear_ptp(&c, 0);
+    assert(c.has_ptp_local == 0u && c.pend_ptp_local == 1u && c.pend_ptp_home == 1u);
+    lab_clk_clear_ptp(&c, 1);
+    assert(c.has_ptp_local == 0u && c.pend_ptp_local == 0u && c.pend_ptp_home == 0u);
+
+    /* 9. Disabled drops staged pending ops (no notify_pending) & rejects new staging */
+    assert(lab_clk_stage_ble10(&c, ble10, 10u) == 0);
+    c.enabled = 0u;
+    assert(lab_clk_service_pending_on_ui(&c, 23000u) == 0u);
+    assert(c.pend_ble_utc == 0u && c.notify_pending == 0u && lab_clk_has_work(&c) == 0);
+    assert(lab_clk_stage_ble10(&c, ble10, 10u) == -5);
+    assert(lab_clk_stage_ptp_time20(&c, ptp_t, 20u, 24000u) == -5);
+    assert(lab_clk_stage_ptp_home12(&c, ptp_h, 12u) == -5);
+    c.enabled = 1u;
+    assert(lab_clk_stage_ble10(&c, ble10, 10u) == 0);
+    lab_clk_clear_poweroff(&c);
+    assert(lab_clk_has_work(&c) == 0 && c.has_ptp_local == 0u);
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -4186,6 +4487,8 @@ int main(void) {
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();
     test_lab_gallery_video_and_thumb();
+    test_lab_gps_geotagging();
+    test_lab_clk_sync();
     test_sched_and_sync();
     printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;

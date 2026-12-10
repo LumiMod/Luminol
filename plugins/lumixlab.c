@@ -642,6 +642,7 @@ static int lab_is_handled_opcode(uint16_t op, uint32_t p1) {
     if (op == 0x9107u || op == 0x9108u) return 1;
     if ((op == 0x9402u || op == 0x9403u) && lab_is_style_rec_tag(p1)) return 1;
     if (op == 0x940Au || op == 0x940Bu) return 1;
+    if (op == 0x9411u && p1 == LAB_GPS_PTP_TAG_CHANGE) return 1;
     if (op == 0x9414u || op == 0x9415u || op == 0x9419u) return 1;
     if (op >= 0x9911u && op <= 0x9918u) return 1;
     if (op >= 0x9921u && op <= 0x9924u) return 1;
@@ -790,7 +791,53 @@ static void lab_finish_small_data_out(void) {
         lab_reply_now(S5_PTP_RC_OK, 0, 0u);
         return;
     }
-    /* 0x940B SetSetupInfo (TimeSetting / HomeSetting) */
+    if (op == 0x940Bu) {
+        /* LumixSetSetupInfo: LocationInformationSetting (0x0800001C), TimeSetting (0x08000011),
+         * HomeSetting (0x08000014). */
+        if (p1 == LAB_GPS_PTP_PROP_SETTING && len >= 10u &&
+            s5_rd_u32le(pay + 0u) == LAB_GPS_PTP_PROP_SETTING) {
+            uint32_t vlen = s5_rd_u32le(pay + 4u);
+            if (vlen >= 2u && vlen <= len - 8u) {
+                uint8_t en = (s5_rd_u16le(pay + 8u) != 0u) ? 1u : 0u;
+                lab_gps_set_enabled_state(&s_ble.gps, en, s_ble.ble_connected ? 1u : 0u, 1u);
+                if (s_api && s_api->log_str)
+                    s_api->log_str(en ? "[lab] PTP GPS:ON\n" : "[lab] PTP GPS:OFF\n");
+            }
+        } else if (p1 == LAB_CLK_PTP_PROP_TIME) {
+            int crc = lab_clk_stage_ptp_time20(&s_ble.clk, pay, len, lab_now_ms());
+            if (s_api && s_api->log_str) {
+                if (crc == 0)
+                    s_api->log_str("[lab] PTP CLK:time\n");
+                else if (crc != -5 && s_ble.clk.drop_count <= 3u)
+                    s_api->log_str("[lab] PTP CLK:drop\n");
+            }
+        } else if (p1 == LAB_CLK_PTP_PROP_HOME) {
+            int crc = lab_clk_stage_ptp_home12(&s_ble.clk, pay, len);
+            if (s_api && s_api->log_str) {
+                if (crc == 0)
+                    s_api->log_str("[lab] PTP CLK:home\n");
+                else if (crc != -5 && s_ble.clk.drop_count <= 3u)
+                    s_api->log_str("[lab] PTP CLK:drop\n");
+            }
+        }
+        /* Always return OK (by design) so LUMIX Lab USB-C handshake never aborts if en_clk==0 */
+        lab_reply_now(S5_PTP_RC_OK, 0, 0u);
+        return;
+    }
+    if (op == 0x9411u) {
+        /* LumixSendGPSData: 0x01000021 GpsChangeNotification (30B LE) */
+        if (p1 == LAB_GPS_PTP_TAG_CHANGE && s_ble.gps.enabled) {
+            int grc = lab_gps_stage_ptp30(&s_ble.gps, pay, len, lab_now_ms());
+            if (s_api && s_api->log_str) {
+                if (grc == 0 && s_ble.gps.rx_count <= 3u)
+                    s_api->log_str("[lab] PTP GPS:rx\n");
+                else if (grc != 0 && s_ble.gps.drop_count <= 3u)
+                    s_api->log_str("[lab] PTP GPS:drop\n");
+            }
+        }
+        lab_reply_now(S5_PTP_RC_OK, 0, 0u);
+        return;
+    }
     lab_reply_now(S5_PTP_RC_OK, 0, 0u);
 }
 
@@ -857,6 +904,10 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
             s_rx_expected = 0u;
             s_ev_deferred = 0u;
             s_c222_armed  = 0u;
+            if (op == 0x1003u) {
+                lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_USB);
+                lab_clk_clear_ptp(&s_ble.clk, 0);
+            }
         }
         if (op != 0x9924u && op != 0x9923u && s_lut.up_pending && (!s_http || !s_http->lut_rx_active))
             lab_lut_cancel_upload(&s_lut);
@@ -906,11 +957,12 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
             return;
 
         case 0x940Au: {
-            /* LumixGetSetupInfo (0x0800001C LocationInformationSetting -> gps=0) */
+            /* LumixGetSetupInfo (0x0800001C LocationInformationSetting -> live gps.enabled) */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
+            uint16_t val = (s_cmd_snap.param[0] == LAB_GPS_PTP_PROP_SETTING && s_ble.gps.enabled) ? 1u : 0u;
             s5_wr_u32le(pay + 0u, s_cmd_snap.param[0]);
             s5_wr_u32le(pay + 4u, 2u);
-            s5_wr_u16le(pay + 8u, 0u);
+            s5_wr_u16le(pay + 8u, val);
             lab_send_data_in_single(10u, S5_PTP_RC_OK, 0, 0u);
             return;
         }
@@ -922,6 +974,7 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
         }
         case 0x9415u:
         case 0x940Bu:
+        case 0x9411u:
         case 0x9403u:
         case 0x9419u:
         case 0x9922u:
@@ -1452,11 +1505,64 @@ static void lab_ble_retry_open(uint32_t hw) {
 
 static void lab_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx; (void)now_ms;
-    if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
+    int gps_work = (s_ble.gps.pending_op != LAB_GPS_OP_NONE ||
+                    s_ble.gps.notify_pending != 0u ||
+                    s_ble.gps.kv_dirty != 0u ||
+                    s_ble.gps.has_fix != 0u);
+    int clk_work = lab_clk_has_work(&s_ble.clk);
+    if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active && !gps_work && !clk_work) || s_deinited) return;
+
+    uint32_t hw = lab_now_ms();
+
+    /* Apply pending Auto Clock Sync OUTSIDE s_lab_state_lock (RTC driver uses inter-core
+     * hw spinlock #17; sole uiTSK consumer avoids blocking usbTSK and guarantees single-writer RTC). */
+    if (clk_work) {
+        uint32_t clk_did = lab_clk_service_pending_on_ui(&s_ble.clk, hw);
+        if (clk_did != 0u) {
+            if (s_api && s_api->log_str) s_api->log_str("[lab] CLK sync OK\n");
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                s_api->ui_invalidate();
+        }
+    }
+
     /* Non-blocking bounded trylock so uiTSK never stalls behind a USB-C PTP transfer */
     if (!lab_state_trylock(32u)) return;
 
-    uint32_t hw = lab_now_ms();
+    /* Single-writer DC-S5 GPS/EXIF update (<10 ms latency from BLE, USB-C PTP, or UI toggle) */
+    if (lab_gps_service_pending_on_ui(&s_ble.gps, hw)) {
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
+    }
+    /* BLE GPS_ACTION_NOTIFICATION & TIME_ACTION_NOTIFICATION queues */
+    if (s_ble.ble_connected) {
+        uint8_t ntf = 0u;
+        uint32_t gfl = lab_gps_lock(&s_ble.gps);
+        if (s_ble.gps.reconnect_armed && s_ble.gps.enabled && lab_ble_gps_cccd_enabled(&s_ble)) {
+            s_ble.gps.reconnect_armed = 0u;
+            s_ble.gps.notify_pending  = 1u;
+        }
+        if (s_ble.gps.notify_pending != 0u) {
+            ntf = s_ble.gps.notify_pending;
+            s_ble.gps.notify_pending = 0u;
+        }
+        lab_gps_unlock(&s_ble.gps, gfl);
+        if (ntf != 0u)
+            (void)lab_ble_notify_gps(&s_ble, ntf);
+    }
+    /* Always drain clk.notify_pending (even if BLE disconnected mid-RTC-write) so idle
+     * early-exit never latches and a future reconnect never receives a stale ack. */
+    {
+        uint8_t clk_ntf = 0u, clk_en = 0u;
+        uint32_t cfl = lab_clk_lock(&s_ble.clk);
+        if (s_ble.clk.notify_pending != 0u) {
+            clk_ntf = 1u;
+            clk_en  = s_ble.clk.enabled;
+            s_ble.clk.notify_pending = 0u;
+        }
+        lab_clk_unlock(&s_ble.clk, cfl);
+        if (clk_ntf != 0u && clk_en != 0u && s_ble.ble_connected)
+            (void)lab_ble_notify_time(&s_ble);
+    }
 
     /* Fire delayed 0xC222(j10=1) promptly once ~450 ms elapses after 0x9918(1) */
     if (s_c222_armed && hw != 0u && (int32_t)(hw - s_c222_fire_ms) >= 0) {
@@ -1510,6 +1616,53 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
 
     lab_keep_awake_if_transferring(hw);
     lab_persist_pair_if_dirty();
+    /* Update in-RAM KV "en_gps" (pure RAM <10 us, never calls blocking SD kv_flush inside
+     * s5_sched <=4 ms budget / s_lab_state_lock; Core auto-flushes on UI close & power-off). */
+    {
+        uint8_t save_gps = 0u, en_snap = 0u;
+        uint32_t gfl = lab_gps_lock(&s_ble.gps);
+        if (s_ble.gps.kv_dirty) {
+            s_ble.gps.kv_dirty = 0u;
+            save_gps = 1u;
+            en_snap  = s_ble.gps.enabled;
+        }
+        lab_gps_unlock(&s_ble.gps, gfl);
+        if (save_gps) {
+            if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
+                (void)s_api->kv_set_i32(s_kv, "en_gps", en_snap ? 1 : 0);
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                s_api->ui_invalidate();
+        }
+    }
+    /* GPS 150 s BLE refresh nudge & 180 s stale-fix expiry watchdog (locked + signed delta) */
+    {
+        uint8_t do_expire = 0u, do_refresh = 0u;
+        uint32_t now_wd = lab_now_ms();
+        uint32_t gfl = lab_gps_lock(&s_ble.gps);
+        if (s_ble.gps.has_fix && s_ble.gps.has_rx_ts &&
+            s_ble.gps.pending_op != LAB_GPS_OP_APPLY && now_wd != 0u) {
+            int32_t delta = (int32_t)(now_wd - s_ble.gps.last_rx_ms);
+            if (delta >= (int32_t)LAB_GPS_STALE_MS) {
+                s_ble.gps.pending_op   = LAB_GPS_OP_CLEAR;
+                s_ble.gps.source       = LAB_GPS_SRC_NONE;
+                s_ble.gps.refresh_sent = 0u;
+                do_expire = 1u;
+            } else if (delta >= (int32_t)LAB_GPS_REFRESH_MS && !s_ble.gps.refresh_sent) {
+                s_ble.gps.refresh_sent = 1u;
+                if (s_ble.gps.source == LAB_GPS_SRC_BLE && s_ble.ble_connected)
+                    do_refresh = 1u;
+            }
+        }
+        lab_gps_unlock(&s_ble.gps, gfl);
+        if (do_expire) {
+            (void)lab_gps_service_pending_on_ui(&s_ble.gps, now_wd);
+            if (s_api && s_api->log_str) s_api->log_str("[lab] GPS stale -> clear\n");
+            if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                s_api->ui_invalidate();
+        } else if (do_refresh) {
+            (void)lab_ble_notify_gps(&s_ble, 0x03u);
+        }
+    }
     lab_ble_retry_open(hw);
     if (s_enable_lab)
         lab_ensure_hooks();
@@ -1530,6 +1683,13 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
                 s_ble.net_held    = 0u;
                 s_ble.ble_connected = 0u;
                 s_ble.ap_notified   = 0u;
+                lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_BLE);
+                (void)lab_gps_service_pending_on_ui(&s_ble.gps, hw);
+                {
+                    uint32_t cfl = lab_clk_lock(&s_ble.clk);
+                    s_ble.clk.notify_pending = 0u;
+                    lab_clk_unlock(&s_ble.clk, cfl);
+                }
                 if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                     s_api->ui_invalidate();
             }
@@ -1668,11 +1828,20 @@ static void lab_restore_all(int is_poweroff, int remove_owned) {
         s_enable_ap   = 0;
         s_ap_net_held = 0u;
     }
-    if (!is_poweroff)
+    if (!is_poweroff) {
+        lab_clk_clear_pending(&s_ble.clk);
+        lab_gps_clear_now_on_unload(&s_ble.gps);
         (void)lab_ble_set_active(&s_ble, 0, 0u);
-    else {
-        s_ble.bt_active = 0u;
-        s_ble.net_held  = 0u;
+    } else {
+        lab_clk_clear_poweroff(&s_ble.clk);
+        if (s_ble.gps.fw_dirty || s_ble.gps.has_fix || s_ble.gps.pending_op != LAB_GPS_OP_NONE)
+            lab_gps_fw_clear_poweroff();
+        s_ble.gps.has_fix    = 0u;
+        s_ble.gps.fw_dirty   = 0u;
+        s_ble.gps.has_rx_ts  = 0u;
+        s_ble.gps.pending_op = LAB_GPS_OP_NONE;
+        s_ble.bt_active      = 0u;
+        s_ble.net_held       = 0u;
     }
     lab_apply_model_spoof(0);
     if (remove_owned && s_api && s_api->sched_del_timer && s_hb_timer != S5_SCHED_INVALID_HANDLE) {
@@ -1780,6 +1949,8 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
         s_active_op   = 0u;
         lab_close_tx_stream();
         lab_lut_cancel_upload(&s_lut);
+        lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_USB);
+        lab_clk_clear_ptp(&s_ble.clk, 1);
         if (!s_enable_ap && !s_ble_manual)
             (void)lab_ble_set_active(&s_ble, 0, 0u);
     }
@@ -1988,6 +2159,69 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
+static int32_t lab_get_gps(void *ctx) {
+    (void)ctx;
+    return s_ble.gps.enabled ? 1 : 0;
+}
+
+static void lab_set_gps(void *ctx, int32_t new_val) {
+    (void)ctx;
+    uint8_t want = new_val ? 1u : 0u;
+    int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
+    /* Stage clear/notify for uiTSK single writer (lab_timer_cb): never call 0x066F0D72
+     * or s5_gatt_notify directly from the physical key polling task! */
+    lab_gps_set_enabled_state(&s_ble.gps, want, s_ble.ble_connected ? 1u : 0u, 0u);
+    if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
+        (void)s_api->kv_set_i32(s_kv, "en_gps", want ? 1 : 0);
+        if (s_api->kv_flush) (void)s_api->kv_flush();
+    }
+    if (from_ui) {
+        s_api->ui_invalidate();
+        if (!want) {
+            s_api->ui_toast("地理标记已关闭", 1400u);
+        } else if (s_ble.ble_connected || s_enable_lab) {
+            s_api->ui_toast("地理标记已开(等待手机定位)", 1600u);
+        } else {
+            s_api->ui_toast("地理标记已开(请连BLE或USB-C)", 1800u);
+        }
+    }
+}
+
+static void lab_fmt_gps(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    int ready = (s_ble.ble_connected || s_enable_lab) ? 1 : 0;
+    lab_gps_fmt_status(&s_ble.gps, lab_now_ms(), ready, buf, cap);
+}
+
+static int32_t lab_get_clk(void *ctx) {
+    (void)ctx;
+    return s_ble.clk.enabled ? 1 : 0;
+}
+
+static void lab_set_clk(void *ctx, int32_t new_val) {
+    (void)ctx;
+    uint8_t want = new_val ? 1u : 0u;
+    int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
+    uint32_t cfl = lab_clk_lock(&s_ble.clk);
+    s_ble.clk.enabled = want;
+    if (!want) {
+        s_ble.clk.pend_ble_utc   = 0u;
+        s_ble.clk.pend_ptp_local = 0u;
+        s_ble.clk.pend_ptp_home  = 0u;
+        s_ble.clk.notify_pending = 0u;
+        s_ble.clk.has_ptp_local  = 0u;
+    }
+    lab_clk_unlock(&s_ble.clk, cfl);
+    if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
+        (void)s_api->kv_set_i32(s_kv, "en_clk", want ? 1 : 0);
+        if (s_api->kv_flush) (void)s_api->kv_flush();
+    }
+    if (from_ui) {
+        s_api->ui_invalidate();
+        s_api->ui_toast(want ? "自动时钟同步已开" : "自动时钟同步已关闭", 1400u);
+    }
+}
+
 static void lab_do_clear_pair(void) {
     s_ble.has_paired_uuid = 0u;
     s_ble.wpa2_requested  = 0u;
@@ -2111,6 +2345,14 @@ static int lab_on_register(const S5PluginCtx *ctx) {
                 /* Preserve enabled state across hot-push for already-paired cameras */
                 s_enable_lab = 1;
             }
+            int32_t gps_kv = 0;
+            if (api->kv_get_i32 && api->kv_get_i32(s_kv, "en_gps", &gps_kv) == 0) {
+                s_ble.gps.enabled = gps_kv ? 1u : 0u;
+            }
+            int32_t clk_kv = 1;
+            if (api->kv_get_i32 && api->kv_get_i32(s_kv, "en_clk", &clk_kv) == 0) {
+                s_ble.clk.enabled = clk_kv ? 1u : 0u;
+            }
         }
     }
 
@@ -2125,7 +2367,7 @@ static int lab_on_register(const S5PluginCtx *ctx) {
         return -10;
     }
 
-    static const S5UiItemSpec items[7] = {
+    static const S5UiItemSpec items[10] = {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 1u, .kind = S5_UI_TOGGLE,
             /* Persisted directly via "en_lab" KV (single source of truth; avoids UI_FLAG_PERSIST race) */
@@ -2166,12 +2408,33 @@ static int lab_on_register(const S5PluginCtx *ctx) {
             .format_val = lab_fmt_status,
         },
         {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
+            /* Persisted via "en_gps" KV so BLE/USB/UI share one SSOT */
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "地理标记(GPS)",
+            .ctx = 0, .get_val = lab_get_gps, .set_val = lab_set_gps,
+        },
+        {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 10u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
+            .refresh_ms = 1000u,
+            .label = "GPS坐标",
+            .format_val = lab_fmt_gps,
+        },
+        {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 11u, .kind = S5_UI_TOGGLE,
+            /* Enabled by default (persisted via "en_clk" KV) so LUMIX Lab Auto Clock Sync works out of the box */
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "自动时钟同步",
+            .ctx = 0, .get_val = lab_get_clk, .set_val = lab_set_clk,
+        },
+        {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 5u, .kind = S5_UI_ACTION,
             .label = "清除已配对手机",
             .on_action = lab_act_clear_pair,
         },
     };
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < 10u; ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0) {
             lab_deinit(0, 1);
             return -11;

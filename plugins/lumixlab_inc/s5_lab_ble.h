@@ -18,6 +18,8 @@
 #include "common/s5_ble_gatt.h"
 #include "s5_lab_ble_codec.h"
 #include "s5_lab_cert.h"
+#include "s5_lab_gps.h"
+#include "s5_lab_clk.h"
 
 /* Characteristic IDs */
 #define LAB_CH_INITIAL_INFORM      1u
@@ -59,6 +61,7 @@
 #define LAB_CH_LIVE_ACTION        35u
 #define LAB_CH_AUTO_XFER_NOTIFY   36u /* 52f8c131-dd62-4e34-9283-3086db261fad (AUTO_TRANSFER_START_NOTIFY) */
 #define LAB_CH_GPS_NOTIFY         37u /* 437e6512-321a-4a94-9281-fab1bff49a91 (GPS_ACTION_NOTIFICATION) */
+#define LAB_CH_TIME_NOTIFY        40u /* 289270d6-c07d-46de-bf70-70f5120234d1 (TIME_ACTION_NOTIFICATION) */
 
 typedef struct {
     const S5CoreApi *api;
@@ -89,6 +92,9 @@ typedef struct {
     uint8_t          has_paired_uuid;
     uint8_t          paired_uuid[16];
     char             paired_phone[36];
+
+    LabGpsState      gps;
+    LabClkState      clk;
 } LabBleState;
 
 /* LUMIX Lab Primary GATT Service UUID: 1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af (LE) */
@@ -221,8 +227,8 @@ static const S5GattCharDef k_lab_gatt_chars[LAB_GATT_NUM_CHARS] = {
     /* 39: iOS notify list ca1b02cb-0cdd-42fb-aba4-a4212e019ffb */
     { 39u, S5_GATT_PROP_NOTIFY, 0u,
       { 0xFBu, 0x9Fu, 0x01u, 0x2Eu, 0x21u, 0xA4u, 0xA4u, 0xABu, 0xFBu, 0x42u, 0xDDu, 0x0Cu, 0xCBu, 0x02u, 0x1Bu, 0xCAu } },
-    /* 40: iOS notify list 289270d6-c07d-46de-bf70-70f5120234d1 */
-    { 40u, S5_GATT_PROP_NOTIFY, 0u,
+    /* 40: TIME_ACTION_NOTIFICATION 289270d6-c07d-46de-bf70-70f5120234d1 */
+    { LAB_CH_TIME_NOTIFY, S5_GATT_PROP_NOTIFY, 0u,
       { 0xD1u, 0x34u, 0x02u, 0x12u, 0xF5u, 0x70u, 0x70u, 0xBFu, 0xDEu, 0x46u, 0x7Du, 0xC0u, 0xD6u, 0x70u, 0x92u, 0x28u } },
     /* 41: iOS notify list 16726c35-52ef-4d00-868d-099549a90d9b */
     { 41u, S5_GATT_PROP_NOTIFY, 0u,
@@ -289,6 +295,12 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
     }
     if (char_id == LAB_CH_SD_CARD_SLOTS && cap >= 11u) {
         s5_gatt_memcpy(out, b->sd2_present ? "SD1,1,SD2,1" : "SD1,1,SD2,0", 11u);
+        uint32_t gfl = lab_gps_lock(&b->gps);
+        if (b->gps.reconnect_armed && b->gps.enabled) {
+            b->gps.reconnect_armed = 0u;
+            b->gps.notify_pending  = 1u;
+        }
+        lab_gps_unlock(&b->gps, gfl);
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE R:sd OK\n");
         return 11;
     }
@@ -342,6 +354,12 @@ static int lab_ble_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint3
     }
     if (char_id == LAB_CH_AUTO_XFER_SET && cap >= 1u) {
         out[0] = b->auto_xfer_setting ? b->auto_xfer_setting : 0x02u; /* 2 = auto-transfer OFF */
+        uint32_t gfl = lab_gps_lock(&b->gps);
+        if (b->gps.reconnect_armed && b->gps.enabled) {
+            b->gps.reconnect_armed = 0u;
+            b->gps.notify_pending  = 1u;
+        }
+        lab_gps_unlock(&b->gps, gfl);
         return 1;
     }
     return 0;
@@ -405,8 +423,41 @@ static void lab_ble_on_write(void *user_ctx, uint16_t char_id, const uint8_t *da
         (void)s5_gatt_notify(&b->gatt, LAB_CH_AUTO_XFER_NOTIFY, &off, 1u);
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE W:autoxfer -> off\n");
     } else if (char_id == LAB_CH_GPS_START_CMD && len >= 1u) {
-        uint8_t off = 0x02u;
-        (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &off, 1u);
+        if (data[0] == 0x01u) {
+            lab_gps_set_enabled_state(&b->gps, 1u, 0u, 1u);
+            uint8_t on = 0x01u;
+            (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &on, 1u);
+            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE GPS:ON\n");
+        } else if (data[0] == 0x02u) {
+            lab_gps_set_enabled_state(&b->gps, 0u, 0u, 1u);
+            uint8_t off = 0x02u;
+            (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &off, 1u);
+            if (b->api && b->api->log_str) b->api->log_str("[lab] BLE GPS:OFF\n");
+        } else {
+            uint8_t cur = b->gps.enabled ? 0x01u : 0x02u;
+            (void)s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &cur, 1u);
+        }
+        if (b->api && b->api->ui_is_open && b->api->ui_is_open() && b->api->ui_invalidate)
+            b->api->ui_invalidate();
+    } else if (char_id == LAB_CH_GPS_INFO) {
+        if (b->gps.enabled) {
+            uint32_t now_ms = (b->api && b->api->tick_ms) ? b->api->tick_ms() : 0u;
+            int grc = lab_gps_stage_ble16(&b->gps, data, len, now_ms);
+            if (b->api && b->api->log_str) {
+                if (grc == 0 && b->gps.rx_count <= 3u)
+                    b->api->log_str("[lab] BLE GPS:rx\n");
+                else if (grc != 0 && b->gps.drop_count <= 3u)
+                    b->api->log_str("[lab] BLE GPS:drop\n");
+            }
+        }
+    } else if (char_id == LAB_CH_TIME_INFO) {
+        int crc = lab_clk_stage_ble10(&b->clk, data, len);
+        if (b->api && b->api->log_str) {
+            if (crc == 0)
+                b->api->log_str("[lab] BLE CLK:rx\n");
+            else if (crc != -5 && b->clk.drop_count <= 3u)
+                b->api->log_str("[lab] BLE CLK:drop\n");
+        }
     } else if (char_id == LAB_CH_BLE_CTRL_S && len >= 1u) {
         if (data[0] == 0x02u) b->wpa2_requested = 1u;
     } else if (char_id == LAB_CH_ACTION_MODE && len >= 1u) {
@@ -425,6 +476,26 @@ static void lab_ble_notify_ap_ready(LabBleState *b) {
         b->ap_notified = 1u;
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE N:AP_STATE=1\n");
     }
+}
+
+static int lab_ble_notify_gps(LabBleState *b, uint8_t code) {
+    if (!b || !b->ble_connected) return -1;
+    return s5_gatt_notify(&b->gatt, LAB_CH_GPS_NOTIFY, &code, 1u);
+}
+
+static int lab_ble_notify_time(LabBleState *b) {
+    if (!b || !b->ble_connected) return -1;
+    uint8_t ok = 0x01u;
+    return s5_gatt_notify(&b->gatt, LAB_CH_TIME_NOTIFY, &ok, 1u);
+}
+
+static int lab_ble_gps_cccd_enabled(const LabBleState *b) {
+    if (!b) return 0;
+    for (uint32_t i = 0u; i < b->gatt.num_chars; ++i) {
+        if (b->gatt.chars[i].id == LAB_CH_GPS_NOTIFY)
+            return (b->gatt.char_cccd[i] & 0x0001u) ? 1 : 0;
+    }
+    return 0;
 }
 
 /* Advertise from a per-body random static address instead of the MT6630 public address.
@@ -518,11 +589,29 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
     if (ev == S5_GATT_EV_CONNECTED) {
         b->ble_connected = 1u;
         b->ra_step       = 0u;
+        uint32_t gfl = lab_gps_lock(&b->gps);
+        if (b->gps.enabled) b->gps.reconnect_armed = 1u;
+        lab_gps_unlock(&b->gps, gfl);
+        {
+            uint32_t cfl = lab_clk_lock(&b->clk);
+            b->clk.notify_pending = 0u;
+            lab_clk_unlock(&b->clk, cfl);
+        }
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE conn\n");
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
         b->ble_connected  = 0u;
         b->wpa2_requested = 0u;
         b->ap_notified    = 0u;
+        uint32_t gfl = lab_gps_lock(&b->gps);
+        b->gps.reconnect_armed = 0u;
+        b->gps.notify_pending  = 0u;
+        lab_gps_unlock(&b->gps, gfl);
+        lab_gps_stage_clear(&b->gps, LAB_GPS_SRC_BLE);
+        {
+            uint32_t cfl = lab_clk_lock(&b->clk);
+            b->clk.notify_pending = 0u;
+            lab_clk_unlock(&b->clk, cfl);
+        }
         if (b->api && b->api->log_str) b->api->log_str("[lab] BLE disc\n");
         /* Re-advertise cleanly if BLE bridge is still active */
         if (b->bt_active)
@@ -599,6 +688,8 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
     b->cam_serial[10] = '\0';
 
     b->auto_xfer_setting = 0x02u;
+    lab_gps_init(&b->gps);
+    lab_clk_init(&b->clk);
     s5_gatt_init(&b->gatt, "DC-S9", k_lab_gatt_svc_le, k_lab_gatt_chars, LAB_GATT_NUM_CHARS,
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
@@ -622,6 +713,16 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
         b->ap_notified      = 0u;
         b->wpa2_requested   = 0u;
         b->ra_step          = 0u;
+        uint32_t gfl = lab_gps_lock(&b->gps);
+        b->gps.reconnect_armed = 0u;
+        b->gps.notify_pending  = 0u;
+        lab_gps_unlock(&b->gps, gfl);
+        lab_gps_stage_clear(&b->gps, LAB_GPS_SRC_BLE);
+        {
+            uint32_t cfl = lab_clk_lock(&b->clk);
+            b->clk.notify_pending = 0u;
+            lab_clk_unlock(&b->clk, cfl);
+        }
         if (b->net_held && b->api->net_set_enabled) {
             b->net_held = 0u;
             (void)b->api->net_set_enabled(0);
