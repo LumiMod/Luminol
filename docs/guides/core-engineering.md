@@ -252,6 +252,5 @@
 | :--- | :---: | :--- |
 | **单文件流式 `4 GiB` 上限** | 已知限制 / 权衡 | `S5FsSvc` v2 的 `file_size64` 底层调用原生 FAT32/exFAT `fstat (0x063EBA6E, +0x208)`，可正确读出 `>4 GiB` 文件长度；但 `file_seek` 仍绑定 32-bit `0x067ADAC8`，故 `lumixlab` / `netssh get_file` 单文件流式传输上限仍为 `4 GiB`。64-bit VFS 族（`0x0685C660..0x0685C904`）已收入 SSOT 注册表，待后续需要大视频直传时再扩展句柄层封装。 |
 | **`koutei` 硬件 JPEG 编解码** | 有意延后 | `0x067C0F7A` / `0x0654EB86` / `0x067C08A0` 已收入 SSOT，暂未接入 `menu_bg` / `lumixlab`；接入前须在实机确认显示管理器并发锁与缓冲生命周期（`DYC0` 头 `+0x0C` 的 `0x00F00140` 为 `{u16 w=320, u16 h=240}` 分辨率字段）。 |
-| **Boot 期 `vfs_mount` 挂点** | 架构权衡 | `0x0646F8DC` / `0x0646FE98` 虽位于 55 保护区之外，但有意**不改动 Stage-1 NAND Loader**，以免强制存量用户重刷 NAND；当前继续沿用物理键/首次挂载零重刷加载路径。 |
 | **实验性插件实机闭环** | 待实机联调 | `lidareye.s5p`（S5 + DJI LiDAR 实机联调待完成）、`spktr.s5p`（Beta，持续实机回归中）。 |
 | **P0/P1 新增能力实机回测** | 局部待实机 | 已在实机 DC-S5 V2.90（64 GB SDXC，USB-C DevLink）验证通过：`A:\S5_DK.LOG` `0x7C0151F4`/`0x7C015200` 遥测（`rst=00000000 fpc=00000000`）、`ui_fdl_sem_lock` `twai_sem(50)` FDL 中文字库渲染、`sfx.s5p` Bank A+B 静音与 `0x064783DA` 取消还原、`dualiso.s5p` + `shutoff.s5p` S4/S6 链式挂接与热卸载还原、`cam_info` 硬件地址与 `0x070D58E4` GL 符号表。仍待实机连网/下电回测：`netssh` Wi-Fi 侧 `rm`/`stat`（`0x063EBA6E` exFAT 大文件）与 `dualiso` 锁高/低增益状态下的完整拨开关机 EEPROM 实测。 |
