@@ -15,6 +15,8 @@
  * - S5 Unlocker (MIT, S5 V2.90) publishes the concrete 12-halfword CINEMA_U16
  *   table for the S5. This plugin implements those same target addresses with
  *   its own Luminol lifecycle, anchors, cache maintenance and restore path.
+ *   Copyright (c) 2026 Riley Deacon (rileydeacon.com); full MIT notice in
+ *   THIRD_PARTY_NOTICES.md at the repository root.
  *
  * Safety model (deliberately conservative)
  * ----------------------------------------

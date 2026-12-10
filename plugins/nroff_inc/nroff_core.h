@@ -11,6 +11,8 @@
  *
  * Source: S5 Unlocker (MIT) PB2.tables.CINEMA_U16, verified against the
  * official MC801 V2.90 03_program.bin. Do not apply to S5M2 or other firmware.
+ * S5 Unlocker: Copyright (c) 2026 Riley Deacon (rileydeacon.com).
+ * Full MIT notice: THIRD_PARTY_NOTICES.md at the repository root.
  * ========================================================================== */
 #include <stdint.h>
 
