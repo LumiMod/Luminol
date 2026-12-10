@@ -51,7 +51,7 @@ python3 tools/build_devkit.py --mod-only --sanitize-host
 python3 tools/doctor.py
 python3 tools/check_docs.py
 
-# 4. Full QEMU regression matrix (L2 20 suites + L3 pvc03v + deploy E2E)
+# 4. Full QEMU regression matrix (L2 plus L3 pvc03v and deploy E2E)
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 
