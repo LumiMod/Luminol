@@ -652,6 +652,7 @@ def main() -> None:
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
+            "# nroff.s5p  # Experimental: 0% video NR/sharpening, boot-time RAM patch, restart to apply\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
 
