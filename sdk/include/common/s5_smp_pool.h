@@ -3,7 +3,7 @@
 
 /* ============================================================================
  * Panasonic Lumix DC-S5 (MC801 V2.9) 3-Core Cortex-A7 SMP uITRON Worker Pool
- * Header-only, freestanding, Zero-FPU, Zero-libc, -mno-unaligned-access safe.
+ * Header-only, freestanding, Zero-libc, -mno-unaligned-access safe.
  * Compiles cleanly for both ARMv7-A (.s5p plugins) and host tests (-DS5_HOST_TEST).
  *
  * V2 Real-HW Burst-Hardened Design (verified across 312+ shots & 8 dram_sleep cycles):

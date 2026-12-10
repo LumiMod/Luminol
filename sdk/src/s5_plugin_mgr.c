@@ -1,19 +1,21 @@
-/* Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P1")
+/* Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P3")
  *
  * Rules enforced:
  *   1. Reads ONLY A:\MODS\LIST.TXT (fallback B:\MODS\LIST.TXT).
  *   2. NEVER auto-scans directories: a .s5p file NOT listed in LIST.TXT is NEVER loaded!
  *   3. Loads, relocates (R_ARM_ABS32), CRC32-verifies, I-Cache-syncs, and calls
- *      s5_plugin_init(core_api) in the EXACT line order of LIST.TXT.
+ *      s5_plugin_entry() -> on_register(ctx) in the EXACT line order of LIST.TXT.
  *   4. A corrupted/missing entry is recorded as failed and skipped without blocking valid mods.
  *   5. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks
  *      on DevLink hot-unload / hot-reload). Reuses Core's 16 KiB 64B-aligned DMA buffer.
  */
 #include "s5_plugin_abi.h"
+#include "s5_sched_abi.h"
 #include "s5_sdk.h"
+#include "common/s5_bits.h"
 
 #define S5_LEDGER_MAGIC     0x474C5053u /* "SPLG" */
-#define S5_ARENA_MAX_SPANS  32u         /* >= S5_PLUGIN_MAX_COUNT + S5_PLUGIN_ARENA_SEG_COUNT */
+#define S5_ARENA_MAX_SPANS  48u         /* >= S5_PLUGIN_MAX_COUNT + S5_PLUGIN_ARENA_SEG_COUNT */
 
 S5PluginLedger g_plugin_ledger;
 
@@ -31,13 +33,13 @@ typedef struct {
     uint8_t             seg_idx;
     uint8_t             active;
     uint8_t             pad[2];
-    s5_plugin_deinit_fn deinit_fn;
+    const S5PluginDesc *desc;
+    S5PluginCtx         ctx;
 } S5PluginSlotMeta;
 
-static const S5CoreApi *s_core_api = 0;
-static char             s_list_buf[2048];
 static S5FreeSpan       s_free_spans[S5_ARENA_MAX_SPANS];
 static S5PluginSlotMeta s_slot_meta[S5_PLUGIN_MAX_COUNT];
+static S5TaskMutex      s_plg_lock     = S5_TASK_MUTEX_INIT;
 static int32_t          s_loading_slot = -1;
 
 /* ============================================================================
@@ -172,11 +174,68 @@ static void plg_recalc_ledger_counts(void) {
         ? (S5_PLUGIN_ARENA_TOTAL_SIZE - free_b) : 0u;
 }
 
-int s5_plugin_register_deinit(s5_plugin_deinit_fn deinit_fn) {
-    if (s_loading_slot < 0 || (uint32_t)s_loading_slot >= S5_PLUGIN_MAX_COUNT)
-        return S5_ERR_INVAL;
-    s_slot_meta[s_loading_slot].deinit_fn = deinit_fn;
-    return S5_OK;
+static void plg_set_all_owners(int32_t slot, const char *kv_name) {
+    s_loading_slot = slot;
+    s5_hook_set_loading_owner(slot);
+    s5_ui_set_loading_owner(slot);
+    s5_kv_set_loading_owner(kv_name);
+    s5_heap_set_loading_owner(slot);
+    s5_photo_set_loading_owner(slot);
+    s5_key_set_loading_owner(slot);
+    s5_sched_set_loading_owner(slot);
+    s5_service_set_loading_owner(slot);
+}
+
+static void plg_init_ctx(S5PluginCtx *ctx, int32_t slot, const char *name) {
+    ctx->abi_major          = S5_PLUGIN_ABI_MAJOR;
+    ctx->abi_minor          = S5_PLUGIN_ABI_MINOR;
+    ctx->plugin_slot        = slot;
+    ctx->plugin_name        = name;
+    ctx->query_service      = s5_service_query;
+    ctx->register_service   = s5_service_register;
+    ctx->unregister_service = s5_service_unregister;
+}
+
+static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
+    (void)s5_service_release_owner(slot);
+    s5_service_release_consumer(slot);
+    (void)s5_sched_release_owner(slot);
+    s5_net_release_owner(slot);
+    s5_key_release_owner(slot);
+    s5_photo_release_owner(slot);
+    s5_ui_rollback_owner(slot);
+    uint32_t removed_hooks = s5_hook_remove_owner(slot);
+    if (out_removed_hooks)
+        *out_removed_hooks = removed_hooks;
+}
+
+static int plg_validate_desc(const S5PluginDesc *desc, uint32_t load_base, uint32_t payload_size) {
+    if (!desc) return 0;
+    uintptr_t base = (uintptr_t)load_base;
+    uintptr_t end  = (uintptr_t)(load_base + payload_size);
+    uintptr_t p    = (uintptr_t)desc;
+    if (p < base || p + sizeof(S5PluginDesc) > end)
+        return 0;
+    if (desc->magic != S5_PLUGIN_DESC_MAGIC || desc->abi_major != S5_PLUGIN_ABI_MAJOR || !desc->on_register)
+        return 0;
+    if (desc->name) {
+        uintptr_t np = (uintptr_t)desc->name;
+        if (np < base || np >= end)
+            return 0;
+        uint32_t max_scan = S5_PLUGIN_NAME_MAX;
+        if ((uintptr_t)(end - np) < (uintptr_t)max_scan)
+            max_scan = (uint32_t)(end - np);
+        int found_nul = 0;
+        for (uint32_t i = 0u; i < max_scan; ++i) {
+            if (desc->name[i] == '\0') {
+                found_nul = 1;
+                break;
+            }
+        }
+        if (!found_nul)
+            return 0;
+    }
+    return 1;
 }
 
 static uint32_t plg_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len) {
@@ -221,8 +280,8 @@ void s5_plugin_trace_push(char tag) {
     }
 }
 
-void s5_plugin_mgr_init(const S5CoreApi *api) {
-    s_core_api = api;
+void s5_plugin_mgr_init(void) {
+    s5_mutex_init(&s_plg_lock);
     s_loading_slot = -1;
     uint8_t *p = (uint8_t *)&g_plugin_ledger;
     for (uint32_t i = 0u; i < sizeof(g_plugin_ledger); ++i) p[i] = 0u;
@@ -238,6 +297,7 @@ static uint32_t plg_fs_read_exact(uint32_t fd, uint8_t *dst, uint32_t len) {
 
 static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
                         S5PluginRecord *rec) {
+    uint32_t t0 = s5_sys_tick_ms();
     plg_strcpy_lim(rec->name, name, S5_PLUGIN_NAME_MAX);
     rec->status = S5_PLG_ERR_OPEN;
 
@@ -268,7 +328,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 2048u) {
+        hdr.reloc_count > 4096u) {
         s5_fw_fs_close(fd, 0u);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
@@ -296,16 +356,9 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     }
 
     uint8_t *dst = (uint8_t *)(uintptr_t)load_base;
-    if (plg_fs_read_exact(fd, dst, hdr.payload_size) != hdr.payload_size) {
-        s5_fw_fs_close(fd, 0u);
-        plg_arena_free(load_base, alloc_size, seg_idx);
-        rec->status = S5_PLG_ERR_HDR;
-        return -1;
-    }
-
-    /* Read relocation table directly after payload (before .bss zeroing) */
-    uint32_t *relocs = (uint32_t *)(uintptr_t)(load_base + hdr.payload_size);
-    if (reloc_bytes > 0u && plg_fs_read_exact(fd, (uint8_t *)relocs, reloc_bytes) != reloc_bytes) {
+    /* Coalesce [payload || relocs] into a single sequential direct-DMA read into 128B-aligned arena */
+    uint32_t body_bytes = hdr.payload_size + reloc_bytes;
+    if (plg_fs_read_exact(fd, dst, body_bytes) != body_bytes) {
         s5_fw_fs_close(fd, 0u);
         plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_HDR;
@@ -313,12 +366,9 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     }
     s5_fw_fs_close(fd, 0u);
 
+    uint32_t *relocs = (uint32_t *)(uintptr_t)(load_base + hdr.payload_size);
     /* Verify IEEE CRC32 over [payload || relocs] BEFORE mutating words! */
-    uint32_t crc = 0xFFFFFFFFu;
-    crc = plg_crc32_update(crc, dst, hdr.payload_size);
-    if (reloc_bytes > 0u)
-        crc = plg_crc32_update(crc, (const uint8_t *)relocs, reloc_bytes);
-    crc = ~crc;
+    uint32_t crc = ~plg_crc32_update(0xFFFFFFFFu, dst, body_bytes);
     if (crc != hdr.crc32) {
         plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_CRC;
@@ -342,6 +392,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     __builtin_memset(dst + hdr.payload_size, 0, clear_tail);
 
     s5_icache_sync_smp(load_base, image_bytes);
+    uint32_t ms_io = s5_sys_tick_ms() - t0;
 
     rec->load_base    = load_base;
     rec->payload_size = hdr.payload_size;
@@ -351,39 +402,51 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s_slot_meta[slot_idx].load_base  = load_base;
     s_slot_meta[slot_idx].alloc_size = alloc_size;
     s_slot_meta[slot_idx].seg_idx    = seg_idx;
+    s_slot_meta[slot_idx].desc       = 0;
+    s5_dmb_sy();
     s_slot_meta[slot_idx].active     = 1u;
-    s_slot_meta[slot_idx].deinit_fn  = 0;
+    s5_dmb_sy();
+    plg_init_ctx(&s_slot_meta[slot_idx].ctx, (int32_t)slot_idx, rec->name);
 
-    s_loading_slot = (int32_t)slot_idx;
-    s5_hook_set_loading_owner((int32_t)slot_idx);
-    s5_ui_set_loading_owner((int32_t)slot_idx);
-    s5_kv_set_loading_owner(name);
-    s5_heap_set_loading_owner((int32_t)slot_idx);
-    s5_photo_set_loading_owner((int32_t)slot_idx);
-    s5_key_set_loading_owner((int32_t)slot_idx);
-    s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
-    int rc = init_fn(s_core_api);
-    s5_key_set_loading_owner(-1);
-    s5_photo_set_loading_owner(-1);
-    s5_heap_set_loading_owner(-1);
-    s5_kv_set_loading_owner(0);
-    s5_ui_set_loading_owner(-1);
-    s5_hook_set_loading_owner(-1);
-    s_loading_slot = -1;
+    s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + hdr.entry_off);
+    const S5PluginDesc *desc = entry_fn();
+    int rc = -1;
+    uint32_t ms_init = 0u;
+    if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
+        s_slot_meta[slot_idx].desc = desc;
+        plg_set_all_owners((int32_t)slot_idx, name);
+        uint32_t t_init0 = s5_sys_tick_ms();
+        rc = desc->on_register(&s_slot_meta[slot_idx].ctx);
+        ms_init = s5_sys_tick_ms() - t_init0;
+        plg_set_all_owners(-1, 0);
+    }
     rec->init_rc = rc;
+    {
+        char pl[88];
+        uint32_t p = 0u;
+        s5_fmt_str(pl, &p, sizeof(pl), "[prof] ");
+        s5_fmt_str(pl, &p, sizeof(pl), name);
+        s5_fmt_str(pl, &p, sizeof(pl), " io=");
+        s5_fmt_u32(pl, &p, sizeof(pl), ms_io);
+        s5_fmt_str(pl, &p, sizeof(pl), " init=");
+        s5_fmt_u32(pl, &p, sizeof(pl), ms_init);
+        s5_fmt_str(pl, &p, sizeof(pl), (rc == 0) ? " ok\n" : " err\n");
+        s5_log_str(pl);
+    }
     if (rc != 0) {
-        s5_key_release_owner((int32_t)slot_idx);
-        s5_photo_release_owner((int32_t)slot_idx);
-        (void)s5_hook_remove_owner((int32_t)slot_idx);
-        s5_ui_rollback_owner((int32_t)slot_idx);
+        uint32_t removed_hooks = 0u;
+        plg_release_all_owners((int32_t)slot_idx, &removed_hooks);
+        if (removed_hooks > 0u)
+            s5_yield_ms(40u);
         (void)s5_heap_free_owner((int32_t)slot_idx);
+        s_slot_meta[slot_idx].active     = 0u;
+        s_slot_meta[slot_idx].desc       = 0;
+        s5_dmb_sy();
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot_idx].load_base  = 0u;
         s_slot_meta[slot_idx].alloc_size = 0u;
-        s_slot_meta[slot_idx].active     = 0u;
-        s_slot_meta[slot_idx].deinit_fn  = 0;
         rec->status = S5_PLG_ERR_INIT;
         return -1;
     }
@@ -392,83 +455,113 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 }
 
 int s5_plugin_mgr_load_list(void) {
-    if (!s_core_api) return -1;
+    s5_mutex_lock(&s_plg_lock);
 
     static const char *const LIST_PATHS[2] = { "A:\\MODS\\LIST.TXT", "B:\\MODS\\LIST.TXT" };
-    uint32_t list_len = 0u;
+    uint32_t list_fd = 0u;
     int found_drv = -1;
 
+    uint32_t t_list0 = s5_sys_tick_ms();
     for (int d = 0; d < 2; ++d) {
-        if (s5_file_read_all(LIST_PATHS[d], s_list_buf, (uint32_t)(sizeof(s_list_buf) - 1u), &list_len) == S5_OK) {
+        if (s5_file_open(LIST_PATHS[d], S5_FOPEN_READ, &list_fd) == S5_OK) {
             found_drv = d;
             break;
         }
     }
 
-    /* STRICT EXPLICIT-ONLY: No LIST.TXT -> load 0 plugins & prune all non-system mod data! */
+    /* STRICT EXPLICIT-ONLY: No LIST.TXT -> load 0 plugins & prune all non-system mod data!
+     * (Also preserves lazy s5_heap NONE state when no LIST.TXT is present.) */
     if (found_drv < 0) {
         g_plugin_ledger.list_found = 0u;
         (void)s5_kv_prune_disabled(0, 0u);
+        s5_mutex_unlock(&s_plg_lock);
         return 0;
     }
 
-    s_list_buf[list_len] = '\0';
+    /* Stream LIST.TXT through a tiny 256 B stack buffer (0 B .bss, 0 B s5_heap, unlimited file size!) */
     g_plugin_ledger.list_found = 1u;
     g_plugin_ledger.list_drive = (uint8_t)found_drv;
 
-    /* Skip optional UTF-8 BOM (EF BB BF) */
-    uint32_t pos = 0u;
-    if (list_len >= 3u &&
-        (uint8_t)s_list_buf[0] == 0xEFu &&
-        (uint8_t)s_list_buf[1] == 0xBBu &&
-        (uint8_t)s_list_buf[2] == 0xBFu) {
-        pos = 3u;
-    }
-
-    /* Pass 1: Parse & deduplicate ALL enabled mod names from LIST.TXT first */
     const char *enabled_ptrs[S5_PLUGIN_MAX_COUNT];
-    while (pos < list_len && g_plugin_ledger.listed_count < S5_PLUGIN_MAX_COUNT) {
-        uint32_t line_start = pos;
-        while (pos < list_len && s_list_buf[pos] != '\n' && s_list_buf[pos] != '\r') pos++;
-        uint32_t line_end = pos;
-        while (pos < list_len && (s_list_buf[pos] == '\n' || s_list_buf[pos] == '\r')) pos++;
+    char line[S5_PLUGIN_NAME_MAX + 4u];
+    uint32_t line_len = 0u;
+    int line_overflow = 0;
+    int first_chunk = 1;
+    uint8_t chunk[256];
 
-        /* Trim leading/trailing spaces & tabs */
-        while (line_start < line_end && (s_list_buf[line_start] == ' ' || s_list_buf[line_start] == '\t')) line_start++;
-        while (line_end > line_start && (s_list_buf[line_end - 1u] == ' ' || s_list_buf[line_end - 1u] == '\t')) line_end--;
-
-        if (line_start >= line_end || s_list_buf[line_start] == '#')
-            continue;
-
-        /* Extract clean filename & reject path traversal characters */
-        uint32_t nlen = line_end - line_start;
-        if (nlen >= S5_PLUGIN_NAME_MAX) continue;
-        char fname[S5_PLUGIN_NAME_MAX];
-        int bad = 0;
-        for (uint32_t i = 0u; i < nlen; ++i) {
-            char c = s_list_buf[line_start + i];
-            if (c == '/' || c == '\\' || c == ':') bad = 1;
-            if (c == '.' && i + 1u < nlen && s_list_buf[line_start + i + 1u] == '.') bad = 1;
-            fname[i] = c;
+    for (;;) {
+        uint32_t got = s5_file_stream_read(list_fd, chunk, (uint32_t)sizeof(chunk));
+        uint32_t i = 0u;
+        if (first_chunk) {
+            first_chunk = 0;
+            /* Skip optional UTF-8 BOM (EF BB BF) */
+            if (got >= 3u && chunk[0] == 0xEFu && chunk[1] == 0xBBu && chunk[2] == 0xBFu)
+                i = 3u;
         }
-        fname[nlen] = '\0';
-        if (bad || plg_strlen(fname) == 0u) continue;
-
-        /* Deduplicate identical plugin entries */
-        int dup = 0;
-        for (uint32_t k = 0u; k < g_plugin_ledger.listed_count; ++k) {
-            if (plg_streq_ci(g_plugin_ledger.records[k].name, fname)) { dup = 1; break; }
+        for (; i <= got; ++i) {
+            int is_eol = (i == got) ? (got == 0u) : (chunk[i] == '\n' || chunk[i] == '\r');
+            if (is_eol) {
+                if (!line_overflow && line_len > 0u &&
+                    g_plugin_ledger.listed_count < S5_PLUGIN_MAX_COUNT) {
+                    uint32_t ls = 0u, le = line_len;
+                    while (ls < le && (line[ls] == ' ' || line[ls] == '\t')) ls++;
+                    while (le > ls && (line[le - 1u] == ' ' || line[le - 1u] == '\t')) le--;
+                    uint32_t nlen = le - ls;
+                    if (nlen > 0u && nlen < S5_PLUGIN_NAME_MAX && line[ls] != '#') {
+                        char fname[S5_PLUGIN_NAME_MAX];
+                        int bad = 0;
+                        for (uint32_t k = 0u; k < nlen; ++k) {
+                            char c = line[ls + k];
+                            if (c == '/' || c == '\\' || c == ':') bad = 1;
+                            if (c == '.' && k + 1u < nlen && line[ls + k + 1u] == '.') bad = 1;
+                            fname[k] = c;
+                        }
+                        fname[nlen] = '\0';
+                        if (!bad && plg_strlen(fname) > 0u) {
+                            int dup = 0;
+                            for (uint32_t k = 0u; k < g_plugin_ledger.listed_count; ++k) {
+                                if (plg_streq_ci(g_plugin_ledger.records[k].name, fname)) { dup = 1; break; }
+                            }
+                            if (!dup) {
+                                uint8_t idx = g_plugin_ledger.listed_count++;
+                                plg_strcpy_lim(g_plugin_ledger.records[idx].name, fname, S5_PLUGIN_NAME_MAX);
+                                enabled_ptrs[idx] = g_plugin_ledger.records[idx].name;
+                            }
+                        }
+                    }
+                }
+                line_len = 0u;
+                line_overflow = 0;
+            } else if (i < got) {
+                if (line_len < sizeof(line) - 1u)
+                    line[line_len++] = (char)chunk[i];
+                else
+                    line_overflow = 1;
+            }
         }
-        if (dup) continue;
-
-        uint8_t idx = g_plugin_ledger.listed_count++;
-        plg_strcpy_lim(g_plugin_ledger.records[idx].name, fname, S5_PLUGIN_NAME_MAX);
-        enabled_ptrs[idx] = g_plugin_ledger.records[idx].name;
+        if (got == 0u)
+            break;
     }
+    s5_file_stream_close(list_fd);
+    uint32_t ms_list_rd = s5_sys_tick_ms() - t_list0;
 
     /* Strategy A: Immediately delete all saved user data for mods NOT listed in LIST.TXT
-     * (and atomically scrub both A/B slots on SD) BEFORE plugins run s5_plugin_init()! */
+     * (and atomically scrub both A/B slots on SD) BEFORE plugins run on_register()! */
+    uint32_t t_pr0 = s5_sys_tick_ms();
     (void)s5_kv_prune_disabled(enabled_ptrs, g_plugin_ledger.listed_count);
+    uint32_t ms_prune = s5_sys_tick_ms() - t_pr0;
+    {
+        char ll[72];
+        uint32_t p = 0u;
+        s5_fmt_str(ll, &p, sizeof(ll), "[prof] list rd=");
+        s5_fmt_u32(ll, &p, sizeof(ll), ms_list_rd);
+        s5_fmt_str(ll, &p, sizeof(ll), " prune=");
+        s5_fmt_u32(ll, &p, sizeof(ll), ms_prune);
+        s5_fmt_str(ll, &p, sizeof(ll), " n=");
+        s5_fmt_u32(ll, &p, sizeof(ll), g_plugin_ledger.listed_count);
+        s5_fmt_str(ll, &p, sizeof(ll), "\n");
+        s5_log_str(ll);
+    }
 
     /* Pass 2: Load, relocate, verify, and initialize each listed plugin in exact LIST.TXT order */
     plg_reset_arenas();
@@ -478,7 +571,9 @@ int s5_plugin_mgr_load_list(void) {
     }
 
     plg_recalc_ledger_counts();
-    return (int)g_plugin_ledger.loaded_count;
+    int loaded = (int)g_plugin_ledger.loaded_count;
+    s5_mutex_unlock(&s_plg_lock);
+    return loaded;
 }
 
 /* ============================================================================
@@ -506,14 +601,32 @@ int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
     return -1;
 }
 
-void s5_plugin_deinit_all(void) {
+const char *s5_plugin_find_name_by_pc(uintptr_t pc) {
+    int32_t slot = s5_plugin_find_owner_by_pc(pc);
+    if (slot < 0 || (uint32_t)slot >= S5_PLUGIN_MAX_COUNT)
+        return 0;
+    return g_plugin_ledger.records[slot].name[0] ? g_plugin_ledger.records[slot].name : 0;
+}
+
+void s5_plugin_notify_config_ready(void) {
+    for (uint32_t i = 0u; i < g_plugin_ledger.listed_count && i < S5_PLUGIN_MAX_COUNT; ++i) {
+        S5PluginSlotMeta *m = &s_slot_meta[i];
+        if (m->active && m->desc && m->desc->on_config_ready) {
+            plg_set_all_owners((int32_t)i, g_plugin_ledger.records[i].name);
+            m->desc->on_config_ready(&m->ctx);
+            plg_set_all_owners(-1, 0);
+        }
+    }
+}
+
+void s5_plugin_deinit_all(s5_deinit_reason_t reason) {
     /* Reverse-order deinit during power-off/core_shutdown (pure RAM, idempotent) */
     for (int32_t i = (int32_t)S5_PLUGIN_MAX_COUNT - 1; i >= 0; --i) {
         S5PluginSlotMeta *m = &s_slot_meta[i];
-        if (m->active && m->deinit_fn) {
-            s5_plugin_deinit_fn fn = m->deinit_fn;
-            m->deinit_fn = 0;
-            fn();
+        if (m->active && m->desc && m->desc->on_deinit) {
+            const S5PluginDesc *d = m->desc;
+            m->desc = 0;
+            d->on_deinit(&m->ctx, reason);
         }
     }
 }
@@ -524,50 +637,70 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
-        /* 1. Detach Key/Photo hooks, UI items/pages/HUDs, and hooks FIRST so no new callers enter old code */
-        s5_key_release_owner((int32_t)slot);
-        s5_photo_release_owner((int32_t)slot);
-        s5_ui_rollback_owner((int32_t)slot);
-        (void)s5_hook_remove_owner((int32_t)slot);
+        if (rec->status != S5_PLG_QUIESCING) {
+            /* 0. Atomically verify no other live plugin borrows our services & detach them
+             *    under ONE s_svc_lock acquisition (zero TOCTOU vs concurrent query_service). */
+            if (s5_service_try_release_owner((int32_t)slot) != S5_OK)
+                return S5_ERR_BUSY;
 
-        /* 2. Wait for any in-flight UI render pass or UI callback (e.g. LUT rebake) to finish */
+            /* 1. Detach Sched/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
+            (void)s5_sched_release_owner((int32_t)slot);
+            s5_net_release_owner((int32_t)slot);
+            s5_key_release_owner((int32_t)slot);
+            s5_photo_release_owner((int32_t)slot);
+            s5_ui_rollback_owner((int32_t)slot);
+            (void)s5_hook_remove_owner((int32_t)slot);
+
+            /* 2. Wait for any in-flight UI render pass, UI callback, or s5_sched callback to finish */
+            for (uint32_t wait_ms = 0u;
+                 (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 2000u;
+                 wait_ms += 2u) {
+                s5_yield_ms(2u);
+            }
+            s5_yield_ms(40u);
+
+            /* 3. Invoke optional plugin on_deinit(UNLOAD) to abort/drain workers & restore firmware tables */
+            int ran_deinit = 0;
+            if (m->desc && m->desc->on_deinit) {
+                const S5PluginDesc *d = m->desc;
+                m->desc = 0;
+                d->on_deinit(&m->ctx, S5_DEINIT_UNLOAD);
+                ran_deinit = 1;
+            }
+
+            /* 3A0. Sweep any remaining hooks / services / sched / net / BT / key callbacks left over */
+            uint32_t late_hooks = 0u;
+            plg_release_all_owners((int32_t)slot, &late_hooks);
+            if (ran_deinit || late_hooks > 0u)
+                s5_yield_ms(40u);
+        }
+
+        /* 3A. Final quiescence barrier: never reclaim/zero/reuse code if a UI or sched callback is still live! */
         for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 2000u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
-        s5_yield_ms(40u);
-
-        /* 3. Invoke optional plugin deinit() to abort/drain workers & restore firmware tables */
-        if (m->deinit_fn) {
-            s5_plugin_deinit_fn fn = m->deinit_fn;
-            m->deinit_fn = 0;
-            fn();
-        }
-
-        /* 3A. Final quiescence barrier: never reclaim/zero code if a UI callback is still live! */
-        for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active()) && wait_ms < 500u;
-             wait_ms += 2u) {
-            s5_yield_ms(2u);
-        }
-        if (s5_ui_is_rendering() || s5_ui_is_cb_active()) {
-            m->active = 0u;
-            rec->status = S5_PLG_UNLOADED;
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_sched_is_busy()) {
+            /* Keep m->active=1 and arena intact (QUIESCING) so late callbacks NEVER execute
+             * zeroed or overwritten memory. Caller receives S5_ERR_BUSY and may retry later. */
+            rec->status = S5_PLG_QUIESCING;
+            s5_dmb_sy();
             plg_recalc_ledger_counts();
             s5_ui_invalidate();
-            return S5_ERR_INVAL;
+            return S5_ERR_BUSY;
         }
 
         /* 3B. Auto-reclaim any remaining managed DRAM heap blocks owned by this plugin */
         (void)s5_heap_free_owner((int32_t)slot);
 
-        /* 4. Zero old code + .bss and flush 4-core I-cache */
+        /* 4. Clear active flag before zeroing old code + .bss and syncing 4-core I-cache */
+        m->active = 0u;
+        s5_dmb_sy();
         if (m->load_base != 0u && m->alloc_size > 0u) {
             __builtin_memset((void *)(uintptr_t)m->load_base, 0, m->alloc_size);
             s5_icache_sync_smp(m->load_base, m->alloc_size);
         }
-        m->active = 0u;
     }
 
     /* Return & coalesce arena span unconditionally when caller does not reuse it in-place */
@@ -579,23 +712,26 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
 
     rec->status = S5_PLG_UNLOADED;
     plg_recalc_ledger_counts();
+    s5_ui_refresh_system_pages();
     s5_ui_invalidate();
     return S5_OK;
 }
 
 int s5_plugin_unload(const char *name) {
+    s5_mutex_lock(&s_plg_lock);
     int slot = plg_find_slot_by_name(name);
-    if (slot < 0) return S5_ERR_INVAL;
-    return plg_unload_slot_internal((uint32_t)slot, 0);
+    int rc = (slot < 0) ? S5_ERR_INVAL : plg_unload_slot_internal((uint32_t)slot, 0);
+    s5_mutex_unlock(&s_plg_lock);
+    return rc;
 }
 
-int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
-                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                               uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
     if (out_slot) *out_slot = 0xFFFFFFFFu;
     if (out_load_base) *out_load_base = 0u;
     if (out_init_rc) *out_init_rc = 0;
 
-    if (!s_core_api || !name || !name[0] || !s5p_buf || s5p_len < (uint32_t)sizeof(S5PluginHeader))
+    if (!name || !name[0] || !s5p_buf || s5p_len < (uint32_t)sizeof(S5PluginHeader))
         return (int)S5_PLG_ERR_HDR;
 
     /* Reject path separators / overly long names */
@@ -607,7 +743,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         if (c == '/' || c == '\\' || c == ':') return (int)S5_PLG_ERR_HDR;
     }
 
-    /* Step 1: Parse & verify entire S5P1 header + CRC32 BEFORE unloading any live plugin! */
+    /* Step 1: Parse & verify entire S5P3 header + CRC32 BEFORE unloading any live plugin! */
     S5PluginHeader hdr;
     __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
     if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
@@ -616,7 +752,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
-        hdr.reloc_count > 1024u) {
+        hdr.reloc_count > 4096u) {
         return (int)S5_PLG_ERR_HDR;
     }
 
@@ -660,7 +796,7 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
             free_slot = (int)g_plugin_ledger.listed_count++;
         } else {
             for (uint32_t i = 0u; i < S5_PLUGIN_MAX_COUNT; ++i) {
-                if (g_plugin_ledger.records[i].status == S5_PLG_UNLOADED) {
+                if (g_plugin_ledger.records[i].status == S5_PLG_UNLOADED && !s_slot_meta[i].active) {
                     free_slot = (int)i;
                     break;
                 }
@@ -671,13 +807,20 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
         slot = (uint32_t)free_slot;
     }
 
-    /* Step 3: Cleanly unload old instance (preserving its RAM slot if large enough,
-     * else returning & coalescing the old span with zero leak!) */
-    int can_reuse = (s_slot_meta[slot].load_base != 0u && s_slot_meta[slot].alloc_size >= need_bytes);
+    /* Step 3: Cleanly unload old instance (preserving its RAM slot ONLY after complete
+     * quiescence if large enough, else returning & coalescing the old span with zero leak!) */
+    int can_reuse = (s_slot_meta[slot].load_base != 0u &&
+                     s_slot_meta[slot].alloc_size >= need_bytes &&
+                     (s_slot_meta[slot].active || g_plugin_ledger.records[slot].status == S5_PLG_UNLOADED));
     if (s_slot_meta[slot].active || existing_slot >= 0) {
-        if (plg_unload_slot_internal(slot, can_reuse) != S5_OK)
-            return S5_ERR_INVAL;
+        int urc = plg_unload_slot_internal(slot, can_reuse);
+        if (urc != S5_OK)
+            return urc;
     }
+    if (s_slot_meta[slot].active || g_plugin_ledger.records[slot].status == S5_PLG_QUIESCING)
+        return S5_ERR_BUSY;
+    if (can_reuse && (s_slot_meta[slot].load_base == 0u || s_slot_meta[slot].alloc_size < need_bytes))
+        can_reuse = 0;
 
     uint32_t load_base  = 0u;
     uint32_t alloc_size = need_bytes;
@@ -718,26 +861,22 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s_slot_meta[slot].load_base  = load_base;
     s_slot_meta[slot].alloc_size = alloc_size;
     s_slot_meta[slot].seg_idx    = seg_idx;
+    s_slot_meta[slot].desc       = 0;
+    s5_dmb_sy();
     s_slot_meta[slot].active     = 1u;
-    s_slot_meta[slot].deinit_fn  = 0;
+    s5_dmb_sy();
+    plg_init_ctx(&s_slot_meta[slot].ctx, (int32_t)slot, rec->name);
 
-    /* Step 5: Execute s5_plugin_init(core_api) with full owner tracking */
-    s_loading_slot = (int32_t)slot;
-    s5_hook_set_loading_owner((int32_t)slot);
-    s5_ui_set_loading_owner((int32_t)slot);
-    s5_kv_set_loading_owner(rec->name);
-    s5_heap_set_loading_owner((int32_t)slot);
-    s5_photo_set_loading_owner((int32_t)slot);
-    s5_key_set_loading_owner((int32_t)slot);
-    s5_plugin_init_fn init_fn = (s5_plugin_init_fn)(uintptr_t)(load_base + hdr.entry_off);
-    int rc = init_fn(s_core_api);
-    s5_key_set_loading_owner(-1);
-    s5_photo_set_loading_owner(-1);
-    s5_heap_set_loading_owner(-1);
-    s5_kv_set_loading_owner(0);
-    s5_ui_set_loading_owner(-1);
-    s5_hook_set_loading_owner(-1);
-    s_loading_slot = -1;
+    /* Step 5: Execute ABI v3 s5_plugin_entry() -> on_register() with full owner tracking */
+    s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + hdr.entry_off);
+    const S5PluginDesc *desc = entry_fn();
+    int rc = -1;
+    if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
+        s_slot_meta[slot].desc = desc;
+        plg_set_all_owners((int32_t)slot, rec->name);
+        rc = desc->on_register(&s_slot_meta[slot].ctx);
+        plg_set_all_owners(-1, 0);
+    }
 
     rec->init_rc = rc;
     if (out_slot) *out_slot = slot;
@@ -745,27 +884,43 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     if (out_init_rc) *out_init_rc = rc;
 
     if (rc != 0) {
-        s5_key_release_owner((int32_t)slot);
-        s5_photo_release_owner((int32_t)slot);
-        uint32_t removed_hooks = s5_hook_remove_owner((int32_t)slot);
-        s5_ui_rollback_owner((int32_t)slot);
+        uint32_t removed_hooks = 0u;
+        plg_release_all_owners((int32_t)slot, &removed_hooks);
         if (removed_hooks > 0u)
             s5_yield_ms(40u);
         (void)s5_heap_free_owner((int32_t)slot);
+        s_slot_meta[slot].active     = 0u;
+        s_slot_meta[slot].desc       = 0;
+        s5_dmb_sy();
         __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot].load_base  = 0u;
         s_slot_meta[slot].alloc_size = 0u;
-        s_slot_meta[slot].active     = 0u;
-        s_slot_meta[slot].deinit_fn  = 0;
         rec->status = S5_PLG_ERR_INIT;
         plg_recalc_ledger_counts();
+        s5_ui_refresh_system_pages();
         return (int)S5_PLG_ERR_INIT;
     }
 
     rec->status = S5_PLG_OK;
     plg_recalc_ledger_counts();
+    /* Replay persisted KV UI settings & key bindings, then fire on_config_ready() */
+    (void)s5_ui_cfg_load_owner((int32_t)slot);
+    if (s_slot_meta[slot].desc && s_slot_meta[slot].desc->on_config_ready) {
+        plg_set_all_owners((int32_t)slot, rec->name);
+        s_slot_meta[slot].desc->on_config_ready(&s_slot_meta[slot].ctx);
+        plg_set_all_owners(-1, 0);
+    }
+    s5_ui_refresh_system_pages();
     s5_ui_invalidate();
     return (int)S5_PLG_OK;
+}
+
+int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                       uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc) {
+    s5_mutex_lock(&s_plg_lock);
+    int rc = plg_hot_load_locked(name, s5p_buf, s5p_len, out_slot, out_load_base, out_init_rc);
+    s5_mutex_unlock(&s_plg_lock);
+    return rc;
 }

@@ -1,7 +1,7 @@
 # Lumix DC-S5 (V2.90) 照片处理管线与公共 SDK 指南
 
-> **定位（照片处理领域唯一权威来源）**：系统沉淀 DC-S5 (`MC801` V2.90) 静态照片直出（Core 照片管线服务 + CDU 硬件编码 + 拓扑重排 Still DAG 串行化）、Live View 9³ 硬件 3D-LUT 与回放 AVIO 状态机、3 核 Cortex-A7 SMP uITRON 工作池，以及极简公共 ABI / SDK（[`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) · [`s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) · [`s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) · [`s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h)）的工程规范。  
-> **文档路由**：总览见 [`README.md`](../README.md)，AI Agent 速查见 [`AGENTS.md`](../AGENTS.md)，核心铁律见 [`DEVKIT_ENGINEERING_GUIDE.md`](DEVKIT_ENGINEERING_GUIDE.md)。  
+> **定位（照片处理领域唯一权威来源）**：系统沉淀 DC-S5 (`MC801` V2.90) 静态照片直出（Core 照片管线服务 + CDU 硬件编码 + 拓扑重排 Still DAG 串行化）、Live View 9³ 硬件 3D-LUT 与回放 AVIO 状态机、3 核 Cortex-A7 SMP uITRON 工作池，以及极简公共 ABI / SDK（[`s5_photo_abi.h`](../../sdk/include/s5_photo_abi.h) · [`s5_photo_cdu.h`](../../sdk/include/common/s5_photo_cdu.h) · [`s5_lv_lut.h`](../../sdk/include/common/s5_lv_lut.h) · [`s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h)）的工程规范。  
+> **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，核心铁律见 [`core-engineering.md`](core-engineering.md)。  
 > **证据标注**：`[实机]` = DC-S5 V2.90 真机实测/日志；`[反汇编]` = 官方 `03_program.bin` ARMv7 反汇编；`[QEMU]` = Cortex-A7 仿真与宿主单元测试验证。
 
 ---
@@ -10,14 +10,14 @@
 
 在 Cortex-A7 上处理 24MP（`6000×4000`）照片时，**像素热路径不能做逐像素或逐行回调封装**，而 CDU 钩子、CH 0/1 票据锁、8 槽跨通道 LRU 与 Still DAG 串行化属于所有照片插件共享的底层基础设施。
 
-Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线服务（[`s5_photo.c`](../sdk/src/s5_photo.c)）**，同时将高性能纯内联硬件算子保留在头文件库，实现 **上层 100% 无感、按帧零额外虚表开销**：
+Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线服务（[`s5_photo.c`](../../sdk/src/s5_photo.c)）**，同时将高性能纯内联硬件算子保留在头文件库，实现 **上层 100% 无感、按帧零额外虚表开销**：
 
 | 模块 / SDK 文件 | 职责定位 | 硬件贴合与性能特征 |
 | :--- | :--- | :--- |
-| [`s5_photo_abi.h`](../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射、8 槽 LRU 与 JPEG EXIF `Software` 注入 | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，在回调中可选调用 `pass->set_exif(pass, note)`（或 `api->photo_set_exif(h, note)`）写入滤镜/处理标注，**100% 感知不到 DAG/CDU/IFD 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
-| [`common/s5_photo_cdu.h`](../sdk/include/common/s5_photo_cdu.h) | Still DAG Kahn 拓扑重排 + `S5CduTracker` + MC801 MMU 翻译/行指纹纯内联库 | 被 Core 照片服务与宿主测试直接复用；输出零开销 `S5PhotoSlice` 数组，像素循环 **0 次间接回调开销** |
-| [`common/s5_lv_lut.h`](../sdk/include/common/s5_lv_lut.h) | Live View 9³ `0xBEEF` 硬件 3D-LUT 三钩状态机 + 抑制态延迟推送 + 回放 AVIO 抑制 | 仅在状态切换/VSync 触发；集成 `S5LvMockHw` 支持宿主白盒验证 |
-| [`common/s5_smp_pool.h`](../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + `pri + 4` 降权 + Dekker 无死锁屏障 + 热卸载退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU |
+| [`s5_photo_abi.h`](../../sdk/include/s5_photo_abi.h) / [`s5_photo.c`](../../sdk/src/s5_photo.c) | **Core 级统一照片管线服务**：管理 4 个共有底层 Hook、`dag_serialize_refcount`、CH 0/1 票据锁、MMU 映射、8 槽 LRU 与 JPEG EXIF `Software` 注入 | 上层插件只需 `api->photo_register(&spec)` 传入 `ctx + process(ctx, pass)`，在回调中可选调用 `pass->set_exif(pass, note)`（或 `api->photo_set_exif(h, note)`）写入滤镜/处理标注，**100% 感知不到 DAG/CDU/IFD 地址与参数**；多插件不重复扫描，全部关闭时 0 开销退回原厂并行；热卸载自动排空并回收 |
+| [`common/s5_photo_cdu.h`](../../sdk/include/common/s5_photo_cdu.h) | Still DAG Kahn 拓扑重排 + `S5CduTracker` + MC801 MMU 翻译/行指纹纯内联库 | 被 Core 照片服务与宿主测试直接复用；输出零开销 `S5PhotoSlice` 数组，像素循环 **0 次间接回调开销** |
+| [`common/s5_lv_lut.h`](../../sdk/include/common/s5_lv_lut.h) | Live View 9³ `0xBEEF` 硬件 3D-LUT 三钩状态机 + 抑制态延迟推送 + 回放 AVIO 抑制 | 仅在状态切换/VSync 触发；集成 `S5LvMockHw` 支持宿主白盒验证 |
+| [`common/s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) | Core 0/1/2 uITRON 绑核工作池 + 空闲优先级 `222` 瞬态 `ext_tsk()` 工作线程 + Dekker 无死锁屏障 + 热卸载零残留退出 | 传静态 `.bss` 栈跳过内核堆分配；16 行动态 work-stealing 粒度（24MP 仅 250 次分片），空闲 0% CPU 且无长驻 TCB |
 
 ---
 
@@ -41,6 +41,24 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
   3. **24MP 超大跨距**：`6000×4000` $k=3$ 跨距为 `18,048 B`（旧 `16,384 B` 上限会误拒），SDK 上限提高至 `S5_CDU_MAX_STRIDE = 65408`。
   4. **偶数步长（$k=2, 4$）2×2 Bayer 奇偶相位**：使用 `(row * sl->dith_mul + sl->dith_add) & 1`（`dith_mul = k & 1`, `dith_add = ph & 1`），保证 `k=2` 下 Pass 1（全偶数行）与 Pass 2（全奇数行）与单次全帧逐比特一致。
   5. **NV12 保护**：NV12 (`fmt_48 == 0`) 隔行抽稀无干净行映射，一律返回 `S5_CDU_ACT_SKIP_EST`，留待 Pass 2 整帧一次处理。
+
+#### 高分辨率 JPEG
+
+DC-S5 V2.90 在八帧合成后，对下面的高分辨率 JPEG 布局提交两次 NV16 编码。第一次按三倍跨距抽行估算码率，第二次以原跨距编码全图。两次共用 Y/C 平面。
+
+| 画幅 | 正式编码宽高 | 正式跨距 | 估算高度 |
+| --- | --- | ---: | ---: |
+| 3:2 XL | 12000×8000 | 14592 B | 2672 |
+| 4:3 XL | 10656×8000 | 14592 B | 2672 |
+| 16:9 XL | 12000×6736 | 14592 B | 2248 |
+| 1:1 XL | 8000×8000 | 10496 B | 2672 |
+| 4:3 LL | 7552×5662（实拍）或 7552×5664（标称） | 10496 B | 1888 |
+| 16:9 LL | 8496×4784 | 10496 B | 1600 |
+| 1:1 LL | 5664×5664 | 6400 B | 1888 |
+
+估算高度含 MCU 对齐行。Core 根据正式布局确认完整平面的边界，在估算阶段只让 LUT 处理有效采样行，正式编码时补齐剩余行。4:3 LL 的两个高度共用 1888 条有效估算行。实拍中相机用过两个编码通道和两个图像内存区，Bank 1 通过不可缓存别名访问。普通编码路径的估算也受正式高度上限约束。
+
+LUT17 用 `S5_PHOTO_FLAG_96MP_JPEG` 接收 3:2 XL，用 `S5_PHOTO_FLAG_HIGHRES_JPEG` 接收其余布局。它沿用当前格调、槽位及强度设置，复用原地分条处理。QEMU 验证全帧各行只处理一次，同时检查行尾填充、平面保护字节和重复编码。RAW+FINE 的色彩处理在 JPEG 管线中完成，RAW 文件可单独显影。
 
 ### 3. `param+0x58` 硬件码控位误判陷阱 `[反汇编]`
 - 验证 `03_program.bin @ 0x0689011E..0x0689018A`：`cdu_jpeg_param+0x58` 是 CDU 硬件 Bit-19 码率上限开关，**在非估算的正式编码（如 `0x06890B54 case 2`）上也会置 1**。
@@ -68,9 +86,9 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
 - 在回放 / Auto Review HOLD（`[0x08AA0CA7] == 2`）下，若 Slot 1 残留自定义 `0xBEEF` 或放任原厂 AVIO V-Log View Assist 开启，会对已经直出烘焙的 JPEG 再叠一层硬件 LUT，且在回放放大/缩小时触发 AVIO 3D-LUT 反复 ON/OFF 抖动。
 - `s5_lv_lut_on_apply()` 在 `disp_mode == 2` 时强制恢复原厂 Slot 1 指针；当插件启用了直出烘焙（`suppress_playback_va != 0`）时，将回放调用参数压制为 `(0, 0, 0)`。
 
-### 8. SMP 多核工作线程优先级避让 `[实机]`
+### 8. SMP 多核工作线程优先级避让与瞬态退出 `[实机]`
 - 连拍后 Core 1/2 后台烘焙若与主拍照任务同优先级，会抢占 GUI 刷新与回放缩放任务。
-- `s5_smp_pool_init(..., pri_delta=4u)` 自动将工作线程设为 `pri + 4`（uITRON 数值越大优先级越低），保证相机空闲时跑满 3 核，有交互操作时即时让权。
+- `s5_smp_pool` 采用原生未占用的低优先级 **`222`**（uITRON 数值越大优先级越低）瞬态 `ext_tsk()` 工作线程（经 `0x0653A218 -> 0x065B6480` 干净退出，配合 Core-0 16 ms 礼让），保证相机空闲时跑满 3 核，有交互操作时即时让权且卸载零 TCB 残留。
 
 ---
 
@@ -78,7 +96,7 @@ Luminol 将全部底层钩子与规划下沉至 **`S5_DK.BIN` Core 照片管线�
 
 | 图像算子类型 | Pass 1（抽稀估算）策略 | Pass 2（剩余行相）策略 |
 | :--- | :--- | :--- |
-| **逐像素 3D-LUT + 2×2 Bayer** | 正常烘焙 Phase 0（`dith_mul = k & 1, dith_add = 0`），让码控看到真实调色熵 | 遍历 `plan.slices[0..slice_count-1]` 烘焙其余行相与 Phase 0 尾行，每物理行**严格处理一次** |
+| **逐像素 3D-LUT + 4×4 Bayer** | 正常烘焙 Phase 0（按 `phys_row = sl->phys_row0 + row * sl->phys_step` 取 `ph = phys_row & 3u`），让码控看到真实调色熵；开启时按 `pass->photo_style` 自动选择标准 / V-Log 强抖动 | 遍历 `plan.slices[0..slice_count-1]` 烘焙其余行相与 Phase 0 尾行，跨 Pass 保持 4×4 Bayer 相位与 `(c_phase, (x >> 1) & 3)` 2D 色度网格无缝连续，每物理行**严格处理一次** |
 | **全局线性光学场（柔焦 / Halation）** | 用 `plan.phys_h = bake_h * k` 保持 35mm 全画幅物理尺度，从 Pass 1 **未调色原始抽稀行**提取并求解光学场缓存 | 直接复用 Pass 1 缓存，按 `phys_row = sl->phys_row0 + row * sl->phys_step` 注入；若缓存被连拍冲掉，从**未调色的 `slices[0]`**重算 |
 | **胶片颗粒 / 扫描仪 USM** | 正常叠加并保存本帧 `seed_base` | 复用同一 `seed_base` 与 `phys_row` |
 | **几何叠加层（日期水印 / 画框）** | **跳过**（仅当 `!raw.decimated` 时绘制）：估算视图纵向抽稀会压扁几何形状 | 仅在 Pass 2 全帧一次性绘制，且 `need_inv = (!do_lut \|\| plan.skip_step > 1u)`、`post_fp` 取 `do_inv = do_lut ? 0 : 1` |
@@ -112,7 +130,10 @@ static void my_on_photo_pass(void *ctx, S5PhotoPass *pass) {
     pass->touched_partial = 0u; /* 仅局部区域改写（如纯水印）时置 1，Core 自动 do_inv=1 采样指纹 */
 }
 
-int s5_plugin_init(const S5CoreApi *api) {
+static int my_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+        return -1;
+    const S5CoreApi *api = &s_api_store;
     s_api = api;
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), 4u);
 
@@ -166,8 +187,29 @@ Core 按槽位顺序拼接所有激活插件的非空标注，输出 `"Ver.#.# |
 
 `lut17.s5p` 原生兼容 `.S5L`（直读）、Panasonic `.VLT`（12-bit 整数）与 Adobe `.CUB` / exFAT `.CUBE`（9/17/33/65³ 浮点）：
 
-- **文件名规则（遵守 [AGENTS.md](../AGENTS.md) FAT32 8.3 铁律）**：`<= 32 GB` FAT32 卡请使用 **`.S5L` / `.VLT` / `.CUB`**（3 字符扩展名、主名 `1..8` 字符，如 `PORTRA.VLT`、`KODAK23.CUB`）；`>= 64 GB` exFAT 卡也可直接放置长文件名 `.CUBE`。
+- **文件名规则（遵守 [AGENTS.md](../../AGENTS.md) FAT32 8.3 铁律）**：`<= 32 GB` FAT32 卡请使用 **`.S5L` / `.VLT` / `.CUB`**（3 字符扩展名、主名 `1..8` 字符，如 `PORTRA.VLT`、`KODAK23.CUB`）；`>= 64 GB` exFAT 卡也可直接放置长文件名 `.CUBE`。
 - **任意文件名自动发现（两阶段保护遍历 `api->dir_list`）**：不再强制 `001.S5L` 编号或手写清单！启动时先按优先顺序读取 `LIST.TXT` / `S5L.TXT`（若存在），再通过 Core 的 **`api->dir_list`**（`0x065D3C72 / 0x065D3D62`）枚举 `A:\LUT\` 与 `B:\LUT\`——Phase 1 在非可重入 `fs_io_lock` 内纯内存过滤目录项（`CACHE/`）、隐藏/系统文件、`.` / `._*`、0 字节或 `> 16 MiB` 文件及合法扩展名，释放锁后再按字母序统一探测文件头（最多 256 个槽位）。
 - **流式解析与切换时一次 Rebake**：借助 Core 暴露的流式文件接口 `file_open / file_read / file_write / file_seek / file_close`，切换槽位时按 `4 KiB` 分块流式解析（支持高达 `65³` 大 `.CUBE`），以纯定点 Q15 六面体插值在机内生成 **`9³ 0xBEEF`（Live View）+ `17³ / 33³ Direct-YCbCr`（SOOC JPEG）**，同时在堆内保留 100% 原表 `ycbcr_raw` 与 `beef9`，调整强度时仅做内存线性混合，零 SD 重读。
-- **生效格调「匹配当前格调」（按 LUT 标注的照片风格筛选与生效）**：每个 LUT 可标注其适用的机身照片风格，标注名沿用松下 LUMIX Real Time LUT 约定（`STD` `VIVD` `NAT` `LCLASN` `FLAT` `LAND` `PORT` `MONO` `LMONO` `LMONOD` `LMONOS` `CNED2` `CNEV2` `709L` `2100HLG` `VLOG`）——来源依次为 `.S5L` 头 `+0x3F photo_style` 字节（`0` 未知，`1..16` 见 `plugins/lut17.c` `LUT_STYLE_*`；[`tools/bake_s5l.py`](../tools/bake_s5l.py) 自动读取 `.cube` 的 `#LUMIXPHOTOSTYLE <TAG>` 行，或用 `--style` 手动指定）、`.CUB` / `.CUBE` 文件头的 `#LUMIXPHOTOSTYLE <TAG>` 行，以及标题后缀 `(TAG)`（兜底，如 `Warm Skin (STD)`）。`生效格调` 选「匹配当前格调」时：取景快捷选择器只列出与当前照片风格（`0x08CC1864`，映射表见 `lut17_style_of_ps()`）匹配的 LUT 与未标注 LUT，已选 LUT 仅在相机处于其标注风格时生效（不符时直出原图，HUD 角标变灰并提示「格调不符」）；当前风格无匹配 LUT 或未归类时仅列出未标注 LUT。旧 `.S5L` 该字节恒为 `0`（未标注），「仅V-Log/自定」「全部照片格调」两档行为不变。
+- **生效格调「匹配当前格调」（按 LUT 标注的照片风格筛选与生效）**：每个 LUT 可标注其适用的机身照片风格，标注名沿用松下 LUMIX Real Time LUT 约定（`STD` `VIVD` `NAT` `LCLASN` `FLAT` `LAND` `PORT` `MONO` `LMONO` `LMONOD` `LMONOS` `CNED2` `CNEV2` `709L` `2100HLG` `VLOG`）——来源依次为 `.S5L` 头 `+0x3F photo_style` 字节（`0` 未知，`1..16` 见 `plugins/lut17.c` `LUT_STYLE_*`；[`tools/bake_s5l.py`](../../tools/bake_s5l.py) 自动读取 `.cube` 的 `#LUMIXPHOTOSTYLE <TAG>` 行，或用 `--style` 手动指定）、`.CUB` / `.CUBE` 文件头的 `#LUMIXPHOTOSTYLE <TAG>` 行，以及标题后缀 `(TAG)`（兜底，如 `Warm Skin (STD)`）。`生效格调` 选「匹配当前格调」时：取景快捷选择器只列出与当前照片风格（`0x08CC1864`，映射表见 `lut17_style_of_ps()`）匹配的 LUT 与未标注 LUT，已选 LUT 仅在相机处于其标注风格时生效（不符时直出原图，HUD 角标变灰并提示「格调不符」）；当前风格无匹配 LUT 或未归类时仅列出未标注 LUT。旧 `.S5L` 该字节恒为 `0`（未标注），「仅V-Log/自定」「全部照片格调」两档行为不变。
 - **持久化缓存 (`A:\LUT\CACHE\*.S5L`)**：首次 Rebake 后自动按严格 FAT32 8.3 规范写回 `<A|B>:\LUT\CACHE\<id>.S5L`（`.VLT` 用后缀 `V`、`.CUB` 用 `C`、`.CUBE` 用 `E`；长名/含空格文件自动哈希为 `4字母+4HEX`，在 `reserved[0..19]` 写入 `"CACH"` + `src_size` + 首尾 `4 KiB` CRC32）；后续切回同一文件时通过 `S5_SEEK_SET` / `S5_SEEK_END` 做 O(1) 校验直接命中缓存，源文件大小或首尾变化时自动失效重烘（若仅原地修改超大 `.CUBE` 正文中间行且字节数完全不变，删去缓存文件后重新切入即可重建）。
+
+---
+
+## 七、4×4 Bayer 防断层内核与实时预览 AVIO 硬件边界
+
+### 1. 4×4 有序 Bayer 与独立 2D 色度网格（`plugins/lut17.c`）
+
+- **问题根因**：33³ Direct-YCbCr 节点为 8-bit 整数且每格步长 `8`（仅 3-bit 小数余数 `acc % 8`）。当 LUT 含陡峭影调曲线（如 V-Log → Rec.709）时，约 `37%–40%` 的灰阶步进落在精确整数节点上，旧版 2×2 亚像素抖动（`{1,5,7,3}`，幅度 `±0.375 LSB`）无法跨越整数边界导致抖动完全失效（zero-dither 坍缩），同时旧版 NV16 NEON 内核将单一标量 `d0` 广播至整行 8 个色度对，色度退化为 1D 水平条带。
+- **实现方案**：
+  - 全路径（NV16 / NV12 × 17³ / 33³ × 彩色 / 单色 × NEON / 标量尾）升级为**精确零直流偏置（`mean = 3.5 / 7.5`）对称 4×4 有序 Bayer**；UI 保持简洁的「开启 / 关闭」开关（`s_dither = 0/1`），开启时在 `lut17_on_photo_pass()` 中依据 `s5_photo_style_is_vlog(pass->photo_style)` 自动选择内部抖动档位：
+    - `关闭`（`LUT_DITHER_OFF`）：恒定 `+4`（33³）/ `+8`（17³），Identity 100% 0-LSB 精确无损；
+    - `开启 · 非 V-Log`（`LUT_DITHER_STD`）：`[-1..+8]`（33³）/ `[-2..+17]`（17³），幅度 `±0.625 LSB`，零平面坍缩且保持 `RMSE ≈ 0.52 LSB`；
+    - `开启 · V-Log`（`LUT_DITHER_STRONG`）：`[-8..+15]`（33³）/ `[-16..+31]`（17³），幅度 `±1.50 LSB`（整数节点精确 `5:6:5` 分布），自动桥接 V-Log 陡曲线 2–3 LSB 跳阶。
+  - NEON 侧以单周期饱和移位指令 **`vqshrun_n_s16`** 替代 `vshrn_n_u16`，自动将负值与 `> 255` 钳位至 `[0, 255]`，标量尾采用等价有符号算术右移 + 钳位实现 0-LSB 奇偶一致。
+  - 色度通道使用独立 2D 降采样坐标 `(c_phase, (x >> 1) & 3)`（NV16 复用 `ph = (phys_row0 + row * phys_step) & 3u`；NV12 使用 `c_phase = (pr >> 1) & 3u` 避免 2 行 `vhadd_u8` 垂直抵消），彻底消除色度水平条带。
+
+### 2. 实时预览 AVIO 3D-LUT 硬件边界（反汇编 + DC-S5 实机 MMIO 实证）
+
+- **硬件规格与字节对齐**：原厂 `AVIO_ReadLUTFile`（`0x067BE1BE`）→ `AVIO_ViewAssistSet`（`0x067BE50A`）→ SRAM 上传器（`0x065F3FEC` → `0x7C051E00`）仅支持 **`9³`（729 节点）× 6-bit RGB（`0..63`）** 的 8-octant 布局；`lut17.c` 与 `tools/bake_s5l.py` 的 `BEEF9_SLOT_OFF` 映射与原厂 `0x067BDF88` 经 `729/729` 全节点零差异核验。
+- **矩阵与精度差异**：AVIO CH0 结构体（`0x090DB808`，步长 `0x2190`）指向 HW MMIO 基址 **`0x7C050800`**。V-Log 辅助视图（`type=1`）固定加载 BT.709 Full-Range `Y2R`/`R2Y` 矩阵（`0x06FE8B20` / `0x06FE8B44`），与照片 CDU 管线的 BT.601 33³/17³ 8-bit Direct-YCbCr 存在天然精度与矩阵偏差。
+- **半按快门（S1）变色根因**：在 DC-S5 实机 V-Log 模式下对 `0x7C050800 + 0xE4..+0x148`（26 个 3D-LUT/CSC/Gain 寄存器）及 `slot_ptrs[1]`（`0x070EF0C0`）做待机 vs 半按 S1 快照对比，**所有 AVIO 3D-LUT 寄存器零比特变化**；变化发生在上游传感器/ISP——半按 S1 时实时取景帧率由 **`60 fps` 切换为 `240 fps` DFD 对焦读出**（`0x08AA0298: 0x3C → 0xF0`），送入 AVIO 主视频平面（`CH0 +0x258`，Venus FBDC `fmt=0x1C43`）的原始画面本身已发生亮度与色彩偏移。因此无法通过“半按时切换第二张 9³ LUT”消除该现象，实时预览定位为构图与影调参考，最终色彩以直出 JPEG 为准。

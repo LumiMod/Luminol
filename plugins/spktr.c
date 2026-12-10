@@ -1,4 +1,3 @@
-/* S5_ALLOW_NEON */
 /* SpektraFilm In-Camera Real-Time 81-Wavelength Spectral Film Engine (spktr.s5p)
  *
  * [BETA BUILD — Beta 测试版]
@@ -2607,6 +2606,10 @@ static void vlog_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     uint8_t disp_mode = *(const volatile uint8_t *)(uintptr_t)S5_VA_LV_DISP_MODE;
     if (disp_mode == 2u) /* Never draw over Playback */
         return;
+    if (s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, is_live_shooting_view) +
+                                         sizeof(s_api->is_live_shooting_view)) &&
+        s_api->is_live_shooting_view && !s_api->is_live_shooting_view())
+        return;
     if (is_camera_vlog_active())
         return;
     if (!s_api->gfx_fill_rrect || !s_api->gfx_draw_text || !s_api->gfx_measure_text)
@@ -2638,10 +2641,17 @@ static int32_t cb_get_i32(void *ctx) {
 static void cb_set_toggle(void *ctx, int32_t val) {
     if (ctx) *(int32_t *)ctx = val ? 1 : 0;
     save_cfg();
-    if (s_cfg.enabled && s_cfg.lv_sync && s_core_ok && s_hb) {
+    if (s_cfg.enabled && (!s_ready || !s_core_ok || !s_hb)) {
+        (void)rebuild_spectral_luts();
+        (void)rcp_load_library_sd(1);
+    } else if (s_cfg.enabled && s_cfg.lv_sync && s_core_ok && s_hb) {
         uint8_t eff_cs = resolve_effective_input_cs();
-        if (!s_ready || !s_beef_ready || eff_cs != s_baked_cs)
+        if (!s_ready || !s_beef_ready || eff_cs != s_baked_cs) {
+            spktr_drain_cdu_for_reconfig();
+            s5_cdu_lock_acquire(&s_render_lock, s_api);
             rebake_from_ram(eff_cs, SPK_OUT_SRGB);
+            s5_cdu_lock_release(&s_render_lock);
+        }
     }
     sync_liveview_isp();
     if (s_vlog_hud != S5_UI_INVALID_HANDLE && s_api && s_api->ui_set_hud_visible)
@@ -2660,15 +2670,20 @@ static void cb_set_film(void *ctx, int32_t val) {
     }
     s_cfg.active_recipe[0] = '\0'; /* Manual stock switch -> custom (clear recipe tag) */
     save_cfg();
-    (void)rebuild_spectral_luts();
-    maybe_warn_not_vlog();
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Load film failed (CORE.SPK?)", 2000u);
+    } else {
+        maybe_warn_not_vlog();
+    }
     s_api->ui_invalidate();
 }
 
 static void cb_set_spectral(void *ctx, int32_t val) {
     if (ctx) *(int32_t *)ctx = val;
     save_cfg();
-    (void)rebuild_spectral_luts();
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Bake failed (CORE.SPK?)", 2000u);
+    }
     s_api->ui_invalidate();
 }
 
@@ -2966,8 +2981,9 @@ static void cb_rcp_apply(void *ctx) {
     cfg_from_rcp(&s_recipes[idx]);
     s_cfg.sel_recipe = idx;
     save_cfg();
-    (void)rebuild_spectral_luts();
-    if (!is_camera_vlog_active()) {
+    if (!rebuild_spectral_luts()) {
+        s_api->ui_toast("Apply failed (CORE.SPK?)", 2000u);
+    } else if (!is_camera_vlog_active()) {
         maybe_warn_not_vlog();
     } else {
         char msg[48]; uint32_t p = 0u; msg[0] = '\0';
@@ -3221,12 +3237,16 @@ static void cb_rcp_import_sd(void *ctx) {
         s_rcp_sel = (int32_t)first_new;
         s_cfg.sel_recipe = s_rcp_sel;
         save_cfg();
-        (void)rcp_save_library_sd();
+        int save_rc = rcp_save_library_sd();
         rcp_sync_rename_buf();
         char msg[48]; uint32_t p = 0u; msg[0] = '\0';
-        str_append(msg, &p, sizeof(msg), "Imported ");
-        str_append_u32(msg, &p, sizeof(msg), total_added);
-        str_append(msg, &p, sizeof(msg), " recipe(s)");
+        if (save_rc == 0) {
+            str_append(msg, &p, sizeof(msg), "Imported ");
+            str_append_u32(msg, &p, sizeof(msg), total_added);
+            str_append(msg, &p, sizeof(msg), " recipe(s)");
+        } else {
+            str_append(msg, &p, sizeof(msg), "Imported (SD save err)");
+        }
         s_api->ui_toast(msg, 1800u);
     } else {
         s_api->ui_toast("No new IMPORT/Rxx.JSN", 1800u);
@@ -3292,9 +3312,9 @@ static void cb_rcp_delete_dialog_res(void *ctx, int32_t btn_idx) {
     if (s_rcp_count == 0u) s_rcp_sel = 0;
     s_cfg.sel_recipe = s_rcp_sel;
     save_cfg();
-    (void)rcp_save_library_sd();
+    int save_rc = rcp_save_library_sd();
     rcp_sync_rename_buf();
-    s_api->ui_toast("Recipe deleted", 1400u);
+    s_api->ui_toast((save_rc == 0) ? "Recipe deleted" : "Deleted (SD save err)", 1600u);
     s_api->ui_invalidate();
 }
 
@@ -3321,8 +3341,8 @@ static void cb_reset_dialog_res(void *ctx, int32_t btn_idx) {
     cfg_set_defaults();
     s_cfg.sel_recipe = s_rcp_sel;
     save_cfg();
-    (void)rebuild_spectral_luts();
-    s_api->ui_toast("SpektraFilm reset", 1500u);
+    int ok = rebuild_spectral_luts();
+    s_api->ui_toast(ok ? "SpektraFilm reset" : "Reset (CORE.SPK missing)", 1600u);
     s_api->ui_invalidate();
 }
 
@@ -3679,14 +3699,44 @@ static void register_ui(void) {
  * Hot-Unload & Warm-Reboot Cleanup (spktr_on_deinit)
  * ============================================================================ */
 
-static void spktr_on_deinit(void) {
-    s_cfg.enabled     = 0;
-    s_cfg.lv_sync     = 0;
-    s_ready           = 0u;
-    s_beef_ready      = 0u;
-    s_core_ok         = 0u;
-    s_opt_cache_valid = 0u;
+static volatile uint8_t s_unloading            = 0u;
+static uint8_t          s_boot_hydrate_pending = 0u;
+
+static void spktr_on_deinit(s5_deinit_reason_t reason) {
+    s_unloading            = 1u;
+    s_boot_hydrate_pending = 0u;
+    s_cfg.enabled          = 0;
+    s_cfg.lv_sync          = 0;
+    s_ready                = 0u;
+    s_beef_ready           = 0u;
+    s_core_ok              = 0u;
+    s_opt_cache_valid      = 0u;
     s5_dmb_sy();
+
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): signal SMP workers to stop + pure RAM slot restore only —
+     * NEVER call hook_remove, SMP yield/shutdown, AVIO IPC (0x066AE6BD), yield_ms, or heap_free! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_smp.shutting_down = 1u;
+        s_smp.running       = 0u;
+        s5_dsb_sy();
+        s_exif_hook_id     = -1;
+        s_hsp_hook_id      = -1;
+        s_hsp_conv_hook_id = -1;
+        s_hsp_send_hook_id = -1;
+        s_photo_h          = S5_PHOTO_INVALID_HANDLE;
+        s_vlog_hud         = S5_UI_INVALID_HANDLE;
+        s5_lv_lut_restore_slot1(&s_lv);
+        s_lv.applied       = 0u;
+        s5_dmb_sy();
+        return;
+    }
+
+    /* 0. On S5_DEINIT_UNLOAD, Core (s5_plugin_mgr.c) already removed all hooks owned by this
+     *    plugin BEFORE invoking on_deinit; clear local IDs only (never remove stale IDs!). */
+    s_exif_hook_id     = -1;
+    s_hsp_hook_id      = -1;
+    s_hsp_conv_hook_id = -1;
+    s_hsp_send_hook_id = -1;
 
     /* 1. Detach from Core Photo Pipeline Service FIRST (drains in-flight CDU & drops DAG refcount!) */
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
@@ -3696,10 +3746,12 @@ static void spktr_on_deinit(void) {
         s_photo_h = S5_PHOTO_INVALID_HANDLE;
     }
 
-    /* 2. Drain any in-flight 10-bit HSP encode pass */
-    for (uint32_t wait_ms = 0u; s_hsp_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
-        if (s_api && s_api->yield_ms)
-            s_api->yield_ms(2u);
+    /* 2. Drain any in-flight 10-bit HSP encode pass (skip RTOS sleep during power-off dram_sleep!) */
+    if (reason == S5_DEINIT_UNLOAD) {
+        for (uint32_t wait_ms = 0u; s_hsp_busy != 0u && wait_ms < 500u; wait_ms += 2u) {
+            if (s_api && s_api->yield_ms)
+                s_api->yield_ms(2u);
+        }
     }
 
     /* 3. Shut down SMP worker pool cleanly before plugin arena memory is reclaimed */
@@ -3724,20 +3776,36 @@ static void spktr_on_deinit(void) {
 }
 
 /* ============================================================================
- * Plugin Entry Point (s5_plugin_init)
+ * Plugin Entry Point (ABI v3 S5PluginDesc)
  * ============================================================================ */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    /* Require Managed DRAM Heap, Core Photo Pipeline, and streaming FS APIs from current S5_DK.BIN! */
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
-        api->struct_size < (uint32_t)(offsetof(S5CoreApi, file_close) + sizeof(api->file_close)) ||
-        !api->heap_alloc || !api->heap_free ||
+static S5CoreApi s_api_store;
+
+static void spktr_boot_hydrate_cb(void *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_boot_hydrate_pending || !s_cfg.enabled)
+        return;
+    s_boot_hydrate_pending = 0u;
+    (void)rebuild_spectral_luts();
+    (void)rcp_load_library_sd(1);
+    if (!s_unloading && s_api && s_api->ui_invalidate &&
+        s_api->ui_is_open && s_api->ui_is_open())
+        s_api->ui_invalidate();
+}
+
+static int spktr_on_register(const S5PluginCtx *ctx) {
+    if (s5_plugin_bind_api(ctx, &s_api_store) != 0)
+        return -1;
+    const S5CoreApi *api = &s_api_store;
+    /* Require Managed DRAM Heap, Core Photo Pipeline, and streaming FS APIs */
+    if (!api->heap_alloc || !api->heap_free ||
         !api->photo_register || !api->photo_unregister || !api->photo_set_active ||
         !api->file_open || !api->file_read || !api->file_write || !api->file_close)
         return -1;
 
-    s_api = api;
+    s_api                  = api;
+    s_unloading            = 0u;
+    s_boot_hydrate_pending = 0u;
     s5_lv_lut_init(&s_lv, api, s_beef9);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
     s_render_lock.next = 0u;
@@ -3746,17 +3814,22 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_kv = api->kv_open_self();
     load_cfg();
 
-    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (via common/s5_lv_lut.h) */
-    S5HookId id_hlg = 0, id_lv = 0, id_apply = 0;
+    /* Attach all 3 Live View LUT BL callsites inside 0x066AE6EC (with full rollback on error) */
+    S5HookId id_hlg = S5_HOOK_INVALID_ID, id_lv = S5_HOOK_INVALID_ID, id_apply = S5_HOOK_INVALID_ID;
     if (api->hook_bl(S5_VA_LV_HLG_GATE_CALL, (void *)(uintptr_t)hook_lv_hlg_gate,
                      &id_hlg, (void **)&s_orig_lv_hlg) != S5_HOOK_OK)
         return -4;
     if (api->hook_bl(S5_VA_LV_STYLE_GATE_CALL, (void *)(uintptr_t)hook_lv_style_gate,
-                     &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK)
+                     &id_lv, (void **)&s_orig_lv_gate) != S5_HOOK_OK) {
+        (void)api->hook_remove(id_hlg);
         return -5;
+    }
     if (api->hook_bl(S5_VA_LV_LUT_APPLY_CALL, (void *)(uintptr_t)hook_lv_lut_apply,
-                     &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK)
+                     &id_apply, (void **)&s_orig_lv_apply) != S5_HOOK_OK) {
+        (void)api->hook_remove(id_lv);
+        (void)api->hook_remove(id_hlg);
         return -6;
+    }
 
     /* Register with Core Photo Processing Pipeline Service (CDU A/B, Still-DAG Kahn, LRU, EXIF 0x0131) */
     static const S5PhotoEffectSpec photo_spec = {
@@ -3769,18 +3842,21 @@ int s5_plugin_init(const S5CoreApi *api) {
         .on_exif       = spktr_on_exif,
     };
     s_photo_h = api->photo_register(&photo_spec);
-    if (s_photo_h == S5_PHOTO_INVALID_HANDLE)
+    if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
+        (void)api->hook_remove(id_apply);
+        (void)api->hook_remove(id_lv);
+        (void)api->hook_remove(id_hlg);
         return -2;
-
-    if (api->register_deinit)
-        (void)api->register_deinit(spktr_on_deinit);
+    }
 
     /* Best-effort EXIF ImageDescription (0x010E) + 10-bit HLG (.HSP) hooks on 07_postboot3/05_postboot1 */
     maybe_ensure_exif_hook();
     maybe_ensure_hsp_hook();
 
-    (void)rebuild_spectral_luts();
-    (void)rcp_load_library_sd(1);
+    /* Defer enabled-state 4.28 MiB alloc, 3 SD reads, 33^3 spectral bake & RECIPES.JSN
+     * off the boot critical path onto on_config_ready() -> s5_sched (PRIO_LOW)! */
+    if (s_cfg.enabled)
+        s_boot_hydrate_pending = 1u;
     register_ui();
 
     /* Register Live View V-Log reminder HUD (auto-hides in Playback, Menu, or when V-Log is ON) */
@@ -3801,4 +3877,35 @@ int s5_plugin_init(const S5CoreApi *api) {
     api->log_str("[spktr] SpektraFilm v2 [BETA] (CoreApi Photo Pipeline) init ok\n");
     api->trace_push('S');
     return 0;
+}
+
+static void spktr_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_unloading || !s_boot_hydrate_pending || !s_cfg.enabled)
+        return;
+    if (s_api && s_api->sched_post_deferred &&
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, spktr_boot_hydrate_cb, 0) == 0) {
+        return;
+    }
+    spktr_boot_hydrate_cb(0);
+}
+
+static void spktr_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    spktr_on_deinit(reason);
+}
+
+static const S5PluginDesc g_spktr_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "spktr",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = spktr_on_register,
+    .on_config_ready = spktr_on_config_ready,
+    .on_deinit       = spktr_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_spktr_desc;
 }

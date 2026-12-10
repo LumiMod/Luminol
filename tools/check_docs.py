@@ -3,7 +3,8 @@
 
 Verifies:
   1. Every relative Markdown link in active documentation resolves to an existing file.
-  2. Every doc in docs/*.md is linked from README.md (no orphan guides).
+  2. Every doc in docs/**/*.md is indexed in docs/README.md (and docs/README.md
+     is linked from README.md) so there are no orphan guides.
   3. Key operational facts stay synchronized with the codebase:
      - Active build/docs do not advertise stale "11-Scenario" / "11 场景" counts
        when verify_qemu.py executes 14 scenarios.
@@ -28,8 +29,12 @@ SCOPE_GLOBS = (
     "README.md",
     "AGENTS.md",
     "CONTRIBUTING.md",
-    "FIRMWARE_FEATURES.md",
+    "core/AGENTS.md",
+    "plugins/AGENTS.md",
+    "tools/AGENTS.md",
+    "linux/AGENTS.md",
     "docs/*.md",
+    "docs/*/*.md",
     "qemu/*.md",
     "safe-updater/*.md",
     "safe-updater/docs/*.md",
@@ -72,12 +77,25 @@ def check_orphans() -> list[str]:
     if not readme.is_file():
         return ["README.md missing"]
     readme_txt = readme.read_text(encoding="utf-8", errors="replace")
-    orphans: list[str] = []
     docs_dir = DEVKIT_ROOT / "docs"
-    if docs_dir.is_dir():
-        for doc in sorted(docs_dir.glob("*.md")):
-            if doc.name not in readme_txt:
-                orphans.append(str(doc.relative_to(DEVKIT_ROOT)))
+    docs_index = docs_dir / "README.md"
+    orphans: list[str] = []
+    if docs_index.is_file():
+        if "docs/README.md" not in readme_txt:
+            orphans.append("docs/README.md (not linked from README.md)")
+        index_txt = docs_index.read_text(encoding="utf-8", errors="replace")
+        for doc in sorted(docs_dir.rglob("*.md")):
+            if doc == docs_index:
+                continue
+            rel_repo = doc.relative_to(DEVKIT_ROOT).as_posix()
+            rel_docs = doc.relative_to(docs_dir).as_posix()
+            if rel_docs not in index_txt and rel_repo not in index_txt:
+                orphans.append(rel_repo)
+    elif docs_dir.is_dir():
+        for doc in sorted(docs_dir.rglob("*.md")):
+            rel = doc.relative_to(DEVKIT_ROOT).as_posix()
+            if rel not in readme_txt:
+                orphans.append(rel)
     return orphans
 
 
@@ -112,11 +130,39 @@ def check_facts() -> list[str]:
         (r"零堆分配", "stale '零堆分配' rule (Core now provides 16 MiB managed DRAM heap via api->heap_alloc/heap_free)"),
         (r"1,268\s*KiB|1,268\s*KB", "stale 1,268 KiB plugin arena total (current 3-seg arena is 1,012 KiB = 392K + 512K + 108K after 256K devlink_stage)"),
     )
+    # Normative-only anti-drift checks (exempt historical records under docs/design/)
+    normative_retired = (
+        (r"\bS5P1\b", "stale ABI v2 magic 'S5P1' (current ABI v3 magic is 'S5P3')"),
+        (r"\bs5_plugin_init\b", "stale ABI v2 entrypoint 's5_plugin_init' (current ABI v3 uses s5_plugin_entry() -> on_register)"),
+        (r"4\.92\s*Mi?B", "stale PB3 fallback size '4.92 MiB' (current SSOT size is 4.53 MiB @ 0x07A60000)"),
+        (r"44,?100\s*Hz", "incorrect audio sample rate 44,100 Hz (DC-S5 native PCM audio is 48,000 Hz)"),
+        (r"\bBearSSL\b", "retired TLS library 'BearSSL' (lumixlab uses freestanding RFC 8439 + P-256 TLS 1.2)"),
+        (r"\bplg_list\b", "nonexistent netssh command 'plg_list' (use 'status' or 'mods')"),
+        (r"0x08AB6398[^\n]{0,40}(?:tick|SYSTIM|毫秒|1\s*ms|中断嵌套)", "misidentified 0x08AB6398 (1 ms SYSTIM tick is 0x08AB6394; 0x08AB6398 is ThreadX _tx_thread_preempt_disable; real per-core IRQ nesting depth is 0x000209C0[0..2])"),
+        (r"twai_sem[^\n]{0,60}-31\b", "incorrect twai_sem timeout code -31 (real uITRON 4.0 E_TMOUT from 0x0677BACC mvn r4,#0x31 is -50)"),
+        (r"0x066C1958[^\n]{0,40}(?:机型码|model_id)", "misidentified 0x066C1958 as model_id (0x066C1958 is gui_get_screen_state reading OSDMD 0x08A9288C; real MC801 getter is 0x067FF130)"),
+        (r"0x00F00140[^\n]{0,30}(?:缓冲|VA)", "misidentified 0x00F00140 as a shared buffer VA (it is packed {u16 width=320, u16 height=240} in koutei DYC0 header)"),
+        (r"(?:49|53)\s*(?:个|区间)[^\n]{0,12}(?:保护区|红线|防火墙)|49\s*保护区", "stale runtime redline count (current S5_PROTECTED_RANGE_COUNT is 55 = 53 firmware/kernel + Safe-Updater gate + Stage-1 loader)"),
+        (r"Zero-FPU\s*默认红线|默认[^\n]{0,8}禁[^\n]{0,8}浮点|严禁[^\n]{0,12}(?:生成\s*VFP|VFP/NEON\s*指令|浮点指令)", "retired Zero-FPU default myth for Core/plugins (DC-S5 RTOS saves VFPv4-D32 + NEONv2 in softfp; only Stage-1 Loader and s5_sae.ko stay Zero-FPU)"),
+    )
     for p in docs:
+        rel_posix = p.relative_to(DEVKIT_ROOT).as_posix()
         txt = p.read_text(encoding="utf-8", errors="replace")
         for pat, desc in retired_patterns:
             if re.search(pat, txt):
-                problems.append(f"{p.relative_to(DEVKIT_ROOT)} contains {desc}")
+                problems.append(f"{rel_posix} contains {desc}")
+        if not rel_posix.startswith("docs/design/"):
+            for pat, desc in normative_retired:
+                if re.search(pat, txt):
+                    problems.append(f"{rel_posix} contains {desc}")
+
+    # 2B. Ensure docs/reference/memory-map.md stays synchronized with sdk/include/s5_memmap.h
+    mm_doc = DEVKIT_ROOT / "docs" / "reference" / "memory-map.md"
+    if mm_doc.is_file():
+        mm_txt = mm_doc.read_text(encoding="utf-8", errors="replace")
+        for anchor in ("0x070DD000", "0x07100000", "0x071C0000", "0x07205000", "0x87A00000", "0x07A60000"):
+            if anchor not in mm_txt:
+                problems.append(f"docs/reference/memory-map.md missing SSOT anchor {anchor}")
 
     # 3. Ensure core build/sdkgen comments do not instruct stale non-8.3 S5_DEVKIT.BIN
     for rel in ("tools/build_devkit.py", "tools/sdkgen.py"):

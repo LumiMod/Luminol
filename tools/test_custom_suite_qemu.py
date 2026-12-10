@@ -67,9 +67,12 @@ VA_VP_RCP_RC12     = 0x065A6742
 VA_VP_REC_BPS      = 0x0656DDAA
 VA_VP_SYS_PAL      = 0x08CC59EC
 VA_VP_MAX_SEC      = 0x08CC2048
+STOCK_PROF_1054    = 0x06A08B4C
+STOCK_PROF_1055    = 0x06A08BC0
 STOCK_PROF_1056    = 0x06A08C34
 STOCK_PROF_1059    = 0x06A08D90
-VP_S74C_VBV2_ADDRS = [0x069C0FC4, 0x069C1710, 0x069C1E5C, 0x069C25A8, 0x069C2CF4, 0x069C3440]
+VP_S74C_VBV2_ADDRS = [0x069C1E5C, 0x069C25A8, 0x069C2CF4, 0x069C3440]
+STOCK_54K_VBV2_ADDRS = [0x069C0FC4, 0x069C1710]
 
 VA_DISO_WORD       = 0x063029D0
 VA_DISO_REC_U8     = 0x063029D0
@@ -77,6 +80,15 @@ VA_DISO_MON_U8     = 0x063029D1
 VA_DISO_LV_CIRC    = 0x08B442BA
 VA_DISO_REC_CIRC   = 0x08B442E6
 VA_DISO_ISO_U32    = 0x08B446FC
+VA_POFF_S4_MOV     = 0x066C0D9A
+VA_POFF_S4_BL      = 0x066C0D9C
+VA_POFF_S6_MOV     = 0x066C113A
+VA_POFF_S6_BL      = 0x066C113C
+VA_POFF_SAVE_FN    = 0x06839C02
+VA_POFF_NS46_BL    = 0x066C0038
+VA_POFF_FLUSH_FN   = 0x066BFE9A
+VA_EEP_ASYNC_BL    = 0x06475632
+VA_EEP_ASYNC_FN    = 0x068323E6
 
 VA_UI_HEARTBEAT_BL = 0x06475E62
 VA_VA_MODE_U8      = 0x08AA0CA7
@@ -160,6 +172,9 @@ def main() -> None:
         stock_vsc_cfg_bl = stock_prog(VA_AVIO_VSC_CFG_BL)
         stock_prof_4b    = stock_prog(VA_VP_RCP_PROF)
         stock_hb_bl      = stock_prog(VA_UI_HEARTBEAT_BL)
+        stock_poff_s4_bl = stock_prog(VA_POFF_S4_BL)
+        stock_poff_s6_bl = stock_prog(VA_POFF_S6_BL)
+        stock_eep_async  = stock_prog(VA_EEP_ASYNC_BL)
         stock_pb1_wfm_bl = pb1_bytes[VA_PB1_WFM_BL - 0x07267000 : VA_PB1_WFM_BL - 0x07267000 + 4]
 
         loads = [
@@ -234,17 +249,35 @@ def main() -> None:
             def hle_nop_ret1(gdb: vq.GDB) -> None:
                 gdb.wreg(0, 1)
 
+            poff_save_log: list[tuple[int, int]] = []
+
+            def hle_poff_save(gdb: vq.GDB) -> None:
+                poff_save_log.append((gdb.rreg(0), struct.unpack("<I", gdb.rmem(VA_DISO_WORD, 4))[0]))
+                gdb.wreg(0, 0)
+
+            eep_flush_log: list[int] = []
+
+            def hle_eep_flush(gdb: vq.GDB) -> None:
+                eep_flush_log.append(struct.unpack("<I", gdb.rmem(VA_DISO_WORD, 4))[0])
+                gdb.wreg(0, 0)
+
             h[VA_WFM_SET_CFG]    = hle_wfm_set_cfg
             h[VA_VSC_SET_CFG]    = hle_vsc_set_cfg
             h[VA_WFM_SET_RECT]   = hle_nop_ret0
             h[VA_VSC_SET_RECT]   = hle_nop_ret0
             h[VA_WFM_DIS_HELPER] = hle_nop_ret0
             h[VA_VSC_DIS_HELPER] = hle_nop_ret0
+            h[VA_POFF_SAVE_FN]   = hle_poff_save
+            h[VA_POFF_FLUSH_FN]  = hle_eep_flush
+            h[VA_EEP_ASYNC_FN]   = hle_eep_flush
             h[0x066C1C46]        = hle_nop_ret1
             h[0x064502F4]        = hle_nop_ret1
             g.wmem(0x08CC4B76, bytes([1]))
 
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_UI_HEARTBEAT_BL + 4]:
+            for a in list(h) + [
+                0x064759CA, 0x06642F60, 0x0685942E, VA_UI_HEARTBEAT_BL + 4,
+                VA_POFF_S4_BL + 4, VA_POFF_S6_BL + 4, VA_POFF_NS46_BL + 4, VA_EEP_ASYNC_BL + 4,
+            ]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -300,10 +333,11 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 2: Fused v_patch.s5p — Default 200M -> 265M Toggle + 91 MiB Redline
             # ------------------------------------------------------------------
-            # Default boot MUST keep 200M (原厂): ALL 6 VBV2 == 182400, stock ROM pointers untouched
+            # Default boot MUST keep 200M (原厂): ALL VBV2 == 182400, stock ROM pointers untouched
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC, "0x00A9 fmt table not patched!"
             vbv_def = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_def == [182400] * 6, f"Default 200M must keep stock VBV2=182400, got {vbv_def}"
+            assert vbv_def == [182400] * 4, f"Default 200M must keep stock VBV2=182400, got {vbv_def}"
+            assert [struct.unpack("<I", g.rmem(a, 4))[0] for a in STOCK_54K_VBV2_ADDRS] == [182400, 182400]
             _, p_1056_def = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
             assert p_1056_def == STOCK_PROF_1056, f"Default 200M must pass through stock ROM 0x1056, got 0x{p_1056_def:08X}"
 
@@ -312,7 +346,7 @@ def main() -> None:
             max_sec_after = struct.unpack("<I", g.rmem(VA_VP_MAX_SEC, 4))[0]
             assert rv_lim == 0 and max_sec_after == 0x57E3F, f"rv_lim={rv_lim}, max_sec=0x{max_sec_after:X}"
 
-            # Switch v_patch bitrate tier via UI: Tab 1 ("视频解锁") -> Row 1 ("5.9K/OG 码率上限") -> 200M->250M->265M
+            # Switch v_patch bitrate tier via UI: Tab 1 ("视频解锁") -> Row 1 ("5.9K 码率上限") -> 200M->250M->265M
             open_tab(1)
             key(K_DOWN); key(0)
             key(K_CENTER); key(0)  # 200M -> 250M
@@ -320,9 +354,10 @@ def main() -> None:
             key(K_BACK)
 
             vbv_vals = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_vals == [265*977, 210*977, 265*977, 210*977, 182400, 182400], (
+            assert vbv_vals == [265*977, 210*977, 182400, 182400], (
                 f"VBV2 mismatch (0x1058/59 MUST remain stock 182400): {vbv_vals}"
             )
+            assert [struct.unpack("<I", g.rmem(a, 4))[0] for a in STOCK_54K_VBV2_ADDRS] == [182400, 182400]
 
             # Real 0x065AF25C(0x1056) -> 265M prefilled immutable profile
             _, p_1056 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
@@ -331,12 +366,13 @@ def main() -> None:
             _, p_1056_2 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1056, lr=RET_TRAP)
             assert p_1056_2 == p_1056, "Profile slot must be permanently immutable!"
 
-            # Real 0x065AF25C(0x1054)->265M, 0x1055->210M, 0x1059->100% stock ROM passthrough (91 MiB redline!)
+            # Real 0x065AF25C(0x1057)->210M; excluded 0x1054/0x1055 (#55) & 0x1059 (91 MiB redline) -> stock ROM passthrough!
             _, p_1054 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1054, lr=RET_TRAP)
             _, p_1055 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1055, lr=RET_TRAP)
+            _, p_1057 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1057, lr=RET_TRAP)
             _, p_1059 = vq.run_thumb(g, VA_VP_RCP_PROF, 0x0A002FF0, {RET_TRAP}, h, r0=0x1059, lr=RET_TRAP)
-            assert struct.unpack("<I", g.rmem(p_1054 + 6*4, 4))[0] == 265_000_000
-            assert struct.unpack("<I", g.rmem(p_1055 + 6*4, 4))[0] == 210_000_000
+            assert p_1054 == STOCK_PROF_1054 and p_1055 == STOCK_PROF_1055, "Excluded 5.4K 0x1054/0x1055 must stay stock ROM!"
+            assert struct.unpack("<I", g.rmem(p_1057 + 6*4, 4))[0] == 210_000_000
             assert p_1059 == STOCK_PROF_1059, f"0x1059 91 MiB redline MUST pass stock ROM 0x{STOCK_PROF_1059:08X}, got 0x{p_1059:08X}"
 
             # Real 0x065A6742(0x1056) rc12 scaling: stock (206249, 185624) * 265/200 = (273279, 245951)
@@ -493,9 +529,59 @@ def main() -> None:
             _, _, txt_lo_bad = render_lv()
             assert "LOW!H" in txt_lo_bad, f"Expected 'LOW!H' alarm on rec_circ mismatch, got {txt_lo_bad}"
 
-            # Mutate live low nibbles again before Test 6 unload/dram_sleep restore check!
+            # Verify Power-Off S4 (0x066C0D9C) & S6 (0x066C113C) pre-EEPROM-flush atomic CAS restoration!
+            assert g.rmem(VA_POFF_S4_BL, 4) != stock_poff_s4_bl, "dualiso MUST hook Power-Off S4 BL!"
+            assert g.rmem(VA_POFF_S6_BL, 4) != stock_poff_s6_bl, "dualiso MUST hook Power-Off S6 BL!"
+            poff_save_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xAA111E19))
+            vq.run_thumb(g, VA_POFF_S4_MOV, 0x0A002FF0, {VA_POFF_S4_BL + 4}, h)
+            assert poff_save_log == [(8, 0xAA110E09)], (
+                f"S4 hook MUST restore 0x063029D0 to 0xAA110E09 BEFORE 0x06839C02(8), got {poff_save_log}"
+            )
+            # Re-lock to HIGH and verify Power-Off S6 path too
+            open_tab(4)
+            key(K_CENTER); key(0)  # AUTO -> LOW
+            key(K_CENTER); key(0)  # LOW -> HIGH
+            key(K_BACK)
+            poff_save_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xBB222F23))
+            vq.run_thumb(g, VA_POFF_S6_MOV, 0x0A002FF0, {VA_POFF_S6_BL + 4}, h)
+            assert poff_save_log == [(8, 0xBB220F03)], (
+                f"S6 hook MUST restore 0x063029D0 to 0xBB220F03 BEFORE 0x06839C02(8), got {poff_save_log}"
+            )
+            # Verify Runtime Async EEPROM Task (0x06475632 -> BL 0x068323E6):
+            # MUST restore stock nibbles BEFORE 0x068323E6 writes NAND, then re-apply HIGH lock afterwards!
+            assert g.rmem(VA_EEP_ASYNC_BL, 4) != stock_eep_async, "dualiso MUST hook async EEPROM BL 0x06475632!"
+            open_tab(4)
+            key(K_CENTER); key(0)  # AUTO -> LOW
+            key(K_CENTER); key(0)  # LOW -> HIGH
+            key(K_BACK)
+            eep_flush_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xCC332D25))
+            vq.run_thumb(g, VA_EEP_ASYNC_BL, 0x0A002FF0, {VA_EEP_ASYNC_BL + 4}, h)
+            assert eep_flush_log == [0xCC330D05], (
+                f"Async EEPROM hook MUST restore 0x063029D0 to 0xCC330D05 BEFORE 0x068323E6, got {[hex(x) for x in eep_flush_log]}"
+            )
+            w_reapplied = struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0]
+            assert w_reapplied == 0xCC332D25, (
+                f"Async EEPROM hook MUST re-apply HIGH lock (0xCC332D25) after 0x068323E6 returns, got 0x{w_reapplied:08X}"
+            )
+            # Verify Non-S4/S6 Shutdown Flush (0x066C0038 -> BL 0x066BFE9A): permanent restore!
+            eep_flush_log.clear()
+            g.wmem(VA_DISO_WORD, struct.pack("<I", 0xDD442C27))
+            vq.run_thumb(g, VA_POFF_NS46_BL, 0x0A002FF0, {VA_POFF_NS46_BL + 4}, h)
+            assert eep_flush_log == [0xDD440C07], (
+                f"Non-S4/S6 hook MUST restore 0x063029D0 to 0xDD440C07 BEFORE 0x066BFE9A, got {[hex(x) for x in eep_flush_log]}"
+            )
+            assert struct.unpack("<I", g.rmem(VA_DISO_WORD, 4))[0] == 0xDD440C07, (
+                "Non-S4/S6 shutdown hook MUST permanently restore stock nibbles!"
+            )
+            # Re-lock to LOW and mutate live low nibbles again before Test 6 unload/dram_sleep restore check!
+            open_tab(4)
+            key(K_CENTER); key(0)  # AUTO -> LOW
+            key(K_BACK)
             g.wmem(VA_DISO_WORD, struct.pack("<I", 0xEEFF1E19))
-            print("[PASS] Test 4 (dualiso.s5p): 32-bit CAS preserves live [3:0]/[11:8] + HIGH!L/LOW!H rec_circ alarm OK")
+            print("[PASS] Test 4 (dualiso.s5p): 32-bit CAS + HIGH!L/LOW!H alarm + 4-site S4/S6/NS46/Async-EEP restore OK")
 
             # ------------------------------------------------------------------
             # Test 5: wfm.s5p — WFM_MODE_OFF Passthrough + Active 50% Opacity Override
@@ -532,7 +618,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             unload_plugin("v_patch.s5p")
             vbv_restored = [struct.unpack("<I", g.rmem(a, 4))[0] for a in VP_S74C_VBV2_ADDRS]
-            assert vbv_restored == [182400] * 6, f"VBV2 not restored to stock 182400: {vbv_restored}"
+            assert vbv_restored == [182400] * 4, f"VBV2 not restored to stock 182400: {vbv_restored}"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA, "0x067E6DD8 not restored on v_patch unload!"
             assert g.rmem(VA_VP_RCP_PROF, 4) == stock_prof_4b, "v_patch hook not restored!"
 
@@ -541,6 +627,9 @@ def main() -> None:
             assert w_restored == 0xEEFF0E09, (
                 f"dualiso unload MUST clear high nibbles while preserving live 0xEEFF_E_9, got 0x{w_restored:08X}"
             )
+            assert g.rmem(VA_POFF_S4_BL, 4) == stock_poff_s4_bl, "dualiso S4 hook not restored on unload!"
+            assert g.rmem(VA_POFF_S6_BL, 4) == stock_poff_s6_bl, "dualiso S6 hook not restored on unload!"
+            assert g.rmem(VA_EEP_ASYNC_BL, 4) == stock_eep_async, "dualiso async EEPROM hook not restored on unload!"
 
             unload_plugin("wfm.s5p")
             assert g.rmem(VA_PB1_WFM_BL, 4) == stock_pb1_wfm_bl, "0x0727BEC2 not restored!"

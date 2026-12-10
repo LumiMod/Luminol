@@ -311,10 +311,50 @@ static uint32_t lab_emit_mystyle_rename_22a(const LabStyleState *st, uint8_t *ou
     return pos;
 }
 
+/* Bidirectional mapping between DC-S5 live RAM 0x08CC1864 native PhotoStyle byte
+ * and LUMIX Lab PTP PhotoStyle ID (never write raw PTP IDs directly to 0x08CC1864!). */
+static uint16_t lab_ps_s5_to_ptp(uint8_t s5_ps) {
+    switch (s5_ps) {
+    case 0x00u: return 0x0000u; /* Standard */
+    case 0x01u: return 0x0001u; /* Vivid */
+    case 0x02u: return 0x0002u; /* Natural */
+    case 0x03u: return 0x0003u; /* Monochrome */
+    case 0x04u: return 0x000Fu; /* L.Monochrome */
+    case 0x05u: return 0x0004u; /* Landscape */
+    case 0x06u: return 0x0005u; /* Portrait */
+    case 0x0Au:
+    case 0x0Bu: return 0x0028u; /* V-Log */
+    case 0x0Du: return 0x0011u; /* L.Monochrome D */
+    case 0x0Eu: return 0x0012u; /* Flat */
+    case 0x0Fu: return 0x0029u; /* Cinelike D2 */
+    case 0x10u: return 0x002Au; /* Cinelike V2 */
+    default:    return 0x0000u;
+    }
+}
+
+static int lab_ps_ptp_to_s5(uint16_t ptp_ps, uint8_t *out_s5) {
+    if (!out_s5) return 0;
+    switch (ptp_ps) {
+    case 0x0000u: *out_s5 = 0x00u; return 1; /* Standard */
+    case 0x0001u: *out_s5 = 0x01u; return 1; /* Vivid */
+    case 0x0002u: *out_s5 = 0x02u; return 1; /* Natural */
+    case 0x0003u: *out_s5 = 0x03u; return 1; /* Monochrome */
+    case 0x0004u: *out_s5 = 0x05u; return 1; /* Landscape */
+    case 0x0005u: *out_s5 = 0x06u; return 1; /* Portrait */
+    case 0x000Fu: *out_s5 = 0x04u; return 1; /* L.Monochrome */
+    case 0x0011u: *out_s5 = 0x0Du; return 1; /* L.Monochrome D */
+    case 0x0012u: *out_s5 = 0x0Eu; return 1; /* Flat */
+    case 0x0028u: *out_s5 = 0x0Au; return 1; /* V-Log */
+    case 0x0029u: *out_s5 = 0x0Fu; return 1; /* Cinelike D2 */
+    case 0x002Au: *out_s5 = 0x10u; return 1; /* Cinelike V2 */
+    default:      return 0;                  /* Reject DC-S9-only (0x31) or unmapped IDs */
+    }
+}
+
 static uint32_t lab_style_handle_get_rec(LabStyleState *st, uint32_t group, uint8_t *out, uint32_t cap) {
     uint32_t pos = 0u;
 #ifndef S5_HOST_TEST
-    uint16_t live_ps = (uint16_t)(*(const volatile uint8_t *)(uintptr_t)LAB_VA_PHOTO_STYLE);
+    uint16_t live_ps = lab_ps_s5_to_ptp(*(const volatile uint8_t *)(uintptr_t)LAB_VA_PHOTO_STYLE);
 #else
     uint16_t live_ps = 0u;
 #endif
@@ -393,17 +433,14 @@ static int lab_style_handle_set_rec(LabStyleState *st, uint32_t tag, const uint8
     switch (tag) {
     case 0x02000011u:
     case 0x0200001Fu: {
-        /* Whitelist valid DC-S5 PhotoStyle IDs before writing live RAM 0x08CC1864:
-         * covers DC-S5 native 0x00..0x1B (incl. 0x0A/0x0B V-Log) & 0x1E..0x27,
-         * MYST 19..28 (0x13..0x1C), and PTP std 0x28..0x2A, while blocking
-         * DC-S9-only 0x0031 (RealTimeLUT) and out-of-range values. */
-        int valid_s5 = (u16v <= 0x2Au);
+        uint8_t s5_ps = 0u;
+        if (lab_ps_ptp_to_s5(u16v, &s5_ps)) {
 #ifndef S5_HOST_TEST
-        if (valid_s5)
-            *(volatile uint8_t *)(uintptr_t)LAB_VA_PHOTO_STYLE = (uint8_t)u16v;
+            *(volatile uint8_t *)(uintptr_t)LAB_VA_PHOTO_STYLE = s5_ps;
 #else
-        (void)valid_s5;
+            (void)s5_ps;
 #endif
+        }
         break;
     }
     case 0x02000012u: st->contrast    = u16v; break;

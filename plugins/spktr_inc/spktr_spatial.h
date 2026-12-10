@@ -99,10 +99,11 @@ typedef struct __attribute__((aligned(64))) {
 
 static inline void spk_dcache_clean_inv_span(uint32_t addr, uint32_t span) {
 #if defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
-    uint32_t p = addr & ~31u;
-    uint32_t end = (addr + span + 31u) & ~31u;
-    for (; p + 128u <= end; p += 128u) {
-        uint32_t p1 = p + 32u, p2 = p + 64u, p3 = p + 96u;
+    /* Cortex-A7 L1 data cache line size is 64 bytes (CTR.DminLine = 4 => 64 B) */
+    uint32_t p = addr & ~63u;
+    uint32_t end = (addr + span + 63u) & ~63u;
+    for (; p + 256u <= end; p += 256u) {
+        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
         __asm__ volatile(
             "mcr p15, 0, %0, c7, c14, 1\n\t"
             "mcr p15, 0, %1, c7, c14, 1\n\t"
@@ -110,7 +111,7 @@ static inline void spk_dcache_clean_inv_span(uint32_t addr, uint32_t span) {
             "mcr p15, 0, %3, c7, c14, 1"
             :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
     }
-    for (; p < end; p += 32u)
+    for (; p < end; p += 64u)
         __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 #else
     (void)addr; (void)span;
@@ -605,8 +606,11 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
         plan->n_diff_g = ng;
     }
 
-    /* 2. In-Emulsion Scatter (core Gaussian + 3-Gaussian exponential tail, LR/HF split at 0.45 cells) */
+    /* 2. In-Emulsion Scatter (core Gaussian + 3-Gaussian exponential tail, LR/HF split at 0.45 cells).
+     * 0..100% scales scatter fraction s_amt in [0, 1]; >100% keeps s_amt=1.0 (energy-conserving)
+     * and scales physical core/tail scatter radii proportionally up to 2.0x. */
     float s_amt = (scatter_pct > 0) ? spk_clampf((float)scatter_pct * 0.01f, 0.0f, 1.0f) : 0.0f;
+    float s_rad_scale = (scatter_pct > 100) ? spk_clampf((float)scatter_pct * 0.01f, 1.0f, 2.0f) : 1.0f;
     plan->s_amount = s_amt;
     plan->scatter_active = (s_amt > 1e-5f) ? 1u : 0u;
     for (uint32_t c = 0u; c < 3u; ++c) {
@@ -629,7 +633,7 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
 
             /* 2A. Gaussian core */
             if (cw > 1e-7f) {
-                float core_um = (sc_core[c] > 0.0f) ? sc_core[c] : 0.0f;
+                float core_um = (sc_core[c] > 0.0f) ? (sc_core[c] * s_rad_scale) : 0.0f;
                 float sx = core_um * inv_ux;
                 float sy = core_um * inv_uy;
                 if (sx >= 0.45f) {
@@ -645,7 +649,7 @@ static void spk_opt_build_plan(SpkOptPlan *plan,
 
             /* 2B. Exponential tail via exact 3-Gaussian fit */
             if (tw > 1e-7f) {
-                float tail_um = (sc_tail[c] > 0.0f) ? sc_tail[c] : 0.0f;
+                float tail_um = (sc_tail[c] > 0.0f) ? (sc_tail[c] * s_rad_scale) : 0.0f;
                 for (uint32_t m = 0u; m < 3u; ++m) {
                     float sig_um = tail_um * EXP_RATIO[m];
                     float wm     = tw * EXP_AMP[m];

@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include "s5_devkit_abi.h"
+#include "s5_memmap.h"
+#include "s5_sync.h"
 #include "s5_fw_api.h"
 #include "s5_redlines.h"
 #include "s5_hook.h"
@@ -11,6 +13,7 @@
 #define S5_OK        (0)
 #define S5_ERR_INVAL (-1)
 #define S5_ERR_IO    (-5)
+#define S5_ERR_BUSY  (-7)
 
 typedef enum {
     S5_KEY_NONE   = 0u,
@@ -49,11 +52,18 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
 int s5_file_read_all(const char *path, void *dst, uint32_t max_len, uint32_t *out_read);
 int s5_file_validate_83(const char *path);
 int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx);
+int s5_file_unlink(const char *path);
+int s5_file_exists(const char *path);
+int s5_dir_exists(const char *dir_path);
+int s5_file_size64(uint32_t fd, uint64_t *out_size);
 
 void s5_gfx_rect_rgba8(int32_t x, int32_t y, int32_t w, int32_t h,
                        uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
 s5_key_t s5_decode_phys_key(const uint32_t *pkt);
+uint32_t s5_sys_tick_ms(void);
+void     s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s);
+void     s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v);
 void     s5_log_str(const char *msg);
 uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
 uint32_t s5_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);

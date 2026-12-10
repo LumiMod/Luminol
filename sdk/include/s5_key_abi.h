@@ -219,6 +219,38 @@ typedef enum {
     S5_KEY_ID_COUNT
 } S5KeyId;
 
+/* Native MC801 V2.90 129-entry key/event table (0x06F1003C, {uint32_t code; const char *name;}).
+ * Physical keys start at 0x06F10054; remaining entries cover mode/drive dials and hidden
+ * engineering actions (COLOR_BAR, TEST_TONE, CAPTURE_SCREEN, SET_OSDMSG, LED_*, SYSTEM_FREQUENCY). */
+#define S5_KEYEVENT_TBL_VA       0x06F1003Cu
+#define S5_KEYEVENT_PHYS_VA      0x06F10054u
+
+/* Left-shoulder Drive Mode Dial decoded values (pkt+0x30[7:4] / ADC 0x08E21132) */
+#define S5_DRIVE_DIAL_BURST1     0u /* ADC ~490 */
+#define S5_DRIVE_DIAL_SINGLE     1u /* ADC ~670 */
+#define S5_DRIVE_DIAL_TIMELAPSE  3u /* ADC ~160 */
+#define S5_DRIVE_DIAL_SELFTIMER  4u /* ADC 0..0x38 */
+#define S5_DRIVE_DIAL_BURST2     7u /* ADC ~319 */
+
+/* Right Mode Dial decoded values (pkt+0x3A, verified from 0x06F1003C table) */
+#define S5_MODE_DIAL_IA          0x16u
+#define S5_MODE_DIAL_P           0x17u
+#define S5_MODE_DIAL_A           0x18u
+#define S5_MODE_DIAL_S           0x19u
+#define S5_MODE_DIAL_M           0x1Au
+#define S5_MODE_DIAL_MOVIE       0x1Bu
+#define S5_MODE_DIAL_SQ          0x1Cu
+#define S5_MODE_DIAL_C1          0x1Du
+#define S5_MODE_DIAL_C2          0x1Eu
+#define S5_MODE_DIAL_C3          0x1Fu
+
+/* Hidden LED event IDs (0x06F1003C table) */
+#define S5_LED_ID_POWER          0u
+#define S5_LED_ID_SELF           1u
+#define S5_LED_ID_WIFI           2u
+#define S5_LED_ID_SD_CARD1       3u
+#define S5_LED_ID_SD_CARD2       4u
+
 /* Static metadata descriptor returned by api->key_get_desc() */
 typedef struct {
     uint32_t    id;       /* S5KeyId */
@@ -351,6 +383,7 @@ uint32_t         s5_key_action_count(void);
 S5KeyHandle      s5_key_action_get_handle_at(uint32_t index);
 const char      *s5_key_action_get_label(S5KeyHandle action_h);
 int              s5_key_cfg_load(void);
+int              s5_key_cfg_load_owner(int32_t owner_slot);
 int              s5_key_cfg_save(void);
 void             s5_key_reset_defaults(void);
 
@@ -361,11 +394,30 @@ int              s5_key_learn_is_active(void);
 int              s5_key_learn_try_capture(uint32_t *pkt);
 int              s5_key_get_last_capture(S5KeyCaptureInfo *out_cap);
 
+/* Remote physical key injection (DevLink 0x9D0C PHYS_KEY):
+ * Lock-free SPSC queue (producer: USB PTP task, consumer: uiTSK heartbeat).
+ * Delivered via stock key-message handler 0x06642D22(0, pkt) using last latched
+ * packet (0x08CA967C) + synthesized bits paced against real 1 ms SYSTIM:
+ *   trig+held edge -> held until elapsed >= hold_ms -> rel edge -> 60 ms gap.
+ * Dial bits (B0 0x0C000000, B1 0x0000000F) also emit hardware-exact signed
+ * int8_t detent deltas (-1 left, +1 right) at pkt+0x3F / +0x41 / +0x42. */
+#define S5_KEY_REMOTE_QUEUE      16u
+#define S5_KEY_REMOTE_STEP_MS    20u
+#define S5_KEY_REMOTE_GAP_MS     60u
+#define S5_KEY_REMOTE_MAX_MS     300000u /* 5 min upper clamp */
+#define S5_KEY_REMOTE_CTRL_BANK  0xFFu   /* p1=0, p2=0: query pending; p2=1: safe abort/flush */
+int              s5_key_remote_press(uint32_t bank, uint32_t mask, uint32_t hold_ms);
+void             s5_key_remote_abort(void);
+uint32_t         s5_key_remote_pending(void);
+void             s5_key_remote_tick(uint32_t now_ms);   /* uiTSK heartbeat only */
+
 #ifdef S5_HOST_TEST
 void s5_key_test_set_screen(uint16_t screen_id, uint32_t rec, uint32_t busy,
                             uint32_t lv_act, uint8_t disp_en, uint32_t disp_supp,
                             uint8_t disp_mode);
 void s5_key_test_advance_ms(uint32_t dt_ms);
+void s5_key_test_remote_reset(const uint8_t *latched_88b);
+uint32_t s5_key_test_remote_get(uint8_t (*out_pkts)[0x58], uint32_t max_pkts);
 #endif
 
 #endif /* S5_KEY_ABI_H */

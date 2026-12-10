@@ -1,16 +1,18 @@
 # DC-S5 (MC801 V2.9) 6K Open Gate 与高码率视频解锁踩坑总录
 
+> **文档类型**：历史排障复盘与硬件约束记录（Historical Postmortem）。用户菜单用法请看 [`docs/user/plugins.md`](../user/plugins.md)，现行实现请以 [`plugins/v_patch.c`](../../plugins/v_patch.c) 与 [`tools/test_vpatch_qemu.py`](../../tools/test_vpatch_qemu.py) 为准。
+
 本文记录在 `lumix-s5-devkit` 纯插件运行期解锁 **6K Open Gate (`5952x3968 23.98p`) / 5.9K (`5888x3312 23.98p`) / 录制不限时** 过程中经历的全部关键踩坑、固件底层根因、**“高码率在 4K 可用但在 6K Open Gate 不可用”** 的硬件/固件实证对比，以及最终稳定收敛到 **Lumix Tool (`rileydeacon/s5-unlocker`) 19-halfword 原地直接写内存** 方案的工程规范。
 
-> 对应当前实机可用实现：[plugins/v_patch.c](../plugins/v_patch.c) 与 L2 QEMU 回归套件 [tools/test_vpatch_qemu.py](../tools/test_vpatch_qemu.py)。
+> 对应当前实机可用实现：[plugins/v_patch.c](../../plugins/v_patch.c) 与 L2 QEMU 回归套件 [tools/test_vpatch_qemu.py](../../tools/test_vpatch_qemu.py)。
 >
-> **最新进展（融合架构：6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写 + 零 Hook VBV2/实时菜单同步）**：在 19-halfword 与 79-write 基线沉淀的防踩坑约束之上，`plugins/v_patch.c` 已升级为融合版视频解锁插件（统一 `v_patch.s5p`，`A:\VPAT.LOG` 回读）：保留 **100% 原厂模式不覆写**，无损扩展 **64 项 NTSC/PAL MOV 菜单**（含 **6K/5.4K Open Gate**、**5.9K**、**6 组 4K/C4K/4K-A 400M ALL-I** 与 **3 组 FHD ALL-I**）与录制不限时；默认保持保守 **`200M (原厂)`** 码控（原厂 `w[]` 与 VBV2 `182,400` 100% 透传），用户可按需手动开启 `250M` / `265M` VBV2 提速（严格限定于 `0x1054..0x1057`，**5.9K 24p/23.98p `0x1058`/`0x1059` 与 6K OG `0x00ED` 永久锁死在 91 MiB 原厂红线透传**）；完整保留原厂 6 道前置硬件/模式安全护栏（`0x06462892..0x06462960` + HDMI RAW）、启动预填 12 槽不可变码控表、录制态（`0x0B3939D8`）防误改锁，并通过 `dram_sleep` (`0x0644F9BE`) 与 DevLink `register_deinit()` 双路径 100% 原子还原。
+> **最新进展（融合架构：6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写 + 零 Hook VBV2/实时菜单同步）**：在 19-halfword 与 79-write 基线沉淀的防踩坑约束之上，`plugins/v_patch.c` 已升级为融合版视频解锁插件（统一 `v_patch.s5p`，`A:\VPAT.LOG` 回读）：保留 **100% 原厂模式不覆写**，无损扩展 **63 项 NTSC / 27 项 PAL MOV 菜单**（含 **6K Open Gate**、**5.9K**、**6 组 4K/C4K/4K-A 400M ALL-I** 与 **3 组 FHD ALL-I**；**已移除 5.4K OpenGate `0x00F0`/`0x00EF` 以修复 #55**）与录制不限时；默认保持保守 **`200M (原厂)`** 码控（原厂 `w[]` 与 VBV2 `182,400` 100% 透传），用户可按需手动开启 `250M` / `265M` VBV2 提速（严格限定于 5.9K `0x1056`/`0x1057`，**5.9K 24p/23.98p `0x1058`/`0x1059` 与 6K OG `0x00ED` 永久锁死在 91 MiB 原厂红线透传**）；完整保留原厂 6 道前置硬件/模式安全护栏（`0x06462892..0x06462960` + HDMI RAW）、启动预填 8 槽不可变码控表、录制态（`0x0B3939D8`）防误改锁，并通过 `dram_sleep` (`0x0644F9BE`) 与 DevLink `register_deinit()` 双路径 100% 原子还原。
 
 ---
 
 ## 一、历史基线回顾（为什么先收敛到 19-halfword 原地写内存再演进融合版）
 
-早期阶段，[plugins/v_patch.c](../plugins/v_patch.c) 先按 **Lumix Tool (`rileydeacon/s5-unlocker`)** 方案对 MC801 V2.9 内存执行最小侵入的原地半字写入以隔离变量、定位实机根因（随后才在严格锚点、预填不可变槽与 91 MiB 红线护栏下演进为当前的 **6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** 融合版）：
+早期阶段，[plugins/v_patch.c](../../plugins/v_patch.c) 先按 **Lumix Tool (`rileydeacon/s5-unlocker`)** 方案对 MC801 V2.9 内存执行最小侵入的原地半字写入以隔离变量、定位实机根因（随后才在严格锚点、预填不可变槽与 91 MiB 红线护栏下演进为当前的 **6 处 Hook + 零 Hook `0x067E6DD8` 格式表直写** 融合版）：
 
 1. **先校验 13 处 MC801 V2.9 固件锚点**（11 处 `03_program` 核心锚点全部匹配才允许写入；2 处动态表锚点 `0x08A68C4C == 0x00CE`、`0x08A6844C == 0x00CE` 分别保护活动模板与实时 UI 表）。
 2. **原地写入精确 19 个 halfword**（每次写入后执行 `dmb sy` + `dcache_clean_inv`，代码段追加 `icache_sync_smp`）：
@@ -60,6 +62,14 @@
   - 双核 Cortex-A7 SMP 并发访问；
   - `07_postboot3.bin` 驱动的硬件 **2-Core HEVC VCL 编码器**与硬件看门狗。
 - **教训**：之前把“扩展表重定向 + 300M 码率 + 13 个 `0x067E6DD8` 写入 + `lut17.s5p` 共存”捆绑在同一轮测试里，一旦实机重启就成了黑盒。后续必须坚持**从最小已验证集出发，一次只叠加 1 个变量**。
+
+### 坑 7：5.4K OpenGate (`0x00F0` / `0x00EF`, `rec_mode 0x02AB`, `enc_mode 0x1054/0x1055`) 原厂缺失 CMOS 传感器驱动表项，开录必挂死（Issue #55）
+- **实机现象 `[实机]`**：无论使用 V60 SD 卡还是默认 `200M (原厂)` / `250M` / `265M` 任意码率档位，5.4K OpenGate 待机取景正常，但按下录制瞬间必死锁（画面与原机 UI 冻结或黑屏，需拔电池；附加 HUD 与硬件波形图因运行在解耦的 `uiTSK` 心跳 + `OSD Task 0x115` / AVIO 层而保持活跃）。
+- **固件根因 `[反汇编][QEMU]`**：
+  - `0x00F0` / `0x00EF` 是原厂 221 行 QID 描述表中唯一两个 `res_cls == 0x0B` 的规格（对应 `0x06FB3034` 居中 1:1 裁切 `5376×3584`，约 `1.116×` 裁切而非 6K 超采）。
+  - 按下录制进入 `state=8` 时，`0x0649D9EE` TBB 将 `res_cls=0x0B` 映射到传感器键 **`0x2E`**（`0x2D..0x2F`），但 **主 CMOS 传感器驱动表 `0x06FB0770`** 全部 22 个子表中 **`0x2D/0x2E/0x2F` 为 0 条记录**。
+  - `0x0649D738` 查表失败记录 `0x106F/0x1F00/0x1F2E` 并返回 `0` → `state[8]` 静默回落至 `Sub[00][0]`（`2034×672@60p`）且跳过 `0x065B9EC4(1)` → 下游 `07_postboot3:0x07737D82` (`rcv_mbx`) 永久 `TMO_FEVR` 阻塞，导致 `Task 0x116` 与 `uiTSK` 忙锁 `[0x08CD951C] & 0x80` 永不释放。
+- **处理结论**：`plugins/v_patch.c` 已彻底移除 `0x00F0` / `0x00EF`（以及 `0x1054` / `0x1055` / `0x02AB` 码控与 VBV2 修改），仅保留实机验证稳定的 6K OpenGate (`0x00ED` @ 200M) 与 5.9K (`0x00F1`/`0x00F3`/`0x00F4`)。
 
 ---
 

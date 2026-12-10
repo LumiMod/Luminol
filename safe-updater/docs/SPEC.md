@@ -42,7 +42,7 @@
 | 类别 | 序号与组件名 | 禁止修改原因 |
 | :--- | :--- | :--- |
 | **`BOOT` (4)** | `[0] loader1`, `[1] loader2`, `[2] loader3`, **`[4] storage`** | 前三者为最先覆写的引导链（损坏即永久硬砖）；`storage` 为 NAND 存储区偏移锚点 `0x01240000`（`size=0`），改动导致全盘偏移或整片擦除 |
-| **`HW_MCU` (1)** | **`[32] usbcharge`** | **外部 STM32 Cortex-M0 USB-PD / 电池充电 MCU 固件**，Phase D 在写 NAND 前即直接烧录外部芯片，损坏无法通过通道 4 NAND 恢复 |
+| **`HW_MCU` (1)** | **`[32] usbcharge`** | **外部 STM32L0xx (Cortex-M0+) USB-PD / 电池充电 MCU 固件**，Phase D 在写 NAND 前即直接烧录外部芯片，损坏无法通过通道 4 NAND 恢复 |
 | **`HW_CAL` (12)** | `[10] dram_sleep`, `[11] eep_ow_a`, `[12] eep_ow_b`, `[13] eep_adj`, `[14] eep_fix`, `[15] eep_act_a`, `[16] eep_act_b`, **`[24] koutei_kao`**, `[27] zboot`, **`[28] dtb`**, **`[6] postboot2`**, **`[8] postboot4`** | 工厂校准与哨兵 EEPROM（`eep_fix` 每次正常升级实写 254 扇区含 6 库擦除掩码）、开机校验魔数 `DYC0`、CPU-3 引导与设备树、TID 254 事件 125 空桩 |
 | **`PERSIST_DB` (6)** | **`[17] history`**, **`[18] lens_hist`**, **`[22] fileinfo`**, **`[23] ninsho_db`**, **`[25] wifi_info`**, **`[26] menu_save`** | 机身快门/通电/报错计数、镜头记录缓存、DCF 编号库、人脸识别注册库、Wi-Fi/蓝牙配对库、C1–C3 自定义设置 |
 

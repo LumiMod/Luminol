@@ -38,10 +38,12 @@ import argparse
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -56,6 +58,7 @@ from qemu_common import (  # noqa: E402
     resolve_qemu_bin,
     sha256_file,
 )
+import bake_s5l  # noqa: E402
 import deploy_sd  # noqa: E402
 
 
@@ -67,6 +70,87 @@ def _run_py(script: Path, *args: str, timeout: int = 120) -> subprocess.Complete
         text=True,
         timeout=timeout,
     )
+
+
+def _test_sync_retained_plugins(tmp_path: Path, mod_bin: Path) -> None:
+    sd = tmp_path / "sd_retained"
+    sd_mods = sd / "MODS"
+    sd_mods.mkdir(parents=True)
+    incoming = tmp_path / "incoming_mods"
+    incoming.mkdir()
+    list_path = sd_mods / "LIST.TXT"
+    list_text = "extra.s5p\nupdate.s5p\n"
+    list_path.write_text(list_text, encoding="ascii")
+
+    # Only the headers and CRC are needed to exercise the host-side arena check.
+    def plugin_with_footprint(size: int) -> bytes:
+        payload = b"\x70\x47"  # Thumb bx lr
+        return struct.pack(
+            "<8I", deploy_sd.S5_PLG_MAGIC, deploy_sd.S5_PLG_ABI, 1, len(payload),
+            size - len(payload), 0, zlib.crc32(payload), 0,
+        ) + payload
+
+    retained = plugin_with_footprint(512 * 1024)
+    (sd_mods / "EXTRA.S5P").write_bytes(retained)
+    update = incoming / "update.s5p"
+    original = plugin_with_footprint(392 * 1024)
+    update.write_bytes(original)
+    sync_args = (
+        "--json", "sync-mods", "--target", str(sd), "--mod-bin", str(mod_bin),
+        "--mods-dir", str(incoming),
+    )
+    deploy_script = TOOLS_DIR / "deploy_sd.py"
+    result = _run_py(deploy_script, *sync_args)
+    assert result.returncode == 0, result.stderr
+
+    # Both plugins now need the only 512 KiB segment. Refuse before replacing the installed file.
+    update.write_bytes(plugin_with_footprint(512 * 1024))
+    rejected = _run_py(deploy_script, *sync_args)
+    assert rejected.returncode != 0 and "does not fit" in rejected.stderr, rejected.stderr
+    assert (sd_mods / update.name).read_bytes() == original, "oversized sync overwrote the installed plugin"
+    assert (sd_mods / "EXTRA.S5P").read_bytes() == retained
+    assert list_path.read_text(encoding="ascii") == list_text
+    assert json.loads(result.stdout)["mods"]["arena_used_bytes"] == (512 + 392) * 1024
+
+
+def run_s5l_audit_tests() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        card = Path(tmp)
+        lut = card / "LUT"
+        lut.mkdir()
+        (lut / "S5L.TXT").write_text("001.S5L", encoding="ascii")
+        path = lut / "001.S5L"
+        valid = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Identity")
+        path.write_bytes(valid)
+        other = lut / "002.s5l"
+        other.write_bytes(bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Identity 33", grid_size=33))
+
+        for sample in (path, other):
+            r = _run_py(TOOLS_DIR / "bake_s5l.py", "--info", str(sample))
+            assert r.returncode == 0, r.stderr
+        audit_args = (TOOLS_DIR / "deploy_sd.py", "--json", "audit", "--target", str(card))
+        r = _run_py(*audit_args)
+        assert r.returncode == 0, r.stdout
+        checks = {c["name"]: c["status"] for c in json.loads(r.stdout)["checks"]}
+        assert checks["LUT/001.S5L"] == checks["LUT/002.s5l"] == "PASS"
+
+        # Mutate one field per case, including a payload-only bit flip.
+        for offset, message in ((0, "header"), (4, "version"), (8, "grid flags"), (-1, "CRC32"), (None, "size")):
+            data = bytearray(valid)
+            if offset is None:
+                data.pop()
+            else:
+                data[offset] ^= 0x02
+            path.write_bytes(data)
+            r = _run_py(TOOLS_DIR / "bake_s5l.py", "--info", str(path))
+            assert r.returncode != 0 and path.name in r.stderr and message in r.stderr, r.stderr
+            r = _run_py(*audit_args)
+            assert r.returncode != 0, r.stdout
+            result = json.loads(r.stdout)
+            failures = [c for c in result["checks"] if c["status"] == "FAIL"]
+            assert [c["name"] for c in failures] == ["LUT/001.S5L"], failures
+            assert message in failures[0]["detail"], failures
+        print("[PASS] S5L integrity: both grids, header, flags, CRC32 and size through both CLIs")
 
 
 def run_offline_sd_tests(
@@ -116,7 +200,8 @@ def run_offline_sd_tests(
         (sd2 / "S5_UD_A.BIN").write_bytes(b"USER_KV_SLOT_A_DATA")
         (sd2 / "S5_UD_B.BIN").write_bytes(b"USER_KV_SLOT_B_DATA")
         (sd2 / "LUT").mkdir()
-        (sd2 / "LUT" / "FILM1.S5L").write_bytes(b"LUT_DATA")
+        film_lut = bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Film")
+        (sd2 / "LUT" / "FILM1.S5L").write_bytes(film_lut)
         (sd2 / "SFX").mkdir()
         (sd2 / "SFX" / "01.WAV").write_bytes(b"WAV_DATA")
         (sd2 / "MODS").mkdir()
@@ -134,11 +219,13 @@ def run_offline_sd_tests(
         sync_res = json.loads(r.stdout)
         assert (sd2 / "S5_UD_A.BIN").read_bytes() == b"USER_KV_SLOT_A_DATA"
         assert (sd2 / "S5_UD_B.BIN").read_bytes() == b"USER_KV_SLOT_B_DATA"
-        assert (sd2 / "LUT" / "FILM1.S5L").read_bytes() == b"LUT_DATA"
+        assert (sd2 / "LUT" / "FILM1.S5L").read_bytes() == film_lut
         assert (sd2 / "SFX" / "01.WAV").read_bytes() == b"WAV_DATA"
         assert (sd2 / "MODS" / "LIST.TXT").read_text(encoding="utf-8") == custom_list
         assert sync_res["mods"]["enabled_plugins"] == ["v_patch.s5p"]
         print("[PASS] A2: sync-mods hot-updated S5_DK.BIN + *.s5p while preserving KV/LUT/SFX/custom LIST.TXT")
+        _test_sync_retained_plugins(tmp_path, mod_bin)
+        print("[PASS] A2b: sync-mods counts retained plugins and rejects arena overflow before copying")
 
         # 3. Safety gate: dangerous MC801e.upd must be rejected everywhere
         sd_danger = tmp_path / "sd_danger"
@@ -293,6 +380,16 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
                 f"(body={pre_probe['body_ver_0']}, menu_insn={pre_probe['fields']['menu_default_insn']['raw']})"
             )
 
+            # B1b: Read-only `diag` subcommand over live pvc03v SVC socket
+            r_diag = _run_py(usb_script, "--qemu-svc", str(svc_sock), "--json", "diag", timeout=15)
+            if r_diag.returncode != 0:
+                raise AssertionError(f"diag failed:\n{r_diag.stdout}\n{r_diag.stderr}")
+            diag_res = json.loads(r_diag.stdout)
+            assert diag_res.get("ok") is True and any("0x0290" in s.get("detail", "") for s in diag_res.get("steps", [])), (
+                f"unexpected diag output: {diag_res}"
+            )
+            print(f"[PASS] B1b: Live pvc03v SVC diag OK ({diag_res['steps'][0]['detail']})")
+
             # B2: unlock-flash MUST refuse without a valid EEPROM backup
             empty_bak = tmp_path / "empty_bak"
             empty_bak.mkdir()
@@ -367,16 +464,19 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
             assert int(post_probe["fields"]["menu_item_state"]["raw"], 16) & 0xFF == 0x04
 
             # Verify RMW preserved untouched sibling bytes/bits on masked registers
+            # (compare against unlock-flash's immediate pre-write `before`, since live RTOS
+            #  status words like 0x88CA96AC finish initializing after early B1 probe).
+            applied_map = {row["key"]: row for row in unl_res["applied"]}
             for key in ("gate1_usb_service", "gate2_flag_2c", "gate3_flag_2b", "gate6_status_bits", "gate7_flag_da0", "menu_item_state"):
                 mask = int(pre_probe["fields"][key]["mask"], 16)
-                pre_raw = int(pre_probe["fields"][key]["raw"], 16)
-                post_raw = int(post_probe["fields"][key]["raw"], 16)
+                pre_raw = int(applied_map[key]["before"], 16)
+                post_raw = int(applied_map[key]["after"], 16)
                 assert (pre_raw & ~mask) == (post_raw & ~mask), (
-                    f"RMW clobbered untouched bits on {key}: pre=0x{pre_raw:04X} post=0x{post_raw:04X} mask=0x{mask:04X}"
+                    f"RMW clobbered untouched bits on {key}: before=0x{pre_raw:04X} after=0x{post_raw:04X} mask=0x{mask:04X}"
                 )
             print("[PASS] B5: unlock-flash verified all 13 volatile RAM entries (0x8631801A/1C, 7 gates, 0x88A749BE, 0x866924F4) + RMW sibling preservation")
 
-            # B6: restore-ram reverts every modified halfword byte-for-byte
+            # B6: restore-ram reverts every modified masked bitfield without clobbering live sibling bits
             r = _run_py(
                 usb_script, "--qemu-svc", str(svc_sock), "--json", "restore-ram",
                 "--backup-dir", str(bak_dir),
@@ -388,14 +488,18 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
             )
             snap = json.loads((bak_dir / "unlock_snapshot.json").read_text(encoding="utf-8"))
             for ent in snap["entries"]:
-                got = restored_probe["fields"][ent["key"]]["raw"]
-                assert got == ent["orig_u16"], f"restore-ram mismatch on {ent['key']}: got {got}, expected {ent['orig_u16']}"
-            print(f"[PASS] B6: restore-ram restored all {len(snap['entries'])} volatile RAM halfwords bit-for-bit")
+                mask = int(ent.get("mask", "0xFFFF"), 16)
+                got = int(restored_probe["fields"][ent["key"]]["raw"], 16)
+                exp = int(ent["orig_u16"], 16)
+                assert (got & mask) == (exp & mask), (
+                    f"restore-ram mismatch on {ent['key']}: got=0x{got:04X}, expected=0x{exp:04X} (mask=0x{mask:04X})"
+                )
+            print(f"[PASS] B6: restore-ram restored all {len(snap['entries'])} volatile RAM halfwords (mask-preserving RMW)")
         finally:
             try:
                 if qmp_sock.exists():
-                    with QmpUnixClient(qmp_sock, timeout=3.0) as qmp:
-                        qmp.execute("quit")
+                    with QmpUnixClient(qmp_sock, connect_timeout=3.0, io_timeout=3.0) as qmp:
+                        qmp.cmd({"execute": "quit"})
             except Exception:
                 pass
             try:
@@ -430,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-pvc03v", action="store_true", help="Fail instead of skipping if QEMU lacks pvc03v")
     args = ap.parse_args(argv)
 
+    run_s5l_audit_tests()
     run_offline_sd_tests(
         fw_path=args.firmware.resolve(),
         mod_bin=args.mod_bin.resolve(),

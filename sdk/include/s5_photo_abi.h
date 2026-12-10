@@ -29,6 +29,8 @@ typedef int32_t S5PhotoHandle;
 #define S5_PHOTO_FLAG_DECIMATED_NV16 (1u << 0) /* Supports Pass-1 decimated NV16 rows */
 #define S5_PHOTO_FLAG_NV12           (1u << 1) /* Also processes NV12 (4:2:0) full frames */
 #define S5_PHOTO_FLAG_NO_DAG_SERIAL  (1u << 2) /* Read-only observer; skip Still-DAG serialization */
+#define S5_PHOTO_FLAG_96MP_JPEG      (1u << 3) /* Supports XL 3:2 High Resolution JPEG */
+#define S5_PHOTO_FLAG_HIGHRES_JPEG   (1u << 4) /* Supports the additional High Resolution JPEG layouts */
 
 /* Action codes mirrored into S5PhotoPass.action */
 enum {
@@ -83,7 +85,8 @@ struct S5PhotoPass {
     /* Output flags written by callback before returning */
     uint8_t      modified;        /* Set to 1 if callback modified Y/C pixels in place */
     uint8_t      touched_partial; /* Set to 1 if sub-region only (Core passes do_inv=1 for post_fp) */
-    uint8_t      pad[2];
+    uint8_t      extended_geometry; /* Core-set when ordinary JPEG bounds would reject the frame */
+    uint8_t      pad;
 
     /* Callback helper supplied by Core: set/clear this plugin's ASCII EXIF annotation
      * (embedded into JPEG EXIF Software 0x0131 as "Ver.2.9 | <note>").
@@ -113,6 +116,7 @@ typedef struct {
 /* Core runtime lifecycle & plugin manager hooks */
 void          s5_photo_init(void);
 void          s5_photo_shutdown(void);
+void          s5_photo_shutdown_poweroff(void);
 void          s5_photo_poll_heal(void);
 void          s5_photo_set_loading_owner(int32_t owner_slot);
 void          s5_photo_release_owner(int32_t owner_slot);

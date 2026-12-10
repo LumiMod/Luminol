@@ -29,7 +29,7 @@ Scenarios verified:
   6. Concurrent 0x0B14BF4C Mutation During ui_draw_fdl_str(): LDREX/STREX CAS restore
      MUST NOT clobber a concurrent FDL_SelectFontBank(new_ctx) or FDL_Deinit(0) back to
      stale orig_ctx, and orig_ctx==0 is never swapped/revived.
-  7. wai_sem() Failure Safety: non-zero return (-25 E_CTX) in close, reopen, and ensure
+  7. twai_sem() Failure Safety: real uITRON 4.0 E_TMOUT (-50) in close, reopen, and ensure
      paths aborts cleanly with ZERO sig_sem() over-signaling and zero 1 MiB leak.
   8. Core Heap Ownership (-1) for 1 MiB SC Font Buffer: s_sc_font_buf survives another
      plugin's failed init calling s5_heap_free_owner(plugin_slot).
@@ -231,7 +231,7 @@ def make_real_fdl_env(
         "ctx_at_create_path": [],
     }
 
-    # Thin RTOS semaphore stub (0x066C23AC wai_sem / 0x066C2558 sig_sem)
+    # Thin RTOS semaphore stub (0x066C23AC wai_sem / 0x0677BAE2 twai_sem / 0x066C2558 sig_sem)
     def h_wai_sem(gg: vq.GDB):
         sem_id = gg.rreg(0)
         assert sem_id == 0x138, f"Unexpected FDL sem_id=0x{sem_id:X}"
@@ -246,6 +246,11 @@ def make_real_fdl_env(
         stats["sem_depth"] += 1
         assert stats["sem_depth"] == 1, f"Recursive FDL semaphore deadlock! depth={stats['sem_depth']}"
         gg.wreg(0, 0)
+
+    def h_twai_sem(gg: vq.GDB):
+        tmo = gg.rreg(1)
+        assert 0 < tmo <= 1000, f"Expected bounded positive twai_sem timeout, got {tmo}"
+        h_wai_sem(gg)
 
     def h_sig_sem(gg: vq.GDB):
         sem_id = gg.rreg(0)
@@ -376,6 +381,7 @@ def make_real_fdl_env(
 
     h.update({
         0x066C23AC: h_wai_sem,
+        0x0677BAE2: h_twai_sem,
         0x066C23E8: h_dly_tsk,
         0x066C2558: h_sig_sem,
         0x066C1AE8: h_va_ident,
@@ -795,7 +801,7 @@ def main() -> None:
             sc_ctx_6e = rd_u32(g, va_fdl_sc_ctx)
             assert sc_ctx_6e != 0 and stats["sem_depth"] == 0
 
-            # 6E (Codex #36): Post-draw restore wai_sem() fails (-25 E_CTX):
+            # 6E (Codex #36): Post-draw restore twai_sem() fails (-50 E_TMOUT):
             # MUST NOT run unlocked CAS restore on 0x0B14BF4C, MUST NOT call sig_sem(),
             # AND MUST invalidate s_fdl_sc_ctx + record s_fdl_invalidated_ctx == sc_ctx_6e!
             sig_seq[0] = 0
@@ -803,8 +809,8 @@ def main() -> None:
             def fail_restore_sem(gg: vq.GDB) -> None:
                 sig_seq[0] += 1
                 if sig_seq[0] == 2:
-                    # Next wai_sem() (post-draw restore) fails with -25 (E_CTX)
-                    stats["wai_sem_fail_rc"] = -25
+                    # Next twai_sem() (post-draw restore) fails with -50 (uITRON 4.0 E_TMOUT)
+                    stats["wai_sem_fail_rc"] = -50
                     stats["wai_sem_fail_once"] = True
 
             wai_6e = stats["sem_wai"]
@@ -988,12 +994,12 @@ def main() -> None:
                 "stuck_init_timeout_iters": dly_11d_used,
             }
 
-            # --- Scenario 7A & 7B: wai_sem() failure (-25 E_CTX) NEVER calls sig_sem() + deferred zombie reap ---
+            # --- Scenario 7A & 7B: twai_sem() failure (-50 E_TMOUT) NEVER calls sig_sem() + deferred zombie reap ---
             # 7A: Close path (s5_ui_on_egl_context_lost -> ui_fdl_close_sc_ctx_for_sleep)
             ctx_7a = rd_u32(g, va_fdl_sc_ctx)
             assert ctx_7a != 0
             wai_7a, sig_7a = stats["sem_wai"], stats["sem_sig"]
-            stats["wai_sem_fail_rc"] = -25
+            stats["wai_sem_fail_rc"] = -50
             stats["wai_sem_fail_once"] = True
             vq.run_thumb(g, va_on_egl_lost, SP_INIT, {RET_TRAP}, h, r0=1, r1=0, r2=1, lr=RET_TRAP, max_stops=30000)
             assert stats["sem_wai"] == wai_7a + 1, f"7A expected 1 wai_sem call, got {stats['sem_wai'] - wai_7a}"
@@ -1015,9 +1021,9 @@ def main() -> None:
             wr_u32(g, VA_FDL_BANK_ID, saved_bank)
             assert rd_u32(g, va_fdl_sc_ctx) == 0 and rd_u32(g, va_fdl_sc_zombie_ctx) == 0
 
-            # 7B: Reopen path in ui_draw_fdl_str() when wai_sem() fails (-25) once
+            # 7B: Reopen path in ui_draw_fdl_str() when twai_sem() fails (-50 E_TMOUT) once
             wai_7b, sig_7b = stats["sem_wai"], stats["sem_sig"]
-            stats["wai_sem_fail_rc"] = -25
+            stats["wai_sem_fail_rc"] = -50
             stats["wai_sem_fail_once"] = True
             draw_via_luminol_gfx(g, h, rec, va_gfx_draw_text, "波形图")
             # 1 failed wai_sem in reopen (0 sig_sem) + 1 successful wai_sem/sig_sem inside stock text_create_path
@@ -1026,8 +1032,8 @@ def main() -> None:
             assert stats["sem_depth"] == 0 and rd_u32(g, va_fdl_sc_ctx) == 0
             assert rd_u32(g, va_sc_reopen_fail_cnt) == 1
             print(
-                "[PASS] Scenario 7A/7B (wai_sem -25 E_CTX Failure Safety + Deferred Zombie Reap): "
-                "close & reopen aborted with 0 sig_sem(); deferred zombie reaped cleanly once wai_sem recovered!"
+                "[PASS] Scenario 7A/7B (twai_sem -50 E_TMOUT Failure Safety + Deferred Zombie Reap): "
+                "close & reopen aborted with 0 sig_sem(); deferred zombie reaped cleanly once twai_sem recovered!"
             )
 
             # --- Scenario 9B: eglSwapBuffers reopen failure backoff (time-based SYSTIM + call-count fallback) ---
@@ -1170,24 +1176,24 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, SP_INIT, {0x064759CA}, h, r0=0x0A003000, max_stops=50000)
 
-            # --- Scenario 7C: s5_ui_ensure_cjk_font() Step 2 wai_sem() failure (-25) ---
+            # --- Scenario 7C: s5_ui_ensure_cjk_font() Step 2 twai_sem() failure (-50 E_TMOUT) ---
             hs0 = get_heap_stats(g, h, va_heap_get_stats)
             wai_7c, sig_7c = stats["sem_wai"], stats["sem_sig"]
-            stats["wai_sem_fail_rc"] = -25
+            stats["wai_sem_fail_rc"] = -50
             stats["wai_sem_fail_once"] = True
             vq.run_thumb(g, va_ensure_cjk, SP_INIT, {RET_TRAP}, h, lr=RET_TRAP, max_stops=50000)
             hs_7c = get_heap_stats(g, h, va_heap_get_stats)
             assert stats["sem_wai"] == wai_7c + 1 and stats["sem_sig"] == sig_7c, (
-                f"7C bad sem counts after wai_sem(-25): wai={stats['sem_wai'] - wai_7c} sig={stats['sem_sig'] - sig_7c}"
+                f"7C bad sem counts after twai_sem(-50): wai={stats['sem_wai'] - wai_7c} sig={stats['sem_sig'] - sig_7c}"
             )
             assert stats["sem_depth"] == 0
             assert rd_u32(g, va_sc_font_buf) == 0 and rd_u32(g, va_fdl_sc_ctx) == 0
-            assert rd_u8(g, va_sc_load_failed) == 0, "Transient wai_sem fail must not permanently poison s_sc_load_failed"
+            assert rd_u8(g, va_sc_load_failed) == 0, "Transient twai_sem fail must not permanently poison s_sc_load_failed"
             assert hs_7c["used_bytes"] == hs0["used_bytes"] and hs_7c["alloc_count"] == hs0["alloc_count"], (
-                f"7C leaked 1 MiB font buffer on wai_sem fail: {hs0} -> {hs_7c}"
+                f"7C leaked 1 MiB font buffer on twai_sem fail: {hs0} -> {hs_7c}"
             )
             print(
-                "[PASS] Scenario 7C (s5_ui_ensure_cjk_font wai_sem -25 Fail): "
+                "[PASS] Scenario 7C (s5_ui_ensure_cjk_font twai_sem -50 E_TMOUT Fail): "
                 "0 sig_sem calls, 0 B heap leak, recoverable!"
             )
 

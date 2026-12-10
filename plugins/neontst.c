@@ -1,8 +1,7 @@
-/* S5_ALLOW_NEON
- * Crash-Safe Incremental ARMv7-A NEON SIMD & VFPv4-D32 Verification Plugin (neontst.s5p)
+/* Crash-Safe Incremental ARMv7-A NEON SIMD & VFPv4-D32 Verification Plugin (neontst.s5p)
  *
  * Safety-first execution model:
- *   - ZERO NEON instructions executed during s5_plugin_init() (boot is 100% crash-free).
+ *   - ZERO NEON instructions executed during on_register() (boot is 100% crash-free).
  *   - Triggered manually from Control Panel ("NEON测试" -> "运行全部测试" or "单步下一项").
  *   - BEFORE EVERY SINGLE TEST: appends "[Txx] RUN <name>..." and flushes A:\NEON.LOG
  *     (fallback B:\NEON.LOG) to SD card!
@@ -14,6 +13,7 @@
  *
  * Strictly FAT32 8.3 compliant: neontst.s5p, A:\NEON.LOG, A:\NEONPB3.LOG.
  */
+#include <stddef.h>
 #include "s5_plugin_abi.h"
 
 /* 07_postboot3 loads & executes at CACHED Low-VA 0x07707000 on real S5 V2.9 hardware! */
@@ -29,7 +29,10 @@ typedef int (*pb3_desc_fn)(uint32_t image_id, unsigned char *desc);
 /* ============================================================================
  * Persistent Static State (.bss — keeps stack tiny, hook next slot valid)
  * ============================================================================ */
-static const S5CoreApi *s_api         = 0;
+static const S5SysSvc  *s_sys         = 0;
+static const S5HookSvc *s_hook        = 0;
+static const S5FsSvc   *s_fs          = 0;
+static const S5UiSvc   *s_ui          = 0;
 static pb3_desc_fn      s_next_pb3    = 0;
 static S5HookId         s_id_pb3      = S5_HOOK_INVALID_ID;
 
@@ -115,10 +118,10 @@ static void log_hex_bytes(const uint8_t *p, uint32_t n) {
 }
 
 static void flush_log(void) {
-    if (!s_api) return;
-    if (s_api->file_write_all(s_cur_log_a, s_log_buf, s_log_len) == 0) {
+    if (!s_fs || !s_fs->write_all) return;
+    if (s_fs->write_all(s_cur_log_a, s_log_buf, s_log_len) == 0) {
         s_log_drv = 0u;
-    } else if (s_api->file_write_all(s_cur_log_b, s_log_buf, s_log_len) == 0) {
+    } else if (s_fs->write_all(s_cur_log_b, s_log_buf, s_log_len) == 0) {
         s_log_drv = 1u;
     } else {
         s_log_drv = 2u;
@@ -496,7 +499,7 @@ static __attribute__((noinline)) int test_t12_hi_regs_rtos(int allow_yield) {
         s_hi_in[i]  = ((uint64_t)(0xA0000000u | (i << 24) | 0x5A5Au) << 32) | (uint64_t)(0x13570000u + i);
         s_hi_out[i] = 0ull;
     }
-    void (*yield_fn)(uint32_t) = (allow_yield && s_api) ? s_api->yield_ms : 0;
+    void (*yield_fn)(uint32_t) = (allow_yield && s_sys) ? s_sys->yield_ms : 0;
 
     /* Preserve caller's d16..d31, load magic into ALL d16..d31, optionally yield to RTOS,
      * read back ALL d16..d31, then restore original d16..d31! */
@@ -515,7 +518,7 @@ static __attribute__((noinline)) int test_t12_hi_regs_rtos(int allow_yield) {
         "vstmia  r4!, {d24-d31}\n\t"
         "vpop    {d16-d31}\n\t"
         :: "r"(s_hi_in), "r"(s_hi_out), "r"(yield_fn)
-        : "r0", "r1", "r2", "r3", "r4", "ip", "lr", "cc", "memory"
+        : "r0", "r1", "r2", "r3", "r4", "ip", "lr", "q0", "q1", "q2", "q3", "cc", "memory"
     );
 
     uint32_t bad = 0u;
@@ -645,8 +648,8 @@ static int run_one_case(uint32_t idx, int allow_yield) {
     /* 1. PRE-EXEC marker -> flush to SD BEFORE running any NEON instruction! */
     log_str("["); log_str(k_cases[idx].name); log_str("] RUN...");
     flush_log();
-    if (allow_yield && s_api)
-        s_api->yield_ms(10u);
+    if (allow_yield && s_sys && s_sys->yield_ms)
+        s_sys->yield_ms(10u);
 
     /* 2. Execute isolated NEON test */
     int ok = k_cases[idx].fn(allow_yield);
@@ -684,28 +687,51 @@ static void run_suite(const char *path_a, const char *path_b, const char *banner
  * Optional 07_postboot3 JPEG-Task NEON Probe Hook (Zero Pixel Modification)
  * ============================================================================ */
 
+static volatile uint32_t s_run_busy = 0u;
+
+static void neontst_on_deinit(s5_deinit_reason_t reason) {
+    s_pb3_armed = 0;
+    s_id_pb3    = S5_HOOK_INVALID_ID;
+    __asm__ volatile("dmb sy" ::: "memory");
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): NEVER call yield_ms or hook_remove! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_next_pb3 = 0;
+        return;
+    }
+    /* On S5_DEINIT_UNLOAD, Core already removed s_id_pb3 via s5_hook_remove_owner() */
+    for (uint32_t w = 0u; s_run_busy != 0u && w < 200u; w += 2u) {
+        if (s_sys && s_sys->yield_ms) s_sys->yield_ms(2u);
+    }
+    s_next_pb3 = 0;
+}
+
 static int neontst_pb3_hook(uint32_t image_id, unsigned char *desc) {
     int st = s_next_pb3 ? s_next_pb3(image_id, desc) : -1;
     if (st == 0 && s_pb3_armed) {
-        s_pb3_armed = 0; /* One-shot per arm */
-        run_suite("A:\\NEONPB3.LOG", "B:\\NEONPB3.LOG", "07_postboot3 JPEG task",
-                  0, &s_pb3_pass, &s_pb3_fail);
-        s_pb3_runs++;
+        if (__sync_lock_test_and_set(&s_run_busy, 1u) == 0u) {
+            s_pb3_armed = 0; /* One-shot per arm */
+            run_suite("A:\\NEONPB3.LOG", "B:\\NEONPB3.LOG", "07_postboot3 JPEG task",
+                      0, &s_pb3_pass, &s_pb3_fail);
+            s_pb3_runs++;
+            __sync_lock_release(&s_run_busy);
+            if (s_ui && s_ui->invalidate)
+                s_ui->invalidate();
+        }
     }
     return st;
 }
 
 static void try_attach_pb3(void) {
-    if (!s_api) return;
+    if (!s_hook) return;
     const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)VA_PB3_JPEG_DESC_CALL;
     int is_stock = (p[0] == STOCK_PB3_HW1 && p[1] == STOCK_PB3_HW2);
     if (s_id_pb3 != S5_HOOK_INVALID_ID) {
         if (!is_stock) return;
-        (void)s_api->hook_remove(s_id_pb3);
+        (void)s_hook->hook_remove(s_id_pb3);
         s_id_pb3 = S5_HOOK_INVALID_ID;
     }
-    (void)s_api->hook_bl(VA_PB3_JPEG_DESC_CALL, (void *)neontst_pb3_hook,
-                         &s_id_pb3, (void **)&s_next_pb3);
+    (void)s_hook->hook_bl(VA_PB3_JPEG_DESC_CALL, (void *)neontst_pb3_hook,
+                          &s_id_pb3, (void **)&s_next_pb3);
 }
 
 /* ============================================================================
@@ -714,19 +740,28 @@ static void try_attach_pb3(void) {
 
 static void act_run_all(void *ctx) {
     (void)ctx;
+    if (__sync_lock_test_and_set(&s_run_busy, 1u) != 0u) {
+        if (s_ui) s_ui->toast("NEON 测试正在运行中", 1200u);
+        return;
+    }
     s_next_step = NEON_TEST_COUNT;
     run_suite("A:\\NEON.LOG", "B:\\NEON.LOG", "03_program UI task", 1, &s_pass_cnt, &s_fail_cnt);
-    if (s_api) {
+    __sync_lock_release(&s_run_busy);
+    if (s_ui) {
         if (s_fail_cnt == 0u)
-            s_api->ui_toast("NEON 15/15 全部通过! 已写NEON.LOG", 2200u);
+            s_ui->toast("NEON 15/15 全部通过! 已写NEON.LOG", 2200u);
         else
-            s_api->ui_toast("NEON 测试有失败, 请查 NEON.LOG", 2200u);
-        s_api->ui_invalidate();
+            s_ui->toast("NEON 测试有失败, 请查 NEON.LOG", 2200u);
+        s_ui->invalidate();
     }
 }
 
 static void act_run_next(void *ctx) {
     (void)ctx;
+    if (__sync_lock_test_and_set(&s_run_busy, 1u) != 0u) {
+        if (s_ui) s_ui->toast("NEON 测试正在运行中", 1200u);
+        return;
+    }
     if (s_next_step == 0u) {
         s_pass_cnt = 0u;
         s_fail_cnt = 0u;
@@ -735,16 +770,18 @@ static void act_run_next(void *ctx) {
         flush_log();
     }
     if (s_next_step >= NEON_TEST_COUNT) {
-        if (s_api) s_api->ui_toast("全部15项已完成, 可点重置重测", 1600u);
+        __sync_lock_release(&s_run_busy);
+        if (s_ui) s_ui->toast("全部15项已完成, 可点重置重测", 1600u);
         return;
     }
     int ok = run_one_case(s_next_step, 1);
     if (ok) s_pass_cnt++;
     else    s_fail_cnt++;
     s_next_step++;
-    if (s_api) {
-        s_api->ui_toast(ok ? "单项 PASS 并已写盘" : "单项 FAIL 并已写盘", 1200u);
-        s_api->ui_invalidate();
+    __sync_lock_release(&s_run_busy);
+    if (s_ui) {
+        s_ui->toast(ok ? "单项 PASS 并已写盘" : "单项 FAIL 并已写盘", 1200u);
+        s_ui->invalidate();
     }
 }
 
@@ -753,9 +790,9 @@ static void act_reset(void *ctx) {
     s_next_step = 0u;
     s_pass_cnt  = 0u;
     s_fail_cnt  = 0u;
-    if (s_api) {
-        s_api->ui_toast("已重置测试进度", 1200u);
-        s_api->ui_invalidate();
+    if (s_ui) {
+        s_ui->toast("已重置测试进度", 1200u);
+        s_ui->invalidate();
     }
 }
 
@@ -784,7 +821,6 @@ static void fmt_progress(void *ctx, char *buf, uint32_t cap) {
 
 static void fmt_regs(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    try_attach_pb3();
     uint32_t pos = 0u;
     if (!s_regs_valid) {
         str_append(buf, &pos, cap, "未探测 (运行T00)");
@@ -799,16 +835,18 @@ static void fmt_regs(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int neontst_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_api = api;
+    s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
+    s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
+    s_fs   = (const S5FsSvc   *)ctx->query_service(S5_SVC_FS,   1u);
+    s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
+    if (!s_sys || !s_hook || !s_fs || !s_ui)
+        return -1;
 
-    /* Best-effort attach to 07_postboot3 (does nothing until user arms s_pb3_armed!) */
-    try_attach_pb3();
-
-    S5UiHandle l1 = api->ui_add_l1_tab("NEON测试", FOURCC_NEON);
+    /* Register UI FIRST so partial init failure never leaks PB3 hooks! */
+    S5UiHandle l1 = s_ui->add_l1_tab("NEON测试", FOURCC_NEON);
     if (l1 < 0) return -2;
 
     static const S5UiItemSpec it_all = {
@@ -840,13 +878,36 @@ int s5_plugin_init(const S5CoreApi *api) {
         .label = "重置测试进度", .on_action = act_reset,
     };
 
-    if (api->ui_register_item(l1, &it_all)  < 0) return -10;
-    if (api->ui_register_item(l1, &it_step) < 0) return -11;
-    if (api->ui_register_item(l1, &it_prog) < 0) return -12;
-    if (api->ui_register_item(l1, &it_regs) < 0) return -13;
-    if (api->ui_register_item(l1, &it_pb3)  < 0) return -14;
-    if (api->ui_register_item(l1, &it_rst)  < 0) return -15;
+    if (s_ui->register_item(l1, &it_all)  < 0) return -10;
+    if (s_ui->register_item(l1, &it_step) < 0) return -11;
+    if (s_ui->register_item(l1, &it_prog) < 0) return -12;
+    if (s_ui->register_item(l1, &it_regs) < 0) return -13;
+    if (s_ui->register_item(l1, &it_pb3)  < 0) return -14;
+    if (s_ui->register_item(l1, &it_rst)  < 0) return -15;
 
-    api->log_str("[neontst] ready (manual trigger, crash-safe per-test SD log)\n");
+    /* Best-effort attach to 07_postboot3 AFTER UI succeeds (does nothing until armed!) */
+    try_attach_pb3();
+
+    s_sys->log_str("[neontst] ready (Native ABI v3, crash-safe per-test SD log)\n");
     return 0;
+}
+
+static void neontst_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    neontst_on_deinit(reason);
+}
+
+static const S5PluginDesc g_neontst_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "neontst",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = neontst_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = neontst_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_neontst_desc;
 }

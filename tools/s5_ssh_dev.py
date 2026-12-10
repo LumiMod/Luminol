@@ -91,7 +91,8 @@ class S5WireClient:
         self._authed = False
 
     def _recv_exact(self, n: int) -> bytes:
-        assert self.sock is not None
+        if self.sock is None:
+            raise ConnectionError("socket not connected")
         while len(self._buf) < n:
             chunk = self.sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
@@ -112,7 +113,8 @@ class S5WireClient:
     def auth(self) -> None:
         if self._authed:
             return
-        assert self.sock is not None
+        if self.sock is None:
+            raise ConnectionError("socket not connected")
         self.sock.sendall(pack_frame(S5_FRM_AUTH, self.password.encode("utf-8")))
         ftype, pay = self.recv_frame()
         if ftype != S5_FRM_AUTH:
@@ -123,7 +125,8 @@ class S5WireClient:
         """Run one command; pipelines AUTH + EXEC (+ small stdin) on fresh connections for 1-RTT speed."""
         if self.sock is None:
             self.connect()
-        assert self.sock is not None
+        if self.sock is None:
+            raise ConnectionError("socket not connected")
 
         if not self._authed:
             # Authenticate before streaming large uploads so auth/lockout errors surface cleanly
@@ -177,6 +180,9 @@ class S5WireClient:
                 stderr.extend(pay)
                 self.close()
                 return 1, bytes(stdout), bytes(stderr)
+            else:
+                self.close()
+                raise ValueError(f"unexpected wire frame type 0x{ftype:02X} (len={len(pay)})")
 
 
 def run_wire(
@@ -238,6 +244,9 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_push(args: argparse.Namespace) -> int:
     local = Path(args.local)
+    if not local.is_file():
+        print(f"[ERR] Local file not found: {local}", file=sys.stderr)
+        return 1
     data = local.read_bytes()
     exp_crc = zlib.crc32(data) & 0xFFFFFFFF
     t0 = time.perf_counter()
@@ -268,6 +277,7 @@ def cmd_pull(args: argparse.Namespace) -> int:
         sys.stderr.buffer.write(err or out)
         return rc
     dst = Path(args.local)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(out)
     dt = time.perf_counter() - t0
     rate = (len(out) / 1024.0) / max(dt, 1e-6)
@@ -282,6 +292,7 @@ def cmd_dump(args: argparse.Namespace) -> int:
         sys.stderr.buffer.write(err or out)
         return rc
     dst = Path(args.output)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(out)
     dt = time.perf_counter() - t0
     rate = (len(out) / 1024.0) / max(dt, 1e-6)
@@ -297,17 +308,23 @@ def cmd_deploy(args: argparse.Namespace) -> int:
             return brc
 
     target = args.target
-    if target.upper() == "S5_DK.BIN":
+    cand = Path(target)
+    if cand.is_file():
+        local = cand
+    elif target.upper() == "S5_DK.BIN":
         local = DEVKIT_ROOT / "out" / "S5_DK.BIN"
-        remote = f"{args.drive}:\\S5_DK.BIN"
     else:
         name = target if target.lower().endswith(".s5p") else f"{target}.s5p"
-        local = Path(target) if Path(target).is_file() else (DEVKIT_ROOT / "out" / "mods" / name)
-        remote = f"{args.drive}:\\MODS\\{local.name}"
+        local = DEVKIT_ROOT / "out" / "mods" / name
 
     if not local.is_file():
         print(f"[ERR] Artifact not found: {local}", file=sys.stderr)
         return 1
+
+    if local.name.upper() == "S5_DK.BIN":
+        remote = f"{args.drive}:\\S5_DK.BIN"
+    else:
+        remote = f"{args.drive}:\\MODS\\{local.name}"
 
     data = local.read_bytes()
     exp_crc = zlib.crc32(data) & 0xFFFFFFFF

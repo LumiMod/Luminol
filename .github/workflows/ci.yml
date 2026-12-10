@@ -50,7 +50,7 @@ jobs:
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           forbidden_exts = {
               ".bin", ".upd", ".img", ".rom", ".s5p", ".s5l", ".s5b",
-              ".vlt", ".cube", ".wav", ".elf", ".o", ".su", ".map", ".log",
+              ".vlt", ".cube", ".wav", ".elf", ".o", ".ko", ".su", ".map", ".log",
           }
           violations = []
           for rel in tracked:
@@ -114,6 +114,20 @@ jobs:
 
       - name: Run Gates 1-3 + ASan/UBSan host tests (SSOT codegen, ARMv7 Core/Plugins/Loader & audits)
         run: python3 tools/build_devkit.py --no-firmware --sanitize-host
+
+      - name: Compile & audit CPU3 Linux s5netd + s5_sae.ko (freestanding ARMv7)
+        run: |
+          bash -n linux/S99-s5netd linux/build_hostapd_sae.sh
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import build_net_firmware as bnf
+          out_dir = Path("build/ci_linux")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          bnf.compile_s5netd(None, out_dir / "s5netd")
+          bnf.compile_s5_sae_ko(None, out_dir / "s5_sae.ko")
+          PY
 
       - name: Run preflight doctor verification
         run: python3 tools/doctor.py
@@ -282,11 +296,12 @@ jobs:
           curl -fsSL "$FW_URL" -o /tmp/S5___V29.bin
           echo "b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1  /tmp/S5___V29.bin" | sha256sum -c -
 
-      - name: Build Base ROM + Safe-Updater --strict + Gate 5 Core QEMU
+      - name: Build Unified NET Base ROM + Safe-Updater --strict + Gate 5 Core QEMU
         if: steps.fw.outputs.available == 'true'
         run: |
           python3 tools/build_devkit.py --official /tmp/S5___V29.bin --sanitize-host
-          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs build/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1
 
       - name: Run full L2 QEMU plugin & subsystem matrix
         if: steps.fw.outputs.available == 'true'
@@ -305,4 +320,4 @@ jobs:
 
       - name: Clean up official firmware binary
         if: always() && steps.fw.outputs.available == 'true'
-        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin
+        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_NET.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin

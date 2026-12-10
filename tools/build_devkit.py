@@ -4,13 +4,13 @@
 Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - 47/48 partitions are 0-byte diff from official S5___V29.bin (07_postboot3.bin is UNTOUCHED in NAND!).
   - ONLY [3]program contains:
-      1. 0x068C7274 -> 0x070F8000 (1,340 B lumix-s5-safe-updater In-Camera Gate — 100% untouched!)
+      1. 0x068C7274 -> 0x070F8000 (5,224 B lumix-s5-safe-updater v2.1 In-Camera Gate — 100% untouched!)
       2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
       3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
   - SD Card Deployment:
       A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
-      A:\\MODS\\*.s5p          (Independent relocatable "S5P1" plugins; unlisted files NEVER load!)
+      A:\\MODS\\*.s5p          (Independent relocatable "S5P3" plugins; unlisted files NEVER load!)
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 import zlib
 from pathlib import Path
 
-from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
+from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
@@ -102,8 +102,8 @@ MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FF
 MOD_CODE_WARN_FREE = 16384
 S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
-S5_PLG_HDR_MAGIC = 0x31503553  # "S5P1"
-S5_PLG_ABI_MAJOR = 2
+S5_PLG_HDR_MAGIC = 0x33503553  # "S5P3"
+S5_PLG_ABI_MAJOR = 3
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -124,9 +124,15 @@ ARM_RELOC_ABS32_PATCH = {
 }
 
 
+def _require(cond: bool, msg: str) -> None:
+    """Safety gate that CANNOT be stripped by `python3 -O` / `PYTHONOPTIMIZE=1`."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def make_bl(pc: int, target: int) -> bytes:
     diff = (target & ~1) - (pc + 4)
-    assert -16777216 <= diff <= 16777214 and (diff & 1) == 0
+    _require(-16777216 <= diff <= 16777214 and (diff & 1) == 0, f"Thumb-2 BL out of range: 0x{pc:08X} -> 0x{target:08X}")
     S = (diff >> 24) & 1
     I1 = (diff >> 23) & 1
     I2 = (diff >> 22) & 1
@@ -137,11 +143,58 @@ def make_bl(pc: int, target: int) -> bytes:
     return struct.pack("<HH", hw1, hw2)
 
 
-def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_neon: bool = False) -> tuple[int, dict[str, int], int]:
+EF_ARM_ABI_FLOAT_HARD = 0x00000400
+
+
+def _check_softfp_abi(elf: ELFFile, label: str, allow_fpu: bool = True) -> None:
+    """Reject any -mfloat-abi=hard ELF (official DC-S5 V2.90 firmware strictly uses softfp),
+    and reject FP/SIMD attributes when allow_fpu=False (Stage-1 Loader)."""
+    _require(
+        (elf["e_flags"] & EF_ARM_ABI_FLOAT_HARD) == 0,
+        f"[{label}] SoftFP-ABI Gate FAILED: EF_ARM_ABI_FLOAT_HARD set in e_flags "
+        f"(0x{elf['e_flags']:08X}); hard-float ABI breaks Panasonic firmware/S5CoreApi calls!",
+    )
+    attr_sec = elf.get_section_by_name(".ARM.attributes")
+    _require(
+        attr_sec is not None and hasattr(attr_sec, "iter_subsections"),
+        f"[{label}] SoftFP-ABI Gate FAILED: missing or unreadable .ARM.attributes section",
+    )
+    seen_aeabi = False
+    for sub in attr_sec.iter_subsections():
+        if getattr(sub, "header", {}).get("vendor_name") != "aeabi":
+            continue
+        seen_aeabi = True
+        for subsub in sub.iter_subsubsections():
+            for attr in subsub.iter_attributes():
+                tag_upper = str(attr.tag).upper()
+                _require(
+                    not ((tag_upper == "TAG_ABI_VFP_ARGS" or attr.tag == 28) and attr.value != 0),
+                    f"[{label}] SoftFP-ABI Gate FAILED: TAG_ABI_VFP_ARGS={attr.value} "
+                    f"(hard-float VFP register arguments are forbidden; use -mfloat-abi=softfp)",
+                )
+                if not allow_fpu:
+                    _require(
+                        not ((tag_upper == "TAG_FP_ARCH" or attr.tag == 10) and attr.value != 0),
+                        f"[{label}] Zero-FPU Gate FAILED: .ARM.attributes TAG_FP_ARCH={attr.value} "
+                        f"(target must compile with -mcpu=cortex-a7+nofp -mfloat-abi=soft)",
+                    )
+                    _require(
+                        not ((tag_upper == "TAG_ADVANCED_SIMD_ARCH" or attr.tag == 12) and attr.value != 0),
+                        f"[{label}] Zero-FPU Gate FAILED: .ARM.attributes TAG_ADVANCED_SIMD_ARCH={attr.value} "
+                        f"(target must compile with -mcpu=cortex-a7+nofp -mfloat-abi=soft)",
+                    )
+    _require(
+        seen_aeabi,
+        f"[{label}] SoftFP-ABI Gate FAILED: .ARM.attributes missing 'aeabi' vendor subsection",
+    )
+
+
+def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_fpu: bool = True) -> tuple[int, dict[str, int], int]:
     syms: dict[str, int] = {}
     map_by_addr: dict[int, str] = {}
     with elf_path.open("rb") as f:
         elf = ELFFile(f)
+        _check_softfp_abi(elf, label, allow_fpu=allow_fpu)
         text_idx = next(i for i, sec in enumerate(elf.iter_sections()) if sec.name == ".text")
         for s in elf.get_section_by_name(".symtab").iter_symbols():
             if s.name:
@@ -157,27 +210,29 @@ def audit_binary(elf_path: Path, su_files: list[Path], label: str, allow_neon: b
     if map_by_addr:
         pts = sorted(map_by_addr.items())
         code_spans = [
-            (lo, pts[idx + 1][0] if idx + 1 < len(pts) else text_end)
+            (lo, pts[idx + 1][0] if idx + 1 < len(pts) else text_end, tag)
             for idx, (lo, tag) in enumerate(pts)
-            if tag == "$t" and lo < text_end
+            if tag in ("$t", "$a") and lo < text_end
         ]
     else:
-        code_spans = [(text_addr, text_end)]
+        code_spans = [(text_addr, text_end, "$t")]
 
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
-    for lo, hi in code_spans:
+    md_thumb = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+    md_arm = Cs(CS_ARCH_ARM, CS_MODE_ARM)
+    for lo, hi, tag in code_spans:
         chunk = text_bytes[lo - text_addr : hi - text_addr]
+        md = md_thumb if tag == "$t" else md_arm
         for insn in md.disasm(chunk, lo):
             m = insn.mnemonic.lower()
-            if not allow_neon and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
+            if not allow_fpu and m.startswith(("v", "fld", "fst", "fcp", "fcv", "fmu", "fad", "fsu", "fdi")):
                 raise RuntimeError(f"[{label}] Zero-FPU Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
-            if m == "blx" and insn.op_str.strip().startswith("#"):
+            if tag == "$t" and m == "blx" and insn.op_str.strip().startswith("#"):
                 raise RuntimeError(f"[{label}] Zero-ARM-BLX Gate FAILED at 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str}")
 
     max_stk = 0
     for p in su_files:
         if not p.is_file():
-            continue
+            raise RuntimeError(f"[{label}] Stack Gate FAILED: missing .su file {p.name}")
         for line in p.read_text(encoding="utf-8").splitlines():
             parts = line.split("\t")
             if len(parts) >= 3:
@@ -231,18 +286,19 @@ def extract_plugin_relocs(elf_path: Path, payload_size: int, label: str) -> list
 
 def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | None, ld_script: Path,
                      out_dir: Path, name: str, extra_cflags: list[str] | None = None,
-                     extra_ld: list[str] | None = None, allow_neon: bool = False) -> tuple[bytes, int, dict[str, int], int, Path]:
+                     extra_ld: list[str] | None = None, allow_fpu: bool = True) -> tuple[bytes, int, dict[str, int], int, Path]:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     objcopy = resolve_arm_tool(arm_bin, "arm-none-eabi-objcopy")
     cpu_flags = (
         ["-mcpu=cortex-a7", "-mfpu=neon-vfpv4", "-mfloat-abi=softfp"]
-        if allow_neon
+        if allow_fpu
         else ["-mcpu=cortex-a7+nofp", "-mfloat-abi=soft"]
     )
     cflags = [
         *cpu_flags, "-mthumb", "-mno-unaligned-access",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections", "-fstack-usage",
+        "-fno-optimize-sibling-calls",
         "-Wall", "-Wextra", "-Werror", "-Os",
         "-I", str(DEVKIT_ROOT / "loader"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
@@ -270,7 +326,7 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
     subprocess.run(link_cmd, check=True)
     raw_bin = out_dir / f"{name}.bin"
     subprocess.run([objcopy, "-O", "binary", str(elf_path), str(raw_bin)], check=True)
-    bss_sz, syms, max_stk = audit_binary(elf_path, sus, name, allow_neon=allow_neon)
+    bss_sz, syms, max_stk = audit_binary(elf_path, sus, name, allow_fpu=allow_fpu)
     payload = raw_bin.read_bytes()
     return payload, bss_sz, syms, max_stk, elf_path
 
@@ -282,22 +338,21 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
             f"[plugin:{src.name}] FAT32 8.3 Gate FAILED: Panasonic FAT32 parser @ 0x06678908 "
             f"rejects filenames > 8 chars with 0xA402! Keep stem <= 8 ASCII chars."
         )
-    allow_neon = "S5_ALLOW_NEON" in src.read_text(encoding="utf-8", errors="ignore")[:1024]
     payload, bss_sz, syms, max_stk, elf_path = compile_and_link(
         arm_bin, [src], None, plugin_ld, build_dir, f"plg_{name}",
         extra_cflags=["-mword-relocations"],
         extra_ld=["-Wl,--emit-relocs"],
-        allow_neon=allow_neon,
+        allow_fpu=True,
     )
     bss_off = syms["__s5_bss_start"]
-    assert len(payload) <= bss_off
+    _require(len(payload) <= bss_off, f"[plugin:{name}] payload ({len(payload)} B) exceeds __s5_bss_start ({bss_off} B)")
     if len(payload) < bss_off:
         payload = payload + b"\x00" * (bss_off - len(payload))
-    assert len(payload) == bss_off and (len(payload) & 3) == 0
+    _require(len(payload) == bss_off and (len(payload) & 3) == 0, f"[plugin:{name}] misaligned payload size {len(payload)}")
 
     relocs = extract_plugin_relocs(elf_path, len(payload), f"plg_{name}")
     reloc_bytes = struct.pack(f"<{len(relocs)}I", *relocs) if relocs else b""
-    entry_off = syms["s5_plugin_init"] | 1
+    entry_off = syms["s5_plugin_entry"] | 1
     crc = zlib.crc32(payload + reloc_bytes) & 0xFFFFFFFF
     hdr = struct.pack(
         "<8I",
@@ -306,11 +361,10 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
     )
     out_s5p = mods_out_dir / f"{name}.s5p"
     out_s5p.write_bytes(hdr + payload + reloc_bytes)
-    fpu_tag = "NEON-VFPv4=OPT-IN(softfp)" if allow_neon else "Zero-FPU=OK"
     print(
         f"[PASS] Gate 3 [plugin:{name}.s5p]: payload={len(payload)} B, bss={bss_sz} B, "
         f"relocs={len(relocs)}, total={len(hdr) + len(payload) + len(reloc_bytes)} B, "
-        f"{fpu_tag}, Zero-ARM-BLX=OK, max_stack={max_stk} B"
+        f"FPU=NEON-VFPv4(softfp), Zero-ARM-BLX=OK, max_stack={max_stk} B"
     )
     if bss_sz > 64 * 1024:
         print(
@@ -347,11 +401,24 @@ def main() -> None:
         help="Firmware-free CI/build mode: run Gate 1 (SSOT codegen), Gate 2 (host tests), and Gate 3 (ARMv7 Core/Plugins/Loader + static audits), skipping Gate 4/5",
     )
     ap.add_argument(
+        "--no-net",
+        action="store_true",
+        help="Skip [30] rootfs1 NET repack; produce internal RTOS-only build/S5___V29_DEVKIT_BASE.bin (for QEMU or hosts without squashfs-tools)",
+    )
+    ap.add_argument("--wsl-distro", default="Ubuntu-24.04", help="WSL distro used on Windows for NET rootfs1 SquashFS repack")
+    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Optional static ARMv7 hostapd_sae path for WPA3-SAE in S5___V29_DEVKIT_NET.bin")
+    ap.add_argument("--hostapd-sae-url", default=None, help="Optional URL to auto-download hostapd_sae into build/hostapd_sae")
+    ap.add_argument("--hostapd-sae-sha256", default=None, help="Expected 64-hex SHA-256 for --hostapd-sae-url")
+    ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files in rootfs1; stock hostapd WPA2-PSK fallback)")
+    ap.add_argument(
         "--sanitize-host",
         action="store_true",
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
-    plugin_test_suites = ["fdl_cjk", "neon", "vpatch", "lut17", "sfx", "shutoff", "timelapse", "wfm", "custom"]
+    plugin_test_suites = [
+        "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse", "shutoff", "burst", "sdfix",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+    ]
     ap.add_argument(
         "--with-plugin-tests",
         action="store_true",
@@ -439,6 +506,8 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_key.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
@@ -456,13 +525,21 @@ def main() -> None:
         "-o", str(host_exe),
     ], check=True)
     subprocess.run([str(host_exe)], check=True)
-    timelapse_test = build_dir / _exe("test_timelapse_ae")
+    hdrgm_exe = build_dir / _exe("test_hdrgm")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        "-I", str(DEVKIT_ROOT / "plugins"),
+        str(DEVKIT_ROOT / "tests" / "test_hdrgm.c"),
+        "-lm", "-o", str(hdrgm_exe),
+    ], check=True)
+    subprocess.run([str(hdrgm_exe)], check=True)
+    timelapse_test_src = str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c")
+    timelapse_exe = build_dir / _exe("test_timelapse_ae")
     subprocess.run([
         "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-        str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c"),
-        "-o", str(timelapse_test),
+        timelapse_test_src, "-o", str(timelapse_exe),
     ], check=True)
-    subprocess.run([str(timelapse_test)], check=True)
+    subprocess.run([str(timelapse_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -474,8 +551,27 @@ def main() -> None:
             "-o", str(host_san_exe),
         ], check=True)
         subprocess.run([str(host_san_exe)], check=True)
+        hdrgm_san_exe = build_dir / _exe("test_hdrgm_san")
+        subprocess.run([
+            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            "-I", str(DEVKIT_ROOT / "plugins"),
+            str(DEVKIT_ROOT / "tests" / "test_hdrgm.c"),
+            "-lm", "-o", str(hdrgm_san_exe),
+        ], check=True)
+        subprocess.run([str(hdrgm_san_exe)], check=True)
+        timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            timelapse_test_src, "-o", str(timelapse_san_exe),
+        ], check=True)
+        subprocess.run([str(timelapse_san_exe)], check=True)
 
-    out_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
+    internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
+    legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
+    net_fw = out_dir / "S5___V29_DEVKIT_NET.bin"
+    out_fw = internal_base_fw if args.no_net else net_fw
     out_mod = out_dir / "S5_DK.BIN"
 
     if not args.verify_only:
@@ -495,6 +591,8 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_key.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_service.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
@@ -510,16 +608,16 @@ def main() -> None:
             ],
         )
         bss_off = mod_syms["__s5_bss_start"] - MOD_LOAD_VA
-        assert len(mod_payload) <= bss_off
+        _require(len(mod_payload) <= bss_off, f"Core payload ({len(mod_payload)} B) exceeds __s5_bss_start ({bss_off} B)")
         if len(mod_payload) < bss_off:
             mod_payload = mod_payload + b"\x00" * (bss_off - len(mod_payload))
-        assert len(mod_payload) == bss_off
+        _require(len(mod_payload) == bss_off, f"Core payload length mismatch ({len(mod_payload)} != {bss_off})")
         mod_used = len(mod_payload) + mod_bss
         mod_free = MOD_CODE_LIMIT - mod_used
         print(
             f"[PASS] Gate 3 [s5_devkit_core]: payload={len(mod_payload)} B, bss={mod_bss} B, "
             f"total={mod_used}/{MOD_CODE_LIMIT} B (free={mod_free} B), "
-            f"Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={mod_stk} B"
+            f"FPU=NEON-VFPv4(softfp), Zero-ARM-BLX=OK, max_stack={mod_stk} B"
         )
         if mod_free < MOD_CODE_WARN_FREE:
             print(
@@ -534,7 +632,7 @@ def main() -> None:
 
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
         plugin_srcs = sorted((DEVKIT_ROOT / "plugins").glob("*.c"))
-        assert plugin_srcs, "No plugin sources found in plugins/"
+        _require(bool(plugin_srcs), "No plugin sources found in plugins/")
         expected_s5p = {f"{p.stem}.s5p" for p in plugin_srcs}
         for stale in mods_out_dir.glob("*.s5p"):
             if stale.name not in expected_s5p:
@@ -559,8 +657,11 @@ def main() -> None:
             "# flash.s5p\n"
             "# shutoff.s5p\n"
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
-            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
-            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
+            "# cn_lang.s5p\n"
+            "# burst.s5p\n"
+            "# sd_fix.s5p\n"
+            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN)\n"
+            "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
@@ -597,14 +698,15 @@ def main() -> None:
         (build_dir / "mod_manifest.json").write_text(json.dumps(mod_manifest, indent=2) + "\n", encoding="utf-8")
 
         if not args.mod_only:
-            # 3C: Build Minimal Stage-1 Bootstrapper @ 0x070FA000 (ZERO naked assembly, ZERO hardcoded app hooks!)
+            # 3C: Build Minimal Stage-1 Bootstrapper @ 0x070FA000 (Zero-FPU, ZERO naked assembly, ZERO hardcoded app hooks!)
             ldr_payload, ldr_bss, ldr_syms, ldr_stk, _ = compile_and_link(
                 args.arm_bin, [DEVKIT_ROOT / "loader" / "s5_devkit_loader.c"],
                 syms_obj, gen_dir / "s5_loader.ld", build_dir, "s5_devkit_loader",
                 extra_ld=["-Wl,-u,ldr_phys_key_boot"],
+                allow_fpu=False,
             )
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
-            assert len(ldr_payload) + ldr_bss <= 0x2000
+            _require(len(ldr_payload) + ldr_bss <= 0x2000, f"Stage-1 loader exceeds 8 KiB cave: {len(ldr_payload) + ldr_bss} B")
 
             if not args.no_firmware:
                 # Patch ONLY [3]program (47/48 partitions 0-byte diff from official V2.9! 07_postboot3 UNTOUCHED!)
@@ -614,15 +716,15 @@ def main() -> None:
                     (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
                 ]:
                     off = va - PROG_BASE_LOW
-                    assert bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}"
+                    _require(bytes(prog[off:off + 4]) == exp, f"Unexpected instruction @ 0x{va:08X}")
                     prog[off:off + 4] = repl
 
                 ldr_off = LOADER_VA - PROG_BASE_LOW
                 env_off = BOOT_ENV_VA - PROG_BASE_LOW
                 st_off  = APP_STATE_VA - PROG_BASE_LOW
-                assert prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload)
-                assert prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE
-                assert prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE
+                _require(prog[ldr_off:ldr_off + len(ldr_payload)] == b"\xff" * len(ldr_payload), f"Loader cave @ 0x{LOADER_VA:08X} is not erased 0xFF")
+                _require(prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] == b"\xff" * BOOT_ENV_CLEAR_SIZE, f"Boot-env cave @ 0x{BOOT_ENV_VA:08X} is not erased 0xFF")
+                _require(prog[st_off:st_off + APP_STATE_CLEAR_SIZE] == b"\xff" * APP_STATE_CLEAR_SIZE, f"App-state cave @ 0x{APP_STATE_VA:08X} is not erased 0xFF")
                 prog[ldr_off:ldr_off + len(ldr_payload)] = ldr_payload
                 prog[env_off:env_off + BOOT_ENV_CLEAR_SIZE] = b"\x00" * BOOT_ENV_CLEAR_SIZE
                 prog[st_off:st_off + APP_STATE_CLEAR_SIZE] = b"\x00" * APP_STATE_CLEAR_SIZE
@@ -632,8 +734,9 @@ def main() -> None:
                     raise SystemExit(f"Invalid --body-ver-bcd '{args.body_ver_bcd}': must be non-zero legal BCD <= 0x0290")
                 body_ver_off = 0x063B0000 - PROG_BASE_LOW
                 cur_v0, cur_v1 = struct.unpack_from("<HH", prog, body_ver_off)
-                assert cur_v0 == 0x0290 and cur_v1 == 0x0290, (
-                    f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}"
+                _require(
+                    cur_v0 == 0x0290 and cur_v1 == 0x0290,
+                    f"Unexpected stock body version @ 0x063B0000: 0x{cur_v0:04X}/0x{cur_v1:04X}",
                 )
                 struct.pack_into("<HH", prog, body_ver_off, body_ver, body_ver)
                 print(f"[PASS] Patched 03_program.bin body display version @ 0x063B0000/02: 0x0290 -> 0x{body_ver:04X} (shell={args.version_bcd})")
@@ -641,22 +744,60 @@ def main() -> None:
                 patched_prog = build_dir / "03_program_devkit.bin"
                 patched_prog.write_bytes(prog)
 
-                # GATE 4: Pack 47/48-stock DevKit Base (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
-                print("\n--- [Gate 4] Pack 47/48-Stock S5___V29_DEVKIT_BASE.bin + Safe-Updater --strict ---")
+                # GATE 4A: Pack internal 47/48-stock intermediate ROM (ONLY [3]program modified; 20_osdover & 05_postboot1 0-byte diff!)
+                print("\n--- [Gate 4A] Pack Internal 47/48-Stock Intermediate ROM + Safe-Updater --strict ---")
                 subprocess.run([
                     "node", str(DEVKIT_ROOT / "tools" / "pack_from_safe_updater.mjs"),
                     "--pack",
                     "--base", str(args.safe_updater),
                     "--program", str(patched_prog),
-                    "--out", str(out_fw),
+                    "--out", str(internal_base_fw),
                     "--version-bcd", args.version_bcd,
                 ], check=True)
-    elif not args.no_firmware:
-        print("\n--- [Gate 4] Verify existing out/S5___V29_DEVKIT_BASE.bin with Safe-Updater --strict ---")
-        subprocess.run([
-            "node", str(SAFE_UPDATER_VERIFY),
-            str(out_fw), "--strict",
-        ], check=True)
+
+                if args.no_net:
+                    out_fw = internal_base_fw
+                    print(f"[INFO] --no-net set: skipping [30] rootfs1 repack; using internal {internal_base_fw}")
+                else:
+                    # GATE 4B: Pack unified user-facing 46/48-stock S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1)
+                    print("\n--- [Gate 4B] Pack Unified S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1) + Safe-Updater --strict ---")
+                    net_cmd = [
+                        sys.executable, str(DEVKIT_ROOT / "tools" / "build_net_firmware.py"),
+                        "--base", str(internal_base_fw),
+                        "--out", str(net_fw),
+                        "--version-bcd", args.version_bcd,
+                        "--wsl-distro", args.wsl_distro,
+                    ]
+                    if args.arm_bin is not None:
+                        net_cmd.extend(["--arm-bin", str(args.arm_bin)])
+                    if args.hostapd_sae is not None:
+                        net_cmd.extend(["--hostapd-sae", str(args.hostapd_sae)])
+                    if args.hostapd_sae_url:
+                        net_cmd.extend(["--hostapd-sae-url", str(args.hostapd_sae_url)])
+                    if args.hostapd_sae_sha256:
+                        net_cmd.extend(["--hostapd-sae-sha256", str(args.hostapd_sae_sha256)])
+                    if args.no_hostapd_sae:
+                        net_cmd.append("--no-hostapd-sae")
+                    subprocess.run(net_cmd, check=True)
+                    out_fw = net_fw
+    if (args.verify_only or args.mod_only) and not args.no_firmware:
+        if args.no_net:
+            out_fw = internal_base_fw if internal_base_fw.is_file() else legacy_base_fw
+        elif net_fw.is_file():
+            out_fw = net_fw
+        elif internal_base_fw.is_file():
+            out_fw = internal_base_fw
+        elif legacy_base_fw.is_file():
+            out_fw = legacy_base_fw
+        else:
+            out_fw = net_fw
+
+    if args.verify_only and not args.no_firmware:
+        verify_cmd = ["node", str(SAFE_UPDATER_VERIFY), str(out_fw), "--strict"]
+        if "DEVKIT_NET" in out_fw.name.upper():
+            verify_cmd.extend(["--allow-partition", "rootfs1"])
+        print(f"\n--- [Gate 4] Verify existing {out_fw.name} with Safe-Updater --strict ---")
+        subprocess.run(verify_cmd, check=True)
 
     if args.no_firmware:
         dt = round(time.perf_counter() - t0, 2)
@@ -687,12 +828,12 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "sfx", "flash", "timelapse", "shutoff",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse", "shutoff", "burst", "sdfix",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
-            extra_suites.extend([*plugin_test_suites, "netssh", "lumixlab"])
+            extra_suites.extend(plugin_test_suites)
         if args.with_pvc03v:
             extra_suites.extend(["pvc03v", "deploy"])
     if extra_suites:
@@ -709,9 +850,11 @@ def main() -> None:
         ], check=True)
 
     dt = round(time.perf_counter() - t0, 2)
+    is_net_fw = "DEVKIT_NET" in out_fw.name.upper()
+    stock_note = "46/48 partitions 0-byte diff (+rootfs1 NET bridge)" if is_net_fw else "47/48 partitions 0-byte diff (internal --no-net base)"
     print("\n========================================================================")
-    print(f" ALL 5/5 DEVKIT GATES PASSED in {dt}s! (47/48 partitions 0-byte diff)")
-    print(f"   DevKit Base Firmware : {out_fw}")
+    print(f" ALL 5/5 DEVKIT GATES PASSED in {dt}s! ({stock_note})")
+    print(f"   Luminol Base Firmware: {out_fw}")
     print(f"   SD Core Runtime      : {out_mod}")
     print(f"   SD Explicit Mods Dir : {mods_out_dir}")
     print("========================================================================")

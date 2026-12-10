@@ -553,7 +553,9 @@ class OpenVGCanvas:
         self.bound_paints[2] = 0xDEAD0001  # forces caller to rebind its persistent fill paint!
         img_a = Image.new("L", (self.w, self.h), 0)
         dr = ImageDraw.Draw(img_a)
-        dr.text((x, y_top), text, fill=255, font=self._get_pil_font(size_px))
+        # Calibrate PIL NotoSansCJK internal top ascender padding (~0.30*em) to match real DC-S5 FDL ink center!
+        y_draw = y_top - int(round(size_px * 0.30))
+        dr.text((x, y_draw), text, fill=255, font=self._get_pil_font(size_px))
         mask = np.asarray(img_a, dtype=np.float32) / 255.0
         if np.any(mask > 0.0):
             rgba = np.array([r, g, b, a], dtype=np.float32)
@@ -566,17 +568,21 @@ class OpenVGCanvas:
         Image.fromarray(u8).convert("RGB").save(path)
 
 
-def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A003E00, trap: int = 0x0A003F00) -> None:
+def enable_normal_mmu(g: GDB, l1_addr: int = 0x0A004000, stub_addr: int = 0x0A003E00,
+                      trap: int = 0x0A003F00, *, bank1_alias: bool = False) -> None:
     """Configure authentic Panasonic DC-S5 V2.9 Cortex-A7 MMU + VFPv4-D32/NEON boot state:
     - 0x00000000..0x7FFFFFFF : 1:1 Cached Normal WB-WA (Low-VA runtime domain: 03_program, 05_postboot1, 07_postboot3)
     - 0x80000000..0x8FFFFFFF : Non-Cacheable High-VA alias -> PA 0x00000000..0x0FFFFFFF (matches real S5 bit-31 mirror!)
     - 0x90000000..0xFFFFFFFF : 1:1 Cached Normal WB-WA (high DRAM DMA buffers)
     - CPACR = 0x00F00000 (CP10/11 full access, ASEDIS=0, D32DIS=0) & FPEXC = 0x40000000 (EN=1),
       matching real DC-S5 V2.9 hardware verified via NEON.LOG!
+    Set bank1_alias for image tests that need real Bank 1 translation and no low alias.
     """
     l1 = bytearray(4096 * 4)
     for i in range(4096):
-        if 0x800 <= i < 0x900:
+        if bank1_alias and 0x400 <= i < 0x800:
+            continue
+        if 0x800 <= i < 0x900 or (bank1_alias and i >= 0xC00):
             # High-VA Non-Cacheable alias (TEX=001, C=0, B=0, AP=011, S=1 -> 0x00011C02)
             pa = (i - 0x800) << 20
             struct.pack_into("<I", l1, i * 4, pa | 0x00011C02)
@@ -747,6 +753,31 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
     def fs_close(g: GDB):
         open_fds.pop(g.rreg(0), None); g.wreg(0, 0)
+
+    def fs_file_exists(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        g.wreg(0, 1 if p in virtual_sd else 0)
+
+    def fs_unlink(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        if p in virtual_sd:
+            del virtual_sd[p]
+            g.wreg(0, 0)
+        else:
+            g.wreg(0, 0xFFFFFFFF)
+
+    def fs_dir_exists(g: GDB):
+        p = rcstr(g, g.rreg(0))
+        pfx = p if p.endswith("\\") else (p + "\\")
+        g.wreg(0, 1 if any(k.startswith(pfx) for k in virtual_sd) else 0)
+
+    def fs_fstat_raw(g: GDB):
+        fd, buf_p = g.rreg(0), g.rreg(1)
+        if fd not in open_fds or buf_p == 0:
+            g.wreg(0, 0xA401); return
+        fsize = len(virtual_sd.get(open_fds[fd][0], b""))
+        g.wmem(buf_p + 0x208, struct.pack("<Q", fsize))
+        g.wreg(0, 0)
 
     def fs_find_first(g: GDB):
         counts["fs_find"] += 1
@@ -1053,9 +1084,14 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
         0x065D3C72: fs_find_first,
         0x065D3D62: fs_find_close,
         0x065C6CFC: inc("fs_mkdir", 0),
+        0x065C6C68: fs_file_exists,
+        0x065C6CD2: fs_unlink,
+        0x065C6D46: fs_dir_exists,
+        0x063EBA6E: fs_fstat_raw,
         0x066C23E8: rtos_dly_tsk,
         0x066AE6BC: lv_lut_apply,
         0x06479B38: inc("audio_play", 0),
+        0x064783DA: inc("audio_cancel", 0),
         0x064C0D74: egl_get_error,
         0x064C2180: egl_q,
         0x064C2386: egl_query_api,
@@ -1107,11 +1143,11 @@ def make_hle(virtual_sd: dict[str, bytes], vg: OpenVGCanvas | None = None):
 
 
 def read_ledger(g: GDB, ledger_addr: int) -> dict:
-    raw = g.rmem(ledger_addr, 80 + 16 * 56)
+    raw = g.rmem(ledger_addr, 80 + 24 * 56)
     magic, list_found, list_drive, listed, loaded, failed, trace_len, _, _, arena_used, trace_raw = struct.unpack_from("<I8BI64s", raw, 0)
     trace = trace_raw[:trace_len].decode("ascii", errors="replace")
     recs = []
-    for i in range(min(listed, 16)):
+    for i in range(min(listed, 24)):
         r_name, load_base, pl_sz, bss_sz, crc, init_rc, status, _, _, _ = struct.unpack_from("<32s4Ii4B", raw, 80 + i * 56)
         recs.append({
             "name": r_name.split(b"\x00", 1)[0].decode("ascii", errors="replace"),
@@ -1302,7 +1338,7 @@ def main() -> None:
             g.bp(RET_TRAP)
             enable_normal_mmu(g, trap=RET_TRAP)
             h, c, canvas = make_hle(vsd, vg)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
             return g, h, c, canvas
 
@@ -1381,6 +1417,15 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00"
+            # Verify M4 Stage-1 14 KiB DMA bounce buffer + ABI v3.1 env fields
+            _env_abi_maj, _env_abi_min, _env_sz = struct.unpack("<HHI", g.rmem(0x070FC000 + 4, 8))
+            _dma_sz = struct.unpack("<I", g.rmem(0x070FC000 + 48, 4))[0]
+            assert _env_abi_maj == 3 and _env_abi_min == 1 and _dma_sz == 14336, (
+                f"Unexpected M4 S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
+            )
+            # Deferred boot log: 0 synchronous SD log writes during s5_devkit_main(), flushed on heartbeat #1!
+            assert "A:\\S5_DK.LOG" not in sd_6, "S5_DK.LOG must be deferred off s5_devkit_main()!"
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert sd_6.get("A:\\S5_DK.LOG", b"").startswith(b"S5_CORE_V3_UI_OK\n")
 
             cs = struct.unpack("<2I4i3I", g.rmem(core_state_addr, 36))
@@ -1775,9 +1820,10 @@ def main() -> None:
             g.unbp(0x077537A6)
             assert c["pb3_get_desc_low"] == 1 and c["pb3_get_desc_high"] == 0
 
-            # Boot DevKit Core + [lut17, neontst]
+            # Boot DevKit Core + [lut17, neontst] + pump 1 heartbeat for deferred S5_DK.LOG write
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert c["fs_seek"] >= 1, "FS_SEEK(fd,0,1) should be invoked on S5_DK.LOG write!"
 
             # 13B: Render real 1024x768 OSD frame with authentic non-identity Panasonic mat_p & handles!
@@ -1831,6 +1877,7 @@ def main() -> None:
             for va, exp_b in stock_vpatch_zerohook_sites.items():
                 assert g.rmem(va, 4) == exp_b, f"0x{va:08X} must remain zero-hook on Boot #1!"
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FC
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert b"VPAT anc=11/11 hk=6/6 fmt=13/13" in sd_14.get("A:\\VPAT.LOG", b"")
             log1 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000001 po=1" in log1, f"Boot #1 S5_DK.LOG missing bt/po: {log1!r}"
@@ -1863,6 +1910,7 @@ def main() -> None:
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE hook not re-installed on warm boot!"
             bg_magic, bg_fails, bg_boots, _ = struct.unpack("<4I", g.rmem(0x07202000, 16))
             assert bg_magic == 0x47423553 and bg_fails == 0 and bg_boots == 2, f"Unexpected BootGuard: {(bg_magic, bg_fails, bg_boots)}"
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             log2 = sd_14.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "bt=00000002 po=1" in log2, f"Warm-boot S5_DK.LOG not refreshed: {log2!r}"
             led14b = read_ledger(g, ledger_addr)
@@ -1877,7 +1925,7 @@ def main() -> None:
     report = {
         "status": "PASS",
         "abi_version": 3,
-        "plugin_abi_major": 2,
+        "plugin_abi_major": 3,
         "hook_chaining_supported": True,
         "plugin_loading_policy": "explicit_list_txt_only",
         "kv_storage_policy": "ab_pingpong_sync_strategy_a_prune",

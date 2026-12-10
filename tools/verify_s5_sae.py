@@ -31,6 +31,8 @@ EXPECTED_RESOLVE_SYMS = [
     "kalP2PIndicateRxMgmtFrame",
     "p2pFuncValidateAuth",
     "cnmStaRecChangeState",
+    "cnmGetStaRecByAddress",
+    "rsnGenerateRSNIE",
     "nicTxConfigPktControlFlag",
     "nicTxConfigPktOption",
     "p2pFuncParseBeaconContent",
@@ -40,6 +42,10 @@ EXPECTED_RESOLVE_SYMS = [
     "wlanoidSetAddP2PKey",
     "rsnCheckBipKeyInstalled",
     "p2pFuncTxMgmtFrame",
+    "kalP2PGOStationUpdate",
+    "nicRxProcessActionFrame",
+    "bssUpdateBeaconContent",
+    "p2pFuncProcessP2pProbeRsp",
     "mtk_p2p_cfg80211_set_default_key",
 ]
 
@@ -53,6 +59,8 @@ EXPECTED_WLAN_INSNS = [
     ("wlanoidSetAddP2PKey", 0x57c, 0x05c63067, 0xffffffff),
     ("rsnCheckBipKeyInstalled", 0x000, 0xe3510000, 0xffffffff),
     ("p2pFuncTxMgmtFrame", 0x13c, 0xeb000000, 0xff000000),
+    ("kalP2PGOStationUpdate", 0x080, 0xeb000000, 0xff000000),
+    ("nicRxProcessActionFrame", 0x298, 0x1a000014, 0xffffffff),
 ]
 
 
@@ -107,7 +115,7 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
         off = z.find(b"\x1f\x8b\x08\x00")
         vmlinux = zlib.decompressobj(31).decompress(z[off:])
         BASE = 0xC0008000
-        for sym in ("printk", "kallsyms_lookup_name", "wiphy_register"):
+        for sym in ("printk", "kallsyms_lookup_name", "wiphy_register", "cfg80211_new_sta"):
             sb = sym.encode() + b"\x00"
             found = False
             pos = 0
@@ -173,7 +181,29 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
         bip,   = struct.unpack_from("<I", wraw, rodata_off + 0x31d2 + 0x2e + 16)
         assert ap_rx == 0x2010 and go_rx == 0x2010, f"Unexpected mgmt_stypes: ap=0x{ap_rx:x} go=0x{go_rx:x}"
         assert bip == 0x000FAC06, f"Unexpected cipher_suites[4]: 0x{bip:08x}"
-        print(f"[PASS] wlan_gen3.ko cross-audit OK: {len(EXPECTED_RESOLVE_SYMS)} symbols + {len(EXPECTED_WLAN_INSNS)} patch sites + mgmt_stypes + BIP cipher verified!")
+
+        # Verify Beacon/ProbeResp IE table literals & 40B fixed_len slots for rsnGenerateRSNIE
+        data_off = None
+        for line in sh([readelf, "-SW", str(wlan_ko)]).splitlines():
+            p = line.split()
+            if ".data" in p:
+                data_off = int(p[p.index(".data") + 3], 16)
+        assert data_off is not None
+        tx_bcn_lit, = struct.unpack_from("<I", wraw, text_off + nm_map["bssUpdateBeaconContent"] + 0x130)
+        p2p_prsp_lit, = struct.unpack_from("<I", wraw, text_off + nm_map["p2pFuncProcessP2pProbeRsp"] + 0x63c)
+        assert tx_bcn_lit == 0x24cc and p2p_prsp_lit == 0x34ec, (
+            f"Unexpected IE table literals: bcn=0x{tx_bcn_lit:x} p2p_prsp=0x{p2p_prsp_lit:x}"
+        )
+        for tbl_off, entry_off in ((0x24cc, 0x6c), (0x24cc, 0xf0), (0x34ec, 0x30)):
+            fixed_len, = struct.unpack_from("<H", wraw, data_off + tbl_off + entry_off)
+            assert fixed_len == 40, f"Expected fixed_len=40 at .data+0x{tbl_off+entry_off:x}, got {fixed_len}"
+        rel_data = sh([objdump, "-r", "-j", ".data", str(wlan_ko)])
+        for slot in ("00002540 R_ARM_ABS32       rsnGenerateRSNIE",
+                     "000025c4 R_ARM_ABS32       rsnGenerateRSNIE",
+                     "00003524 R_ARM_ABS32       rsnGenerateRSNIE"):
+            assert slot in rel_data, f"Missing expected IE table reloc: {slot}"
+
+        print(f"[PASS] wlan_gen3.ko cross-audit OK: {len(EXPECTED_RESOLVE_SYMS)} symbols + {len(EXPECTED_WLAN_INSNS)} patch sites + 3 IE tables + mgmt_stypes + BIP cipher verified!")
     else:
         msg = f"[SKIP] wlan_gen3.ko not found ({wlan_ko}); pass --wlan-ko to run patch-site cross-audit"
         assert not strict, msg

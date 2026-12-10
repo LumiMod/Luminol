@@ -19,7 +19,7 @@
  *        - Auto-hides in Luminol Panel, Stock Menu, Q-Menu, Dialogs, Blackout, Playback,
  *          and (by default, configurable) in Photo standby (0x0B397588 bit 2 == 0).
  *
- * ZERO FPU/VFP, ZERO libc/heap, ZERO OpenVG handle leaks, stack <= 512 B.
+ * ZERO libc/heap, ZERO OpenVG handle leaks, stack <= 512 B.
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
@@ -28,7 +28,6 @@
 #define FOURCC_CHUD                 0x44554843u /* "CHUD" */
 
 /* Verified MC801 V2.90 Live View / Sensor / Overheat / Recording RAM addresses */
-#define VA_UI_HEARTBEAT_CALL        0x06475E62u /* uiTSK loop BL 0x06832C1C (chained with s5_ui_mgr) */
 #define VA_VA_MODE_U8               0x08AA0CA7u /* 1=Rec/LV, 2=Playback */
 #define VA_OSD_STATE_BASE           0x0B392E90u
 #define VA_OSD_SCREEN_ID            0x0B392E98u /* 0x1001=LiveView, 0x3001=Playback */
@@ -42,7 +41,9 @@
 #define VA_LUT_SLOT_U8              0x08CC576Au
 #define VA_VA_LCD_EN_U8             0x08CC576Bu
 
-#define VA_BATT_ADC_U16             0x062A9200u /* u16: 10 mV / count */
+#define VA_BATT_ADC_U16             0x062A9200u /* u16: raw 10-bit SAR ADC (0..1023) body battery */
+#define VA_AC_DC_ADC_U16            0x062A9218u /* u16: raw 10-bit SAR ADC (>963 => AC/DC coupler) */
+#define VA_GRIP_BATT_ADC_U16        0x062A922Cu /* u16: raw 10-bit SAR ADC (0..1023) grip battery */
 #define VA_TEMP_MAIN_K_U16          0x062A9222u /* u16: Main/CMOS Kelvin fallback */
 #define VA_TEMP_BATT_K_U16          0x062A9226u /* u16: Body battery Kelvin */
 #define VA_TEMP_GRIP_K_U16          0x062A9230u /* u16: Grip battery Kelvin */
@@ -116,12 +117,11 @@ typedef struct {
     uint8_t heat_warn;
 } ThermalInfo;
 
-typedef void (*ch_heartbeat_fn)(void);
-
-static const S5CoreApi *s_api         = 0;
-static S5UiHandle       s_hud_handle  = S5_UI_INVALID_HANDLE;
-static S5HookId         s_hk_hb       = S5_HOOK_INVALID_ID;
-static ch_heartbeat_fn  s_next_hb     = 0;
+static const S5SysSvc   *s_sys        = 0;
+static const S5SchedSvc *s_sched      = 0;
+static const S5UiSvc    *s_ui         = 0;
+static S5UiHandle        s_hud_handle = S5_UI_INVALID_HANDLE;
+static S5SchedHandle    s_hb_timer    = S5_SCHED_INVALID_HANDLE;
 static int32_t          s_rec_frame   = 1;
 static int32_t          s_aspect      = ASPECT_OFF;
 static int32_t          s_telem_pos   = TELEM_TOP;
@@ -245,7 +245,7 @@ static void ch_fmt_temp_c(char *dst, char prefix, int32_t temp_c, int valid) {
 
 static int32_t ch_measure_sub(const char *s) {
     if (!s || !s[0]) return 0;
-    int32_t w = (s_api && s_api->gfx_measure_text) ? s_api->gfx_measure_text(1u, s) : 0;
+    int32_t w = (s_ui && s_ui->gfx_measure_text) ? s_ui->gfx_measure_text(1u, s) : 0;
     if (w > 0) return w;
     uint32_t n = 0u;
     while (s[n]) ++n;
@@ -253,7 +253,7 @@ static int32_t ch_measure_sub(const char *s) {
 }
 
 static int ch_is_clean_live_view(void) {
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
+    if (s_ui && s_ui->is_open && s_ui->is_open())
         return 0;
     if (ch_rd8(VA_VA_MODE_U8) == 2u)
         return 0;
@@ -291,13 +291,13 @@ static int ch_should_draw(int *out_is_rec) {
 /* ========================= OpenVG HUD Renderers ========================= */
 
 static void ch_hline(int32_t x, int32_t y, int32_t w, uint32_t rgba) {
-    s_api->gfx_fill_rrect(x, y + 2, w, 1, 0, RGBA_SHADOW);
-    s_api->gfx_fill_rrect(x, y,     w, 2, 0, rgba);
+    s_ui->gfx_fill_rrect(x, y + 2, w, 1, 0, RGBA_SHADOW);
+    s_ui->gfx_fill_rrect(x, y,     w, 2, 0, rgba);
 }
 
 static void ch_vline(int32_t x, int32_t y, int32_t h, uint32_t rgba) {
-    s_api->gfx_fill_rrect(x + 2, y, 1, h, 0, RGBA_SHADOW);
-    s_api->gfx_fill_rrect(x,     y, 2, h, 0, rgba);
+    s_ui->gfx_fill_rrect(x + 2, y, 1, h, 0, RGBA_SHADOW);
+    s_ui->gfx_fill_rrect(x,     y, 2, h, 0, rgba);
 }
 
 static void ch_box_outline(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba) {
@@ -425,15 +425,25 @@ static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode, int is
     }
 }
 
-static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_rec) {
+static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_vid, int is_rec) {
     if (vw < 64 || vh < 64)
         return;
-    /* 1. Battery voltage (10 mV/count @ 0x062A9200) */
-    uint16_t batt_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    /* 1. Power source: AC/DC coupler (0x062A9218 > 963), else max(body, grip) 10-bit SAR ADC (0..1023) */
+    uint16_t ac_raw   = s5_mmio_rd16(VA_AC_DC_ADC_U16);
+    uint16_t body_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    uint16_t grip_raw = s5_mmio_rd16(VA_GRIP_BATT_ADC_U16);
+    uint16_t batt_raw = body_raw;
+    if (grip_raw >= 400u && grip_raw <= 1023u &&
+        (batt_raw < 400u || batt_raw > 1023u || grip_raw > batt_raw))
+        batt_raw = grip_raw;
     char batt_str[8];
     uint8_t  batt_cid = S5_UI_COL_MUTED;
     uint32_t batt_dot = RGBA_DOT_MUTED;
-    if (batt_raw >= 400u && batt_raw <= 1200u) {
+    if (ac_raw > 963u && ac_raw <= 1023u) {
+        batt_str[0] = 'A'; batt_str[1] = 'C'; batt_str[2] = '\0';
+        batt_cid = S5_UI_COL_GREEN;
+        batt_dot = RGBA_DOT_GREEN;
+    } else if (batt_raw >= 400u && batt_raw <= 1023u) {
         uint32_t volts = batt_raw / 100u;
         uint32_t cvolts = batt_raw % 100u;
         uint32_t p = 0u;
@@ -549,71 +559,81 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
     bar_w += 14;
     if (bar_w > vw - 24) bar_w = vw - 24;
 
-    /* Centered strictly inside active 16:9 live picture frame (y=50..590 LCD, y=96..672 EVF) */
-    int32_t vid_h = (vw * 9) / 16;
-    if (vid_h > vh) vid_h = vh;
-    int32_t vid_y0 = (vh - vid_h) / 2;
+    /* Centered inside the real active picture frame (handles 3:2 Open Gate, 4:3, 16:9, 17:9) */
+    int32_t ax = 0, ay = 0, aw = vw, ah = vh;
+    ch_get_active_frame_rect(vw, vh, is_vid, is_rec, &ax, &ay, &aw, &ah);
 
     int32_t bar_h = 32;
-    int32_t bar_x = (vw - bar_w) / 2;
+    if (bar_w > vw - 16) bar_w = vw - 16;
+    int32_t bar_x = ax + (aw - bar_w) / 2;
+    if (bar_x < 8) bar_x = 8;
+    if (bar_x + bar_w > vw - 8) bar_x = vw - 8 - bar_w;
     int32_t bar_y = (s_telem_pos == TELEM_BOTTOM)
-                    ? (vid_y0 + vid_h - bar_h - 8)
-                    : (vid_y0 + 8);
+                    ? (ay + ah - bar_h - 8)
+                    : (ay + 8);
+    if (bar_y < 8) bar_y = 8;
+    if (bar_y + bar_h > vh - 8) bar_y = vh - 8 - bar_h;
 
     uint32_t bd_col = is_hot ? RGBA_PILL_HOT_BD : RGBA_PILL_BD;
-    s_api->gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 6, RGBA_PILL_BG);
-    s_api->gfx_fill_rrect(bar_x - 1, bar_y - 1, bar_w + 2, 1, 0, bd_col);
-    s_api->gfx_fill_rrect(bar_x - 1, bar_y + bar_h, bar_w + 2, 1, 0, bd_col);
-    s_api->gfx_fill_rrect(bar_x - 1, bar_y, 1, bar_h, 0, bd_col);
-    s_api->gfx_fill_rrect(bar_x + bar_w, bar_y, 1, bar_h, 0, bd_col);
+    s_ui->gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 6, RGBA_PILL_BG);
+    s_ui->gfx_fill_rrect(bar_x - 1, bar_y - 1, bar_w + 2, 1, 0, bd_col);
+    s_ui->gfx_fill_rrect(bar_x - 1, bar_y + bar_h, bar_w + 2, 1, 0, bd_col);
+    s_ui->gfx_fill_rrect(bar_x - 1, bar_y, 1, bar_h, 0, bd_col);
+    s_ui->gfx_fill_rrect(bar_x + bar_w, bar_y, 1, bar_h, 0, bd_col);
 
     int32_t cx = bar_x + 14;
     int32_t ty = bar_y + 7;
+    int32_t max_x = bar_x + bar_w - 8;
 
     /* Segment 1: Battery */
-    s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, batt_dot);
-    cx += 14;
-    s_api->gfx_draw_text(cx, ty, 1u, batt_cid, batt_str);
-    cx += batt_w;
-    if (bt_w > 0) {
-        cx += 8;
-        s_api->gfx_draw_text(cx, ty, 1u, bt_cid, bt_str);
-        cx += bt_w;
+    if (cx + 14 + batt_w <= max_x) {
+        s_ui->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, batt_dot);
+        cx += 14;
+        s_ui->gfx_draw_text(cx, ty, 1u, batt_cid, batt_str);
+        cx += batt_w;
+        if (bt_w > 0 && cx + 8 + bt_w <= max_x) {
+            cx += 8;
+            s_ui->gfx_draw_text(cx, ty, 1u, bt_cid, bt_str);
+            cx += bt_w;
+        }
     }
 
-    /* Divider 1 */
-    cx += 10;
-    s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
-    cx += 11;
-
-    /* Segment 2: Overheat-governing S/B thermistors */
-    if (is_hot) {
-        s_api->gfx_fill_rrect(cx, bar_y + 3, hot_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
-        s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, hot_str);
-        cx += hot_w + 16;
-    } else {
-        s_api->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, therm_dot);
-        cx += 14;
-        s_api->gfx_draw_text(cx, ty, 1u, s_cid, s_str);
-        cx += s_w + 8;
-        s_api->gfx_draw_text(cx, ty, 1u, b_cid, b_str);
-        cx += b_w;
+    /* Divider 1 + Segment 2: Overheat-governing S/B thermistors */
+    if (cx + 21 + seg2_w <= max_x) {
+        cx += 10;
+        s_ui->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
+        cx += 11;
+        if (is_hot) {
+            s_ui->gfx_fill_rrect(cx, bar_y + 3, hot_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
+            s_ui->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, hot_str);
+            cx += hot_w + 16;
+        } else {
+            s_ui->gfx_fill_rrect(cx, bar_y + 11, 8, 10, 2, therm_dot);
+            cx += 14;
+            s_ui->gfx_draw_text(cx, ty, 1u, s_cid, s_str);
+            cx += s_w + 8;
+            s_ui->gfx_draw_text(cx, ty, 1u, b_cid, b_str);
+            cx += b_w;
+        }
     }
 
     /* Segment 3: REC timer or standby badges */
     if (bdg_w > 0) {
-        if (is_hot && is_rec) {
-            cx += 10;
-        } else {
-            cx += 10;
-            s_api->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
-            cx += 11;
-        }
-        if (is_rec) {
-            s_api->gfx_fill_rrect(cx, bar_y + 3, bdg_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
-            s_api->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, badge_str);
-        } else {
-            s_api->gfx_draw_text(cx, ty, 1u, S5_UI_COL_CYAN, badge_str);
+        int32_t gap = (is_hot && is_rec) ? 10 : 21;
+        if (cx + gap + seg3_w <= max_x) {
+            if (is_hot && is_rec) {
+                cx += 10;
+            } else {
+                cx += 10;
+                s_ui->gfx_fill_rrect(cx, bar_y + 6, 1, 20, 0, RGBA_DIV);
+                cx += 11;
+            }
+            if (is_rec) {
+                s_ui->gfx_fill_rrect(cx, bar_y + 3, bdg_w + 16, bar_h - 6, 4, RGBA_REC_PILL);
+                s_ui->gfx_draw_text(cx + 8, ty, 1u, S5_UI_COL_WHITE, badge_str);
+            } else {
+                s_ui->gfx_draw_text(cx, ty, 1u, S5_UI_COL_CYAN, badge_str);
+            }
         }
     }
 }
@@ -622,15 +642,15 @@ static void ch_render_rec_frame(int32_t vw, int32_t vh) {
     if (vw < 64 || vh < 64)
         return;
     const int32_t t = 6;
-    s_api->gfx_fill_rrect(0,      0,      vw, t,          0, RGBA_REC_RED);
-    s_api->gfx_fill_rrect(0,      vh - t, vw, t,          0, RGBA_REC_RED);
-    s_api->gfx_fill_rrect(0,      t,      t,  vh - t * 2, 0, RGBA_REC_RED);
-    s_api->gfx_fill_rrect(vw - t, t,      t,  vh - t * 2, 0, RGBA_REC_RED);
+    s_ui->gfx_fill_rrect(0,      0,      vw, t,          0, RGBA_REC_RED);
+    s_ui->gfx_fill_rrect(0,      vh - t, vw, t,          0, RGBA_REC_RED);
+    s_ui->gfx_fill_rrect(0,      t,      t,  vh - t * 2, 0, RGBA_REC_RED);
+    s_ui->gfx_fill_rrect(vw - t, t,      t,  vh - t * 2, 0, RGBA_REC_RED);
 }
 
 static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     (void)ctx;
-    if (!s_api || !s_api->gfx_fill_rrect || !s_api->gfx_draw_text)
+    if (!s_ui || !s_ui->gfx_fill_rrect || !s_ui->gfx_draw_text)
         return;
     if (vp_w < 64 || vp_h < 64)
         return;
@@ -652,7 +672,7 @@ static void ch_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (s_aspect != ASPECT_OFF)
         ch_render_aspect_guides(vp_w, vp_h, s_aspect, is_vid, is_rec);
     if (s_telem_pos != TELEM_OFF)
-        ch_render_telemetry_bar(vp_w, vp_h, is_rec);
+        ch_render_telemetry_bar(vp_w, vp_h, is_vid, is_rec);
     if (s_rec_frame && is_rec)
         ch_render_rec_frame(vp_w, vp_h);
 }
@@ -665,8 +685,8 @@ static int ch_want_hud_visible(void) {
     if (!s_rec_frame && s_aspect == ASPECT_OFF && s_telem_pos == TELEM_OFF)
         return 0;
     /* Pause 2 Hz periodic GPU redraws while idle in Photo standby (0 px drawn)
-     * whenever our uiTSK heartbeat hook is active to wake HUD back up on mode/REC change. */
-    if (s_hk_hb != S5_HOOK_INVALID_ID && s_gate == GATE_VIDEO_ONLY) {
+     * whenever our s5_sched timer is active to wake HUD back up on mode/REC change. */
+    if (s_hb_timer != S5_SCHED_INVALID_HANDLE && s_gate == GATE_VIDEO_ONLY) {
         int is_vid = ((ch_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) != 0u) ? 1 : 0;
         int is_rec = (ch_rd8(VA_OSD_MOVIE_REC) == 1u) ? 1 : 0;
         if (!is_vid && !is_rec)
@@ -676,39 +696,48 @@ static int ch_want_hud_visible(void) {
 }
 
 static void ch_sync_hud_vis(void) {
-    if (!s_api || s_hud_handle < 0) return;
+    if (!s_ui || s_hud_handle < 0) return;
     int want = ch_want_hud_visible();
     s_hud_vis_cur = (uint8_t)want;
-    (void)s_api->ui_set_hud_visible(s_hud_handle, want);
-    if (s_api->ui_is_open && s_api->ui_is_open())
-        s_api->ui_invalidate();
+    (void)s_ui->set_hud_visible(s_hud_handle, want);
+    if (s_ui->is_open && s_ui->is_open())
+        s_ui->invalidate();
 }
 
-/* Chained uiTSK heartbeat (0x06475E62): toggles HUD active state purely on Photo<->Video/REC
- * transitions (~5 Hz RAM check, 0 GPU wakeups in idle Photo standby!). */
-static void ch_hook_heartbeat(void) {
-    if (!s_deinited && s_api && s_hud_handle >= 0) {
-        uint32_t now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
-        if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
-            s_last_hb_ms = now_ms;
-            int want = ch_want_hud_visible();
-            if ((uint8_t)want != s_hud_vis_cur) {
-                s_hud_vis_cur = (uint8_t)want;
-                (void)s_api->ui_set_hud_visible(s_hud_handle, want);
-            }
+/* Unified s5_sched periodic timer (50 ms): toggles HUD active state purely on Photo<->Video/REC
+ * transitions (~5 Hz visibility sync, 0 GPU wakeups in idle Photo standby!). */
+static void ch_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx;
+    if (s_deinited || !s_ui || s_hud_handle < 0)
+        return;
+    if (now_ms == 0u)
+        now_ms = s5_mmio_rd32(VA_RTOS_TICK_MS);
+    /* Always track REC rising edge promptly so starting REC while a menu is open
+     * captures the true start time without lagging until menu exit. */
+    if (ch_rd8(VA_OSD_MOVIE_REC) == 1u) {
+        if (!s_rec_was_on) {
+            s_rec_was_on = 1u;
+            s_rec_t0_ms  = now_ms;
+        }
+    } else if (s_rec_was_on) {
+        s_rec_was_on = 0u;
+    }
+    if (s_last_hb_ms == 0u || now_ms == 0u || (now_ms - s_last_hb_ms) >= 200u) {
+        s_last_hb_ms = now_ms;
+        int want = ch_want_hud_visible();
+        if ((uint8_t)want != s_hud_vis_cur) {
+            s_hud_vis_cur = (uint8_t)want;
+            (void)s_ui->set_hud_visible(s_hud_handle, want);
         }
     }
-    if (s_next_hb)
-        s_next_hb();
 }
 
 static void ch_on_deinit(void) {
     s_deinited = 1u;
     s5_dmb_sy();
-    if (s_api && s_hk_hb != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_hb);
-        s_hk_hb   = S5_HOOK_INVALID_ID;
-        s_next_hb = 0;
+    if (s_sched && s_sched->del_timer && s_hb_timer != S5_SCHED_INVALID_HANDLE) {
+        (void)s_sched->del_timer(s_hb_timer);
+        s_hb_timer = S5_SCHED_INVALID_HANDLE;
     }
 }
 
@@ -792,11 +821,14 @@ static void ch_fmt_heat_state(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int ch_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_api         = api;
+    s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
+    s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
+    s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
+    if (!s_sys || !s_ui)
+        return -1;
     s_rec_frame   = 1;
     s_aspect      = ASPECT_OFF;
     s_telem_pos   = TELEM_TOP;
@@ -806,17 +838,12 @@ int s5_plugin_init(const S5CoreApi *api) {
     s_hud_vis_cur = 0u;
     s_rec_t0_ms   = 0u;
     s_last_hb_ms  = 0u;
-    s_hk_hb       = S5_HOOK_INVALID_ID;
-    s_next_hb     = 0;
+    s_hb_timer    = S5_SCHED_INVALID_HANDLE;
     s_hud_handle  = S5_UI_INVALID_HANDLE;
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(ch_on_deinit);
-    }
-
-    /* Chain onto uiTSK heartbeat so we can pause 2 Hz GPU redraws during idle Photo standby */
-    (void)api->hook_bl(VA_UI_HEARTBEAT_CALL, (void *)ch_hook_heartbeat, &s_hk_hb, (void **)&s_next_hb);
+    /* Unified s5_sched periodic timer (0 firmware hooks of our own!) */
+    if (s_sched && s_sched->add_timer)
+        s_hb_timer = s_sched->add_timer(50u, ch_timer_cb, 0);
 
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_CHUD,
@@ -826,14 +853,14 @@ int s5_plugin_init(const S5CoreApi *api) {
         .on_render     = ch_hud_render,
         .on_key        = 0,
     };
-    s_hud_handle = api->ui_register_hud(&hud_spec);
+    s_hud_handle = s_ui->register_hud(&hud_spec);
     if (s_hud_handle >= 0) {
         int want = ch_want_hud_visible();
         s_hud_vis_cur = (uint8_t)want;
-        (void)api->ui_set_hud_visible(s_hud_handle, want);
+        (void)s_ui->set_hud_visible(s_hud_handle, want);
     }
 
-    S5UiHandle l1 = api->ui_add_l1_tab("录制HUD", FOURCC_CHUD);
+    S5UiHandle l1 = s_ui->add_l1_tab("录制HUD", FOURCC_CHUD);
     if (l1 < 0) {
         ch_on_deinit();
         return -10;
@@ -883,13 +910,33 @@ int s5_plugin_init(const S5CoreApi *api) {
         },
     };
     for (uint32_t i = 0u; i < 6u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0) {
+        if (s_ui->register_item(l1, &items[i]) < 0) {
             ch_on_deinit();
             return -11;
         }
     }
 
-    api->trace_push('H');
-    api->log_str("[cinhud] recording HUD + telemetry status bar plugin ready\n");
+    s_sys->trace_push('H');
+    s_sys->log_str("[cinhud] recording HUD + telemetry status bar plugin ready\n");
     return 0;
+}
+
+static void ch_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    ch_on_deinit();
+}
+
+static const S5PluginDesc g_ch_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "cinhud",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = ch_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = ch_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_ch_desc;
 }

@@ -106,7 +106,7 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
     uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
     SshTraceEvent *ev = &s_trace_ring[seq % SSH_TRACE_RING_CAP];
     ev->seq     = seq + 1u;
-    ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     ev->slot_id = sl->id;
     ev->addr    = sl->addr;
     ev->r0      = r0;
@@ -165,7 +165,7 @@ static void s5_ssh_watch_tick(void) {
             uint32_t seq = s_watch_seq++;
             SshWatchEvent *ev = &s_watch_ring[seq % SSH_WATCH_RING_CAP];
             ev->seq      = seq + 1u;
-            ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+            ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
             ev->watch_id = w->id;
             ev->addr     = w->addr;
             ev->old_val  = w->last_val;
@@ -741,15 +741,19 @@ static void dbg_handle_watch_del(SshServer *srv, const char *arg, int from_shell
 /* ========================= LIVE RPC / BOOTGUARD / MEM_MAP ================ */
 
 static int dbg_call_is_blocked(uint32_t addr) {
-    static const uint32_t BLOCKED[] = {
-        0x06878F74u, /* hw_reboot (use `reboot`) */
-        0x066806D8u, /* hw_reset_ctrl */
-        0x0644F9BEu, /* power_off_dram_sleep */
-        0x0686749Eu, /* nand_updater_engine */
-        0x068096DAu, /* nand_erase_all */
+    /* Range-based RPC blocklist so mid-function entry (addr + 2) cannot bypass entry checks */
+    static const struct { uint32_t lo; uint32_t hi; } BLOCKED_RANGES[] = {
+        { 0x06878F74u, 0x06879000u }, /* hw_reboot (use `reboot`) */
+        { 0x066806D8u, 0x06680780u }, /* hw_reset_ctrl */
+        { 0x0644F9BEu, 0x0644FB00u }, /* power_off_dram_sleep */
+        { 0x0686749Eu, 0x06867B00u }, /* nand_updater_engine */
+        { 0x068096DAu, 0x068097A0u }, /* nand_erase_all */
+        { 0x065C6CD2u, 0x065C6D00u }, /* vfs_unlink */
+        { 0x06839C02u, 0x06839DA0u }, /* poff_save / NAND EEPROM flush */
+        { 0x068323E6u, 0x06832500u }, /* eep_flush async NAND commit */
     };
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED) / sizeof(BLOCKED[0])); ++i)
-        if (addr == BLOCKED[i]) return 1;
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED_RANGES) / sizeof(BLOCKED_RANGES[0])); ++i)
+        if (addr >= BLOCKED_RANGES[i].lo && addr < BLOCKED_RANGES[i].hi) return 1;
     return 0;
 }
 
@@ -774,7 +778,7 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
     int ok_low  = (aligned >= 0x06280000u && aligned < 0x079F7900u);
     int ok_high = (aligned >= 0x87707000u && aligned < 0x879F7900u);
     uint32_t low = ok_high ? (aligned - 0x80000000u) : aligned;
-    int blocked_region = (low >= 0x070F8000u && low < 0x07267000u) ||
+    int blocked_region = (low >= 0x070DD000u && low < 0x07267000u) ||
                          s5_addr_is_protected(low, 4u);
     if ((!ok_low && !ok_high) || blocked_region || dbg_call_is_blocked(low)) {
         ssh_send_chan_str(srv, "ERR target address outside callable firmware text or protected\n", 1);
@@ -782,10 +786,10 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
         return;
     }
 
-    uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     ssh_thumb4_fn fn = (ssh_thumb4_fn)(uintptr_t)(aligned | 1u);
     uint32_t ret = fn(a[0], a[1], a[2], a[3]);
-    uint32_t dt  = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u - t0;
+    uint32_t dt  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u - t0;
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK call 0x");
@@ -823,6 +827,24 @@ static void dbg_handle_bootguard(const S5CoreApi *api, SshServer *srv, const cha
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), bg->total_boots);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " last_crc=0x");
     sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), bg->last_crc32);
+#ifndef S5_HOST_TEST
+    {
+        uint32_t sctlr = 0u, par1 = 0u, par2 = 0u;
+        __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+        if ((sctlr & 1u) != 0u) {
+            __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0"
+                             : "=r"(par1) : "r"(0x7C0151F4u) : "memory");
+            __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0"
+                             : "=r"(par2) : "r"(0x7C015200u) : "memory");
+        }
+        if (((par1 | par2) & 1u) == 0u) {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rst=0x");
+            sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), *(const volatile uint32_t *)(uintptr_t)0x7C0151F4u);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " fpc=0x");
+            sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), *(const volatile uint32_t *)(uintptr_t)0x7C015200u);
+        }
+    }
+#endif
     sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
     ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);
@@ -843,7 +865,7 @@ static void dbg_handle_mem_map(SshServer *srv, int from_shell) {
         "  0x07707000..0x079F78FF : 07_postboot3 code (VCL/Video; High-VA 0x87707000)\n"
         "  0x07A60000..0x07EE6FFF : PB3 Fallback Heap Cave (4.53 MiB)\n"
         "  0x08A67000..0x0DFFFFFF : RTOS .data/.bss/TCBs (OSD FB 0x0DA0A800/DD0A800)\n"
-        "  0x08AA047A / 0x08AB6398: RTC struct / 1ms RTOS tick\n"
+        "  0x08AA047A / 0x08AB6394: RTC struct / 1ms RTOS tick\n"
         "  0x08CC1864 / 0x08CC576A: PhotoStyle / LUT slot, va_lcd, va_hdmi\n"
         "  0x70028000..0x7002BFFF : Low-power SRAM (warm flag @ 0x70029CF4)\n"
         "  0x80200000..0x83DFFFFF : CPU3 Linux RAM (47M) + rootfs1/2 (13M)\n"

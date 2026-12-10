@@ -90,7 +90,7 @@ static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint3
         uint32_t seq = s_ssh_bt_hci_seq++;
         SshBtHciEntry *e = &s_ssh_bt_hci_ring[seq % SSH_BT_HCI_RING];
         e->seq     = seq + 1u;
-        e->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+        e->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
         e->len     = (uint16_t)len;
         uint32_t cpy = (len > SSH_BT_HCI_MAX_LOG) ? SSH_BT_HCI_MAX_LOG : len;
         e->cap_len = (uint16_t)cpy;
@@ -99,15 +99,33 @@ static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint3
     }
 }
 
+static uint8_t s_ssh_bt_scan_started = 0u;
+static uint8_t s_ssh_bt_adv_started  = 0u;
+static uint8_t s_ssh_bt_power_held   = 0u;
+
 static void s5_ssh_bt_init(const S5CoreApi *api) {
     if (s_ssh_bt_hdl < 0 && api && api->bt_register_cb)
         s_ssh_bt_hdl = api->bt_register_cb(ssh_bt_on_event, 0);
 }
 
 static void s5_ssh_bt_deinit(const S5CoreApi *api) {
-    if (s_ssh_bt_hdl >= 0 && api && api->bt_unregister_cb) {
-        (void)api->bt_unregister_cb(s_ssh_bt_hdl);
-        s_ssh_bt_hdl = -1;
+    if (api) {
+        if (s_ssh_bt_scan_started && api->bt_scan_stop) {
+            (void)api->bt_scan_stop();
+            s_ssh_bt_scan_started = 0u;
+        }
+        if (s_ssh_bt_adv_started && api->bt_adv_stop) {
+            (void)api->bt_adv_stop();
+            s_ssh_bt_adv_started = 0u;
+        }
+        if (s_ssh_bt_power_held && api->bt_set_enabled) {
+            (void)api->bt_set_enabled(0, S5_BT_FLAG_NONE);
+            s_ssh_bt_power_held = 0u;
+        }
+        if (s_ssh_bt_hdl >= 0 && api->bt_unregister_cb) {
+            (void)api->bt_unregister_cb(s_ssh_bt_hdl);
+            s_ssh_bt_hdl = -1;
+        }
     }
 }
 
@@ -167,10 +185,12 @@ static void bt_cmd_scan(const S5CoreApi *api, SshServer *srv, const char *arg, i
             else if (cmd_streq(mode_s, "dual")) mode = S5_BT_SCAN_MODE_DUAL;
         }
         int rc = api->bt_scan_start(1u, 60u, 30u, mode);
+        if (rc == 0) s_ssh_bt_scan_started = 1u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_scan started\n" : "ERR bt_scan_start failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
     } else if (cmd_streq(sub, "stop")) {
         int rc = api->bt_scan_stop();
+        if (rc == 0) s_ssh_bt_scan_started = 0u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_scan stopped\n" : "ERR bt_scan_stop failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
     } else if (cmd_streq(sub, "clear")) {
@@ -215,13 +235,29 @@ static void bt_cmd_adv(const S5CoreApi *api, SshServer *srv, const char *arg, in
         return;
     }
     if (cmd_streq(sub, "start")) {
+        S5BtStatus st;
+        if (api->bt_get_status && api->bt_get_status(&st) == 0 && st.advertising && !s_ssh_bt_adv_started) {
+            ssh_send_chan_str(srv, "ERR bt_adv busy (another plugin is advertising)\n", 1);
+            cmd_finish(srv, from_shell, 1u);
+            return;
+        }
         const char *nm = cmd_next_tok(&ap, name, sizeof(name)) ? name : "LumiMod-S5";
         static const uint8_t MFG[4] = { 0xFFu, 0xFFu, 'S', '5' };
         int rc = api->bt_adv_start(nm, MFG, 4u, 200u);
+        if (rc == 0) s_ssh_bt_adv_started = 1u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_adv started\n" : "ERR bt_adv_start failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
     } else if (cmd_streq(sub, "stop")) {
+        if (!s_ssh_bt_adv_started) {
+            S5BtStatus st;
+            if (api->bt_get_status && api->bt_get_status(&st) == 0 && st.advertising) {
+                ssh_send_chan_str(srv, "ERR bt_adv owned by another plugin\n", 1);
+                cmd_finish(srv, from_shell, 1u);
+                return;
+            }
+        }
         int rc = api->bt_adv_stop();
+        if (rc == 0) s_ssh_bt_adv_started = 0u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_adv stopped\n" : "ERR bt_adv_stop failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
     } else {
@@ -284,13 +320,39 @@ static int s5_ssh_exec_bt(const S5CoreApi *api, SshServer *srv,
         const char *ap = arg;
         uint32_t fl = (cmd_next_tok(&ap, tok, sizeof(tok)) && cmd_streq(tok, "wmt"))
                       ? S5_BT_FLAG_FORCE_WMT : S5_BT_FLAG_NONE;
+        if (s_ssh_bt_power_held) {
+            ssh_send_chan_str(srv, "OK bt already enabled by netssh\n", 0);
+            cmd_finish(srv, from_shell, 0u);
+            return 1;
+        }
         int rc = api->bt_set_enabled(1, fl);
+        if (rc == 0) s_ssh_bt_power_held = 1u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_on sent\n" : "ERR bt_on failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
         return 1;
     }
     if (cmd_streq(verb, "bt_off")) {
+        if (!s_ssh_bt_power_held) {
+            S5BtStatus st;
+            if (api->bt_get_status && api->bt_get_status(&st) == 0 && st.enabled) {
+                ssh_send_chan_str(srv, "ERR bt owned by another plugin\n", 1);
+                cmd_finish(srv, from_shell, 1u);
+                return 1;
+            }
+            ssh_send_chan_str(srv, "OK bt already off\n", 0);
+            cmd_finish(srv, from_shell, 0u);
+            return 1;
+        }
+        if (s_ssh_bt_scan_started && api->bt_scan_stop) {
+            (void)api->bt_scan_stop();
+            s_ssh_bt_scan_started = 0u;
+        }
+        if (s_ssh_bt_adv_started && api->bt_adv_stop) {
+            (void)api->bt_adv_stop();
+            s_ssh_bt_adv_started = 0u;
+        }
         int rc = api->bt_set_enabled(0, S5_BT_FLAG_NONE);
+        if (rc == 0) s_ssh_bt_power_held = 0u;
         ssh_send_chan_str(srv, (rc == 0) ? "OK bt_off sent\n" : "ERR bt_off failed\n", rc != 0);
         cmd_finish(srv, from_shell, (rc == 0) ? 0u : 1u);
         return 1;

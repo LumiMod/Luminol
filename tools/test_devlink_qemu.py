@@ -275,7 +275,7 @@ def main() -> None:
             rc, _, ping_data = drv.transact(s5_dev.OP_PING)
             assert rc == s5_dev.PTP_RC_OK
             info = s5_dev.parse_devlink_info(ping_data)
-            assert info["version"] == 1 and info["core_abi"] == 3 and info["plugin_abi"] == 2
+            assert info["version"] == 1 and info["core_abi"] == 3 and info["plugin_abi"] == 3
             assert info["plugins_loaded"] == 0 and info["ptp_hook_heals"] == 1
             base_hooks = info["hooks_active"]
 
@@ -409,6 +409,87 @@ def main() -> None:
             rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
             assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
             print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+
+            # --- Test 7b: 0x9D0C PHYS_KEY -> uiTSK heartbeat calls REAL stock key-message handler 0x06642D22 ---
+            sent: list[bytes] = []
+
+            def cap_key_msg(gg) -> None:
+                assert gg.rreg(0) == 0, "handler must be called as a fresh key message (r0=0)"
+                pkt_bytes = gg.rmem(gg.rreg(1), 0x58)
+                sent.append(pkt_bytes)
+                # Mirror stock 0x06642D22 tail writeback to 0x08CA967C
+                gg.wmem(0x08CA967C, pkt_bytes)
+                gg.wreg(0, 0)
+
+            h[0x06642D22] = cap_key_msg
+            g.bp(0x06642D22)
+            latched = bytearray(0x58)
+            latched[0x30] = 0x53                                  # mode/drive nibbles must be kept
+            struct.pack_into("<I", latched, 0x04, 0x00000080)     # stale trig edge must be dropped
+            g.wmem(0x08CA967C, bytes(latched))
+            now = [0x00100000]
+
+            def hb_tick() -> None:
+                now[0] += 20
+                g.wmem(0x08AB6394, struct.pack("<I", now[0]))
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+
+            hb_tick()
+            assert not sent, "heartbeat sent a key message with an empty queue"
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x10, 60))          # MENU/SET, 60 ms = trig(0),held(20),held(40),rel(60)
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 1, f"PHYS_KEY rc=0x{rc:04X} par={par}"
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (1, 0x00000002, 0))     # front dial right (+1)
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 2
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (1, 0x00000001, 0))     # front dial left (-1)
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 3
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x04000000, 0))     # ctrl dial left (-1)
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 4
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (1, 0x00000008, 0))     # rear dial right (+1)
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 5
+            # Invalid bank / zero mask -> 0x201D InvalidParameter
+            rc, _, _ = drv.transact(s5_dev.OP_PHYS_KEY, (3, 0x10, 0))
+            assert rc == s5_dev.PTP_RC_INVALID_PARAM, f"invalid bank rc=0x{rc:04X}"
+            rc, _, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0, 0))
+            assert rc == s5_dev.PTP_RC_INVALID_PARAM, f"zero mask rc=0x{rc:04X}"
+            # Query pending (0xFF, 0, 0)
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (s5_dev.PHYS_KEY_CTRL_BANK, 0, 0))
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 5
+            for _ in range(36):
+                hb_tick()
+            assert len(sent) == 12, f"expected 12 key messages (4 MENU + 2*4 dials), got {len(sent)}"
+            ws = [struct.unpack_from("<12I", t) + (struct.unpack_from("<b", t, 0x3F)[0],
+                  struct.unpack_from("<b", t, 0x41)[0], struct.unpack_from("<b", t, 0x42)[0], t[0x30]) for t in sent]
+            assert all(w[15] == 0x53 for w in ws), "latched dial nibbles not preserved"
+            assert all((w[1] & 0x80) == 0 for w in ws), "stale latched edge leaked"
+            menu = [w for w in ws if (w[0] | w[1] | w[3]) & 0x10]
+            assert [(w[0] & 0x10, w[1] & 0x10, w[3] & 0x10) for w in menu] == [
+                (0x10, 0x10, 0), (0x10, 0, 0), (0x10, 0, 0), (0, 0, 0x10)], f"MENU/SET shape: {menu}"
+            assert ws[4][5] & 0x2 and ws[4][13] == 1 and ws[5][7] & 0x2, f"fdial_r mismatch: {ws[4:6]}"
+            assert ws[6][5] & 0x1 and ws[6][13] == -1 and ws[7][7] & 0x1, f"fdial_l mismatch: {ws[6:8]}"
+            assert ws[8][1] & 0x04000000 and ws[8][12] == -1 and ws[9][3] & 0x04000000, f"cdial_l mismatch: {ws[8:10]}"
+            assert ws[10][5] & 0x8 and ws[10][14] == 1 and ws[11][7] & 0x8, f"rdial_r mismatch: {ws[10:12]}"
+
+            # Queue-full -> 0x2019 DeviceBusy + uint32 ms=0xFFFFFFFF clamp + mid-hold abort/flush safe release
+            sent.clear()
+            for i in range(16):
+                hold_arg = 0xFFFFFFFF if i == 0 else 20
+                rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x300 if i == 0 else 0x10, hold_arg))
+                assert rc == s5_dev.PTP_RC_OK and par[0] == i + 1
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (0, 0x10, 20))
+            assert rc == s5_dev.PTP_RC_DEVICE_BUSY and par[0] == 16, f"queue full expected 0x2019, got 0x{rc:04X}"
+            hb_tick()  # starts item 0 (shutter trig+held with clamped 15000 polls)
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (s5_dev.PHYS_KEY_CTRL_BANK, 0, 1))  # safe abort/flush
+            assert rc == s5_dev.PTP_RC_OK
+            for _ in range(8):
+                hb_tick()
+            rc, par, _ = drv.transact(s5_dev.OP_PHYS_KEY, (s5_dev.PHYS_KEY_CTRL_BANK, 0, 0))
+            assert rc == s5_dev.PTP_RC_OK and par[0] == 0, f"abort did not drain queue: pend={par}"
+            assert len(sent) == 2, f"mid-hold abort should emit exactly [trig+held, rel], got {len(sent)}"
+            rel_w = struct.unpack_from("<4I", sent[1])
+            assert (rel_w[0] & 0x300) == 0 and (rel_w[3] & 0x300) == 0x300, f"abort did not release shutter: {rel_w}"
+            del h[0x06642D22]
+            print("[PASS] DevLink Test 7b (0x9D0C PHYS_KEY via heartbeat -> stock 0x06642D22: MENU/SET, signed dials +/-1, "
+                  "0x2019 DeviceBusy, 0xFFFFFFFF clamp, mid-hold safe abort): PASS!")
 
             # --- Test 8: Unlimited-size (>256 KiB) streaming FILE_WRITE + auto-mkdir + FILE_READ + 1024-stride SCREEN_GRAB ---
             big_size = 300 * 1024  # 307,200 B (> 256 KiB staging buffer!)

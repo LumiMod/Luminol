@@ -10,7 +10,7 @@
  *   2. Cortex-A7 PMU 1:1 cycle counter (PMCCNTR) with wrap-free 64-bit laps
  *   3. Hardware MMU cacheability inspector (ATS1CPR -> PAR decoder + SCTLR/MPIDR)
  *   4. Multi-phase profiler session (up to 8 phases, pure 32-bit math: ZERO
- *      __aeabi_uldivmod / ZERO FPU / ZERO libc dependencies!)
+ *      __aeabi_uldivmod / ZERO libc dependencies!)
  *   5. ARMv7-A LDREX/STREX SMP atomics for lock-free multi-core work-stealing
  *
  * Safe in BOTH real 3-core DC-S5 hardware (SVC PL1) and single-core QEMU.
@@ -23,9 +23,10 @@ extern "C" {
 #endif
 
 /* Verified Panasonic DC-S5 (MC801 V2.9) 03_program.bin hardware/RTOS symbols:
- *   0x068E8090 (Core-0 1ms timer tick ISR): increments *(uint32_t *)0x08AB6394
+ *   0x068E8060 (Core-0 1ms timer tick ISR): increments *(uint32_t *)0x08AB6394
  *   0x0646F3B8 (RTOS get_sys_tick_ms):      returns    *(uint32_t *)0x08AB6394
- *   (Note: 0x08AB6398 is timer-ISR nesting depth, +1 entry / -1 exit -> 0 outside ISR!)
+ *   (Note: 0x08AB6398 is ThreadX _tx_thread_preempt_disable; real per-core IRQ
+ *    nesting depth _tx_thread_system_state lives at *(uint32_t *)0x000209C0[0..2].)
  */
 #define S5_PROF_ADDR_RTOS_TICK_MS   0x08AB6394u
 #define S5_PROF_MAX_PHASES          8u
@@ -101,12 +102,14 @@ static inline const char *s5_prof_par_cache_tag(uint32_t par) {
 static inline uint32_t s5_atomic_fetch_add_u32(volatile uint32_t *ptr, uint32_t val) {
     uint32_t old, tmp, st;
     __asm__ volatile(
+        "dmb   ish\n\t"
         "1:\n\t"
         "ldrex %0, [%3]\n\t"
         "add   %1, %0, %4\n\t"
         "strex %2, %1, [%3]\n\t"
         "cmp   %2, #0\n\t"
         "bne   1b\n\t"
+        "dmb   ish\n\t"
         : "=&r"(old), "=&r"(tmp), "=&r"(st)
         : "r"(ptr), "r"(val)
         : "cc", "memory");
@@ -116,12 +119,14 @@ static inline uint32_t s5_atomic_fetch_add_u32(volatile uint32_t *ptr, uint32_t 
 static inline void s5_atomic_or_u32(volatile uint32_t *ptr, uint32_t mask) {
     uint32_t tmp, st;
     __asm__ volatile(
+        "dmb   ish\n\t"
         "1:\n\t"
         "ldrex %0, [%2]\n\t"
         "orr   %0, %0, %3\n\t"
         "strex %1, %0, [%2]\n\t"
         "cmp   %1, #0\n\t"
         "bne   1b\n\t"
+        "dmb   ish\n\t"
         : "=&r"(tmp), "=&r"(st)
         : "r"(ptr), "r"(mask)
         : "cc", "memory");
@@ -130,12 +135,14 @@ static inline void s5_atomic_or_u32(volatile uint32_t *ptr, uint32_t mask) {
 static inline void s5_atomic_and_not_u32(volatile uint32_t *ptr, uint32_t mask) {
     uint32_t tmp, st;
     __asm__ volatile(
+        "dmb   ish\n\t"
         "1:\n\t"
         "ldrex %0, [%2]\n\t"
         "bic   %0, %0, %3\n\t"
         "strex %1, %0, [%2]\n\t"
         "cmp   %1, #0\n\t"
         "bne   1b\n\t"
+        "dmb   ish\n\t"
         : "=&r"(tmp), "=&r"(st)
         : "r"(ptr), "r"(mask)
         : "cc", "memory");
@@ -147,17 +154,18 @@ static inline void s5_atomic_and_not_u32(volatile uint32_t *ptr, uint32_t mask) 
  * ============================================================================ */
 
 static inline void s5_prof_append_str(char *dst, uint32_t *pos, uint32_t cap, const char *s) {
-    if (!s) return;
-    while (*s && *pos + 1u < cap)
+    if (!dst || !pos || !s || cap == 0u) return;
+    while (*s && *pos < cap - 1u)
         dst[(*pos)++] = *s++;
     if (*pos < cap) dst[*pos] = '\0';
 }
 
 static inline void s5_prof_append_u32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
+    if (!dst || !pos || cap == 0u) return;
     char tmp[12];
     uint32_t n = 0u;
     if (v == 0u) {
-        if (*pos + 1u < cap) dst[(*pos)++] = '0';
+        if (*pos < cap - 1u) dst[(*pos)++] = '0';
         if (*pos < cap) dst[*pos] = '\0';
         return;
     }
@@ -165,14 +173,15 @@ static inline void s5_prof_append_u32(char *dst, uint32_t *pos, uint32_t cap, ui
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
-    while (n > 0u && *pos + 1u < cap)
+    while (n > 0u && *pos < cap - 1u)
         dst[(*pos)++] = tmp[--n];
     if (*pos < cap) dst[*pos] = '\0';
 }
 
 static inline void s5_prof_append_i32(char *dst, uint32_t *pos, uint32_t cap, int32_t v) {
+    if (!dst || !pos || cap == 0u) return;
     if (v < 0) {
-        if (*pos + 1u < cap) dst[(*pos)++] = '-';
+        if (*pos < cap - 1u) dst[(*pos)++] = '-';
         if (*pos < cap) dst[*pos] = '\0';
         s5_prof_append_u32(dst, pos, cap, (uint32_t)(-(v + 1)) + 1u);
     } else {
@@ -181,9 +190,10 @@ static inline void s5_prof_append_i32(char *dst, uint32_t *pos, uint32_t cap, in
 }
 
 static inline void s5_prof_append_hex32(char *dst, uint32_t *pos, uint32_t cap, uint32_t v) {
+    if (!dst || !pos || cap == 0u) return;
     static const char HEX[] = "0123456789ABCDEF";
     for (int sh = 28; sh >= 0; sh -= 4) {
-        if (*pos + 1u < cap)
+        if (*pos < cap - 1u)
             dst[(*pos)++] = HEX[(v >> sh) & 0xFu];
     }
     if (*pos < cap) dst[*pos] = '\0';

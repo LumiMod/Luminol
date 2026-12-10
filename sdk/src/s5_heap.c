@@ -3,25 +3,25 @@
  * Wholesale 16 MiB Bank-0 Cached slab from Panasonic's 1.75 GiB unified DRAM
  * allocator (0x067E2E80 / 0x067E2F40 / 0x067E30C8 / 0x067E310C), with automatic
  * warm-reboot leak guard @ S5_APP_STATE_ADDR (0x07200000) and transparent fallback
- * to the verified 4.92 MiB 07_postboot3 tail cave (0x079FC000..0x07EE6FFF).
+ * to the verified 4.53 MiB 07_postboot3 tail cave (0x07A60000..0x07EE6FFF).
  */
 #include "s5_heap_abi.h"
 #include "s5_plugin_abi.h"
 #include "s5_sdk.h"
 
 #define S5_DRAM_INIT_FLAG_VA    0x08AB0F98u /* 1 once uiTSK001 ran 0x067E2E5C */
-#define S5_DRAM_BANK0_LO        0x0FC00000u /* Managed DRAM start (Bank 0 Cached RWX) */
-#define S5_DRAM_BANK0_HI        0x40000000u /* Exclusive end of Bank 0 Cached RWX */
+#define S5_DRAM_BANK0_LO        S5_MM_DRAM_ALLOC_LO
+#define S5_DRAM_BANK0_HI        S5_MM_DRAM_ALLOC_HI
 #define S5_DRAM_TAG_BANK0       1u          /* Class 0: upward from Superblock 0 (Bank 0 Cached) */
 
-#define S5_PB3_FALLBACK_ADDR    0x07A60000u /* 0x07A60000..0x07EE6FFF = 4.53 MiB RW (clears 384K s5_net SHM @ 0x07A00000) */
-#define S5_PB3_FALLBACK_SIZE    0x00487000u /* 4,747,264 B */
+#define S5_PB3_FALLBACK_ADDR    S5_MM_PB3_HEAP_BASE /* SSOT: 0x07A60000..0x07EE6FFF = 4.53 MiB RW */
+#define S5_PB3_FALLBACK_SIZE    S5_MM_PB3_HEAP_SIZE
 
 #define S5_HEAP_PERSIST_ADDR    S5_APP_STATE_ADDR /* 0x07200000 (survives dram_sleep!) */
 #define S5_HEAP_PERSIST_MAGIC   0x50483553u       /* "S5HP" */
 
 #define S5_HEAP_MAX_ALLOCS      128u
-#define S5_HEAP_MAX_FREE        128u
+#define S5_HEAP_MAX_FREE        (S5_HEAP_MAX_ALLOCS + 1u)
 
 typedef struct {
     uint32_t magic;
@@ -55,26 +55,14 @@ static S5HeapSpan        s_free_spans[S5_HEAP_MAX_FREE];
 static S5HeapAllocRec    s_allocs[S5_HEAP_MAX_ALLOCS];
 static S5HeapStats       s_stats;
 static int32_t           s_heap_loading_owner = -1;
-static volatile uint32_t s_heap_lock = 0u;
+static S5TaskMutex       s_heap_lock = S5_TASK_MUTEX_INIT;
 
 static void heap_lock_acquire(void) {
-#ifndef S5_HOST_TEST
-    while (__sync_lock_test_and_set(&s_heap_lock, 1u) != 0u) {
-        __asm__ volatile("yield" ::: "memory");
-    }
-    __asm__ volatile("dmb sy" ::: "memory");
-#else
-    (void)s_heap_lock;
-#endif
+    s5_mutex_lock(&s_heap_lock);
 }
 
 static void heap_lock_release(void) {
-#ifndef S5_HOST_TEST
-    __asm__ volatile("dmb sy" ::: "memory");
-    __sync_lock_release(&s_heap_lock);
-#else
-    (void)s_heap_lock;
-#endif
+    s5_mutex_unlock(&s_heap_lock);
 }
 
 static void heap_reset_tables_unlocked(uintptr_t pool_base, uint32_t pool_size) {
@@ -249,12 +237,12 @@ static int heap_ensure_backend_unlocked(void) {
         }
     }
 
-    /* 2. Fallback backend: verified 4.92 MiB 07_postboot3 tail cave (QEMU / early-boot / OOM) */
+    /* 2. Fallback backend: verified 4.53 MiB 07_postboot3 tail cave (QEMU / early-boot / OOM) */
     if (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR == S5_PB3_LOAD_MAGIC) {
         s_stats.backend         = S5_HEAP_BACKEND_PB3_CAVE;
         s_stats.official_handle = 0u;
         heap_reset_tables_unlocked(S5_PB3_FALLBACK_ADDR, S5_PB3_FALLBACK_SIZE);
-        s5_log_str("[heap] using 4.92M PB3 cave fallback pool\n");
+        s5_log_str("[heap] using 4.53M PB3 cave fallback pool\n");
         return 1;
     }
 
@@ -393,7 +381,7 @@ static void *heap_alloc_unlocked(uint32_t size, uint32_t align, int32_t owner_sl
 /* ========================= PUBLIC LIFECYCLE & PLUGIN API ========================= */
 
 void s5_heap_init(void) {
-    s_heap_lock = 0u;
+    s5_mutex_init(&s_heap_lock);
     s_heap_loading_owner = -1;
     uint8_t *p = (uint8_t *)&s_stats;
     for (uint32_t i = 0u; i < sizeof(s_stats); ++i) p[i] = 0u;
@@ -416,6 +404,23 @@ void s5_heap_shutdown(void) {
     heap_lock_release();
 }
 
+void s5_heap_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_heap_lock, 1024u);
+    uint32_t h = s_stats.official_handle;
+    uint32_t backend = s_stats.backend;
+    s_stats.backend         = S5_HEAP_BACKEND_NONE;
+    s_stats.official_handle = 0u;
+    heap_reset_tables_unlocked(0u, 0u);
+    if (backend == S5_HEAP_BACKEND_OFFICIAL && heap_is_valid_handle(h)) {
+#ifndef S5_HOST_TEST
+        heap_persist_clear();
+        (void)s5_fw_dram_free(h);
+#endif
+    }
+    if (got_lock)
+        heap_lock_release();
+}
+
 void s5_heap_set_loading_owner(int32_t owner_slot) {
     heap_lock_acquire();
     s_heap_loading_owner = owner_slot;
@@ -430,12 +435,21 @@ void *s5_heap_alloc_for_owner(uint32_t size, uint32_t align, int32_t owner_slot)
 }
 
 void *s5_heap_alloc(uint32_t size, uint32_t align) {
-    int32_t owner = s_heap_loading_owner;
+    int32_t owner;
 #ifndef S5_HOST_TEST
+    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    owner = s5_plugin_find_owner_by_pc(caller_pc);
+    /* Core runtime code (MOD_CODE) ALWAYS owns its own allocations (-1), so concurrent
+     * DevLink hot-load on the USB PTP task can never hijack Core heap ownership!
+     * External/synthetic callers (e.g. QEMU harness) fall back to s_heap_loading_owner. */
     if (owner < 0) {
-        uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
-        owner = s5_plugin_find_owner_by_pc(caller_pc);
+        if (caller_pc >= S5_MOD_LOAD_ADDR && caller_pc < S5_MOD_LOAD_ADDR + S5_MOD_MAX_SIZE)
+            owner = -1;
+        else
+            owner = s_heap_loading_owner;
     }
+#else
+    owner = s_heap_loading_owner;
 #endif
     return s5_heap_alloc_for_owner(size, align, owner);
 }

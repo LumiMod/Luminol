@@ -41,6 +41,7 @@ static void ldr_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     __asm__ volatile(
         "mcr p15, 0, %0, c7, c1, 0\n\t" /* ICIALLUIS */
         "mcr p15, 0, %0, c7, c5, 0\n\t" /* ICIALLU   */
+        "mcr p15, 0, %0, c7, c1, 6\n\t" /* BPIALLIS  */
         "mcr p15, 0, %0, c7, c5, 6\n\t" /* BPIALL    */
         "dsb sy\n\t"
         "isb"
@@ -48,14 +49,51 @@ static void ldr_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     );
 }
 
+#define VA_LOADER_SYSTIM_MS 0x08AB6394u
+
+/* 16-entry nibble-wise IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-by-bit) */
+static const uint32_t LDR_CRC32_NIB[16] = {
+    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+};
+
 static uint32_t ldr_crc32(const uint8_t *buf, uint32_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     for (uint32_t i = 0u; i < len; ++i) {
         crc ^= buf[i];
-        for (uint32_t b = 0u; b < 8u; ++b)
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        crc = (crc >> 4) ^ LDR_CRC32_NIB[crc & 0xFu];
+        crc = (crc >> 4) ^ LDR_CRC32_NIB[crc & 0xFu];
     }
     return ~crc;
+}
+
+static void ldr_copy_fast(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    uint32_t i = 0u;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0u) {
+        uint32_t *dw = (uint32_t *)(void *)dst;
+        const uint32_t *sw = (const uint32_t *)(const void *)src;
+        uint32_t nw = n >> 2;
+        for (uint32_t w = 0u; w < nw; ++w)
+            dw[w] = sw[w];
+        i = nw << 2;
+    }
+    for (; i < n; ++i)
+        dst[i] = src[i];
+}
+
+static void ldr_zero_fast(uint8_t *dst, uint32_t n) {
+    uint32_t i = 0u;
+    if (((uintptr_t)dst & 3u) == 0u) {
+        uint32_t *dw = (uint32_t *)(void *)dst;
+        uint32_t nw = n >> 2;
+        for (uint32_t w = 0u; w < nw; ++w)
+            dw[w] = 0u;
+        i = nw << 2;
+    }
+    for (; i < n; ++i)
+        dst[i] = 0u;
 }
 
 static volatile S5BootstrapEnv *ldr_get_env(void) {
@@ -90,13 +128,14 @@ static uint32_t ldr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
 }
 
 static void ldr_try_bootstrap(void) {
-    volatile S5BootstrapEnv *env = ldr_get_env();
-    if (env->loaded || env->safe_mode)
+    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    if (env->magic == S5_DK_ENV_MAGIC && (env->loaded || env->safe_mode))
         return;
 
     volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
     if (__sync_lock_test_and_set(lock, 1u) != 0u)
         return;
+    env = ldr_get_env();
     if (env->loaded || env->safe_mode) {
         __sync_lock_release(lock);
         return;
@@ -117,6 +156,7 @@ static void ldr_try_bootstrap(void) {
     uint8_t last_err = S5_LOAD_ERR_NOT_FOUND;
 
     for (uint8_t d = 0u; d < 2u; ++d) {
+        uint32_t t_s1 = *(const volatile uint32_t *)(uintptr_t)VA_LOADER_SYSTIM_MS;
         uint32_t drv = 0u, fd = 0u;
         const char *rel = 0;
         uint16_t flag = 0u;
@@ -158,7 +198,7 @@ static void ldr_try_bootstrap(void) {
             uint32_t chunk = (rem > S5_LOADER_DMA_BUF_SIZE) ? S5_LOADER_DMA_BUF_SIZE : rem;
             uint32_t n = ldr_fs_read_dma(fd, io, chunk);
             if (n == 0u) break;
-            for (uint32_t i = 0u; i < n; ++i) dst[off + i] = io[i];
+            ldr_copy_fast(dst + off, io, n);
             off += n;
             rem -= n;
         }
@@ -175,8 +215,7 @@ static void ldr_try_bootstrap(void) {
             continue;
         }
 
-        for (uint32_t i = 0u; i < hdr.bss_size; ++i)
-            dst[hdr.payload_size + i] = 0u;
+        ldr_zero_fast(dst + hdr.payload_size, hdr.bss_size);
 
         ldr_icache_sync_smp(S5_MOD_LOAD_ADDR, hdr.payload_size + hdr.bss_size);
 
@@ -194,6 +233,7 @@ static void ldr_try_bootstrap(void) {
         env->mod_size  = hdr.payload_size;
         env->mod_crc32 = crc;
         env->load_err  = S5_LOAD_OK;
+        env->stage1_ms = *(const volatile uint32_t *)(uintptr_t)VA_LOADER_SYSTIM_MS - t_s1;
 
         s5_devkit_entry_fn entry = (s5_devkit_entry_fn)(uintptr_t)hdr.entry_addr;
         if (entry(env) == 0) {

@@ -313,6 +313,9 @@ def main() -> None:
 
             # Map 0x70029000..0x70029FFF? On -M none, 0x70029CF4 is RAM inside 3G!
             g.wmem(VA_WARM_FLAG, b"\x01")
+            # Seed AON crash telemetry registers (0x7C0151F4 flags/DFSR, 0x7C015200 Fault PC)
+            g.wmem(0x7C0151F4, struct.pack("<I", 0x00001234))
+            g.wmem(0x7C015200, struct.pack("<I", 0x0655AA00))
             # Pre-fill 0x87A00000 SHM header with sentinel 0xA5 to prove 0 touches when disabled!
             g.wmem(VA_SHM, b"\xA5" * 256)
 
@@ -351,7 +354,7 @@ def main() -> None:
             h[VA_HW_REBOOT] = hle_hw_reboot
             h[0x06549C14]   = hle_pmic_gpio
             h[0x06745B84]   = hle_wlan_pwr
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, 0x06475E66]:
                 g.bp(a)
 
             def key(b0: int = 0) -> None:
@@ -371,6 +374,7 @@ def main() -> None:
             # ------------------------------------------------------------------
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)  # flush deferred S5_DK.LOG
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 1 and led["records"][0]["name"] == "netssh.s5p", f"Load failed: {led}"
             assert led["trace"] == "N", f"Expected trace 'N', got {led['trace']!r}"
@@ -406,6 +410,7 @@ def main() -> None:
 
             rc0, out0, err0 = run_ssh_with_qemu_bridge(g, pump_tick, [r"get_file A:\S5_DK.LOG"], ssh_env, cid=0)
             assert rc0 == 0 and out0.startswith(b"S5_CORE_V3_UI_OK\n"), f"get_file S5_DK.LOG failed: rc={rc0} out={out0!r} err={err0!r}"
+            assert b"rst=00001234 fpc=0655AA00" in out0, f"S5_DK.LOG missing AON crash telemetry: {out0!r}"
 
             rc1, out1, err1 = run_ssh_with_qemu_bridge(g, pump_tick, [r"get_file A:\TESTDL.BIN"], ssh_env, cid=1)
             assert rc1 == 0 and out1 == dl_fixture, f"get_file TESTDL.BIN failed: rc={rc1} len={len(out1)} err={err1!r}"
@@ -440,14 +445,40 @@ def main() -> None:
             g.wmem(0x08CC59EC, bytes([0]))    # 59.94Hz NTSC
             g.wmem(0x08E21132, struct.pack("<H", 670))  # Single drive dial
             g.wmem(0x08A749BE, bytes([4]))    # update menu enabled
+            g.wmem(0x062A9200, struct.pack("<H", 782))       # raw 10-bit battery SAR ADC (0..1023)
+            g.wmem(0x062BF004, struct.pack("<I", 12345))     # shutter count
+            g.wmem(0x08AA96F4, bytes([1]))                   # lens_ff
+            g.wmem(0x08AB18AB, bytes([1]))                   # high_cap
+            g.wmem(0x08AF57C8 + 0x08, struct.pack("<I", 124903424))  # SD card0 sectors
+            g.wmem(0x08AF57C8 + 0xE8, struct.pack("<I", 0x00000003)) # SD card0 speed_mode
             mem_fix = bytes((i * 29 + 7) & 0xFF for i in range(2048))
             g.wmem(0x08D10000, mem_fix)
 
-            # 1) cam_info & cam_set
+            # 1) cam_info & cam_set + FS v2 stat/rm
             r_ci, o_ci, e_ci = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_info"], ssh_env, cid=0)
-            assert r_ci == 0 and b"2026-11-30 12:30:45" in o_ci and b"V-Log" in o_ci and b"Single" in o_ci, f"cam_info: {r_ci} {o_ci!r} {e_ci!r}"
+            assert (
+                r_ci == 0
+                and b"2026-11-30 12:30:45" in o_ci
+                and b"V-Log" in o_ci
+                and b"Single" in o_ci
+                and b"battery_adc : 782" in o_ci
+                and b"shutter_cnt : 12345" in o_ci
+                and b"lens_ff=1 high_cap=1" in o_ci
+                and b"sectors=124903424 speed_mode=0x00000003" in o_ci
+            ), f"cam_info: {r_ci} {o_ci!r} {e_ci!r}"
             r_cs, o_cs, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_set photo_style 7"], ssh_env, cid=1)
             assert r_cs == 0 and b"11 -> 7" in o_cs and g.rmem(0x08CC1864, 1) == b"\x07", f"cam_set: {r_cs} {o_cs!r}"
+            # FS v2: stat file (64-bit raw fstat), stat dir, guarded rm MC801E.UPD, rm real file
+            r_sf, o_sf, e_sf = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS\PUSH.S5P"], ssh_env, cid=2)
+            assert r_sf == 0 and b"type=file size_hi=0x00000000 size_lo=4096" in o_sf, f"stat file: {r_sf} {o_sf!r} {e_sf!r}"
+            r_sd, o_sd, e_sd = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS"], ssh_env, cid=3)
+            assert r_sd == 0 and b"type=dir" in o_sd, f"stat dir: {r_sd} {o_sd!r} {e_sd!r}"
+            r_rm_blk, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"rm A:\MC801E.UPD"], ssh_env, cid=0)
+            assert r_rm_blk != 0, "rm A:\\MC801E.UPD MUST be blocked!"
+            r_rm, o_rm, e_rm = run_ssh_with_qemu_bridge(g, pump_tick, [r"rm A:\MODS\PUSH.S5P"], ssh_env, cid=1)
+            assert r_rm == 0 and b"OK removed A:\\MODS\\PUSH.S5P" in o_rm and "A:\\MODS\\PUSH.S5P" not in sd, f"rm: {r_rm} {o_rm!r} {e_rm!r}"
+            r_sf2, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS\PUSH.S5P"], ssh_env, cid=2)
+            assert r_sf2 != 0, "stat after rm MUST report not found!"
 
             # 2) mem_read, peek, raw binary mem_dump (2048 B bit-exact)
             r_mr, o_mr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_read 0x08D10000 32"], ssh_env, cid=2)
@@ -548,7 +579,7 @@ def main() -> None:
             r_wd, o_wd, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["watch_del all"], ssh_env, cid=0)
             assert r_wd == 0 and b"removed 1" in o_wd, f"watch_del: {r_wd} {o_wd!r}"
             r_bg, o_bg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bootguard"], ssh_env, cid=1)
-            assert r_bg == 0 and b"0x47423553" in o_bg, f"bootguard: {r_bg} {o_bg!r}"
+            assert r_bg == 0 and b"0x47423553" in o_bg and b"rst=0x00001234 fpc=0x0655AA00" in o_bg, f"bootguard: {r_bg} {o_bg!r}"
             r_mm, o_mm, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_map"], ssh_env, cid=2)
             assert r_mm == 0 and b"0x87A00000" in o_mm, f"mem_map: {r_mm} {o_mm!r}"
             print("[PASS] QEMU Test 4C (Fast Remote Debug): live trace_add/read/del + call RPC + mem_find(str/hex) + mem_snap/diff + watch + bootguard/mem_map ALL PASS!")

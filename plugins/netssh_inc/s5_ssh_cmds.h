@@ -5,7 +5,7 @@
  * LumiMod DC-S5 (MC801 V2.9) Extended SSH Command Suite (netssh.s5p v1.1)
  *
  * All commands run inside the hot-pluggable SD plugin (0 B added to S5_DK.BIN,
- * 0 B NAND patch, Zero-FPU, pure ASCII output -> 0 B font pack growth).
+ * 0 B NAND patch, pure ASCII output -> 0 B font pack growth).
  *
  * Categories:
  *   1. Camera Telemetry & Live Params : cam_info, cam_set, toast, ui, beep, kv_flush
@@ -205,7 +205,11 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
     uint32_t low_end  = low_addr + len;
 
     if (s5_addr_is_protected(low_addr, len)) {
-        *out_reason = "blocked by 49-region Safe-Updater / Ch4 hardware redline firewall";
+        *out_reason = "blocked by Safe-Updater / Ch4 hardware redline firewall";
+        return 0;
+    }
+    if (cmd_ranges_overlap(low_addr, low_end, 0x070DD000u, 0x07267000u)) {
+        *out_reason = "blocked: Luminol Core & plugin arena (0x070DD000..0x07266FFF)";
         return 0;
     }
     if (cmd_ranges_overlap(low_addr, low_end, S5_BOOT_ENV_ADDR, S5_BOOT_ENV_ADDR + 0x4000u)) {
@@ -231,23 +235,51 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
 static int cmd_addr_is_executable(uint32_t addr, uint32_t len) {
     uint32_t low = (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
     uint32_t end = low + len;
-    return cmd_ranges_overlap(low, end, 0x06280000u, 0x07EE7000u);
+    return cmd_ranges_overlap(low, end, 0x06280000u, 0x07EE7000u) ||
+           cmd_ranges_overlap(low, end, 0x07F07000u, 0x07FE7000u);
 }
 
 static void cmd_write_with_cache(const S5CoreApi *api, uint32_t addr, const uint8_t *data,
                                  uint32_t len, int is_code) {
-    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)addr;
-    for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
     int is_high = (addr >= 0x80000000u && addr < 0xC0000000u);
     uint32_t low = is_high ? (addr - 0x80000000u) : addr;
     if (is_high) {
-        /* Keep cached Low-VA alias coherent with uncached High-VA write */
+        /* Clean+invalidate cached Low-VA alias BEFORE uncached High-VA write so no dirty
+         * Low-VA cache line can later evict over our High-VA write! */
         api->dcache_clean_inv(low, len);
+    }
+    if (is_code && len == 2u && (addr & 1u) == 0u) {
+        uint16_t hw = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+        *(volatile uint16_t *)(uintptr_t)addr = hw;
+    } else if (is_code && len == 4u && (addr & 3u) == 0u) {
+        uint32_t w = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+                     ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+        *(volatile uint32_t *)(uintptr_t)addr = w;
+    } else if (is_code && len == 4u && (addr & 1u) == 0u) {
+        uint16_t lo = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+        uint16_t hi = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
+#ifndef S5_HOST_TEST
+        uint32_t cpsr = 0u;
+        __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+        *(volatile uint16_t *)(uintptr_t)addr = lo;
+        *(volatile uint16_t *)(uintptr_t)(addr + 2u) = hi;
+        __asm__ volatile("dsb sy\n\tmsr cpsr_c, %0" :: "r"(cpsr) : "memory");
+#else
+        *(volatile uint16_t *)(uintptr_t)addr = lo;
+        *(volatile uint16_t *)(uintptr_t)(addr + 2u) = hi;
+#endif
     } else {
+        volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)addr;
+        for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
+    }
+#ifndef S5_HOST_TEST
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    if (!is_high) {
         api->dcache_clean(addr, len);
     }
     if (is_code) {
-        api->icache_sync_smp(low, len);
+        api->icache_sync_smp(addr, len);
     }
 }
 
@@ -266,6 +298,8 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  reboot                       - Safe KV flush + cold hardware reboot\n"
         "  get_file <A:\\FILE.EXT>       - Stream SD file bytes to stdout\n"
         "  send_file <A:\\FILE.EXT>      - Write stdin stream to SD file\n"
+        "  rm <A:\\FILE.EXT>             - Delete SD file (strict FAT32 8.3)\n"
+        "  stat <A:\\PATH>               - Check file/dir existence & 64-bit size\n"
         "  crc32 <A:\\FILE.EXT>          - Compute IEEE CRC32 & size of SD file\n"
         " [Camera Telemetry & Controls]\n"
         "  cam_info                     - FW ver, RTC, PhotoStyle, LUT, Freq, Dial ADC\n"
@@ -310,7 +344,7 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
     const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     const volatile S5BootGuard    *bg  = (const volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     const volatile S5NetShmHdr    *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 
     uint32_t active_patches = 0u;
     for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i)
@@ -366,23 +400,38 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
     cmd_finish(srv, from_shell, 0u);
 }
 
+/* Binary-verified DC-S5 V2.90 PhotoStyle ID table (0x0708B90C, 28 entries) */
 static const char *cmd_photo_style_name(uint8_t ps) {
     switch (ps) {
         case 0:  return "Standard";
         case 1:  return "Vivid";
         case 2:  return "Natural";
         case 3:  return "Monochrome";
-        case 4:  return "Scenery";
-        case 5:  return "Portrait";
-        case 6:  return "Custom";
-        case 7:  return "Cinelike-D2";
-        case 8:  return "Cinelike-V2";
-        case 9:  return "L.Monochrome";
-        case 10: return "Like709";
-        case 11: return "V-Log";
-        case 12: return "L.Monochrome-D";
-        case 13: return "HLG";
+        case 4:  return "L.Monochrome";
+        case 5:  return "Scenery";
+        case 6:  return "Portrait";
+        case 9:  return "Like709";
+        case 10: return "V-Log";
+        case 11: return "V-Log L";
+        case 12: return "Like2100(HLG)";
+        case 13: return "L.Monochrome D";
         case 14: return "Flat";
+        case 15: return "Cinelike D2";
+        case 16: return "Cinelike V2";
+        case 17: return "HLG Photo(Std)";
+        case 23: return "HLG Photo(Mono)";
+        case 28: return "L.ClassicNeo";
+        case 29: return "L.Monochrome S";
+        case 30: return "My Photo Style 1";
+        case 31: return "My Photo Style 2";
+        case 32: return "My Photo Style 3";
+        case 33: return "My Photo Style 4";
+        case 34: return "My Photo Style 5";
+        case 35: return "My Photo Style 6";
+        case 36: return "My Photo Style 7";
+        case 37: return "My Photo Style 8";
+        case 38: return "My Photo Style 9";
+        case 39: return "My Photo Style 10";
         default: return "Other";
     }
 }
@@ -391,7 +440,7 @@ __attribute__((noinline))
 static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_shell) {
     (void)api;
     uint16_t fw_bcd  = *(const volatile uint16_t *)(uintptr_t)0x063B0000u;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6398u;
+    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)0x08AA047Au;
     uint16_t rtc_y = (uint16_t)rtc[0] | ((uint16_t)rtc[1] << 8);
     uint8_t  rtc_mo = rtc[2], rtc_d = rtc[3], rtc_h = rtc[4], rtc_mi = rtc[5], rtc_s = rtc[6];
@@ -404,12 +453,22 @@ static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_s
     uint8_t  sys_frq = *(const volatile uint8_t *)(uintptr_t)0x08CC59ECu;
     uint8_t  upd_st  = *(const volatile uint8_t *)(uintptr_t)0x08A749BEu;
     uint32_t lang_id = *(const volatile uint32_t *)(uintptr_t)0x0B1C3D68u;
+    uint16_t batt_adc = S5_VAR_BATT_MV10; /* Raw 10-bit SAR ADC (0..1023) @ 0x062A9200 */
+    uint16_t grip_adc = *(const volatile uint16_t *)(uintptr_t)0x062A922Cu;
+    uint16_t ac_adc   = *(const volatile uint16_t *)(uintptr_t)0x062A9218u;
+    uint32_t shutter = S5_VAR_SHUTTER_COUNT;
+    uint8_t  lens_ff = S5_VAR_LENS_FORCE_FLASH;
+    uint8_t  hi_cap  = S5_VAR_HIGH_CAP_FLAG;
+    uint32_t sd_sec  = *(const volatile uint32_t *)(uintptr_t)(0x08AF57C8u + 0x08u);
+    uint32_t sd_spd  = *(const volatile uint32_t *)(uintptr_t)(0x08AF57C8u + 0xE8u);
 
     const char *frq_s = (sys_frq == 0u) ? "59.94Hz(NTSC)" :
                         (sys_frq == 1u) ? "50.00Hz(PAL)"  :
                         (sys_frq == 2u) ? "24.00Hz(CIN)"  : "Unknown";
     const char *dial_s = (dial <= 0x38u) ? "SelfTimer" :
-                         (dial < 500u)   ? "Burst"     : "Single";
+                         (dial < 240u)   ? "TimeLapse" :
+                         (dial < 405u)   ? "BurstII"   :
+                         (dial < 580u)   ? "BurstI"    : "Single";
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "model       : Panasonic Lumix DC-S5 (MC801)\nfw_bcd      : 0x");
@@ -448,8 +507,92 @@ static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_s
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), lang_id);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "\nupd_menu_st : ");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), upd_st);
-    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), (upd_st == 4u) ? " (enabled)\n" :
-                                             (upd_st == 2u) ? " (grayed)\n" : " (other)\n");
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), (upd_st == 4u) ? " (enabled)" :
+                                             (upd_st == 2u) ? " (grayed)" : " (other)");
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "\nbattery_adc : ");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)batt_adc);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (grip=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)grip_adc);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " ac=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)ac_adc);
+    sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), ')');
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "\nshutter_cnt : ");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), shutter);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "\nflags       : lens_ff=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), lens_ff);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " high_cap=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), hi_cap);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "\nsd_card0    : sectors=");
+    sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), sd_sec);
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " speed_mode=0x");
+    sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), sd_spd);
+    sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+    ssh_send_chan_str(srv, s_cmd_out, 0);
+    cmd_finish(srv, from_shell, 0u);
+}
+
+__attribute__((noinline))
+static void cmd_handle_rm(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    char path[64];
+    const char *ap = arg;
+    if (!cmd_next_tok(&ap, path, sizeof(path))) {
+        ssh_send_chan_str(srv, "ERR usage: rm <A:\\FILE.EXT>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (!api->file_unlink) {
+        ssh_send_chan_str(srv, "ERR Core FS v2 unlink unavailable\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    int rc = api->file_unlink(path);
+    if (rc != 0) {
+        ssh_send_chan_str(srv, "ERR unlink failed (check 8.3 path & card)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    uint32_t p = 0u;
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK removed ");
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), path);
+    sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+    ssh_send_chan_str(srv, s_cmd_out, 0);
+    cmd_finish(srv, from_shell, 0u);
+}
+
+__attribute__((noinline))
+static void cmd_handle_stat(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    char path[64];
+    const char *ap = arg;
+    if (!cmd_next_tok(&ap, path, sizeof(path))) {
+        ssh_send_chan_str(srv, "ERR usage: stat <A:\\PATH>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    int is_file = (api->file_exists && api->file_exists(path)) ? 1 : 0;
+    int is_dir  = (!is_file && api->dir_exists && api->dir_exists(path)) ? 1 : 0;
+    uint32_t p = 0u;
+    if (!is_file && !is_dir) {
+        ssh_send_chan_str(srv, "ERR not found\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), is_file ? "type=file" : "type=dir");
+    if (is_file && api->file_open && api->file_close && api->file_size64) {
+        uint32_t fd = 0u;
+        uint64_t sz64 = 0u;
+        if (api->file_open(path, S5_FOPEN_READ, &fd) == 0) {
+            if (api->file_size64(fd, &sz64) == 0) {
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " size_hi=0x");
+                sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)(sz64 >> 32));
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " size_lo=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)sz64);
+            }
+            api->file_close(fd);
+        }
+    }
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " path=");
+    sb_str(s_cmd_out, &p, sizeof(s_cmd_out), path);
+    sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
     ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);
 }
@@ -487,6 +630,8 @@ static void cmd_handle_cam_set(const S5CoreApi *api, SshServer *srv, const char 
     uint8_t old_v = *ptr;
     *ptr = (uint8_t)val;
     api->dcache_clean(addr, 1u);
+    if (cmd_streq(key, "photo_style") && api->fw_commit_ui)
+        api->fw_commit_ui();
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK ");
@@ -1073,6 +1218,8 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "log_clear"))  { cmd_handle_log_clear(api, srv, from_shell); return 1; }
     if (cmd_streq(verb, "log_file"))   { cmd_handle_log_file(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "crc32"))      { cmd_handle_crc32(api, srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "rm"))         { cmd_handle_rm(api, srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "stat"))       { cmd_handle_stat(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "toast"))      { cmd_handle_toast(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "ui"))         { cmd_handle_ui(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "kv_flush"))   {

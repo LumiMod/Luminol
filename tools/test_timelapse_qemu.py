@@ -21,6 +21,8 @@ TRIGGER = 0x0A003000
 TRAP = 0x0A003F00
 AE_CTX = 0x0A120000
 AE_SETTINGS = 0x0A121000
+HOT_LOAD_DATA = 0x0A124000
+POWER_OFF = 0x0644F9BE
 AE_PARAMS = 0x08B23DDC
 AE_BV = 0x08B44266
 AE_PUBLISHED_TV = 0x08B44274
@@ -84,9 +86,10 @@ def main():
         original_bls = {a: raw[a - PROGRAM_BASE : a - PROGRAM_BASE + 4] for a in HOOK_SITES}
         loads = [(program, PROGRAM_BASE), (stock / "05_postboot1.bin", 0x07267000),
                  (stock / "07_postboot3.bin", 0x07707000)]
+        plugin = (args.mods_dir / "timelaps.s5p").read_bytes()
         sd = {"A:\\S5_DK.BIN": args.mod_bin.read_bytes(),
               "A:\\MODS\\LIST.TXT": b"timelaps.s5p\n",
-              "A:\\MODS\\timelaps.s5p": (args.mods_dir / "timelaps.s5p").read_bytes()}
+              "A:\\MODS\\timelaps.s5p": plugin}
         with vq.QemuBox(qemu, "3G", loads, tmp / "run") as box:
             g = box.gdb
             g.wmem(TRAP, b"\x00\xbf\x00\xbf")
@@ -312,9 +315,10 @@ def main():
             assert exposure(1024) == first
             put8(AE_CTX + 0xB7C, 1)
             put8(RUN_PHASE, 1)
+            assert exposure(1024) == stock_result, "Start Now must not affect idle AE after phase 0"
             release()
             assert exposure(1024) == second
-            print("[PASS] Start Now includes the first exposure before the first timer event")
+            print("[PASS] Start Now is limited to the first release and leaves idle AE stock")
 
             # Select shutter priority with the same menu; switch can be tested
             # at the short fixed interval after two separate native releases.
@@ -335,10 +339,48 @@ def main():
             assert 750_000 < timed_second[2] < 1000_000
             print(f"[PASS] Shutter priority and one-second interval ceiling {timed_first}, {timed_second}")
 
-            g.wmem(AE_CTX + 0xF00, b"timelaps.s5p\0")
-            assert run(int(syms["s5_plugin_unload"], 16), r0=AE_CTX + 0xF00) == 0
-            assert all(g.rmem(a, 4) == stock_bl for a, stock_bl in original_bls.items())
+            plugin_name = AE_CTX + 0xF00
+            g.wmem(plugin_name, b"timelaps.s5p\0")
+            assert run(int(syms["s5_plugin_unload"], 16), r0=plugin_name) == 0
+            assert all(g.rmem(addr, 4) == original for addr, original in original_bls.items())
             print("[PASS] Hot unload restores all three original call sites")
+
+            g.wmem(HOT_LOAD_DATA, plugin)
+
+            def hot_load():
+                g.wmem(STACK, b"\0" * 8)  # NULL out_load_base and out_init_rc
+                return run(int(syms["s5_plugin_hot_load"], 16), r0=plugin_name,
+                           r1=HOT_LOAD_DATA, r2=len(plugin), r3=0)
+
+            record_site = HOOK_SITES[-1]
+            original = original_bls[record_site]
+            changed = bytes([original[0] ^ 1]) + original[1:]
+            g.wmem(record_site, changed)
+            assert hot_load() == 6, "Expected S5_PLG_ERR_INIT for a foreign stock instruction"
+            assert all(g.rmem(addr, 4) == original_bls[addr] for addr in HOOK_SITES[:-1])
+            assert g.rmem(record_site, 4) == changed
+            g.wmem(record_site, original)
+            print("[PASS] Fingerprint failure leaves all three call sites untouched")
+
+            assert saved_settings(sd)[b"_ui.1"] == 2
+            assert hot_load() == 0
+            assert all(g.rmem(addr, 4) != original for addr, original in original_bls.items())
+            run(0x066AB304, r0=2)
+            release()
+            assert exposure(1024) == timed_first
+            release()
+            assert exposure(1024) == timed_second
+            print("[PASS] ABI v3 hot reload restores saved configuration before enabling AE")
+
+            # Run the real Core teardown until it has handed control back to
+            # the restored stock entry. Stop before any hardware power-off.
+            power_off_start = raw[POWER_OFF - PROGRAM_BASE : POWER_OFF - PROGRAM_BASE + 4]
+            g.wmem(POWER_OFF + 4, b"\x00\xbf\x00\xbf")
+            g.bp(POWER_OFF + 4)
+            run(POWER_OFF, POWER_OFF + 4)
+            assert g.rmem(POWER_OFF, 4) == power_off_start
+            assert all(g.rmem(addr, 4) == original for addr, original in original_bls.items())
+            print("[PASS] Core power-off removes all three hooks")
 
 
 if __name__ == "__main__":

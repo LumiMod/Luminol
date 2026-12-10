@@ -3,6 +3,8 @@
 #define S5_FIRMWARE_POINTER_CALLS
 #include "s5_plugin_abi.h"
 #include "s5_sdk.h"
+#include "s5_sync.h"
+#include "common/s5_bits.h"
 #include "common/s5_str.h"
 #include "tlae_inc/s5_tl_exposure.h"
 
@@ -77,7 +79,11 @@ typedef void (*NativeRecordAe)(
 static void (*s_next_state)(uint32_t state);
 static void (*s_next_release)(uint32_t event);
 static NativeRecordAe s_next_record_ae;
-static const S5CoreApi *s_api;
+static const S5UiSvc *s_ui;
+static const S5SysSvc *s_sys;
+static S5IrqSpinlock s_release_lock = S5_IRQ_SPINLOCK_INIT;
+static S5TryLock s_planner_lock = S5_TRYLOCK_INIT;
+static uint32_t s_hooks_in_flight;
 static S5UiHandle s_settings_page;
 static S5UiHandle s_editor_hud;
 static const S5UiItemSpec *s_edited_item;
@@ -96,8 +102,8 @@ static int32_t s_shutter_max = S5_TL_SHUTTER_MAX_STEP;
 static int32_t s_switch_error = 1;
 static int32_t s_switch_frames = 1;
 
-/* Only the record AE task accesses the planner and cached frame. The interval
- * task supplies the epoch and release serial, including with fixed timing off. */
+/* The record AE hook owns this frame under s_planner_lock. The interval
+ * hooks publish the release identity separately under s_release_lock. */
 typedef struct {
     uint32_t epoch;
     uint32_t release;
@@ -128,36 +134,44 @@ static bool interval_running(void)
            native_u8(TL_RUN_STATE) == 2;
 }
 
-static void publish_release(uint32_t epoch, bool immediate)
+static void publish_release(bool immediate)
 {
-    __atomic_store_n(&s_immediate_release, immediate, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&s_release_serial, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_release_epoch, epoch, __ATOMIC_RELEASE);
+    s_immediate_release = immediate;
+    ++s_release_serial;
+    s_release_epoch = s_sequence_epoch;
 }
 
 static void on_interval_state(uint32_t state)
 {
+    __atomic_add_fetch(&s_hooks_in_flight, 1u, __ATOMIC_ACQ_REL);
     /* The caller has already stored the new state. Re-arm on start or resume. */
-    if (state == 2) {
-        const uint32_t epoch = __atomic_add_fetch(&s_sequence_epoch, 1u, __ATOMIC_RELEASE);
+    if (state == 2 && __atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        const uint32_t irq = s5_irq_lock_acquire(&s_release_lock);
+        ++s_sequence_epoch;
         /* Start Now sends its first frame directly through record AE before
          * the interval timer starts dispatching the remaining releases. */
         if (interval_running() && native_u8(TL_RUN_PHASE) == 0 &&
             native_u8(TL_START_MODE) == 0)
-            publish_release(epoch, true);
+            publish_release(true);
+        s5_irq_lock_release(&s_release_lock, irq);
     }
     s_next_state(state);
+    __atomic_sub_fetch(&s_hooks_in_flight, 1u, __ATOMIC_RELEASE);
 }
 
 static void on_interval_release(uint32_t event)
 {
+    __atomic_add_fetch(&s_hooks_in_flight, 1u, __ATOMIC_ACQ_REL);
     /* The stock scheduler sets TL_RELEASE_ACTIVE and posts this for each S2
      * release. Advance before dispatch, which can wake the capture task. */
-    if (event == 0x0F000018u && interval_running()) {
-        const uint32_t epoch = __atomic_load_n(&s_sequence_epoch, __ATOMIC_ACQUIRE);
-        publish_release(epoch, false);
+    if (event == 0x0F000018u && __atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        const uint32_t irq = s5_irq_lock_acquire(&s_release_lock);
+        if (interval_running())
+            publish_release(false);
+        s5_irq_lock_release(&s_release_lock, irq);
     }
     s_next_release(event);
+    __atomic_sub_fetch(&s_hooks_in_flight, 1u, __ATOMIC_RELEASE);
 }
 
 static int32_t get_setting(void *ctx)
@@ -193,13 +207,14 @@ static bool prepare_frame(const uint8_t *ctx, const NativeAeParams *params,
         !interval_running() || ctx[AE_CONTEXT_MODE] != AE_APERTURE_PRIORITY)
         return false;
 
-    frame->epoch = __atomic_load_n(&s_sequence_epoch, __ATOMIC_ACQUIRE);
-    if (frame->epoch == 0u ||
-        frame->epoch != __atomic_load_n(&s_release_epoch, __ATOMIC_ACQUIRE))
-        return false;
-    frame->release = __atomic_load_n(&s_release_serial, __ATOMIC_ACQUIRE);
-    const bool immediate = __atomic_load_n(&s_immediate_release, __ATOMIC_ACQUIRE) != 0;
-    if (!native_u8(TL_RELEASE_ACTIVE) && !immediate)
+    const uint32_t irq = s5_irq_lock_acquire(&s_release_lock);
+    frame->epoch = s_release_epoch;
+    frame->release = s_release_serial;
+    const bool matched = frame->epoch != 0u && frame->epoch == s_sequence_epoch;
+    const bool immediate = s_immediate_release && native_u8(TL_RUN_PHASE) == 0;
+    const bool active = native_u8(TL_RELEASE_ACTIVE) != 0;
+    s5_irq_lock_release(&s_release_lock, irq);
+    if (!matched || (!active && !immediate))
         return false;
 
     /* 0x0645E4EC publishes the selected still ISO here. The AE settings
@@ -259,8 +274,9 @@ static bool prepare_frame(const uint8_t *ctx, const NativeAeParams *params,
      * release, including when the sensor no longer marks live view as ready. */
     const bool frozen_meter = params->bytes[NATIVE_METER_PROGRAM] == 2;
     const bool live_meter = ctx[AE_CONTEXT_METER_VALID] == 1 && ctx[AE_CONTEXT_METER_BLANK] == 0;
-    frame->meter_usable = (frozen_meter || live_meter) && meter != INT16_MAX && meter != INT16_MIN;
-    frame->meter_q8 = (int16_t)meter;
+    const bool meter_in_range = meter > INT16_MIN && meter < INT16_MAX;
+    frame->meter_usable = (frozen_meter || live_meter) && meter_in_range;
+    frame->meter_q8 = meter_in_range ? (int16_t)meter : INT16_MIN;
     if (!frame->meter_usable) {
         s5_tl_ae_metering_gap(&frame->sequence);
         frame->exposure = held;
@@ -286,37 +302,42 @@ static void record_ae(const uint8_t *ctx, const NativeAeParams *params,
                       const int16_t *tv_floor, int16_t *tv_before_correction,
                       int16_t *tv_correction, uint8_t *correction_flag)
 {
-    TimeLapseFrame frame;
-    const int16_t iso_base = native_ev(TL_ISO_BASE);
-    if (prepare_frame(ctx, params, meter, iso_base, &frame)) {
-        NativeAeParams limited;
-        for (size_t i = 0; i < sizeof(limited.words) / sizeof(limited.words[0]); ++i)
-            limited.words[i] = params->words[i];
-
-        const int16_t chosen_tv = s5_tl_native_tv(frame.exposure.shutter);
-        const int16_t chosen_sv = (int16_t)(iso_base + s5_tl_native_sv(frame.exposure.iso));
-        limited.ev[NATIVE_SV_MIN] = chosen_sv;
-        limited.ev[NATIVE_SV_MAX] = chosen_sv;
-        limited.ev[NATIVE_TV_MIN] = chosen_tv;
-        limited.ev[NATIVE_TV_MAX] = chosen_tv;
-        /* Native direct auto-ISO solver. Both stock clamps constrain it to
-         * the planned pair. Keep the metered value relative to its Sv floor. */
-        limited.bytes[NATIVE_ISO_PROGRAM] = 4;
-        const int32_t adjusted_meter = frame.meter_usable
-            ? meter + chosen_sv - params->ev[NATIVE_SV_MIN]
-            : frame.aperture + chosen_tv;
-        s_next_record_ae(ctx, &limited, meter_packet, adjusted_meter, av, tv, sv,
-                         aux_a, aux_b, &chosen_tv, tv_before_correction,
-                         tv_correction, correction_flag);
-        if (*av == frame.aperture && *tv == chosen_tv && *sv == chosen_sv) {
-            s_frame = frame;
-            return;
+    __atomic_add_fetch(&s_hooks_in_flight, 1u, __ATOMIC_ACQ_REL);
+    bool applied = false;
+    if (s5_trylock_acquire(&s_planner_lock)) {
+        TimeLapseFrame frame;
+        const int16_t iso_base = native_ev(TL_ISO_BASE);
+        if (prepare_frame(ctx, params, meter, iso_base, &frame)) {
+            NativeAeParams limited;
+            for (size_t i = 0; i < sizeof(limited.words) / sizeof(limited.words[0]); ++i)
+                limited.words[i] = params->words[i];
+            const int16_t chosen_tv = s5_tl_native_tv(frame.exposure.shutter);
+            const int16_t chosen_sv = (int16_t)(iso_base + s5_tl_native_sv(frame.exposure.iso));
+            limited.ev[NATIVE_SV_MIN] = chosen_sv;
+            limited.ev[NATIVE_SV_MAX] = chosen_sv;
+            limited.ev[NATIVE_TV_MIN] = chosen_tv;
+            limited.ev[NATIVE_TV_MAX] = chosen_tv;
+            /* Both native clamps constrain the direct Auto ISO solver to the
+             * plan. Keep the metered value relative to its Sv floor. */
+            limited.bytes[NATIVE_ISO_PROGRAM] = 4;
+            const int32_t adjusted_meter = frame.meter_usable
+                ? meter + chosen_sv - params->ev[NATIVE_SV_MIN]
+                : frame.aperture + chosen_tv;
+            s_next_record_ae(ctx, &limited, meter_packet, adjusted_meter, av, tv, sv,
+                             aux_a, aux_b, &chosen_tv, tv_before_correction,
+                             tv_correction, correction_flag);
+            applied = *av == frame.aperture && *tv == chosen_tv && *sv == chosen_sv;
+            if (applied)
+                s_frame = frame;
         }
+        s5_trylock_release(&s_planner_lock);
     }
 
     /* The caller still packs the native exposure timing and sensor gain. */
-    s_next_record_ae(ctx, params, meter_packet, meter, av, tv, sv, aux_a, aux_b,
-                     tv_floor, tv_before_correction, tv_correction, correction_flag);
+    if (!applied)
+        s_next_record_ae(ctx, params, meter_packet, meter, av, tv, sv, aux_a, aux_b,
+                         tv_floor, tv_before_correction, tv_correction, correction_flag);
+    __atomic_sub_fetch(&s_hooks_in_flight, 1u, __ATOMIC_RELEASE);
 }
 
 static int32_t clamp_setting(int32_t value, int32_t min, int32_t max)
@@ -471,14 +492,14 @@ static int editor_key(void *ctx, uint32_t key)
     case S5_UI_KEY_DELETE:
     case S5_UI_KEY_DELETE_LONG:
         __atomic_store_n(&s_edited_item, NULL, __ATOMIC_RELEASE);
-        s_api->ui_open(s_settings_page);
-        (void)s_api->ui_set_hud_visible(s_editor_hud, 0);
+        s_ui->open(s_settings_page);
+        (void)s_ui->set_hud_visible(s_editor_hud, 0);
         return 1;
     case S5_UI_KEY_SHUTTER_HALF:
     case S5_UI_KEY_SHUTTER_FULL:
         __atomic_store_n(&s_edited_item, NULL, __ATOMIC_RELEASE);
-        (void)s_api->ui_set_hud_visible(s_editor_hud, 0);
-        s_api->ui_close(1);
+        (void)s_ui->set_hud_visible(s_editor_hud, 0);
+        s_ui->close(1);
         return 0;
     case S5_UI_KEY_LEFT:
     case S5_UI_KEY_DIAL_L:
@@ -495,16 +516,14 @@ static int editor_key(void *ctx, uint32_t key)
     const bool at_limit = item->get_val(item->ctx) == previous;
     __atomic_store_n(&s_editor_at_limit, at_limit, __ATOMIC_RELAXED);
     if (!at_limit)
-        s_api->ui_mark_cfg_dirty();
+        s_ui->mark_cfg_dirty();
     return 1;
 }
 
-static uint32_t editor_coordinate_f32(uint32_t value)
+static uint32_t editor_coordinate_f32(int32_t value)
 {
-    if (value == 0u)
-        return 0u;
-    const uint32_t exponent = 31u - (uint32_t)__builtin_clz(value);
-    return ((exponent + 127u) << 23) | ((value << (23u - exponent)) & 0x007FFFFFu);
+    union { float value; uint32_t bits; } coordinate = {.value = (float)value};
+    return coordinate.bits;
 }
 
 static bool draw_editor_number(const char *number, int32_t x, int32_t y, int32_t scale)
@@ -513,12 +532,12 @@ static bool draw_editor_number(const char *number, int32_t x, int32_t y, int32_t
     const uint32_t surface = s5_fw_egl_get_current_surf(EDITOR_EGL_DRAW);
     int32_t surface_height = 0;
     if (!display || !surface ||
-        !s_api->fw_egl_query_surface(display, surface, EDITOR_EGL_HEIGHT, &surface_height) ||
+        !s_ui->fw_egl_query_surface(display, surface, EDITOR_EGL_HEIGHT, &surface_height) ||
         surface_height <= y || surface_height > 1200)
         return false;
 
     /* Scale the existing ASCII FDL face in OpenVG, keeping the native font size. */
-    const uint8_t font[12] = {26u, 26u};
+    const uint8_t font[12] __attribute__((aligned(4))) = {26u, 26u};
     const uint32_t path = s5_fw_text_create_path(font, number);
     if (!path)
         return false;
@@ -530,10 +549,8 @@ static bool draw_editor_number(const char *number, int32_t x, int32_t y, int32_t
     s5_fw_vg_seti(EDITOR_VG_MATRIX_MODE, EDITOR_VG_PATH_MATRIX);
     s5_fw_vg_get_matrix(old_matrix);
     s5_fw_vg_load_identity();
-    s5_fw_vg_translate(editor_coordinate_f32((uint32_t)x),
-                       editor_coordinate_f32((uint32_t)(surface_height - y)));
-    const uint32_t zoom = editor_coordinate_f32((uint32_t)scale);
-    s5_fw_vg_scale(zoom, zoom | 0x80000000u);
+    s5_fw_vg_translate(editor_coordinate_f32(x), editor_coordinate_f32(surface_height - y));
+    s5_fw_vg_scale(editor_coordinate_f32(scale), editor_coordinate_f32(-scale));
     const int32_t result = s5_fw_text_draw_path(font, path, 0xF0AD14FFu);
     s5_fw_text_release_path(path);
     s5_fw_vg_seti(EDITOR_VG_MATRIX_MODE, EDITOR_VG_PATH_MATRIX);
@@ -548,7 +565,7 @@ static void render_editor(void *ctx, int32_t width, int32_t height)
 {
     (void)ctx;
     const S5UiItemSpec *item = __atomic_load_n(&s_edited_item, __ATOMIC_ACQUIRE);
-    if (!item)
+    if (!item || width < 320 || width > 4096 || height < 240 || height > 1200)
         return;
 
     char value[24];
@@ -567,27 +584,29 @@ static void render_editor(void *ctx, int32_t width, int32_t height)
     const bool shutter = item->ctx == &s_shutter_min || item->ctx == &s_shutter_max;
     const char *unit = shutter ? "秒" : item->ctx == &s_switch_error ? "EV" :
                       item->ctx == &s_switch_frames ? "帧" : "";
-    const int32_t unit_w = unit[0] ? s_api->gfx_measure_text(0, unit) + 10 : 0;
-    const int32_t value_w = s_api->gfx_measure_text(0, value);
-    const int32_t scale = panel_h >= 260 && 3 * value_w + unit_w <= panel_w - 48 ? 3 : 2;
-    const int32_t number_x = (width - scale * value_w - unit_w) / 2;
+    const int32_t unit_w = unit[0] ? s_ui->gfx_measure_text(0, unit) + 10 : 0;
+    const int32_t value_w = s_ui->gfx_measure_text(0, value);
+    const int32_t available = panel_w - 48 - unit_w;
+    const int32_t scale = panel_h >= 260 && value_w <= available / 3 ? 3 : 2;
+    const bool fits = value_w > 0 && value_w <= available / scale;
+    const int32_t number_x = fits ? (width - scale * value_w - unit_w) / 2 : 0;
     const int32_t number_y = y + 53;
     const int32_t controls_y = y + panel_h - 76;
     const char *left = shutter ? "←  更快" : "←  减少";
     const char *right = shutter ? "更慢  →" : "增加  →";
     const char *finish = "SET / 删除键  返回";
 
-    s_api->gfx_fill_rrect(0, 0, width, height, 0, 0x08090bf0u);
-    s_api->gfx_fill_rrect(x, y, panel_w, panel_h, 12, 0x171a20ffu);
-    s_api->gfx_draw_text((width - s_api->gfx_measure_text(0, item->label)) / 2,
+    s_ui->gfx_fill_rrect(0, 0, width, height, 0, 0x08090bf0u);
+    s_ui->gfx_fill_rrect(x, y, panel_w, panel_h, 12, 0x171a20ffu);
+    s_ui->gfx_draw_text((width - s_ui->gfx_measure_text(0, item->label)) / 2,
                         y + 20, 0, S5_UI_COL_WHITE, item->label);
-    if (draw_editor_number(value, number_x, number_y, scale)) {
+    if (fits && draw_editor_number(value, number_x, number_y, scale)) {
         if (unit[0])
-            s_api->gfx_draw_text(number_x + scale * value_w + 10, number_y + 20 * (scale - 1),
+            s_ui->gfx_draw_text(number_x + scale * value_w + 10, number_y + 20 * (scale - 1),
                                 0, S5_UI_COL_MUTED, unit);
     } else {
         item->format_val(item->ctx, value, sizeof(value));
-        s_api->gfx_draw_text((width - s_api->gfx_measure_text(0, value)) / 2,
+        s_ui->gfx_draw_text((width - s_ui->gfx_measure_text(0, value)) / 2,
                             number_y + 20, 0, S5_UI_COL_AMBER, value);
     }
 
@@ -597,15 +616,15 @@ static void render_editor(void *ctx, int32_t width, int32_t height)
     else if (item->ctx == &s_switch_frames)
         hint = "曝光差连续达标才切换";
     if (hint)
-        s_api->gfx_draw_text((width - s_api->gfx_measure_text(1, hint)) / 2,
+        s_ui->gfx_draw_text((width - s_ui->gfx_measure_text(1, hint)) / 2,
                             controls_y - 32, 1, S5_UI_COL_MUTED, hint);
 
-    s_api->gfx_fill_rrect(x + 28, controls_y - 12, panel_w - 56, 1, 0, 0x383c45ffu);
-    s_api->gfx_draw_text(x + panel_w / 4 - s_api->gfx_measure_text(0, left) / 2,
+    s_ui->gfx_fill_rrect(x + 28, controls_y - 12, panel_w - 56, 1, 0, 0x383c45ffu);
+    s_ui->gfx_draw_text(x + panel_w / 4 - s_ui->gfx_measure_text(0, left) / 2,
                         controls_y, 0, S5_UI_COL_WHITE, left);
-    s_api->gfx_draw_text(x + 3 * panel_w / 4 - s_api->gfx_measure_text(0, right) / 2,
+    s_ui->gfx_draw_text(x + 3 * panel_w / 4 - s_ui->gfx_measure_text(0, right) / 2,
                         controls_y, 0, S5_UI_COL_WHITE, right);
-    s_api->gfx_draw_text((width - s_api->gfx_measure_text(1, finish)) / 2,
+    s_ui->gfx_draw_text((width - s_ui->gfx_measure_text(1, finish)) / 2,
                         controls_y + 38, 1, S5_UI_COL_MUTED, finish);
 }
 
@@ -615,30 +634,12 @@ static void edit_setting(void *ctx)
         if (s_items[i].ctx == ctx) {
             __atomic_store_n(&s_editor_at_limit, false, __ATOMIC_RELAXED);
             __atomic_store_n(&s_edited_item, &s_items[i], __ATOMIC_RELEASE);
-            if (s_api->ui_set_hud_visible(s_editor_hud, 1) == 0)
-                s_api->ui_close(0);
+            if (s_ui->set_hud_visible(s_editor_hud, 1) == 0)
+                s_ui->close(0);
             else
                 __atomic_store_n(&s_edited_item, NULL, __ATOMIC_RELEASE);
             return;
         }
-    }
-}
-
-static void load_saved_settings(const S5CoreApi *api)
-{
-    /* A DevLink reload runs plugin init without the Core's boot-time UI load. */
-    const S5KvHandle cfg = api->kv_open_self();
-    if (cfg == S5_KV_INVALID_HANDLE)
-        return;
-
-    for (size_t i = 0; i < sizeof(s_items) / sizeof(s_items[0]); ++i) {
-        const S5UiItemSpec *item = &s_items[i];
-        char key[12] = "_ui.";
-        uint32_t pos = sizeof("_ui.") - 1u;
-        int32_t value;
-        s5_str_append_u32(key, &pos, sizeof(key), item->item_id);
-        if (api->kv_get_i32(cfg, key, &value) == S5_KV_OK)
-            item->set_val(item->ctx, value);
     }
 }
 
@@ -648,58 +649,101 @@ static bool stock_bl(uint32_t address, uint16_t first, uint16_t second)
     return instruction[0] == first && instruction[1] == second;
 }
 
-static void timelapse_deinit(void)
+static void drain_hooks(void)
 {
-    __atomic_store_n(&s_enabled, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_edited_item, NULL, __ATOMIC_RELEASE);
+    /* Detaching a site cannot retire a call already executing on another core.
+     * Each call here returns synchronously and never waits on the plugin manager. */
+    while (__atomic_load_n(&s_hooks_in_flight, __ATOMIC_ACQUIRE))
+        s_sys->yield_ms(1u);
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api)
+static void timelapse_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason)
 {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR ||
-        api->struct_size < offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit) ||
-        !api->register_deinit)
+    (void)ctx;
+    __atomic_store_n(&s_enabled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_edited_item, NULL, __ATOMIC_RELEASE);
+    s5_dsb_sy();
+    /* Hot unload detaches owner hooks before calling us. Power-off is a
+     * non-blocking teardown with no plugin heap or worker to release. */
+    if (reason == S5_DEINIT_UNLOAD)
+        drain_hooks();
+}
+
+static int timelapse_on_register(const S5PluginCtx *ctx)
+{
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
+        return -1;
+    const S5UiSvc *ui = ctx->query_service(S5_SVC_UI, 1u);
+    const S5HookSvc *hook = ctx->query_service(S5_SVC_HOOK, 1u);
+    const S5SysSvc *sys = ctx->query_service(S5_SVC_SYS, 1u);
+    if (!ui || ui->struct_size < offsetof(S5UiSvc, close) + sizeof(ui->close) ||
+        !hook || hook->struct_size < offsetof(S5HookSvc, hook_remove) + sizeof(hook->hook_remove) ||
+        !sys || sys->struct_size < offsetof(S5SysSvc, log_str) + sizeof(sys->log_str))
         return -1;
 
     if (!stock_bl(TL_STATE_CALL, 0xF5B1u, 0xFDE3u) ||
         !stock_bl(TL_RELEASE_CALL, 0xF012u, 0xF899u) ||
         !stock_bl(TL_RECORD_AE_CALL, 0xF7FFu, 0xF95Bu)) {
-        api->log_str("[timelaps] stock exposure sites differ\n");
+        sys->log_str("[timelaps] stock exposure sites differ\n");
         return -2;
     }
-    if (api->register_deinit(timelapse_deinit) != 0)
-        return -3;
 
-    S5HookId id;
-    if (api->hook_bl(TL_STATE_CALL, (void *)on_interval_state, &id,
-                     (void **)&s_next_state) != S5_HOOK_OK ||
-        api->hook_bl(TL_RELEASE_CALL, (void *)on_interval_release, &id,
-                     (void **)&s_next_release) != S5_HOOK_OK ||
-        api->hook_bl(TL_RECORD_AE_CALL, (void *)record_ae, &id,
-                     (void **)&s_next_record_ae) != S5_HOOK_OK)
-        return -4;
-
-    const S5UiHandle l1 = api->ui_add_l1_tab("延时曝光", TL_FOURCC);
+    s_sys = sys;
+    s_ui = ui;
+    const S5UiHandle l1 = ui->add_l1_tab("延时曝光", TL_FOURCC);
     if (l1 < 0)
         return -5;
-    s_settings_page = api->ui_add_l2_tab(l1, "曝光规则");
+    s_settings_page = ui->add_l2_tab(l1, "曝光规则");
     if (s_settings_page < 0)
         return -5;
     for (size_t i = 0; i < sizeof(s_items) / sizeof(s_items[0]); ++i) {
-        if (api->ui_register_item(s_settings_page, &s_items[i]) < 0)
+        if (ui->register_item(s_settings_page, &s_items[i]) < 0)
             return -5;
     }
     const S5UiHudSpec editor = {
         .plugin_fourcc = TL_FOURCC, .name = "延时曝光数值编辑",
         .on_render = render_editor, .on_key = editor_key,
     };
-    s_editor_hud = api->ui_register_hud(&editor);
+    s_editor_hud = ui->register_hud(&editor);
     if (s_editor_hud < 0)
         return -5;
 
-    s_api = api;
-    load_saved_settings(api);
+    S5HookId ids[] = {S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID, S5_HOOK_INVALID_ID};
+    if (hook->hook_bl(TL_STATE_CALL, (void *)on_interval_state, &ids[0],
+                      (void **)&s_next_state) == S5_HOOK_OK &&
+        hook->hook_bl(TL_RELEASE_CALL, (void *)on_interval_release, &ids[1],
+                      (void **)&s_next_release) == S5_HOOK_OK &&
+        hook->hook_bl(TL_RECORD_AE_CALL, (void *)record_ae, &ids[2],
+                      (void **)&s_next_record_ae) == S5_HOOK_OK)
+        return 0;
+
+    /* Core rolls back UI registration. Retire partially installed hooks first
+     * so in-flight calls can return before the failed plugin is reclaimed. */
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        if (ids[i] != S5_HOOK_INVALID_ID)
+            (void)hook->hook_remove(ids[i]);
+    }
+    drain_hooks();
+    return -4;
+}
+
+static void timelapse_on_config_ready(const S5PluginCtx *ctx)
+{
+    (void)ctx;
     __atomic_store_n(&s_enabled, 1u, __ATOMIC_RELEASE);
-    return 0;
+}
+
+static const S5PluginDesc s_timelapse_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "timelaps",
+    .on_register     = timelapse_on_register,
+    .on_config_ready = timelapse_on_config_ready,
+    .on_deinit       = timelapse_deinit,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void)
+{
+    return &s_timelapse_desc;
 }

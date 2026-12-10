@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fast preflight doctor for lumix-s5-devkit (< 1s, never launches QEMU or writes workspace).
 
-Checks toolchain health, QEMU (L2 HLE & L3 pvc03v) availability, font pack risk,
-built artifact integrity (S5___V29_DEVKIT_BASE.bin, S5_DK.BIN, *.s5p, LIST.TXT),
-MOD_CODE 1 MiB headroom, FAT32 8.3 compliance, and documentation integrity.
+Checks toolchain health, QEMU (L2 HLE & L3 pvc03v) availability, font backend status,
+built artifact integrity (S5___V29_DEVKIT_NET.bin, S5_DK.BIN, *.s5p, LIST.TXT),
+MOD_CODE 256 KiB headroom, FAT32 8.3 compliance, and documentation integrity.
 
 Exit codes:
   0 = no FAIL checks (PASS / WARN / SKIP allowed)
@@ -41,8 +41,8 @@ from qemu_common import (  # noqa: E402
 EXPECTED_UPD_SIZE = 90_238_464
 S5_DK_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI = 3
-S5_PLG_MAGIC = 0x31503553  # "S5P1"
-S5_PLG_ABI = 2
+S5_PLG_MAGIC = 0x33503553  # "S5P3"
+S5_PLG_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000
 MOD_CODE_WARN_FREE = 16384
@@ -136,16 +136,26 @@ def _check_artifacts() -> list[dict]:
     else:
         add("source.plugins_83", "PASS", f"{len(plugin_srcs)} plugin source(s) comply with FAT32 8.3")
 
-    # 2. DevKit base firmware
-    fw_path = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
-    if not fw_path.is_file():
-        add("artifacts.devkit_base", "SKIP", "out/S5___V29_DEVKIT_BASE.bin not built yet")
-    else:
+    # 2. Luminol base firmware (unified out/S5___V29_DEVKIT_NET.bin, or internal --no-net intermediate)
+    net_fw = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin"
+    internal_base = DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin"
+    legacy_base = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+    if net_fw.is_file():
+        sz = net_fw.stat().st_size
+        if sz != EXPECTED_UPD_SIZE:
+            add("artifacts.devkit_base", "FAIL", f"out/S5___V29_DEVKIT_NET.bin size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
+        else:
+            add("artifacts.devkit_base", "PASS", f"out/S5___V29_DEVKIT_NET.bin ({sz:,} B)")
+    elif internal_base.is_file() or legacy_base.is_file():
+        fw_path = internal_base if internal_base.is_file() else legacy_base
+        rel = fw_path.relative_to(DEVKIT_ROOT)
         sz = fw_path.stat().st_size
         if sz != EXPECTED_UPD_SIZE:
-            add("artifacts.devkit_base", "FAIL", f"size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
+            add("artifacts.devkit_base", "FAIL", f"{rel} size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
         else:
-            add("artifacts.devkit_base", "PASS", f"out/S5___V29_DEVKIT_BASE.bin ({sz:,} B)")
+            add("artifacts.devkit_base", "PASS", f"{rel} ({sz:,} B, internal --no-net base)")
+    else:
+        add("artifacts.devkit_base", "SKIP", "out/S5___V29_DEVKIT_NET.bin not built yet")
 
     # 3. Stage-2 Core S5_DK.BIN + MOD_CODE headroom
     mod_path = DEVKIT_ROOT / "out" / "S5_DK.BIN"
@@ -172,15 +182,23 @@ def _check_artifacts() -> list[dict]:
             else:
                 add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free)")
 
-    # 4. Built .s5p plugins + LIST.TXT consistency
+    # 4. Built .s5p plugins + LIST.TXT consistency (case-insensitive for FAT32 .S5P)
     mods_dir = DEVKIT_ROOT / "out" / "mods"
-    s5ps = sorted(mods_dir.glob("*.s5p")) if mods_dir.is_dir() else []
+    s5ps = (
+        sorted(
+            (p for p in mods_dir.iterdir() if p.is_file() and p.suffix.lower() == ".s5p"),
+            key=lambda p: p.name.lower(),
+        )
+        if mods_dir.is_dir()
+        else []
+    )
     if not s5ps:
         add("artifacts.plugins", "SKIP", "out/mods/*.s5p not built yet")
     else:
         bad: list[str] = []
         bss_warns: list[str] = []
         total_arena_est = 0
+        s5p_names_lower = {p.name.lower() for p in s5ps}
         for p in s5ps:
             if not FAT32_83_STEM_RE.match(p.stem):
                 bad.append(f"{p.name}: non-8.3")
@@ -207,7 +225,7 @@ def _check_artifacts() -> list[dict]:
                 entry = line.strip()
                 if not entry or entry.startswith("#"):
                     continue
-                if not (mods_dir / entry).is_file():
+                if entry.lower() not in s5p_names_lower:
                     bad.append(f"LIST.TXT references missing {entry}")
         if bad:
             add("artifacts.plugins", "FAIL", "; ".join(bad))
@@ -271,9 +289,7 @@ def main() -> int:
         )
         hints: list[str] = []
         for r in results:
-            if r["name"] == "env.font" and r["status"] == "WARN":
-                hints.append("Pass a variable font to avoid 1 MiB overflow: python3 tools/build_devkit.py --font <NotoSansSC-VF.ttf>")
-            elif r["name"] == "env.qemu" and "L3(-M pvc03v)" not in r["detail"]:
+            if r["name"] == "env.qemu" and "L3(-M pvc03v)" not in r["detail"]:
                 hints.append("Enable L3 full-chain pvc03v testing: ./qemu/build_qemu.sh")
             elif r["name"] == "docs.integrity" and r["status"] == "FAIL":
                 hints.append("Inspect doc/link drift: python3 tools/check_docs.py")

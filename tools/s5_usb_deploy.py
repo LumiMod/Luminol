@@ -35,7 +35,7 @@ Hardware Addresses (verified against MC801 V2.90 03_program.bin disassembly):
     0xBF/0xFF, NOT sector 0xC0 where 0x1801A/0x1801C live, so NAND stays clean):
       0x8631801A u16 = 0x0001  (skip ECDSA check during first flash)
       0x8631801C u16 = 0x0001  (official 0x0681E99E menu version gate override ->
-                                lets stock V2.90 accept Ver 2.0 `S5___V20.BIN`)
+                                paired with Ver 3.0 shell `S5___V30.BIN` -> Ver 2.0 body)
       7 firmware-update menu grey-out flags (`0x066924F2..0x06692554`):
         0x88AA0DE4[7:0]  -> 0x00 (0x06475082 USB/service-mode lock)
         0x88CC0DCC[7:0]  -> 0x00 (0x06692508)
@@ -101,7 +101,7 @@ EEPROM_REGIONS = (
 # All addresses are strictly 2-byte aligned; untouched bits outside `bit_mask` are preserved!
 UNLOCK_OPS: tuple[tuple[str, int, int, int, str], ...] = (
     ("sig_skip_switch",   0x8631801A, 0xFFFF, 0x0001, "Volatile RAM ECDSA bypass (first flash only)"),
-    ("ver_skip_switch",   0x8631801C, 0xFFFF, 0x0001, "Official 0x0681E99E menu version override (accepts Ver 2.0)"),
+    ("ver_skip_switch",   0x8631801C, 0xFFFF, 0x0001, "Official 0x0681E99E menu version override (paired with S5___V30.BIN)"),
     ("gate1_usb_service", 0x88AA0DE4, 0x00FF, 0x0000, "Gate 1 (0x06475082): USB/service-mode lock byte"),
     ("gate2_flag_2c",     0x88CC0DCC, 0x00FF, 0x0000, "Gate 2 (0x06692508): 0x08CC0DA0+0x2C byte"),
     ("gate3_flag_2b",     0x88CC0DCA, 0xFF00, 0x0000, "Gate 3 (0x06692510): 0x08CC0DA0+0x2B (high byte of 0x88CC0DCA)"),
@@ -310,7 +310,8 @@ class QemuSvcTransport(BaseServiceTransport):
             self._sock = None
 
     def _recv_exact(self, size: int) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise RuntimeError("QEMU pvc03v service socket is not open")
         out = bytearray()
         while len(out) < size:
             chunk = self._sock.recv(size - len(out))
@@ -320,7 +321,8 @@ class QemuSvcTransport(BaseServiceTransport):
         return bytes(out)
 
     def exchange(self, frame: bytes, allow_write: bool = False) -> bytes:
-        assert self._sock is not None
+        if self._sock is None:
+            raise RuntimeError("QEMU pvc03v service socket is not open")
         kind, size = _validate_request(frame, allow_write)
         self._sock.sendall(frame)
         reply = self._recv_exact(size)
@@ -356,6 +358,7 @@ class UsbServiceTransport(BaseServiceTransport):
         self._usb_core, self._usb_util = _import_pyusb()
         self.dev = None
         self._claimed = False
+        self._intf_num = 0
 
     def open(self) -> "UsbServiceTransport":
         devs = list(self._usb_core.find(find_all=True, idVendor=VID, idProduct=PID) or [])
@@ -372,6 +375,15 @@ class UsbServiceTransport(BaseServiceTransport):
         if len(devs) != 1:
             raise RuntimeError(f"Expected 1 camera (04DA:2370), found {len(devs)}; pass --serial to select one")
         dev = devs[0]
+        speed = getattr(dev, "speed", None)
+        bcd_usb = getattr(dev, "bcdUSB", 0) or 0
+        if (isinstance(speed, int) and speed >= 4) or bcd_usb >= 0x0300:
+            print(
+                "[WARN] USB 3.0 SuperSpeed detected (speed=%r, bcdUSB=0x%04X). "
+                "DC-S5 service mode (04DA:2370) frequently resets on SuperSpeed; "
+                "switch to a USB 2.0 cable or USB 2.0 port/hub if transfers fail." % (speed, bcd_usb),
+                file=sys.stderr,
+            )
         try:
             cfg = dev.get_active_configuration()
         except self._usb_core.USBError:
@@ -385,6 +397,7 @@ class UsbServiceTransport(BaseServiceTransport):
             pass
         self._usb_util.claim_interface(dev, intf.bInterfaceNumber)
         self.dev = dev
+        self._intf_num = intf.bInterfaceNumber
         self._claimed = True
         return self
 
@@ -392,7 +405,7 @@ class UsbServiceTransport(BaseServiceTransport):
         if self.dev is not None:
             if self._claimed:
                 try:
-                    self._usb_util.release_interface(self.dev, 0)
+                    self._usb_util.release_interface(self.dev, self._intf_num)
                 except self._usb_core.USBError:
                     pass
                 self._claimed = False
@@ -400,26 +413,35 @@ class UsbServiceTransport(BaseServiceTransport):
             self.dev = None
 
     def _prepare(self, index: int) -> None:
-        assert self.dev is not None
+        if self.dev is None:
+            raise RuntimeError("USB service device is not open")
         n = self.dev.ctrl_transfer(0x40, 0, 0, index, b"", timeout=self.timeout_ms)
         if n not in (0, None):
             raise RuntimeError(f"unexpected prepare({index}) reply length: {n}")
 
     def exchange(self, frame: bytes, allow_write: bool = False) -> bytes:
-        assert self.dev is not None
+        if self.dev is None:
+            raise RuntimeError("USB service device is not open")
         kind, size = _validate_request(frame, allow_write)
-        self._prepare(0)
-        written = self.dev.write(EP_OUT, frame, timeout=self.timeout_ms)
-        if written != len(frame):
-            raise RuntimeError(f"short USB bulk OUT: {written}/{len(frame)}")
-        if self.settle > 0:
-            time.sleep(self.settle)
-        self._prepare(1)
-        resp_type = bytes(self.dev.read(EP_IN, 1, timeout=self.timeout_ms))
-        if resp_type != bytes([kind]):
-            raise RuntimeError(f"unexpected USB response type {resp_type.hex()} (expected {kind:02x})")
-        self._prepare(1)
-        reply = bytes(self.dev.read(EP_IN, size, timeout=self.timeout_ms))
+        try:
+            self._prepare(0)
+            written = self.dev.write(EP_OUT, frame, timeout=self.timeout_ms)
+            if written != len(frame):
+                raise RuntimeError(f"short USB bulk OUT: {written}/{len(frame)}")
+            if self.settle > 0:
+                time.sleep(self.settle)
+            self._prepare(1)
+            resp_type = bytes(self.dev.read(EP_IN, 1, timeout=self.timeout_ms))
+            if resp_type != bytes([kind]):
+                raise RuntimeError(f"unexpected USB response type {resp_type.hex()} (expected {kind:02x})")
+            self._prepare(1)
+            reply = bytes(self.dev.read(EP_IN, size, timeout=self.timeout_ms))
+        except self._usb_core.USBError as exc:
+            raise RuntimeError(
+                f"USB service transfer failed: {exc}\n"
+                "Tip: Connect via a USB 2.0 cable/port (USB 3.0 SuperSpeed resets 04DA:2370), "
+                "and verify camera has not auto-powered off (4-7 min idle limit)."
+            ) from exc
         _validate_reply(reply, kind, size)
         return reply
 
@@ -484,9 +506,27 @@ def probe_camera(svc: BaseServiceTransport) -> dict[str, Any]:
     }
 
 
+EXPECTED_BACKUP_SIZES: dict[str, int] = {
+    "eep_live_512k": EEPROM_LIVE_SIZE,
+    "eep_ow_a": 128 * 1024,
+    "eep_ow_b": 128 * 1024,
+    "eep_adj": 128 * 1024,
+    "eep_fix": 128 * 1024,
+    "eep_act": 4 * 1024,
+}
+
+EEPROM_LIVE_SLICES: dict[str, tuple[int, int]] = {
+    "eep_ow_a": (0x00000, 0x20000),
+    "eep_ow_b": (0x20000, 0x40000),
+    "eep_adj":  (0x40000, 0x60000),
+    "eep_fix":  (0x60000, 0x80000),
+}
+
+
 def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str, Any] | None]:
     errors: list[str] = []
-    mpath = backup_dir / MANIFEST_NAME
+    backup_root = backup_dir.resolve()
+    mpath = backup_root / MANIFEST_NAME
     if not mpath.is_file():
         return False, [f"Missing {mpath} — run `backup-eeprom --out-dir {backup_dir}` first!"], None
 
@@ -507,6 +547,7 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         if req_key not in files:
             errors.append(f"Manifest missing required backup entry '{req_key}'")
 
+    resolved_paths: dict[str, Path] = {}
     for key, info in files.items():
         if not isinstance(info, dict):
             errors.append(f"Malformed entry '{key}' in manifest")
@@ -514,12 +555,22 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         fname = info.get("filename")
         exp_size = info.get("size_bytes")
         exp_sha = info.get("sha256")
-        if not fname or not isinstance(exp_size, int) or not isinstance(exp_sha, str):
+        if not isinstance(fname, str) or not fname or not isinstance(exp_size, int) or not isinstance(exp_sha, str):
             errors.append(f"Incomplete metadata for '{key}'")
             continue
-        fpath = backup_dir / fname
+        if Path(fname).name != fname or fname in (".", ".."):
+            errors.append(f"Invalid backup filename for '{key}': {fname!r} (must be a plain basename)")
+            continue
+        fpath = (backup_root / fname).resolve()
+        if not fpath.is_relative_to(backup_root) or fpath == backup_root:
+            errors.append(f"Path traversal rejected for '{key}': {fname!r}")
+            continue
         if not fpath.is_file():
             errors.append(f"Missing backup file: {fpath}")
+            continue
+        req_exact = EXPECTED_BACKUP_SIZES.get(key)
+        if req_exact is not None and exp_size != req_exact:
+            errors.append(f"Manifest size for '{key}' is {exp_size}, expected exact {req_exact} B")
             continue
         actual_size = fpath.stat().st_size
         if actual_size != exp_size:
@@ -528,11 +579,23 @@ def verify_backup_manifest(backup_dir: Path) -> tuple[bool, list[str], dict[str,
         actual_sha = sha256_file(fpath)
         if actual_sha != exp_sha:
             errors.append(f"SHA-256 mismatch for {fname}: expected {exp_sha}, got {actual_sha}")
+            continue
+        resolved_paths[key] = fpath
 
-    if "eep_adj" in files and not errors:
-        adj_path = backup_dir / files["eep_adj"]["filename"]
-        if _non_trivial_bytes(adj_path.read_bytes()) == 0:
-            errors.append(f"{adj_path.name} is all 0x00/0xFF — backup looks invalid!")
+    if not errors:
+        live_bytes = resolved_paths["eep_live_512k"].read_bytes()
+        for key, (lo, hi) in EEPROM_LIVE_SLICES.items():
+            if key in resolved_paths:
+                slice_bytes = resolved_paths[key].read_bytes()
+                if slice_bytes != live_bytes[lo:hi]:
+                    errors.append(
+                        f"Slice mismatch: {resolved_paths[key].name} does not match "
+                        f"eep_live_512k.bin[0x{lo:05X}:0x{hi:05X}]"
+                    )
+        for non_empty_key in ("eep_adj", "eep_fix"):
+            data = resolved_paths[non_empty_key].read_bytes()
+            if _non_trivial_bytes(data) == 0:
+                errors.append(f"{resolved_paths[non_empty_key].name} is all 0x00/0xFF — backup looks invalid!")
 
     return (len(errors) == 0), errors, manifest
 
@@ -563,6 +626,106 @@ def cmd_list(args: argparse.Namespace) -> int:
         for it in items:
             print(f"{it['vid']}:{it['pid']} bus={it['bus']} addr={it['address']} serial={it['serial']!r}")
     return 0 if items else 1
+
+
+def cmd_diag(args: argparse.Namespace) -> int:
+    """Read-only step-by-step 04DA:2370 enumeration & 0x9B handshake diagnostic."""
+    qemu_sock = args.qemu_svc or os.environ.get("S5_QEMU_SVC")
+    steps: list[dict[str, Any]] = []
+    if qemu_sock:
+        with QemuSvcTransport(sock_path=qemu_sock, connect_timeout=args.timeout) as svc:
+            ver0 = svc.read_halfword(ADDR_BODY_VER_0)
+            steps.append({"step": "qemu_svc_0x9b", "ok": True, "detail": f"0x{ADDR_BODY_VER_0:08X}=0x{ver0:04X}"})
+        out = {"ok": True, "transport": f"qemu-svc:{qemu_sock}", "steps": steps}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[PASS] QEMU SVC diag ({qemu_sock}): 0x{ADDR_BODY_VER_0:08X}=0x{ver0:04X}")
+        return 0
+
+    usb_core, usb_util = _import_pyusb()
+    devs = list(usb_core.find(find_all=True, idVendor=VID, idProduct=PID) or [])
+    if args.serial:
+        devs = [d for d in devs if getattr(d, "serial_number", None) == args.serial]
+    if not devs:
+        msg = (
+            f"No 04DA:2370 camera matching serial {args.serial!r}"
+            if args.serial
+            else "No 04DA:2370 device found. Check Single dial + AF-ON + PLAY + Power ON and use a USB 2.0 cable/port."
+        )
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "steps": steps}, indent=2))
+        else:
+            print(f"[FAIL] {msg}")
+        return 1
+    if len(devs) != 1:
+        msg = f"Expected 1 camera (04DA:2370), found {len(devs)}; pass --serial to select one"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "steps": steps}, indent=2))
+        else:
+            print(f"[FAIL] {msg}")
+        return 1
+    dev = devs[0]
+    speed = getattr(dev, "speed", None)
+    bcd_usb = getattr(dev, "bcdUSB", 0) or 0
+    is_ss = (isinstance(speed, int) and speed >= 4) or bcd_usb >= 0x0300
+    steps.append({
+        "step": "enumerate",
+        "ok": True,
+        "detail": f"bus={dev.bus} addr={dev.address} bcdUSB=0x{bcd_usb:04X} speed={speed} superspeed={is_ss}",
+    })
+    req = build_0x9b(ADDR_BODY_VER_0)
+    ok = False
+    try:
+        try:
+            cfg = dev.get_active_configuration()
+        except usb_core.USBError:
+            dev.set_configuration(1)
+            cfg = dev.get_active_configuration()
+        intf = cfg[(0, 0)]
+        try:
+            if dev.is_kernel_driver_active(intf.bInterfaceNumber):
+                dev.detach_kernel_driver(intf.bInterfaceNumber)
+        except (NotImplementedError, usb_core.USBError):
+            pass
+        usb_util.claim_interface(dev, intf.bInterfaceNumber)
+        try:
+            dev.ctrl_transfer(0x40, 0, 0, 0, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_0", "ok": True})
+            w = dev.write(EP_OUT, req, timeout=1500)
+            steps.append({"step": "bulk_out_0x9b", "ok": w == 16, "detail": f"wrote {w}/16 B"})
+            time.sleep(max(args.settle, 0.002))
+            dev.ctrl_transfer(0x40, 0, 0, 1, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_1a", "ok": True})
+            r1 = bytes(dev.read(EP_IN, 1, timeout=1500))
+            steps.append({"step": "bulk_in_kind", "ok": r1 == b"\x08", "detail": r1.hex()})
+            dev.ctrl_transfer(0x40, 0, 0, 1, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_1b", "ok": True})
+            r16 = bytes(dev.read(EP_IN, 16, timeout=1500))
+            _validate_reply(r16, 0x08, 16)
+            val = struct.unpack_from("<H", r16, 4)[0]
+            steps.append({"step": "bulk_in_reply16", "ok": r16[3] == 0x36, "detail": f"0x{ADDR_BODY_VER_0:08X}=0x{val:04X}"})
+            ok = r16[3] == 0x36
+        finally:
+            try:
+                usb_util.release_interface(dev, intf.bInterfaceNumber)
+            except usb_core.USBError:
+                pass
+            usb_util.dispose_resources(dev)
+    except Exception as exc:
+        steps.append({"step": "error", "ok": False, "detail": str(exc)})
+
+    out = {"ok": ok, "superspeed_warning": is_ss, "steps": steps}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        for st in steps:
+            tag = "PASS" if st["ok"] else "FAIL"
+            det = f" ({st['detail']})" if st.get("detail") else ""
+            print(f"  [{tag}] {st['step']}{det}")
+        if is_ss:
+            print("  [WARN] USB 3.0 SuperSpeed active — use a USB 2.0 cable/port for reliable 04DA:2370 transfers!")
+    return 0 if ok else 1
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -633,7 +796,8 @@ def cmd_backup_eeprom(args: argparse.Namespace) -> int:
     }
     for name, addr, size, fname, desc in EEPROM_REGIONS:
         blob = slices[name]
-        assert len(blob) == size
+        if len(blob) != size:
+            raise RuntimeError(f"Internal slice size mismatch for {name}: {len(blob)} != {size}")
         p = out_dir / fname
         p.write_bytes(blob)
         files_meta[name] = {
@@ -705,11 +869,12 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
                 f"(expected 0x{ORIG_MENU_INSN:04X} or 0x{UNLOCKED_MENU_INSN:04X})."
             )
 
-        # Preserve original stock values before mutating RAM (do not clobber an earlier stock snapshot!)
+        # 1) Read ALL 13 original halfwords purely read-only FIRST, and atomically persist
+        #    unlock_snapshot.json BEFORE issuing the very first 0x9C write!
         snapshot_entries: list[dict[str, Any]] = []
-        applied: list[dict[str, Any]] = []
         for key, addr, mask, target, desc in UNLOCK_OPS:
-            old_val, new_val = svc.rmw_halfword(addr, mask, target)
+            old_val = svc.read_halfword(addr)
+            new_val = (old_val & (~mask & 0xFFFF)) | (target & mask)
             snapshot_entries.append({
                 "key": key,
                 "addr": f"0x{addr:08X}",
@@ -718,6 +883,30 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
                 "new_u16": f"0x{new_val:04X}",
                 "desc": desc,
             })
+
+        snapshot_saved = False
+        if not snap_path.exists() or args.overwrite_snapshot:
+            snap_doc = {
+                "schema_version": 1,
+                "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "transport": pre["transport"],
+                "body_ver_0": pre["body_ver_0"],
+                "backup_manifest": str(backup_dir / MANIFEST_NAME),
+                "entries": snapshot_entries,
+            }
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_snap = snap_path.with_name(f".{snap_path.name}.tmp.{os.getpid()}")
+            with tmp_snap.open("w", encoding="utf-8") as f:
+                f.write(json.dumps(snap_doc, indent=2) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_snap, snap_path)
+            snapshot_saved = True
+
+        # 2) Apply the 13 RMW writes now that the pre-mutation recovery snapshot is safely on disk
+        applied: list[dict[str, Any]] = []
+        for key, addr, mask, target, _desc in UNLOCK_OPS:
+            old_val, new_val = svc.rmw_halfword(addr, mask, target)
             applied.append({
                 "key": key,
                 "addr": f"0x{addr:08X}",
@@ -729,20 +918,6 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
         post = probe_camera(svc)
         if not post["all_unlocked"]:
             raise SystemExit("ERROR: Post-unlock read-back verification failed! Some flags did not stick.")
-
-    snapshot_saved = False
-    if not snap_path.exists() or args.overwrite_snapshot:
-        snap_doc = {
-            "schema_version": 1,
-            "created_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "transport": pre["transport"],
-            "body_ver_0": pre["body_ver_0"],
-            "backup_manifest": str(backup_dir / MANIFEST_NAME),
-            "entries": snapshot_entries,
-        }
-        snap_path.parent.mkdir(parents=True, exist_ok=True)
-        snap_path.write_text(json.dumps(snap_doc, indent=2) + "\n", encoding="utf-8")
-        snapshot_saved = True
 
     result = {
         "ok": True,
@@ -792,19 +967,20 @@ def cmd_restore_ram(args: argparse.Namespace) -> int:
         raise SystemExit(f"Invalid snapshot entries in {snap_path}")
 
     restored: list[dict[str, Any]] = []
-    # Restore in reverse order (opcode/menu first, switches last)
+    # Restore in reverse order (opcode/menu first, switches last), preserving unmasked sibling bits!
     with open_transport(args) as svc:
         for ent in reversed(entries):
             addr = int(ent["addr"], 16)
-            orig_u16 = int(ent["orig_u16"], 16)
-            before = svc.read_halfword(addr)
-            after = svc.write_halfword(addr, orig_u16, verify=True)
+            mask = int(ent.get("mask", "0xFFFF"), 16) & 0xFFFF
+            orig_u16 = int(ent["orig_u16"], 16) & 0xFFFF
+            before, after = svc.rmw_halfword(addr, mask, orig_u16 & mask)
             restored.append({
                 "key": ent["key"],
                 "addr": ent["addr"],
+                "mask": f"0x{mask:04X}",
                 "before": f"0x{before:04X}",
                 "after": f"0x{after:04X}",
-                "ok": after == orig_u16,
+                "ok": (after & mask) == (orig_u16 & mask),
             })
 
     if args.json:
@@ -829,6 +1005,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="Detect connected USB 04DA:2370 cameras")
+    sub.add_parser("diag", help="Read-only 6-step USB 04DA:2370 handshake & SuperSpeed diagnostic")
     sub.add_parser("probe", help="Read-only probe of body version and unlock gate flags")
 
     p_bak = sub.add_parser("backup-eeprom", help="Dump 512 KiB live EEPROM + 4 KiB eep_act and write SHA-256 manifest")
@@ -852,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "list":
         return cmd_list(args)
+    if args.cmd == "diag":
+        return cmd_diag(args)
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "backup-eeprom":

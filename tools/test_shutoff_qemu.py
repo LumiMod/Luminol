@@ -7,8 +7,8 @@ MSHUT driver code (0x0657A54E Stage 1, 0x0657A618 Stage 2, 0x067B0366 timer setu
 0x0657A516 event emitter, 0x0657A3D8 t2 offset, 0x067B0A18 -> 0x067B7246 emergency stop,
 0x067B0A06/0x067B0A30/0x067B0AAA/0x067B0AF8, 0x0653EFEA):
 
-  1. Boot Default OFF, Single-Option 2-State UI ("未启用 (常开)"), OpenVG Render, Zero FS I/O, r0..r3 Pass-Through.
-  2. One-Shot Close & Concurrency Races:
+  1. Boot Default ALWAYS ("每次关机"), 3-State Wrap UI (ALWAYS -> OFF -> ONCE -> ALWAYS -> OFF), OpenVG Render, Zero Close FS I/O, r0..r3 Pass-Through.
+  2. One-Shot & Persistent Every-Power-Off Close & Concurrency Races:
      - 2A: Real DC-S5 factory EEPROM close (live[0x062EA002]=-906 -> stock 0x0657A3D8()=-893 ->
            exact timer (2,0,512,487) with t2 < t1; cb=0; real efcs_pre=1 worker timing where W4 emits
            ev=5 during Stage 1 and Stage 2 S2W1 emits ZERO 0x0657A516 events; waits for S2W1 idle,
@@ -17,7 +17,12 @@ MSHUT driver code (0x0657A54E Stage 1, 0x0657A618 Stage 2, 0x067B0366 timer setu
            W2 retires 1 poll later -> waits for W2 idle, fires Stage 2 via W3 fallback, closes OK.
      - 2C: Worker-3 retires BEFORE Stage 1 even returns (slot cleared/reused early) + ev=1 overwrite
            -> early-retirement detection fires Stage 2 and closes OK.
-     - 2D: Next-boot reset -> boots OFF (0 MSHUT calls).
+     - 2D: Next-boot reset after ONCE (even with KV UI_1=1 persisted on SD!) -> boots OFF (0 MSHUT calls).
+     - 2E: Persistent ALWAYS ("每次关机") across reboots:
+           * UI selects ALWAYS & saves KV -> S4 closes OK -> S6 double-fire blocked (DONE_ALWAYS) while passing through.
+           * Next boot (no UI opened) auto-arms ALWAYS from KV -> Auto-Sleep / mid-warmup switch reversal keep ARMED_ALWAYS -> real S4 closes OK with zero close FS I/O.
+           * Downgrading ALWAYS -> ONCE -> close menu overwrites KV (2->1) -> closes once -> subsequent boot resets to OFF (0 MSHUT calls).
+           * DevLink hot-load with UI open: KV=ALWAYS arms ARMED_ALWAYS; KV=ONCE does NOT re-arm ONCE!
   3. Physical Switch Corroboration (0x08CA96AC bit 0) + Auto-Sleep + State 6:
      - Auto-Sleep (0x02) skips without consuming ARMED.
      - Non-switch reason=0x03 with physical Power Switch STILL ON (bit 0 == 1) skips without consuming ARMED!
@@ -126,6 +131,14 @@ SHTO_DF_WORKERS_ACTIVE_EXIT = 0x00000001
 SHTO_DF_S1_W3_FALLBACK      = 0x00000002
 SHTO_DF_EMERG_STOP          = 0x00000004
 SHTO_DF_DEINIT_ABORT        = 0x00000008
+
+SHTO_ST_OFF                 = 0
+SHTO_ST_ARMED_ONCE          = 1
+SHTO_ST_ARMED_ALWAYS        = 2
+SHTO_ST_RUNNING_ONCE        = 3
+SHTO_ST_RUNNING_ALWAYS      = 4
+SHTO_ST_DONE_ALWAYS         = 5
+SHTO_ST_DEINIT              = 6
 
 
 def find_elf_sym(mod_manifest_path: Path, name: str) -> int:
@@ -511,14 +524,19 @@ def send_ui_key(g: vq.GDB, h: dict, b0: int = 0, expect_rv: int | None = 1) -> i
     return rv
 
 
-def arm_once_in_ui(g: vq.GDB, h: dict, close_menu: bool = False) -> None:
+def set_mode_in_ui(g: vq.GDB, h: dict, presses: int = 1, close_menu: bool = False) -> None:
     vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)
     send_ui_key(g, h, 0)
-    send_ui_key(g, h, K_CENTER)  # Row 0: OFF -> ONCE
-    send_ui_key(g, h, 0)
+    for _ in range(presses):
+        send_ui_key(g, h, K_CENTER)
+        send_ui_key(g, h, 0)
     if close_menu:
         send_ui_key(g, h, K_Q_MENU, expect_rv=1)
         send_ui_key(g, h, 0, expect_rv=0)
+
+
+def arm_once_in_ui(g: vq.GDB, h: dict, close_menu: bool = False, from_off: bool = False) -> None:
+    set_mode_in_ui(g, h, presses=(1 if from_off else 2), close_menu=close_menu)
 
 
 def fs_snapshot(st: dict) -> list:
@@ -579,7 +597,9 @@ def main() -> None:
         assert forbidden.encode("utf-8") not in shutoff_bytes, \
             f"Removed string '{forbidden}' still present in shutoff.s5p!"
     assert "仅下一次关机".encode("utf-8") in shutoff_bytes
+    assert "每次关机".encode("utf-8") in shutoff_bytes
     assert "待命 (仅下一次关机)".encode("utf-8") in shutoff_bytes
+    assert "常驻待命 (每次关机)".encode("utf-8") in shutoff_bytes
     assert "未启用 (常开)".encode("utf-8") in shutoff_bytes
 
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
@@ -587,8 +607,10 @@ def main() -> None:
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     ui_state_addr = int(exp["g_ui_state"], 16)
     unload_fn = int(exp["s5_plugin_unload"], 16) | 1
+    hot_load_fn = int(exp["s5_plugin_hot_load"], 16) | 1
     diag_off = find_elf_sym(args.mod_manifest, "g_shto_diag")
     s_state_off = find_elf_sym(args.mod_manifest, "s_state")
+    set_mode_off = find_elf_sym(args.mod_manifest, "shto_set_mode")
 
     with tempfile.TemporaryDirectory(prefix="s5-shutoff-qemu-") as td:
         td_path = Path(td)
@@ -617,7 +639,7 @@ def main() -> None:
         }
 
         # ------------------------------------------------------------------
-        # Test 1: Boot Default OFF + Strict 2-State Wrap + OpenVG + Zero FS I/O + r0..r3 Pass-Through
+        # Test 1: Boot Default ALWAYS + Strict 3-State Wrap + OpenVG + Zero Close FS I/O + r0..r3 Pass-Through
         # ------------------------------------------------------------------
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_1_ui") as qb:
             g, h, st, rec, diag_va, vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
@@ -626,52 +648,70 @@ def main() -> None:
             assert arena_sz < 6144 and rec["bss_size"] < 128, f"Unexpected footprint: {rec}"
             assert g.rmem(VA_POFF_S4_BL, 4) != stock_s4 and g.rmem(VA_POFF_S6_BL, 4) != stock_s6
             assert read_diag(g, diag_va)["rc"] == SHTO_RC_IDLE
+            assert struct.unpack("<I", g.rmem(rec["load_base"] + s_state_off, 4))[0] == SHTO_ST_ARMED_ALWAYS
 
+            # Auto-Sleep (reason=0x02) passes through cleanly without touching MSHUT or consuming ARMED_ALWAYS
+            st["init_hw_ram"](reason=0x02, phys_sw=1, vbatt=780, is_open=1)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             assert st["save_regs"] == [(8, 0x11223344, 0x55667788, 0x99AABBCC)]
             assert len(st["enqueued"]) == 0
-            assert len(st["fs_events"]) == fs_n0, f"Forbidden FS I/O during OFF pass-through: {st['fs_events'][fs_n0:]}"
+            assert struct.unpack("<I", g.rmem(rec["load_base"] + s_state_off, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            assert len(st["fs_events"]) == fs_n0, f"Forbidden FS I/O during skip pass-through: {st['fs_events'][fs_n0:]}"
 
             vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)
+            send_ui_key(g, h, 0)
+            vq.run_thumb(g, 0x064C3CDA, MAIN_SP, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            px_always = int(np.sum(np.max(vg.fb[:, :, :3], axis=2) > 0.1))
+            fb_always = vg.fb.copy()
+            u_always = vq.read_ui_state(g, ui_state_addr)
+            assert px_always > 10000 and u_always["vg_err_cnt"] == 0
+            send_ui_key(g, h, K_CENTER)  # ALWAYS -> OFF
             send_ui_key(g, h, 0)
             vq.run_thumb(g, 0x064C3CDA, MAIN_SP, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             px_off = int(np.sum(np.max(vg.fb[:, :, :3], axis=2) > 0.1))
             fb_off = vg.fb.copy()
             u_off = vq.read_ui_state(g, ui_state_addr)
-            assert px_off > 10000 and u_off["vg_err_cnt"] == 0
-            send_ui_key(g, h, K_CENTER)
+            diff_off = int(np.sum(np.any(np.abs(vg.fb[:, :, :3] - fb_always[:, :, :3]) > 0.05, axis=2)))
+            assert px_off > 10000 and u_off["vg_err_cnt"] == 0 and diff_off > 200
+            send_ui_key(g, h, K_CENTER)  # OFF -> ONCE
             send_ui_key(g, h, 0)
             vq.run_thumb(g, 0x064C3CDA, MAIN_SP, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            px_armed = int(np.sum(np.max(vg.fb[:, :, :3], axis=2) > 0.1))
-            u_armed = vq.read_ui_state(g, ui_state_addr)
-            diff_px = int(np.sum(np.any(np.abs(vg.fb[:, :, :3] - fb_off[:, :, :3]) > 0.05, axis=2)))
-            assert px_armed > 10000 and u_armed["vg_err_cnt"] == 0 and diff_px > 200
-            send_ui_key(g, h, K_CENTER)  # wrap ONCE -> OFF
+            px_once = int(np.sum(np.max(vg.fb[:, :, :3], axis=2) > 0.1))
+            u_once = vq.read_ui_state(g, ui_state_addr)
+            diff_once = int(np.sum(np.any(np.abs(vg.fb[:, :, :3] - fb_off[:, :, :3]) > 0.05, axis=2)))
+            assert px_once > 10000 and u_once["vg_err_cnt"] == 0 and diff_once > 200
+            send_ui_key(g, h, K_CENTER)  # wrap ONCE -> ALWAYS
             send_ui_key(g, h, 0)
-            # During UI open/render/toggle/close, Core may flush A:\S5_UI.LOG / A:\S5_DK.LOG,
-            # but ZERO KV files (S5_UD_A.BIN/S5_UD_B.BIN) or plugin files may EVER be opened!
+            send_ui_key(g, h, K_CENTER)  # ALWAYS -> OFF
+            send_ui_key(g, h, 0)
+            # Closing UI may flush Core logs / Core KV (S5_UD_A/B.BIN), but NEVER plugin-private files!
             send_ui_key(g, h, K_Q_MENU, expect_rv=1)
             send_ui_key(g, h, 0, expect_rv=0)
             ui_opens = [e for e in st["fs_events"][fs_n0:] if e[0] == "open"]
-            assert all(e[1] in ("A:\\S5_UI.LOG", "A:\\S5_DK.LOG") for e in ui_opens), \
-                f"Unexpected non-log SD file opened during UI lifecycle: {ui_opens}"
+            allowed_core_files = ("A:\\S5_UI.LOG", "A:\\S5_DK.LOG", "A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")
+            assert all(e[1] in allowed_core_files for e in ui_opens), \
+                f"Unexpected non-Core SD file opened during UI lifecycle: {ui_opens}"
             fs_n1 = len(st["fs_events"])
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             assert len(st["enqueued"]) == 0 and st["save_calls"] == [8]
-            assert len(st["fs_events"]) == fs_n1, f"Forbidden FS I/O on second OFF pass: {st['fs_events'][fs_n1:]}"
-            print(f"[PASS] QEMU Test 1 (Default OFF, 2-State Wrap, OpenVG, Zero Plugin FS I/O): arena={arena_sz} B "
-                  f"(.bss={rec['bss_size']} B), vg_px={px_armed} (diff={diff_px})")
+            assert len(st["fs_events"]) == fs_n1, f"Forbidden FS I/O on OFF pass: {st['fs_events'][fs_n1:]}"
+            print(f"[PASS] QEMU Test 1 (Default ALWAYS, 3-State Wrap, OpenVG, Zero Close FS I/O): arena={arena_sz} B "
+                  f"(.bss={rec['bss_size']} B), vg_px={px_always} (diff_off={diff_off}, diff_once={diff_once})")
 
         # ------------------------------------------------------------------
         # Test 2A: Normal Close (single ev=5 while worker active -> waits for idle, zero FS I/O)
         # Test 2B: Worker-2 ev=1 Overwrite + Delayed W2 Retirement
         # Test 2C: Worker-3 Early Retirement Before Stage 1 Returns (Slot Reused) + ev=1 Overwrite
-        # Test 2D: Next-Boot Reset
+        # Test 2D: Next-Boot Reset After ONCE (even with KV UI_1=1 persisted on SD!)
+        # Test 2E: Persistent ALWAYS ("每次关机") Across Reboots + S4/S6 Double-Fire + Downgrade + Hot-Reload
         # ------------------------------------------------------------------
+        sd_after_once = dict(sd_main)
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2a_close") as qb:
-            g, h, st, _rec, diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
+            g, h, st, _rec, diag_va, _vg = boot_box(qb, sd_after_once, ledger_addr, diag_off)
             arm_once_in_ui(g, h, close_menu=True)
+            assert any(k in sd_after_once for k in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")), \
+                "Expected Core KV save on UI close"
             fs_before_close = fs_snapshot(st)
 
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, shtcnt=100)
@@ -694,7 +734,7 @@ def main() -> None:
             assert fs_snapshot(st) == fs_before_close, f"Forbidden FS I/O during close: {st['fs_events'][len(fs_before_close):]}"
 
             # Re-arming without native recovery (mshut_stage still == 2) -> SKIP_BUSY
-            arm_once_in_ui(g, h, close_menu=True)
+            arm_once_in_ui(g, h, close_menu=True, from_off=True)
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, preserve_mshut_state=True)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             assert read_diag(g, diag_va)["rc"] == SHTO_RC_SKIP_BUSY and len(st["enqueued"]) == 0
@@ -725,12 +765,143 @@ def main() -> None:
             assert st["timer_cfgs"] == [(2, 0, 512, 487)] and st["pi_on"] == 0
             print("[PASS] QEMU Test 2C (W3 Retired & Slot Reused Before Stage 1 Returned): closed OK")
 
-        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2d_reboot") as qb:
-            g, h, st, _rec, _diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
+        # 2D: Reboot with SD containing KV UI_1=1 (saved from ONCE mode) -> MUST still boot OFF!
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2d_reboot_once_kv") as qb:
+            g, h, st, rec, _diag_va, _vg = boot_box(qb, dict(sd_after_once), ledger_addr, diag_off)
+            s_state_va = rec["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_OFF
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1)
             fire_poff_site(g, h, VA_POFF_S4_BL)
             assert len(st["enqueued"]) == 0 and st["save_calls"] == [8]
-            print("[PASS] QEMU Test 2D (Next-Boot Reset): boots OFF (0 MSHUT calls)")
+            # Also verify hot-unload + hot-reload WHILE UI IS OPEN with KV UI_1=1 stays OFF (never re-arms ONCE)!
+            vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)  # open Luminol UI
+            send_ui_key(g, h, 0)
+            name_va = SCRATCH + 0x300
+            stage_va = SCRATCH + 0x400
+            g.wmem(name_va, b"shutoff.s5p\x00")
+            _, rc_un = vq.run_thumb(g, unload_fn, MAIN_SP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
+            assert rc_un == 0
+            g.wmem(stage_va, shutoff_bytes)
+            sp_hl = MAIN_SP - 0x10
+            g.wmem(sp_hl, struct.pack("<II", 0, 0))
+            _, rc_hl = vq.run_thumb(g, hot_load_fn & ~1, sp_hl, {RET_TRAP}, h,
+                                    r0=name_va, r1=stage_va, r2=len(shutoff_bytes), r3=0, lr=RET_TRAP)
+            assert rc_hl == 0
+            led_hl = vq.read_ledger(g, ledger_addr)
+            s_state_hl = led_hl["records"][0]["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_hl, 4))[0] == SHTO_ST_OFF, \
+                "Hot-load while UI open falsely re-armed ONCE from KV!"
+            print("[PASS] QEMU Test 2D (Next-Boot & Hot-Load Reset After ONCE KV=1): boots OFF (0 MSHUT calls)")
+
+        # 2E: Persistent ALWAYS ("每次关机") default + across reboots, S4/S6 double-fire guard, OFF persist, downgrade & hot-reload
+        sd_always = dict(sd_main)
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2e_always_boot1") as qb:
+            g, h, st, rec, diag_va, _vg = boot_box(qb, sd_always, ledger_addr, diag_off)
+            s_state_va = rec["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            set_mode_in_ui(g, h, presses=3, close_menu=True)  # ALWAYS -> OFF -> ONCE -> ALWAYS + save KV
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            fs_pre = fs_snapshot(st)
+
+            st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, shtcnt=200)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            d1 = read_diag(g, diag_va)
+            assert d1["rc"] == SHTO_RC_CLOSED_OK and d1["ok_count"] == 1 and d1["attempts"] == 1
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_DONE_ALWAYS
+            assert fs_snapshot(st) == fs_pre, "Forbidden FS I/O during ALWAYS close!"
+
+            # S6 firing right after S4 on same boot MUST NOT double-fire (DONE_ALWAYS passes through!)
+            st["save_calls"].clear()
+            st["enqueued"].clear()
+            fire_poff_site(g, h, VA_POFF_S6_BL)
+            d1_s6 = read_diag(g, diag_va)
+            assert d1_s6["rc"] == SHTO_RC_CLOSED_OK and d1_s6["ok_count"] == 1 and d1_s6["attempts"] == 1
+            assert len(st["enqueued"]) == 0 and st["save_calls"] == [8]
+
+        # Boot 2 with persisted KV=ALWAYS (DO NOT open Luminol UI at all!)
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2e_always_boot2") as qb:
+            g, h, st, rec, diag_va, _vg = boot_box(qb, dict(sd_always), ledger_addr, diag_off)
+            s_state_va = rec["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS, \
+                "Expected auto-armed ALWAYS from KV on next boot!"
+
+            # Auto-Sleep & mid-warmup switch reversal MUST preserve ARMED_ALWAYS!
+            st["init_hw_ram"](reason=0x02, phys_sw=1, vbatt=780, is_open=1)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            assert read_diag(g, diag_va)["rc"] == SHTO_RC_SKIP_AUTO_OFF
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+
+            st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, flip_sw_on_warmup=True)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            assert read_diag(g, diag_va)["rc"] == SHTO_RC_SKIP_AUTO_OFF
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+
+            # Now real physical power-off closes curtain automatically without touching UI!
+            fs_pre2 = fs_snapshot(st)
+            st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, shtcnt=201)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            d2 = read_diag(g, diag_va)
+            assert d2["rc"] == SHTO_RC_CLOSED_OK and d2["ok_count"] == 1
+            assert fs_snapshot(st) == fs_pre2, "Forbidden FS I/O during Boot-2 ALWAYS close!"
+
+            # Hot-unload + hot-reload with KV=ALWAYS MUST re-arm ARMED_ALWAYS!
+            name_va = SCRATCH + 0x300
+            stage_va = SCRATCH + 0x400
+            g.wmem(name_va, b"shutoff.s5p\x00")
+            _, rc_un = vq.run_thumb(g, unload_fn, MAIN_SP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
+            assert rc_un == 0
+            g.wmem(stage_va, shutoff_bytes)
+            sp_hl = MAIN_SP - 0x10
+            g.wmem(sp_hl, struct.pack("<II", 0, 0))
+            _, rc_hl = vq.run_thumb(g, hot_load_fn & ~1, sp_hl, {RET_TRAP}, h,
+                                    r0=name_va, r1=stage_va, r2=len(shutoff_bytes), r3=0, lr=RET_TRAP)
+            assert rc_hl == 0
+            led_hl = vq.read_ledger(g, ledger_addr)
+            s_state_hl = led_hl["records"][0]["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_hl, 4))[0] == SHTO_ST_ARMED_ALWAYS, \
+                "Hot-reload did not restore ALWAYS from KV!"
+
+        # Boot 3: Downgrade ALWAYS -> ONCE (2 presses: ALWAYS -> OFF -> ONCE) -> saves KV=1 -> closes once
+        sd_downgraded = dict(sd_always)
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2e_downgrade_boot3") as qb:
+            g, h, st, rec, diag_va, _vg = boot_box(qb, sd_downgraded, ledger_addr, diag_off)
+            s_state_va = rec["load_base"] + s_state_off
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            set_mode_in_ui(g, h, presses=2, close_menu=True)  # ALWAYS -> OFF -> ONCE (overwrites KV 2->1)
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ONCE
+            st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            assert read_diag(g, diag_va)["rc"] == SHTO_RC_CLOSED_OK
+
+        # Boot 4: After downgrade to ONCE, next boot MUST be OFF (0 MSHUT calls)!
+        # Also verify malformed mode clamping, post-boot non-UI arm rejection, and reset-to-default!
+        with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2e_downgrade_boot4") as qb:
+            g, h, st, rec, _diag_va, _vg = boot_box(qb, dict(sd_downgraded), ledger_addr, diag_off)
+            s_state_va = rec["load_base"] + s_state_off
+            set_mode_va = (rec["load_base"] + set_mode_off) | 1
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_OFF
+            # Non-UI caller after boot MUST NOT be able to arm ONCE (1) or ALWAYS (2) or invalid (-1 / 99)
+            for bad_v in (1, 2, 0xFFFFFFFF, 3, 99):
+                vq.run_thumb(g, set_mode_va, MAIN_SP, {RET_TRAP}, h, r0=0, r1=bad_v, lr=RET_TRAP)
+                assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_OFF, \
+                    f"Non-UI / malformed shto_set_mode({bad_v}) armed state unexpectedly!"
+            # With UI open: arm ALWAYS, verify invalid value clamps to OFF, re-arm ALWAYS, then reset to default (0)
+            vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)
+            send_ui_key(g, h, 0)
+            vq.run_thumb(g, set_mode_va, MAIN_SP, {RET_TRAP}, h, r0=0, r1=2, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            vq.run_thumb(g, set_mode_va, MAIN_SP, {RET_TRAP}, h, r0=0, r1=99, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_OFF
+            vq.run_thumb(g, set_mode_va, MAIN_SP, {RET_TRAP}, h, r0=0, r1=2, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
+            vq.run_thumb(g, set_mode_va, MAIN_SP, {RET_TRAP}, h, r0=0, r1=0, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_OFF
+            send_ui_key(g, h, K_Q_MENU, expect_rv=1)
+            send_ui_key(g, h, 0, expect_rv=0)
+            st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1)
+            fire_poff_site(g, h, VA_POFF_S4_BL)
+            assert len(st["enqueued"]) == 0 and st["save_calls"] == [8]
+            print("[PASS] QEMU Test 2E (Persistent ALWAYS Across Reboots + S6 Guard + AutoSleep/Reversal + Hot-Reload + Downgrade + Input Guards): verified")
 
         # ------------------------------------------------------------------
         # Test 3: Physical Switch Corroboration (0x08CA96AC) + Auto-Sleep + Forced S6 (0x40) + S6 Close
@@ -861,7 +1032,7 @@ def main() -> None:
             s_state_va = rec["load_base"] + s_state_off
 
             def trigger_deinit_mid(g_: vq.GDB) -> None:
-                g_.wmem(s_state_va, struct.pack("<I", 3))
+                g_.wmem(s_state_va, struct.pack("<I", SHTO_ST_DEINIT))
                 g_.wmem(VA_MSHUT_SLOTS, b"\x00" * (8 * 16))
 
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, on_mid_close_yield=trigger_deinit_mid)

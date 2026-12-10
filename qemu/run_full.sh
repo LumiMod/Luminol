@@ -26,24 +26,28 @@ fi
 if [ ! -f "$FLASH" ] || [ ! -f "$LOADER1" ] || [ ! -f "$PROGRAM" ]; then
     python3 "$here/mk_flash_from_upd.py" --in "$UPD" -o "$FLASH" --export-dir "$WORK_DIR"
 elif [ -f "$UPD" ]; then
-    python3 -c "import sys; from pathlib import Path; sys.path.insert(0, '$root/tools'); from qemu_common import ensure_pvc03v_flash; ensure_pvc03v_flash(Path('$UPD'), Path('$WORK_DIR'))"
+    python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from qemu_common import ensure_pvc03v_flash
+ensure_pvc03v_flash(Path(sys.argv[2]), Path(sys.argv[3]))
+' "$root/tools" "$UPD" "$WORK_DIR"
 fi
 
 if [ $# -ge 1 ]; then
-    serial_arg="-serial file:$1"
-    monitor_arg="-monitor none"
+    set -- -serial "file:$1" -monitor none
 else
-    serial_arg="-serial mon:stdio"
-    monitor_arg=""
+    set -- -serial mon:stdio
 fi
 
 qmp=${PVC03V_QMP:-/tmp/pvc03v.qmp}
 if [ "$qmp" != "0" ]; then
-    monitor_arg="$monitor_arg -qmp unix:$qmp,server,nowait"
+    set -- "$@" -qmp "unix:$qmp,server,nowait"
 fi
 vnc=${PVC03V_VNC:-0}
 if [ "$vnc" != "0" ]; then
-    monitor_arg="$monitor_arg -vnc $vnc"
+    set -- "$@" -vnc "$vnc"
 fi
 
 PVC03V_BOOT=loader1 \
@@ -57,6 +61,6 @@ PVC03V_SKIP_SVC_WAIT="${PVC03V_SKIP_SVC_WAIT:-1}" \
 exec "$QEMU" \
     -M pvc03v -smp 4 \
     -kernel "$LOADER1" \
-    -device loader,file="$PROGRAM",addr=0x86280000 \
+    -device "loader,file=$PROGRAM,addr=0x86280000" \
     -display none \
-    $serial_arg $monitor_arg
+    "$@"

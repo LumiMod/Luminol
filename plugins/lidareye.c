@@ -37,6 +37,7 @@
 
 #define FOURCC_LEYE               0x4559454Cu /* "LEYE" */
 #define VA_POWER_OFF_DRAM_SLEEP   0x0644F9BEu
+#define VA_RTOS_SYSTIM_MS         0x08AB6394u
 
 /* Verified MC801 V2.90 03_program.bin & EEPROM RAM addresses */
 #define VA_CAM_CTL_DISPATCH       0x065D2710u /* Target of 05_postboot1 stub 0x07311CF0 */
@@ -98,11 +99,13 @@ static const ModelLitSlot k_model_lit_slots[5] = {
 /* ============================================================================
  * Relocatable Plugin State (.bss — zero heap, zero external libc deps)
  * ============================================================================ */
-static const S5CoreApi *s_api            = 0;
-static S5HookId         s_hk_lidar       = S5_HOOK_INVALID_ID;
+static const S5SysSvc   *s_sys            = 0;
+static const S5HookSvc  *s_hook           = 0;
+static const S5UiSvc    *s_ui             = 0;
+static const S5SchedSvc *s_sched          = 0;
+static S5HookId          s_hk_lidar       = S5_HOOK_INVALID_ID;
 static lidar_ptp_fn     s_next_lidar     = 0;
-static S5HookId         s_hk_power_off   = S5_HOOK_INVALID_ID;
-static power_off_fn     s_next_power_off = 0;
+static S5SchedHandle    s_pb5_timer      = S5_SCHED_INVALID_HANDLE;
 
 /* User switches (persisted via Luminol unified A/B KV) */
 static int32_t          s_enable_lidar   = 1; /* Unlock PTP 0x03010031 / 0x03010032 */
@@ -125,8 +128,8 @@ static uint16_t         s_last_cmd_id    = 0u;
 static int wr_u32_data_verified(uint32_t va, uint32_t val) {
     s5_mmio_wr32(va, val);
     s5_dmb_sy();
-    if (s_api && s_api->dcache_clean_inv)
-        s_api->dcache_clean_inv(va, 4u);
+    if (s_sys && s_sys->dcache_clean_inv)
+        s_sys->dcache_clean_inv(va, 4u);
     return (s5_mmio_rd32(va) == val) ? 1 : 0;
 }
 
@@ -166,8 +169,8 @@ static void eye_apply_model_spoof(int enable) {
         }
     }
 
-    if (enable && s_api && s_api->dcache_clean)
-        s_api->dcache_clean((uint32_t)(uintptr_t)s_fake_model_blk, (uint32_t)sizeof(s_fake_model_blk));
+    if (enable && s_sys && s_sys->dcache_clean)
+        s_sys->dcache_clean((uint32_t)(uintptr_t)s_fake_model_blk, (uint32_t)sizeof(s_fake_model_blk));
 
     uint8_t active = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
@@ -198,26 +201,20 @@ static int eye_hook_lidar_ptp(uint32_t ptp_id, const uint8_t *payload, uint32_t 
         return s_next_lidar ? s_next_lidar(ptp_id, payload, payload_len) : 0;
     }
 
-    uint32_t params[2] = { 0u, 0u };
-    const void *send_ptr = 0;
-    uint32_t send_len = 0u;
-
-    if (payload && payload_len > 0u) {
-        if (payload_len < need_bytes) {
-            s_last_cmd_id = (uint16_t)cmd_id;
-            s_last_cam_rc = 2; /* Invalid parameter length */
-            return 0;
-        }
-        params[0] = s5_rd_u32le(payload);
-        if (need_bytes == 8u)
-            params[1] = s5_rd_u32le(payload + 4u);
-        send_ptr = params;
-        send_len = need_bytes;
+    if (!payload || payload_len < need_bytes) {
+        s_last_cmd_id = (uint16_t)cmd_id;
+        s_last_cam_rc = 2; /* Invalid parameter length */
+        return 0;
     }
+
+    uint32_t params[2] = { 0u, 0u };
+    params[0] = s5_rd_u32le(payload);
+    if (need_bytes == 8u)
+        params[1] = s5_rd_u32le(payload + 4u);
 
     uint32_t msg_hdr[2] = { CAM_CTL_CAT_FOCUS, cmd_id };
     cam_ctl_fn dispatch = (cam_ctl_fn)(uintptr_t)(VA_CAM_CTL_DISPATCH | 1u);
-    int rc = dispatch(msg_hdr, send_ptr, send_len);
+    int rc = dispatch(msg_hdr, params, need_bytes);
 
     s_last_cmd_id = (uint16_t)cmd_id;
     s_last_p0     = params[0];
@@ -227,15 +224,18 @@ static int eye_hook_lidar_ptp(uint32_t ptp_id, const uint8_t *payload, uint32_t 
 }
 
 static void eye_ensure_pb5_ready(void) {
-    if (!s_api || s_deinited) return;
+    if (!s_hook || s_deinited) return;
     if (eye_verify_pb5_anchors() != 4u) return;
 
-    /* Install BL hook at 0x07F6163E once stock instruction is resident in RAM */
-    if (!s_pb5_hooked && s5_mmio_rd32(VA_PB5_LIDAR_CALLSITE) == PB5_LIDAR_CALLSITE_STOCK) {
-        if (s_api->hook_bl(VA_PB5_LIDAR_CALLSITE, (void *)eye_hook_lidar_ptp,
-                           &s_hk_lidar, (void **)&s_next_lidar) == S5_HOOK_OK) {
+    /* Install BL hook at 0x07F6163E once stock instruction is resident in RAM
+     * (aligned halfword reads: 0x07F6163E is 4n+2 aligned!) */
+    const volatile uint16_t *pc = (const volatile uint16_t *)(uintptr_t)VA_PB5_LIDAR_CALLSITE;
+    uint32_t insn = (uint32_t)pc[0] | ((uint32_t)pc[1] << 16);
+    if (!s_pb5_hooked && insn == PB5_LIDAR_CALLSITE_STOCK) {
+        if (s_hook->hook_bl(VA_PB5_LIDAR_CALLSITE, (void *)eye_hook_lidar_ptp,
+                            &s_hk_lidar, (void **)&s_next_lidar) == S5_HOOK_OK) {
             s_pb5_hooked = 1u;
-            s_api->log_str("[lidareye] 09_postboot5 LiDAR PTP hook active @ 0x07F6163E\n");
+            if (s_sys) s_sys->log_str("[lidareye] 09_postboot5 LiDAR PTP hook active @ 0x07F6163E\n");
         }
     }
 
@@ -247,21 +247,23 @@ static void eye_ensure_pb5_ready(void) {
  * Lifecycle Teardown (DevLink Hot-Unload deinit + Warm-Reboot dram_sleep)
  * ============================================================================ */
 
-static void eye_restore_all(void) {
-    s_deinited = 1u;
-    eye_apply_model_spoof(0);
-    if (s_api && s_hk_lidar != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_lidar);
-        s_hk_lidar   = S5_HOOK_INVALID_ID;
-        s_next_lidar = 0;
-    }
-    s_pb5_hooked = 0u;
+static void eye_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
+    if (!s_deinited && (!s_pb5_hooked || (s_spoof_s5d && s_spoof_applied != 5u)))
+        eye_ensure_pb5_ready();
 }
 
-static void eye_hook_power_off(void) {
-    power_off_fn next_fn = s_next_power_off;
-    eye_restore_all();
-    if (next_fn) next_fn();
+static void eye_restore_all_ex(s5_deinit_reason_t reason) {
+    s_deinited = 1u;
+    eye_apply_model_spoof(0);
+    /* Core already removes timers & plugin hooks before S5_DEINIT_UNLOAD and calls
+     * s5_hook_remove_all_poweroff() after S5_DEINIT_POWER_OFF; never double-remove stale IDs! */
+    s_pb5_timer  = S5_SCHED_INVALID_HANDLE;
+    s_hk_lidar   = S5_HOOK_INVALID_ID;
+    s_next_lidar = 0;
+    s_pb5_hooked = 0u;
+    if (reason == S5_DEINIT_UNLOAD && s_sys && s_sys->yield_ms)
+        s_sys->yield_ms(40u);
 }
 
 /* ============================================================================
@@ -275,18 +277,28 @@ static int32_t eye_get_i32(void *ctx) {
 static void eye_set_lidar(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     eye_ensure_pb5_ready();
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        s_api->ui_invalidate();
-        s_api->ui_toast(v ? "LidarEye 对焦通道已开启" : "已恢复原厂 S5 PTP 行为", 1500u);
+    if (s_ui && s_ui->is_open && s_ui->is_open()) {
+        s_ui->invalidate();
+        if (!v)
+            s_ui->toast("已恢复原厂 S5 PTP 行为", 1500u);
+        else if (s_pb5_hooked)
+            s_ui->toast("LidarEye 对焦通道已开启", 1500u);
+        else
+            s_ui->toast("已开启(等待 PB5 加载)", 1600u);
     }
 }
 
 static void eye_set_spoof(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     eye_ensure_pb5_ready();
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        s_api->ui_invalidate();
-        s_api->ui_toast(v ? "DC-S5D 伪装开(重插USB生效)" : "已还原DC-S5(重插USB生效)", 1600u);
+    if (s_ui && s_ui->is_open && s_ui->is_open()) {
+        s_ui->invalidate();
+        if (!v)
+            s_ui->toast("已还原DC-S5(重插USB生效)", 1600u);
+        else if (s_spoof_applied == 5u)
+            s_ui->toast("DC-S5D 伪装开(重插USB生效)", 1600u);
+        else
+            s_ui->toast("伪装待PB5就绪(锚点未齐)", 1700u);
     }
 }
 
@@ -296,10 +308,7 @@ static void eye_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
 
-    /* Self-heal lazily if 09_postboot5 finished DMA loading after s5_plugin_init */
-    if (!s_pb5_hooked || (s_spoof_s5d && s_spoof_applied != 5u))
-        eye_ensure_pb5_ready();
-
+    /* Strictly read-only inside OpenVG UI render callback (PB5 attach runs on eye_timer_cb) */
     if (!s_pb5_hooked) {
         s5_str_append(buf, &pos, cap, "待PB5就绪 锚点");
         s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
@@ -378,40 +387,48 @@ static void eye_act_reset_recheck(void *ctx) {
     s_last_cam_rc = -1;
     s_last_cmd_id = 0u;
     eye_ensure_pb5_ready();
-    if (s_api) {
-        s_api->ui_invalidate();
+    if (s_ui) {
+        s_ui->invalidate();
         if (s_pb5_hooked)
-            s_api->ui_toast("遥测已清零，LidarEye 通道就绪", 1500u);
+            s_ui->toast("遥测已清零，LidarEye 通道就绪", 1500u);
         else
-            s_api->ui_toast("等待 09_postboot5 就绪", 1500u);
+            s_ui->toast("等待 09_postboot5 就绪", 1500u);
     }
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int eye_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_api           = api;
+    s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
+    s_hook  = (const S5HookSvc  *)ctx->query_service(S5_SVC_HOOK,  1u);
+    s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
+    s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
+    const S5KvSvc *kv_svc = (const S5KvSvc *)ctx->query_service(S5_SVC_KV, 1u);
+    if (!s_sys || !s_hook || !s_ui)
+        return -1;
     s_deinited      = 0u;
     s_enable_lidar  = 1;
     s_spoof_s5d     = 1;
     s_pb5_hooked    = 0u;
     s_spoof_applied = 0u;
     s_last_cam_rc   = -1;
+    s_pb5_timer     = S5_SCHED_INVALID_HANDLE;
 
-    /* 1. Register DevLink hot-unload teardown + dram_sleep warm-reboot teardown */
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(eye_restore_all);
+    /* Pre-load persisted toggle values BEFORE touching 09_postboot5 literals so
+     * a user who disabled DC-S5D spoofing never gets transient spoof on boot. */
+    if (kv_svc && kv_svc->open_self && kv_svc->get_i32) {
+        S5KvHandle kv = kv_svc->open_self();
+        if (kv != S5_KV_INVALID_HANDLE) {
+            int32_t v = 0;
+            if (kv_svc->get_i32(kv, "_ui.1", &v) == S5_KV_OK)
+                s_enable_lidar = v ? 1 : 0;
+            if (kv_svc->get_i32(kv, "_ui.2", &v) == S5_KV_OK)
+                s_spoof_s5d = v ? 1 : 0;
+        }
     }
-    (void)api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)eye_hook_power_off,
-                           &s_hk_power_off, (void **)&s_next_power_off);
 
-    /* 2. Attach 09_postboot5 LiDAR PTP hook & optional DC-S5D model literal spoof */
-    eye_ensure_pb5_ready();
-
-    /* 3. Register Luminol L1 tab ("LidarEye") */
-    S5UiHandle l1 = api->ui_add_l1_tab("LidarEye", FOURCC_LEYE);
+    /* 1. Register Luminol L1 tab ("LidarEye") FIRST so UI failure never leaks hooks/timers! */
+    S5UiHandle l1 = s_ui->add_l1_tab("LidarEye", FOURCC_LEYE);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[7] = {
@@ -462,11 +479,39 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
 
     for (uint32_t i = 0u; i < 7u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (s_ui->register_item(l1, &items[i]) < 0)
             return -11;
     }
 
-    api->trace_push('E');
-    api->log_str("[lidareye] LidarEye [UNSTABLE/TEST] ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
+    /* 2. Attach 09_postboot5 LiDAR PTP hook & optional DC-S5D model literal spoof
+     *    (power-off teardown handled cleanly via Core ABI v3 on_deinit(S5_DEINIT_POWER_OFF)) */
+    eye_ensure_pb5_ready();
+
+    /* 2B. Lazy s5_sched timer in case 09_postboot5 arrives after on_register() */
+    if (s_sched && s_sched->add_timer)
+        s_pb5_timer = s_sched->add_timer(500u, eye_timer_cb, 0);
+
+    s_sys->trace_push('E');
+    s_sys->log_str("[lidareye] LidarEye [UNSTABLE/TEST] ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
     return 0;
+}
+
+static void eye_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    eye_restore_all_ex(reason);
+}
+
+static const S5PluginDesc g_eye_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "lidareye",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = eye_on_register,
+    .on_config_ready = 0,
+    .on_deinit       = eye_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_eye_desc;
 }

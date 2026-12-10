@@ -1,9 +1,8 @@
-/* S5_ALLOW_NEON */
 /* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3)
  *
  * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
  * using Core's managed DRAM heap (api->heap_alloc / api->heap_free: 16 MiB Bank-0
- * official DRAM slab on real HW, automatic 4.92 MiB 07_postboot3 cave fallback):
+ * official DRAM slab on real HW, automatic 4.53 MiB 07_postboot3 cave fallback):
  *   - Lazy allocation: 0 B consumed when disabled; 1,228,800 B (1.17 MiB) allocated
  *     on demand when enabled and freed immediately when switched off or hot-unloaded
  *
@@ -38,36 +37,36 @@
 #define VA_PB1_PAGE_COMPOSE_0  0x072895F8u /* BL 0x072890D8 in 05_postboot1.bin */
 #define VA_PB1_PAGE_COMPOSE_1  0x0728962Eu /* BL 0x072890D8 in 05_postboot1.bin */
 #define VA_VG_FINISH           0x065D92CAu /* vgFinish() — drain DMP jobs before CPU blend */
-#define VA_FS_PARSE_PATH       0x06426DA6u
-#define VA_FS_OPEN             0x067DC0D4u
-#define VA_FS_READ             0x06432F00u
-#define VA_FS_CLOSE            0x067DA160u
-#define FS_MODE_READ           0x0001u
 
-#define BG_IO_CHUNK_BYTES      4096u
+#define BG_IO_CHUNK_BYTES      64u
 #define BG_MODE_COUNT          10u /* 0=Off, 1=Built-in, 2..9 = 01.S5B..08.S5B */
 #define BG_OPACITY_COUNT       4u
 
-typedef void     (*page_compose_fn)(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3);
-typedef void     (*vg_finish_fn)(void);
-typedef uint32_t (*fs_parse_fn)(const char *path, uint32_t *out_drv, const char **out_rel, uint16_t *out_flag);
-typedef uint32_t (*fs_open_fn)(uint32_t drv, uint32_t *out_fd, const char *rel, uint32_t mode);
-typedef uint32_t (*fs_read_fn)(uint32_t fd, void *buf, uint32_t flags, uint32_t len, uint32_t z, uint32_t *out_stat);
-typedef uint32_t (*fs_close_fn)(uint32_t fd, uint32_t flags);
+typedef void (*page_compose_fn)(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3);
+typedef void (*vg_finish_fn)(void);
 
-/* Compact relocatable state (~4.2 KiB .bss total — Zero-libc; 64B L1 D-Cache line aligned DMA) */
-static const S5CoreApi *s_api = 0;
-static uint8_t          s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
+/* Compact relocatable state (Zero-Shim Native ABI v3; 64B L1 D-Cache line aligned DMA) */
+static const S5SysSvc   *s_sys   = 0;
+static const S5HookSvc  *s_hook  = 0;
+static const S5HeapSvc  *s_heap  = 0;
+static const S5FsSvc    *s_fs    = 0;
+static const S5SchedSvc *s_sched = 0;
+static const S5UiSvc    *s_ui    = 0;
+static uint8_t           s_io_buf[BG_IO_CHUNK_BYTES] __attribute__((aligned(64)));
 
 static S5HookId         s_hk_comp0   = S5_HOOK_INVALID_ID;
 static S5HookId         s_hk_comp1   = S5_HOOK_INVALID_ID;
+static S5SchedHandle    s_heal_timer = S5_SCHED_INVALID_HANDLE;
 static page_compose_fn  s_next_comp0 = 0;
 static page_compose_fn  s_next_comp1 = 0;
+static uint32_t         s_stock_comp0_insn = 0u;
+static uint32_t         s_stock_comp1_insn = 0u;
 
 /* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via S5_UI_FLAG_PERSIST) */
 static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
 static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
 static uint8_t          s_bg_ready    = 0u;
+static uint8_t          s_bg_pending  = 0u;
 static uint16_t        *s_bg_buf      = 0; /* 1.17 MiB RGB565 buffer from Core managed DRAM heap */
 
 /* Live frame-time & hit telemetry (observable in UI + DevLink MEM_READ) */
@@ -130,10 +129,11 @@ static inline uint16_t pack_rgb565(uint32_t r, uint32_t g, uint32_t b) {
 }
 
 static inline void dcache_inv_row(uint32_t addr, uint32_t bytes) {
+    /* Use DCCIMVAC (clean+invalidate) defensively so partial edge lines are never lost */
     uint32_t p = addr & ~63u;
     uint32_t end = (addr + bytes + 63u) & ~63u;
     for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 }
 
 static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
@@ -147,25 +147,27 @@ static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
  * Core-Managed DRAM Wallpaper Storage (960x640 RGB565 = 1.17 MiB, lazy alloc)
  * ============================================================================ */
 
-static int bg_has_heap(void) {
-    return (s_api &&
-            s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_get_stats) + sizeof(s_api->heap_get_stats)) &&
-            s_api->heap_alloc && s_api->heap_free && s_api->heap_get_stats) ? 1 : 0;
-}
-
 static int bg_ensure_buf(void) {
     if (s_bg_buf) return 1;
-    if (!bg_has_heap()) return 0;
-    s_bg_buf = (uint16_t *)s_api->heap_alloc(BG_BYTES, 128u);
+    if (!s_heap || !s_heap->alloc) return 0;
+    s_bg_buf = (uint16_t *)s_heap->alloc(BG_BYTES, 128u);
     return (s_bg_buf != 0) ? 1 : 0;
 }
+
+static volatile uint32_t s_draw_in_flight = 0u;
 
 static void bg_release_buf(void) {
     s_bg_ready = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_bg_buf && bg_has_heap()) {
-        s_api->heap_free(s_bg_buf);
+    for (uint32_t w = 0u; __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) != 0u && w < 200u; ++w) {
+        if (s_sys && s_sys->yield_ms) s_sys->yield_ms(1u);
+    }
+    if (s_bg_buf && __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) == 0u &&
+        s_heap && s_heap->free) {
+        uint16_t *p = s_bg_buf;
         s_bg_buf = 0;
+        __asm__ volatile("dmb sy" ::: "memory");
+        s_heap->free(p);
     }
 }
 
@@ -178,32 +180,30 @@ static int bg_render_builtin(void) {
     uint32_t idx = 0u;
     for (uint32_t y = 0u; y < BG_H; ++y) {
         uint32_t gy = (y * 255u) / (BG_H - 1u);
+        uint32_t gy2 = gy * 2u;
+        uint32_t inv_gy3 = (255u - gy) * 3u;
+        uint32_t y_grid = ((y & 31u) == 0u) ? 14u : 0u;
         for (uint32_t x = 0u; x < BG_W; ++x) {
-            uint32_t gx = (x * 255u) / (BG_W - 1u);
-            uint32_t warm = (gx * 3u + gy * 2u) / 5u;
-            uint32_t cool = ((255u - gx) * 2u + (255u - gy) * 3u) / 5u;
-            uint32_t grid = (((x & 31u) == 0u) || ((y & 31u) == 0u)) ? 14u : 0u;
-            uint32_t r = 18u + (warm * 175u) / 255u + grid;
-            uint32_t g = 22u + (warm * 112u) / 255u + (cool * 40u) / 255u + grid;
-            uint32_t b = 36u + (cool * 155u) / 255u + grid;
+            uint32_t gx = (x * 273u) >> 10; /* exact ~x*255/959 without inner-loop udiv */
+            if (gx > 255u) gx = 255u;
+            uint32_t warm = ((gx * 3u + gy2) * 51u) >> 8; /* /5 via *51>>8 */
+            uint32_t cool = (((255u - gx) * 2u + inv_gy3) * 51u) >> 8;
+            uint32_t grid = y_grid ? 14u : (((x & 31u) == 0u) ? 14u : 0u);
+            uint32_t r = 18u + ((warm * 175u) >> 8) + grid;
+            uint32_t g = 22u + ((warm * 112u + cool * 40u) >> 8) + grid;
+            uint32_t b = 36u + ((cool * 155u) >> 8) + grid;
             dst[idx++] = pack_rgb565(r, g, b);
         }
     }
-    if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
+    if (s_sys) s_sys->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
     s_bg_ready = 1u;
     return 0;
 }
 
 static int bg_load_sd_slot(uint32_t slot_1_to_8) {
-    fs_parse_fn f_parse = (fs_parse_fn)(uintptr_t)(VA_FS_PARSE_PATH | 1u);
-    fs_open_fn  f_open  = (fs_open_fn)(uintptr_t)(VA_FS_OPEN | 1u);
-    fs_read_fn  f_read  = (fs_read_fn)(uintptr_t)(VA_FS_READ | 1u);
-    fs_close_fn f_close = (fs_close_fn)(uintptr_t)(VA_FS_CLOSE | 1u);
-
+    if (!s_fs || !s_fs->open || !s_fs->read || !s_fs->close) return -10;
     char path[20];
-    uint32_t drv = 0u, fd = 0u;
-    const char *rel = 0;
-    uint16_t flag = 0u;
+    uint32_t fd = 0u;
     int opened = 0;
 
     for (uint32_t d = 0u; d < 2u; ++d) {
@@ -214,62 +214,42 @@ static int bg_load_sd_slot(uint32_t slot_1_to_8) {
         path[7]  = (char)('0' + slot_1_to_8);
         path[8]  = '.'; path[9]  = 'S';  path[10] = '5';
         path[11] = 'B'; path[12] = '\0';
-        if (f_parse(path, &drv, &rel, &flag) == 0u &&
-            f_open(drv, &fd, rel, FS_MODE_READ) == 0u) {
+        if (s_fs->open(path, S5_FOPEN_READ, &fd) == 0) {
             opened = 1;
             break;
         }
     }
     if (!opened) return -10;
 
-    if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, BG_IO_CHUNK_BYTES);
-    uint32_t stat[2] = { 0u, 0u };
-    if (f_read(fd, s_io_buf, 0u, BG_IO_CHUNK_BYTES, 0u, stat) != 0u || stat[1] < 16u) {
-        f_close(fd, 0u);
+    uint32_t got = s_fs->read(fd, s_io_buf, 16u);
+    if (got < 16u) {
+        s_fs->close(fd);
         return -2;
     }
-    if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, stat[1]);
 
     uint32_t magic = rd_u32le(s_io_buf + 0u);
     uint16_t w     = rd_u16le(s_io_buf + 4u);
     uint16_t h     = rd_u16le(s_io_buf + 6u);
     uint32_t fmt   = rd_u32le(s_io_buf + 8u);
     if (magic != S5_BG_FILE_MAGIC || fmt != S5_BG_FMT_RGB565 || w != BG_W || h != BG_H) {
-        f_close(fd, 0u);
+        s_fs->close(fd);
         return -3;
     }
 
     if (!bg_ensure_buf()) {
-        f_close(fd, 0u);
+        s_fs->close(fd);
         s_bg_ready = 0u;
         return -11;
     }
 
     uint8_t *dst = (uint8_t *)s_bg_buf;
-    uint32_t first_px = stat[1] - 16u;
-    if (first_px > BG_BYTES) first_px = BG_BYTES;
-    for (uint32_t i = 0u; i < first_px; ++i)
-        dst[i] = s_io_buf[16u + i];
-    uint32_t copied = first_px;
-
-    while (copied < BG_BYTES) {
-        uint32_t rem = BG_BYTES - copied;
-        uint32_t want = (rem > BG_IO_CHUNK_BYTES) ? BG_IO_CHUNK_BYTES : rem;
-        if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, want);
-        stat[0] = 0u; stat[1] = 0u;
-        if (f_read(fd, s_io_buf, 0u, want, 0u, stat) != 0u || stat[1] == 0u)
-            break;
-        if (s_api) s_api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_buf, stat[1]);
-        uint32_t take = (stat[1] > rem) ? rem : stat[1];
-        for (uint32_t i = 0u; i < take; ++i)
-            dst[copied + i] = s_io_buf[i];
-        copied += take;
-    }
-    f_close(fd, 0u);
+    /* Single streaming read into 128B-aligned heap buffer -> hits Core 64 KiB zero-copy DMA! */
+    uint32_t copied = s_fs->read(fd, dst, BG_BYTES);
+    s_fs->close(fd);
 
     if (copied < BG_BYTES) return -5;
 
-    if (s_api) s_api->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
+    if (s_sys) s_sys->dcache_clean((uint32_t)(uintptr_t)dst, BG_BYTES);
     s_bg_ready = 1u;
     return 0;
 }
@@ -423,7 +403,7 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     int eligible = 0;
 
     if (s_bg_mode > 0 && s_bg_ready && s_bg_buf != 0 && page >= 0x06000000u && page < 0x40000000u &&
-        (page & 3u) == 0u && !(s_api && s_api->ui_is_open && s_api->ui_is_open())) {
+        (page & 3u) == 0u && !(s_ui && s_ui->is_open && s_ui->is_open())) {
         /* Auto-disable when LVF/EVF (disp_idx != 0) or non-960x640 viewport (EVF 1024x768, HDMI) is active */
         uint32_t disp_idx = *(const volatile uint32_t *)(uintptr_t)VA_DISP_ACTIVE_IDX;
         uint32_t vis_w    = *(const volatile uint32_t *)(uintptr_t)(page + 0x18u);
@@ -452,17 +432,27 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     if (!eligible)
         return;
 
+    (void)__sync_add_and_fetch(&s_draw_in_flight, 1u);
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (!s_bg_ready || !s_bg_buf) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
+        return;
+    }
+
     uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     vg_finish_fn f_finish = (vg_finish_fn)(uintptr_t)(VA_VG_FINISH | 1u);
     f_finish();
     uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
     uint32_t fb_nc = 0x80000000u | fb_low;
-    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc))
+    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc)) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
         return; /* Transparent frame (e.g. LiveView), never blend */
+    }
 
     blend_official_menu_fb(fb_low);
     uint32_t t2 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
 
     s_last_finish_ms = t1 - t0;
     s_last_blend_ms  = t2 - t1;
@@ -477,15 +467,50 @@ static void hook_page_compose_1(uint32_t page, uint32_t a1, uint32_t a2, uint32_
 }
 
 static void ensure_pb1_hooks(void) {
-    if (!s_api) return;
-    if (s_hk_comp0 == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB1_PAGE_COMPOSE_0,
-                             (void *)hook_page_compose_0, &s_hk_comp0, (void **)&s_next_comp0);
+    if (!s_hook) return;
+    /* Self-heal if 05_postboot1 was reloaded by firmware and overwrote our BL hooks
+     * (use aligned halfword reads: VA_PB1_PAGE_COMPOSE_1 = 0x0728962E is 4n+2 aligned!) */
+    const volatile uint16_t *p0 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_0;
+    const volatile uint16_t *p1 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_1;
+    uint32_t cur0 = (uint32_t)p0[0] | ((uint32_t)p0[1] << 16);
+    uint32_t cur1 = (uint32_t)p1[0] | ((uint32_t)p1[1] << 16);
+    if (s_hk_comp0 != S5_HOOK_INVALID_ID && s_stock_comp0_insn != 0u && cur0 == s_stock_comp0_insn) {
+        (void)s_hook->hook_remove(s_hk_comp0);
+        s_hk_comp0   = S5_HOOK_INVALID_ID;
+        s_next_comp0 = 0;
     }
-    if (s_hk_comp1 == S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_bl(VA_PB1_PAGE_COMPOSE_1,
-                             (void *)hook_page_compose_1, &s_hk_comp1, (void **)&s_next_comp1);
+    if (s_hk_comp1 != S5_HOOK_INVALID_ID && s_stock_comp1_insn != 0u && cur1 == s_stock_comp1_insn) {
+        (void)s_hook->hook_remove(s_hk_comp1);
+        s_hk_comp1   = S5_HOOK_INVALID_ID;
+        s_next_comp1 = 0;
     }
+    if (s_hk_comp0 == S5_HOOK_INVALID_ID && cur0 != 0u) {
+        if (s_stock_comp0_insn == 0u) s_stock_comp0_insn = cur0;
+        (void)s_hook->hook_bl(VA_PB1_PAGE_COMPOSE_0,
+                              (void *)hook_page_compose_0, &s_hk_comp0, (void **)&s_next_comp0);
+    }
+    if (s_hk_comp1 == S5_HOOK_INVALID_ID && cur1 != 0u) {
+        if (s_stock_comp1_insn == 0u) s_stock_comp1_insn = cur1;
+        (void)s_hook->hook_bl(VA_PB1_PAGE_COMPOSE_1,
+                              (void *)hook_page_compose_1, &s_hk_comp1, (void **)&s_next_comp1);
+    }
+}
+
+static int bg_apply_current(void);
+
+static void bg_deferred_load_job(void *ctx) {
+    (void)ctx;
+    if (s_bg_pending && s_bg_mode > 0) {
+        s_bg_pending = 0u;
+        if (bg_apply_current() != 0)
+            s_bg_mode = 0;
+    }
+}
+
+static void bg_heal_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
+    if (s_bg_mode > 0 && s_bg_ready)
+        ensure_pb1_hooks();
 }
 
 static int bg_apply_current(void) {
@@ -502,20 +527,25 @@ static int bg_apply_current(void) {
     return rc;
 }
 
-static void menubg_on_deinit(void) {
-    s_bg_mode  = 0;
-    s_bg_ready = 0u;
+static void menubg_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    s_bg_mode    = 0;
+    s_bg_ready   = 0u;
+    s_bg_pending = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_api) {
-        if (s_hk_comp0 != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_hk_comp0);
-            s_hk_comp0 = S5_HOOK_INVALID_ID;
-        }
-        if (s_hk_comp1 != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_hk_comp1);
-            s_hk_comp1 = S5_HOOK_INVALID_ID;
-        }
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM state reset only —
+     * NEVER call hook_remove, del_timer, yield_ms, or s_heap->free()! */
+    if (reason == S5_DEINIT_POWER_OFF) {
+        s_heal_timer = S5_SCHED_INVALID_HANDLE;
+        s_hk_comp0   = S5_HOOK_INVALID_ID;
+        s_hk_comp1   = S5_HOOK_INVALID_ID;
+        s_bg_buf     = 0;
+        return;
     }
+    /* On S5_DEINIT_UNLOAD, Core already removed timers & hooks owned by menu_bg! */
+    s_heal_timer = S5_SCHED_INVALID_HANDLE;
+    s_hk_comp0   = S5_HOOK_INVALID_ID;
+    s_hk_comp1   = S5_HOOK_INVALID_ID;
     bg_release_buf();
 }
 
@@ -530,13 +560,37 @@ static int32_t bg_get_i32(void *ctx) {
 static void bg_set_mode(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v >= (int32_t)BG_MODE_COUNT) v = (int32_t)(BG_MODE_COUNT - 1u);
+    int32_t prev = *(int32_t *)ctx;
     *(int32_t *)ctx = v;
+
+    /* Boot-time KV replay (UI closed): defer 1.17 MiB SD/CPU wallpaper load off s5_devkit_main! */
+    if (s_ui && s_ui->is_open && !s_ui->is_open()) {
+        if (v <= 0) {
+            s_bg_pending = 0u;
+            bg_release_buf();
+        } else {
+            ensure_pb1_hooks();
+            s_bg_pending = 1u;
+        }
+        return;
+    }
+
+    s_bg_pending = 0u;
     int rc = bg_apply_current();
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
-        s_api->ui_invalidate();
-        if (rc == 0 && v > 0) s_api->ui_toast("退出回到官方菜单即生效", 1500u);
-        else if (rc == -10)   s_api->ui_toast("未找到 A:\\BG\\0X.S5B", 1500u);
-        else if (rc != 0)     s_api->ui_toast("壁纸格式无效(需960x640 RGB565)", 1500u);
+    if (rc != 0) {
+        /* Revert failed slot so UI & KV never persist a broken/missing wallpaper */
+        *(int32_t *)ctx = prev;
+        if (prev > 0) {
+            if (bg_apply_current() != 0)
+                *(int32_t *)ctx = 0;
+        }
+    }
+    if (s_ui && s_ui->is_open && s_ui->is_open()) {
+        s_ui->invalidate();
+        if (rc == 0 && v > 0) s_ui->toast("退出回到官方菜单即生效", 1500u);
+        else if (rc == -10)   s_ui->toast("未找到 A:\\BG\\0X.S5B", 1500u);
+        else if (rc == -11)   s_ui->toast("动态内存池不足(需1.17MB)", 1600u);
+        else if (rc != 0)     s_ui->toast("壁纸格式无效(需960x640 RGB565)", 1500u);
     }
 }
 
@@ -544,17 +598,17 @@ static void bg_set_opacity(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v >= (int32_t)BG_OPACITY_COUNT) v = (int32_t)(BG_OPACITY_COUNT - 1u);
     *(int32_t *)ctx = v;
-    if (s_api) s_api->ui_invalidate();
+    if (s_ui) s_ui->invalidate();
 }
 
 static void bg_act_reload(void *ctx) {
     (void)ctx;
     int rc = bg_apply_current();
-    if (s_api) {
-        s_api->ui_invalidate();
-        if (rc == 0) s_api->ui_toast(s_bg_ready ? "官方菜单壁纸已重载" : "已恢复原厂纯黑菜单", 1500u);
-        else if (rc == -10) s_api->ui_toast("未找到对应壁纸文件", 1500u);
-        else s_api->ui_toast("壁纸加载失败", 1500u);
+    if (s_ui) {
+        s_ui->invalidate();
+        if (rc == 0) s_ui->toast(s_bg_ready ? "官方菜单壁纸已重载" : "已恢复原厂纯黑菜单", 1500u);
+        else if (rc == -10) s_ui->toast("未找到对应壁纸文件", 1500u);
+        else s_ui->toast("壁纸加载失败", 1500u);
     }
 }
 
@@ -567,9 +621,9 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
         str_append(buf, &pos, cap, "未启用 (0KB)");
         return;
     }
-    if (bg_has_heap()) {
+    if (s_heap && s_heap->get_stats) {
         S5HeapStats st;
-        s_api->heap_get_stats(&st);
+        s_heap->get_stats(&st);
         str_append(buf, &pos, cap, st.backend == S5_HEAP_BACKEND_OFFICIAL ? "D" : "C");
     }
     str_append(buf, &pos, cap, "1.17M #");
@@ -579,20 +633,20 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     str_append(buf, &pos, cap, "ms");
 }
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int menubg_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_api = api;
+    s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
+    s_hook  = (const S5HookSvc  *)ctx->query_service(S5_SVC_HOOK,  1u);
+    s_heap  = (const S5HeapSvc  *)ctx->query_service(S5_SVC_HEAP,  1u);
+    s_fs    = (const S5FsSvc    *)ctx->query_service(S5_SVC_FS,    1u);
+    s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
+    s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
+    if (!s_sys || !s_hook || !s_heap || !s_fs || !s_ui)
+        return -1;
 
-    if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) &&
-        api->register_deinit) {
-        (void)api->register_deinit(menubg_on_deinit);
-    }
-
-    ensure_pb1_hooks();
-
-    S5UiHandle l1 = api->ui_add_l1_tab("菜单美化", FOURCC_MNBG);
+    /* Register UI BEFORE installing hooks/timers so UI failure never leaks live hooks! */
+    S5UiHandle l1 = s_ui->add_l1_tab("菜单美化", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[4] = {
@@ -624,11 +678,38 @@ int s5_plugin_init(const S5CoreApi *api) {
         },
     };
     for (uint32_t i = 0u; i < 4u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (s_ui->register_item(l1, &items[i]) < 0)
             return -11;
     }
 
-    api->trace_push('B');
-    api->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Core managed DRAM heap)\n");
+    ensure_pb1_hooks();
+    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
+    if (s_sched && s_sched->add_timer)
+        s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
+
+    s_sys->trace_push('B');
+    s_sys->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");
     return 0;
+}
+
+static void menubg_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    if (s_bg_pending && s_bg_mode > 0 && s_sched && s_sched->post_deferred) {
+        (void)s_sched->post_deferred(350u, S5_SCHED_PRIO_LOW, bg_deferred_load_job, 0);
+    }
+}
+
+static const S5PluginDesc g_menubg_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "menu_bg",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = menubg_on_register,
+    .on_config_ready = menubg_on_config_ready,
+    .on_deinit       = menubg_on_deinit,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_menubg_desc;
 }

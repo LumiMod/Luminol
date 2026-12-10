@@ -1,14 +1,14 @@
 /* Power-Off Shutter Curtain Close Plugin: shutoff.s5p (strict FAT32 8.3)
  *
  * Closes the DC-S5 mechanical focal-plane rear curtain over the image sensor on
- * the NEXT physical Power Switch OFF (one-shot sensor dust protection for lens
- * swaps), using Panasonic's native stock MSHUT two-stage driver (0x0657A54E +
- * 0x0657A618) and native next-boot automatic curtain re-cock recovery (task67
- * @ 0x06705544 -> 0x06708DD8 -> 0x067AFE58).
+ * physical Power Switch OFF (one-shot or persistent every-power-off sensor dust
+ * protection for lens swaps), using Panasonic's native stock MSHUT two-stage
+ * driver (0x0657A54E + 0x0657A618) and native next-boot automatic curtain
+ * re-cock recovery (task67 @ 0x06705544 -> 0x06708DD8 -> 0x067AFE58).
  *
- * Luminol Submenu ("关机快门帘") — Minimal Single-Option Design (ZERO SD I/O):
- *   - 关机关闭快门帘 : 关 (Off, default) / 仅下一次关机 (Once — RAM-only one-shot)
- *   - 当前运行状态   : Armed status (未启用 (常开) / 待命 (仅下一次关机), highlights when armed)
+ * Luminol Submenu ("关机快门帘") — Minimal Single-Option Design (ZERO Power-Off SD I/O):
+ *   - 关机关闭快门帘 : 关 (Off) / 仅下一次关机 (Once, one-shot) / 每次关机 (Always, default, KV-persisted)
+ *   - 当前运行状态   : Armed status (未启用 (常开) / 待命 (仅下一次关机) / 常驻待命 (每次关机), highlights when armed)
  *   - 硬件安全检测   : Read-only battery voltage, calibration & MSHUT health snapshot
  *
  * Disassembly-Verified MC801 V2.90 Addresses (03_program.bin, outside all 49 redlines):
@@ -80,7 +80,7 @@
  *      driver validity (including +0x01), and DEINIT before Stage 1, before Stage 2, and before
  *      post-settle PI sampling; verifies >= 2 ms real monotonic PI warmup elapsed before trusting
  *      SW0/SW1/SW2; executes lockout-independent leaf hardware cutoff after abort drain.
- *   4. Zero-FPU, Zero-ARM-BLX, Zero-libc/heap, plugin frame stack <= 256 B, .bss < 128 B.
+ *   4. Zero-ARM-BLX, Zero-libc/heap, plugin frame stack <= 256 B, .bss < 128 B.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -102,7 +102,9 @@
 #define VA_PHYS_SW_CHECK_INSN       0x06641F6Eu /* ldrb.w r0, [r6, #0x30] */
 #define VA_LOW_BATT_GET_FN          0x0653EFEAu /* returns *(u8*)0x08A9DA70 */
 #define VA_LOW_BATT_FLAG_U8         0x08A9DA70u
-#define VA_BATT_ADC_U16             0x062A9200u /* 10 mV / count */
+#define VA_BATT_ADC_U16             0x062A9200u /* raw 10-bit SAR ADC (0..1023) body battery */
+#define VA_AC_DC_ADC_U16            0x062A9218u /* raw 10-bit SAR ADC (>963 => AC/DC coupler) */
+#define VA_GRIP_BATT_ADC_U16        0x062A922Cu /* raw 10-bit SAR ADC (0..1023) grip battery */
 #define VA_RTOS_TICK_MS_U32         0x08AB6394u /* 1 ms monotonic SYSTIM */
 
 #define VA_EEP_MSHUT_T1_U16         0x0630AE64u /* stock 512 us */
@@ -178,10 +180,11 @@
 #define POFF_REASON_UNSAFE_MASK     0x0000059Cu
 #define PHYS_PWR_SW_ON_BIT          0x00000001u /* 1 = Switch ON, 0 = Switch OFF */
 
-/* Battery ADC bounds (10 mV/count; matches cinhud.c 400..1200 validity window) */
-#define SHTO_ADC_VALID_MIN_10MV     400u        /* 4.00 V telemetry plausibility min */
-#define SHTO_MIN_VBATT_10MV         680u        /* 6.80 V minimum safe actuation threshold */
-#define SHTO_MAX_VBATT_10MV         1200u       /* 12.00 V telemetry plausibility max */
+/* Battery SAR ADC bounds (0..1023 raw 10-bit ADC @ 0x062A9200/22C; AC/DC coupler >963 @ 0x062A9218) */
+#define SHTO_ADC_VALID_MIN_10MV     400u        /* Telemetry plausibility min */
+#define SHTO_MIN_VBATT_10MV         680u        /* Minimum safe actuation ADC threshold */
+#define SHTO_MAX_VBATT_10MV         1023u       /* 10-bit SAR ADC max */
+#define SHTO_AC_DC_MIN_ADC          964u        /* AC/DC coupler present threshold (>963) */
 
 /* Calibrated timing bounds (microseconds):
  *   Stock S2W1 (0x067B0404..0x067B041A) and Timer 4/6 arm (0x067B730E) use t1_us and t2_us as
@@ -211,16 +214,29 @@
 
 #define SHTO_EV_SENTINEL            0xFFFFFFFFu
 
-/* User mode enum (strictly Off / Once — single option, RAM-only) */
+/* User mode enum (Off / Once one-shot / Always KV-persisted) */
 #define SHTO_MODE_OFF               0
 #define SHTO_MODE_ONCE              1
-#define SHTO_MODE_COUNT             2u
+#define SHTO_MODE_ALWAYS            2
+#define SHTO_MODE_COUNT             3u
 
-/* Unified atomic plugin lifecycle state (eliminates s_mode / s_poff_ran / s_deinited races) */
+/* Unified atomic plugin lifecycle state (eliminates multi-variable races):
+ *   OFF           -> idle, power-off passes straight through
+ *   ARMED_ONCE    -> armed for next physical power-off only (consumed to OFF)
+ *   ARMED_ALWAYS  -> armed for every physical power-off (persisted via Core KV;
+ *                    transitions to DONE_ALWAYS on close to block S4/S6 double-fire
+ *                    while preserving UI/KV value = SHTO_MODE_ALWAYS)
+ *   RUNNING_ONCE  -> actively executing MSHUT close (claimed from ARMED_ONCE)
+ *   RUNNING_ALWAYS-> actively executing MSHUT close (claimed from ARMED_ALWAYS)
+ *   DONE_ALWAYS   -> close attempted/finished in ALWAYS mode this boot
+ *   DEINIT        -> permanently latched on unload / dram_sleep teardown */
 #define SHTO_ST_OFF                 0u
-#define SHTO_ST_ARMED               1u
-#define SHTO_ST_RUNNING             2u
-#define SHTO_ST_DEINIT              3u
+#define SHTO_ST_ARMED_ONCE          1u
+#define SHTO_ST_ARMED_ALWAYS        2u
+#define SHTO_ST_RUNNING_ONCE        3u
+#define SHTO_ST_RUNNING_ALWAYS      4u
+#define SHTO_ST_DONE_ALWAYS         5u
+#define SHTO_ST_DEINIT              6u
 
 /* Diagnostic flags in g_shto_diag.diag_flags */
 #define SHTO_DF_WORKERS_ACTIVE_EXIT 0x00000001u
@@ -301,15 +317,18 @@ _Static_assert(sizeof(ShtoDiagState) == 36u, "ShtoDiagState ABI size mismatch");
 #define SHTO_DIAG_MAGIC             0x54485335u /* "5SHT" */
 
 /* ========================= Plugin State (< 128 B .bss) ========================= */
-static const S5CoreApi  *s_api          = 0;
+static const S5SysSvc   *s_sys          = 0;
+static const S5HookSvc  *s_hook         = 0;
+static const S5UiSvc    *s_ui           = 0;
 
 static S5HookId          s_hk_poff_s4   = S5_HOOK_INVALID_ID;
 static S5HookId          s_hk_poff_s6   = S5_HOOK_INVALID_ID;
 static poff_save_fn      s_next_poff_s4 = 0;
 static poff_save_fn      s_next_poff_s6 = 0;
 
-static volatile uint32_t s_state        = SHTO_ST_OFF;
+static volatile uint32_t s_state        = SHTO_ST_ARMED_ALWAYS;
 static volatile uint32_t s_active_cb    = 0u;
+static volatile uint32_t s_config_ready = 0u;
 
 /* Exported in .bss for QEMU / DevLink telemetry inspection */
 ShtoDiagState g_shto_diag;
@@ -317,6 +336,7 @@ ShtoDiagState g_shto_diag;
 static const char *const SHTO_MODE_LABELS[SHTO_MODE_COUNT] = {
     "关",
     "仅下一次关机",
+    "每次关机",
 };
 
 /* ========================= Safe Volatile & Formatting Helpers ========================= */
@@ -473,10 +493,27 @@ static uint32_t shto_check_power_switch_reason(uint32_t *out_reason) {
 }
 
 static int shto_battery_safe(uint16_t *out_vbatt) {
-    uint16_t vbatt    = rd_u16(VA_BATT_ADC_U16);
+    uint16_t body_adc = rd_u16(VA_BATT_ADC_U16);
+    uint16_t grip_adc = rd_u16(VA_GRIP_BATT_ADC_U16);
+    uint16_t ac_adc   = rd_u16(VA_AC_DC_ADC_U16);
     uint32_t low_batt = ((u32_void_fn)(uintptr_t)(VA_LOW_BATT_GET_FN | 1u))();
+    if (low_batt != 0u) {
+        if (out_vbatt) *out_vbatt = body_adc;
+        return 0;
+    }
+    /* External AC/DC coupler present (0x062A9218 > 963) powers camera even when body slot is empty */
+    if (ac_adc >= SHTO_AC_DC_MIN_ADC && ac_adc <= SHTO_MAX_VBATT_10MV) {
+        if (out_vbatt) *out_vbatt = ac_adc;
+        return 1;
+    }
+    /* Use body battery ADC, or grip battery ADC if grip is healthy when body slot is low/empty */
+    uint16_t vbatt = body_adc;
+    if (grip_adc >= SHTO_MIN_VBATT_10MV && grip_adc <= SHTO_MAX_VBATT_10MV &&
+        (vbatt < SHTO_MIN_VBATT_10MV || (vbatt <= SHTO_MAX_VBATT_10MV && grip_adc > vbatt))) {
+        vbatt = grip_adc;
+    }
     if (out_vbatt) *out_vbatt = vbatt;
-    if (low_batt != 0u || vbatt < SHTO_MIN_VBATT_10MV || vbatt > SHTO_MAX_VBATT_10MV)
+    if (vbatt < SHTO_MIN_VBATT_10MV || vbatt > SHTO_MAX_VBATT_10MV)
         return 0;
     return 1;
 }
@@ -513,7 +550,7 @@ static void mshut_emergency_abort(void) {
     for (uint32_t waited = 0u; waited < SHTO_ABORT_DRAIN_MS; waited += SHTO_POLL_STEP_MS) {
         if (mshut_workers_idle())
             break;
-        s_api->yield_ms(SHTO_POLL_STEP_MS);
+        s_sys->yield_ms(SHTO_POLL_STEP_MS);
     }
 
     mshut_force_hw_leaves_off();
@@ -528,7 +565,7 @@ static uint8_t mshut_sample_switches(uint32_t *out_is_open, int *out_valid) {
 
     uint32_t elapsed = 0u;
     for (uint32_t tries = 0u; tries < SHTO_PI_MAX_RETRIES; ++tries) {
-        s_api->yield_ms(SHTO_PI_WARMUP_MS);
+        s_sys->yield_ms(SHTO_PI_WARMUP_MS);
         elapsed = (uint32_t)(rd_u32(VA_RTOS_TICK_MS_U32) - t0);
         if (elapsed >= SHTO_PI_MIN_ELAPSED_MS && elapsed < 1000u)
             break;
@@ -560,7 +597,7 @@ static uint8_t mshut_sample_switches(uint32_t *out_is_open, int *out_valid) {
 }
 
 static void shto_log_diag(void) {
-    if (!s_api || !s_api->log_str) return;
+    if (!s_sys || !s_sys->log_str) return;
     char buf[96];
     uint32_t pos = 0u;
     buf[0] = '\0';
@@ -579,17 +616,18 @@ static void shto_log_diag(void) {
     s5_str_append(buf, &pos, sizeof(buf), " fl=0x");
     str_append_hex(buf, &pos, sizeof(buf), g_shto_diag.diag_flags, 2u);
     s5_str_append(buf, &pos, sizeof(buf), "\n");
-    s_api->log_str(buf);
+    s_sys->log_str(buf);
 }
 
 /* ========================= Power-Off Shutter Close Engine ========================= */
 
 static void shto_run_power_off_close(void) {
-    if (!s_api)
+    if (!s_sys)
         return;
 
     /* Fast-path check before touching any hardware or mutating state */
-    if (s_state != SHTO_ST_ARMED)
+    uint32_t init_st = s_state;
+    if (init_st != SHTO_ST_ARMED_ONCE && init_st != SHTO_ST_ARMED_ALWAYS)
         return;
 
     uint32_t reason = 0u;
@@ -607,8 +645,28 @@ static void shto_run_power_off_close(void) {
         return;
     }
 
-    /* Atomically claim exclusive ownership: ARMED -> RUNNING (blocks S4/S6 double-fire & UI races) */
-    if (!__sync_bool_compare_and_swap(&s_state, SHTO_ST_ARMED, SHTO_ST_RUNNING))
+    /* Atomically claim exclusive ownership: ARMED_* -> RUNNING_* (blocks S4/S6 double-fire & UI races) */
+    uint32_t claimed_st = SHTO_ST_OFF;
+    uint32_t running_st = SHTO_ST_OFF;
+    for (uint32_t tries = 0u; tries < SHTO_CAS_MAX_RETRIES; ++tries) {
+        uint32_t cur = s_state;
+        if (cur == SHTO_ST_ARMED_ONCE) {
+            if (__sync_bool_compare_and_swap(&s_state, cur, SHTO_ST_RUNNING_ONCE)) {
+                claimed_st = SHTO_ST_ARMED_ONCE;
+                running_st = SHTO_ST_RUNNING_ONCE;
+                break;
+            }
+        } else if (cur == SHTO_ST_ARMED_ALWAYS) {
+            if (__sync_bool_compare_and_swap(&s_state, cur, SHTO_ST_RUNNING_ALWAYS)) {
+                claimed_st = SHTO_ST_ARMED_ALWAYS;
+                running_st = SHTO_ST_RUNNING_ALWAYS;
+                break;
+            }
+        } else {
+            return;
+        }
+    }
+    if (claimed_st == SHTO_ST_OFF)
         return;
 
     uint32_t t_start = rd_u32(VA_RTOS_TICK_MS_U32);
@@ -679,6 +737,12 @@ static void shto_run_power_off_close(void) {
     if (live_sw_rc != 0u) {
         g_shto_diag.last_reason = reason;
         g_shto_diag.last_rc     = live_sw_rc;
+        /* Switch flipped back ON during pre-actuation warmup: preserve ARMED for next real power-off */
+        if (live_sw_rc == SHTO_RC_SKIP_AUTO_OFF) {
+            shto_log_diag();
+            (void)__sync_bool_compare_and_swap(&s_state, running_st, claimed_st);
+            return;
+        }
         goto finish;
     }
     if (!shto_battery_safe(&vbatt)) {
@@ -840,7 +904,7 @@ static void shto_run_power_off_close(void) {
                 post_s2_polls = 0u;
 
                 /* Always yield at least one poll interval before testing completion */
-                s_api->yield_ms(SHTO_POLL_STEP_MS);
+                s_sys->yield_ms(SHTO_POLL_STEP_MS);
                 waited_ms += SHTO_POLL_STEP_MS;
                 continue;
             }
@@ -852,13 +916,13 @@ static void shto_run_power_off_close(void) {
             }
         }
 
-        s_api->yield_ms(SHTO_POLL_STEP_MS);
+        s_sys->yield_ms(SHTO_POLL_STEP_MS);
         waited_ms += SHTO_POLL_STEP_MS;
     }
 
     /* Brief mechanical curtain settle before final coil/switch verification */
     if (done && !had_err)
-        s_api->yield_ms(SHTO_SETTLE_MS);
+        s_sys->yield_ms(SHTO_SETTLE_MS);
 
     /* Final post-retirement error & DEINIT check (catches late ev=8 or unload during settle) */
     __asm__ volatile("dmb sy" ::: "memory");
@@ -886,8 +950,10 @@ static void shto_run_power_off_close(void) {
         /* Hard electrical shutoff, then sample physical switches (strictly SW0=0, SW1=0, SW2=0) */
         mshut_force_all_outputs_off();
         sw_after = mshut_sample_switches(&open_after, &sw_after_ok);
-        if (!sw_after_ok || rd_u8(VA_MSHUT_INVALID_U8) != 0u)
+        if (!sw_after_ok || rd_u8(VA_MSHUT_INVALID_U8) != 0u) {
             had_err = 1;
+            mshut_emergency_abort();
+        }
     }
 
     g_shto_diag.last_sw_after  = sw_after;
@@ -912,8 +978,10 @@ static void shto_run_power_off_close(void) {
 
 finish:
     shto_log_diag();
-    /* Atomically release RUNNING -> OFF (preserves SHTO_ST_DEINIT if deinit occurred) */
-    (void)__sync_bool_compare_and_swap(&s_state, SHTO_ST_RUNNING, SHTO_ST_OFF);
+    /* Atomically release RUNNING_* -> OFF (for ONCE) or DONE_ALWAYS (for ALWAYS, blocking S4/S6
+     * double-fire while keeping UI/KV mode = ALWAYS). Preserves SHTO_ST_DEINIT if deinit occurred. */
+    uint32_t done_st = (claimed_st == SHTO_ST_ARMED_ALWAYS) ? SHTO_ST_DONE_ALWAYS : SHTO_ST_OFF;
+    (void)__sync_bool_compare_and_swap(&s_state, running_st, done_st);
 }
 
 /* M1 + M3 + M5 fix:
@@ -925,7 +993,8 @@ static poff_save_fn __attribute__((noinline))
 hook_poff_prepare(volatile poff_save_fn *next_slot) {
     __sync_add_and_fetch(&s_active_cb, 1u);
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_state == SHTO_ST_ARMED)
+    uint32_t st = s_state;
+    if (st == SHTO_ST_ARMED_ONCE || st == SHTO_ST_ARMED_ALWAYS)
         shto_run_power_off_close();
     __asm__ volatile("dmb sy" ::: "memory");
     poff_save_fn next = *next_slot;
@@ -970,22 +1039,22 @@ static void __attribute__((naked)) hook_poff_s6(void) {
 
 /* Init-failure rollback helper ONLY (called if S6 hook fails after S4 succeeded) */
 static void shto_rollback_init_hooks(void) {
-    if (!s_api) return;
+    if (!s_hook) return;
     int removed = 0;
     if (s_hk_poff_s4 != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_poff_s4);
+        (void)s_hook->hook_remove(s_hk_poff_s4);
         s_hk_poff_s4 = S5_HOOK_INVALID_ID;
         removed = 1;
     }
     if (s_hk_poff_s6 != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_poff_s6);
+        (void)s_hook->hook_remove(s_hk_poff_s6);
         s_hk_poff_s6 = S5_HOOK_INVALID_ID;
         removed = 1;
     }
-    if (removed && s_api->yield_ms) {
-        s_api->yield_ms(SHTO_INIT_ROLLBACK_MS);
+    if (removed && s_sys && s_sys->yield_ms) {
+        s_sys->yield_ms(SHTO_INIT_ROLLBACK_MS);
         for (uint32_t w = 0u; w < SHTO_DEINIT_DRAIN_MS && s_active_cb != 0u; w += SHTO_POLL_STEP_MS)
-            s_api->yield_ms(SHTO_POLL_STEP_MS);
+            s_sys->yield_ms(SHTO_POLL_STEP_MS);
     }
 }
 
@@ -1010,48 +1079,75 @@ static void shto_on_deinit(void) {
         if (s_active_cb == 0u)
             break;
         had_active = 1;
-        if (s_api && s_api->yield_ms)
-            s_api->yield_ms(SHTO_POLL_STEP_MS);
+        if (s_sys && s_sys->yield_ms)
+            s_sys->yield_ms(SHTO_POLL_STEP_MS);
         else
             __asm__ volatile("yield" ::: "memory");
     }
 
-    if (had_active && s_api && s_api->yield_ms)
-        s_api->yield_ms(SHTO_DEINIT_TAIL_GRACE_MS);
+    if (had_active && s_sys && s_sys->yield_ms)
+        s_sys->yield_ms(SHTO_DEINIT_TAIL_GRACE_MS);
 }
 
 /* ========================= Declarative Luminol UI Callbacks ========================= */
 
 static int32_t shto_get_mode(void *ctx) {
     (void)ctx;
-    return (s_state == SHTO_ST_ARMED) ? SHTO_MODE_ONCE : SHTO_MODE_OFF;
+    uint32_t st = s_state;
+    if (st == SHTO_ST_ARMED_ALWAYS || st == SHTO_ST_RUNNING_ALWAYS || st == SHTO_ST_DONE_ALWAYS)
+        return SHTO_MODE_ALWAYS;
+    if (st == SHTO_ST_ARMED_ONCE || st == SHTO_ST_RUNNING_ONCE)
+        return SHTO_MODE_ONCE;
+    return SHTO_MODE_OFF;
 }
 
 static void shto_set_mode(void *ctx, int32_t v) {
     (void)ctx;
-    int ui_open = (s_api && s_api->ui_is_open()) ? 1 : 0;
+    __asm__ volatile("dmb sy" ::: "memory");
+    int cfg_ready = (s_config_ready != 0u) ? 1 : 0;
+    int ui_open   = (s_ui && s_ui->is_open()) ? 1 : 0;
 
     if (v < SHTO_MODE_OFF || v >= (int32_t)SHTO_MODE_COUNT)
         v = SHTO_MODE_OFF;
 
-    /* Never allow non-UI / boot callers to arm one-shot mode */
-    if (!ui_open)
+    if (!cfg_ready) {
+        /* Boot / hot-load KV replay: ONLY persistent ALWAYS mode may arm automatically;
+         * never re-arm one-shot ONCE from stale KV! */
+        if (v != SHTO_MODE_ALWAYS)
+            v = SHTO_MODE_OFF;
+    } else if (!ui_open) {
+        /* Never allow non-UI callers after boot to arm shutter close */
         v = SHTO_MODE_OFF;
-
-    int changed = 0;
-    if (v == SHTO_MODE_ONCE) {
-        changed = __sync_bool_compare_and_swap(&s_state, SHTO_ST_OFF, SHTO_ST_ARMED) ? 1 : 0;
-    } else {
-        changed = __sync_bool_compare_and_swap(&s_state, SHTO_ST_ARMED, SHTO_ST_OFF) ? 1 : 0;
     }
 
-    if (s_api && ui_open) {
-        s_api->ui_invalidate();
+    uint32_t target_st = SHTO_ST_OFF;
+    if (v == SHTO_MODE_ONCE)
+        target_st = SHTO_ST_ARMED_ONCE;
+    else if (v == SHTO_MODE_ALWAYS)
+        target_st = SHTO_ST_ARMED_ALWAYS;
+
+    int changed = 0;
+    for (uint32_t tries = 0u; tries < SHTO_CAS_MAX_RETRIES; ++tries) {
+        uint32_t cur = s_state;
+        if (cur == SHTO_ST_RUNNING_ONCE || cur == SHTO_ST_RUNNING_ALWAYS || cur == SHTO_ST_DEINIT)
+            break;
+        if (cur == target_st)
+            break;
+        if (__sync_bool_compare_and_swap(&s_state, cur, target_st)) {
+            changed = 1;
+            break;
+        }
+    }
+
+    if (s_ui && cfg_ready && ui_open) {
+        s_ui->invalidate();
         if (changed) {
             if (v == SHTO_MODE_OFF)
-                s_api->ui_toast("关机快门帘：已关闭", 1200u);
+                s_ui->toast("关机快门帘：已关闭", 1200u);
+            else if (v == SHTO_MODE_ONCE)
+                s_ui->toast("待命：仅下一次关机闭合快门帘", 1500u);
             else
-                s_api->ui_toast("待命：仅下一次关机闭合快门帘", 1500u);
+                s_ui->toast("已启用：每次关机闭合快门帘", 1500u);
         }
     }
 }
@@ -1061,7 +1157,10 @@ static void shto_fmt_armed_state(void *ctx, char *buf, uint32_t max_len) {
     uint32_t pos = 0u;
     if (max_len < 4u) return;
     buf[0] = '\0';
-    if (s_state == SHTO_ST_ARMED)
+    uint32_t st = s_state;
+    if (st == SHTO_ST_ARMED_ALWAYS || st == SHTO_ST_RUNNING_ALWAYS || st == SHTO_ST_DONE_ALWAYS)
+        s5_str_append(buf, &pos, max_len, "常驻待命 (每次关机)");
+    else if (st == SHTO_ST_ARMED_ONCE || st == SHTO_ST_RUNNING_ONCE)
         s5_str_append(buf, &pos, max_len, "待命 (仅下一次关机)");
     else
         s5_str_append(buf, &pos, max_len, "未启用 (常开)");
@@ -1107,50 +1206,44 @@ static void shto_fmt_hw_health(void *ctx, char *buf, uint32_t max_len) {
     }
 }
 
-/* ========================= Plugin Entrypoint ========================= */
+/* ========================= Plugin Entrypoint (Native ABI v3) ========================= */
 
-__attribute__((section(".text.s5_plugin_init")))
-int s5_plugin_init(const S5CoreApi *api) {
-    if (!api || api->abi_major != S5_PLUGIN_ABI_MAJOR)
+static int shto_on_register(const S5PluginCtx *ctx) {
+    if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-
-    /* Mandatory deinit registration: fail-closed if Core lacks hot-unload/sleep teardown support */
-    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, register_deinit) + sizeof(api->register_deinit)) ||
-        !api->register_deinit) {
-        return -2;
-    }
+    s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
+    s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
+    s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
+    if (!s_sys || !s_hook || !s_ui)
+        return -1;
 
     /* Fail-closed runtime fingerprint check: verify exact MC801 V2.90 code before touching anything */
     if (!shto_verify_stock_fingerprints())
         return -3;
 
-    s_api          = api;
     s_hk_poff_s4   = S5_HOOK_INVALID_ID;
     s_hk_poff_s6   = S5_HOOK_INVALID_ID;
     s_next_poff_s4 = 0;
     s_next_poff_s6 = 0;
-    s_state        = SHTO_ST_OFF;
+    s_state        = SHTO_ST_ARMED_ALWAYS;
     s_active_cb    = 0u;
+    s_config_ready = 0u;
 
     uint8_t *dp = (uint8_t *)&g_shto_diag;
     for (uint32_t i = 0u; i < sizeof(g_shto_diag); ++i) dp[i] = 0u;
     g_shto_diag.magic = SHTO_DIAG_MAGIC;
 
-    if (api->register_deinit(shto_on_deinit) != 0)
-        return -4;
-
     /* Register Luminol UI BEFORE installing any live hooks so UI failure never publishes code! */
-    S5UiHandle l1 = api->ui_add_l1_tab("关机快门帘", FOURCC_SHTO);
+    S5UiHandle l1 = s_ui->add_l1_tab("关机快门帘", FOURCC_SHTO);
     if (l1 < 0)
         return -10;
 
     static const S5UiItemSpec items[3] = {
         {
-            /* Row 0: Single configurable option — Off / Once (RAM-only, NEVER persisted to SD!) */
             .plugin_fourcc = FOURCC_SHTO,
             .item_id       = 1u,
             .kind          = S5_UI_ENUM,
-            .flags         = S5_UI_FLAG_HIGHLIGHT_ON,
+            .flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
             .label         = "关机关闭快门帘",
             .enum_labels   = SHTO_MODE_LABELS,
             .enum_count    = SHTO_MODE_COUNT,
@@ -1158,7 +1251,6 @@ int s5_plugin_init(const S5CoreApi *api) {
             .set_val       = shto_set_mode,
         },
         {
-            /* Row 1: Armed status (value highlighted via get_val when armed; zero LIVE polling!) */
             .plugin_fourcc = FOURCC_SHTO,
             .item_id       = 2u,
             .kind          = S5_UI_INFO,
@@ -1168,7 +1260,6 @@ int s5_plugin_init(const S5CoreApi *api) {
             .format_val    = shto_fmt_armed_state,
         },
         {
-            /* Row 2: Hardware safety health snapshot (pure RAM reads, zero LIVE polling!) */
             .plugin_fourcc = FOURCC_SHTO,
             .item_id       = 3u,
             .kind          = S5_UI_INFO,
@@ -1179,27 +1270,52 @@ int s5_plugin_init(const S5CoreApi *api) {
     };
 
     for (uint32_t i = 0u; i < 3u; ++i) {
-        if (api->ui_register_item(l1, &items[i]) < 0)
+        if (s_ui->register_item(l1, &items[i]) < 0)
             return -11 - (int)i;
     }
 
-    /* Install both power-off hooks LAST, once UI is completely ready, and verify decoded
-     * original BL targets strictly match VA_POFF_SAVE_TARGET (0x06839C02). */
     const poff_save_fn expected_orig = (poff_save_fn)(uintptr_t)(VA_POFF_SAVE_TARGET | 1u);
-    if (api->hook_bl(VA_POFF_S4_SAVE_BL, (void *)hook_poff_s4,
-                     &s_hk_poff_s4, (void **)&s_next_poff_s4) != S5_HOOK_OK ||
+    if (s_hook->hook_bl(VA_POFF_S4_SAVE_BL, (void *)hook_poff_s4,
+                        &s_hk_poff_s4, (void **)&s_next_poff_s4) != S5_HOOK_OK ||
         s_next_poff_s4 != expected_orig) {
         shto_rollback_init_hooks();
         return -5;
     }
-    if (api->hook_bl(VA_POFF_S6_SAVE_BL, (void *)hook_poff_s6,
-                     &s_hk_poff_s6, (void **)&s_next_poff_s6) != S5_HOOK_OK ||
+    if (s_hook->hook_bl(VA_POFF_S6_SAVE_BL, (void *)hook_poff_s6,
+                        &s_hk_poff_s6, (void **)&s_next_poff_s6) != S5_HOOK_OK ||
         s_next_poff_s6 != expected_orig) {
         shto_rollback_init_hooks();
         return -6;
     }
 
-    api->trace_push('C');
-    api->log_str("[shutoff] Power-off shutter curtain close plugin ready (1-option, zero SD I/O)\n");
+    s_sys->trace_push('C');
+    s_sys->log_str("[shutoff] Power-off shutter curtain close plugin ready (Off/Once/Always)\n");
     return 0;
+}
+
+static void shto_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_config_ready = 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static void shto_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx; (void)reason;
+    shto_on_deinit();
+}
+
+static const S5PluginDesc g_shto_desc = {
+    .magic           = S5_PLUGIN_DESC_MAGIC,
+    .abi_major       = S5_PLUGIN_ABI_MAJOR,
+    .name            = "shutoff",
+    .flags           = S5_PLG_FLAG_NONE,
+    .on_register     = shto_on_register,
+    .on_config_ready = shto_on_config_ready,
+    .on_deinit       = shto_deinit_v3,
+};
+
+__attribute__((section(".text.s5_plugin_entry")))
+const S5PluginDesc *s5_plugin_entry(void) {
+    return &g_shto_desc;
 }

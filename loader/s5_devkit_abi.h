@@ -2,6 +2,7 @@
 #define S5_DEVKIT_ABI_H
 
 #include <stdint.h>
+#include "s5_memmap.h"
 
 /* ============================================================================
  * Lumix DC-S5 (MC801 V2.9) Clean-Slate DevKit ABI v3
@@ -11,8 +12,8 @@
  *   0x070DD000..0x070F7FFF (108 KB) : Plugin Arena 2 (pre-gate 03_program tail cave, 100% 0xFF)
  *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
- *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 2KB DMA (+0x0400)
- *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~37KB payload + ~84KB bss, official FDL font)
+ *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 14KB DMA (+0x0400)
+ *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~80KB payload + ~49KB bss, official FDL font)
  *   0x07140000..0x071BFFFF (512 KB) : Plugin Arena 1 (contiguous RWX reclaimed from 1MB Core slot tail)
  *   0x071C0000..0x071FFFFF (256 KB) : DevLink USB-C PTP RX staging buffer (exclusive, non-arena)
  *   0x07200000..0x07201FFF (  8 KB) : Reserved App/UI shared runtime state (unused, cleared at build)
@@ -21,32 +22,33 @@
  *   0x07204000..0x07204FFF (  4 KB) : Low-VA Dynamic Hook Trampoline Pool (128 x 32B slots; engine caps at 64)
  *   0x07205000..0x07266FFF (392 KB) : Plugin Arena 0 primary (total 3-segment arena = 1,012 KB RWX)
  *
- * High-VA Dynamic Hook Trampoline Pool & Media Caves (07_postboot3.bin tail — 0 bytes patched in NAND!):
- *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots; engine caps at 64)
- *   0x079FC000..0x07D7BFFF (3.50MB) : SFX 28-slot 48 kHz PCM & silence pool (0x079FC000..0x07D7BFFF)
- *   0x07D7C000..0x07EE6FFF (1.42MB) : Official-menu RGB565 wallpaper pool (0x07D7C000..0x07EE6FFF)
+ * High-VA Dynamic Hook Trampoline Pool & Shared Caves (07_postboot3.bin tail — 0 bytes patched in NAND!
+ * Canonical SSOT ownership with compile-time non-overlap assertions lives in sdk/include/s5_memmap.h):
+ *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots; engine caps at 128)
+ *   0x87A00000..0x87A5FFFF (384 KB) : s5_net Cross-CPU Shared-Memory Rings & Zero-Copy Pools
+ *   0x07A60000..0x07EE6FFF (4.53MB) : s5_heap PB3 Fallback Pool (primary heap = 16 MiB Bank-0 DRAM)
  * ============================================================================ */
 
-#define S5_SAFE_GATE_ADDR         0x070F8000u
-#define S5_LOADER_CODE_ADDR       0x070FA000u
-#define S5_BOOT_ENV_ADDR          0x070FC000u
-#define S5_LOADER_LOCK_ADDR       0x070FC100u
-#define S5_LOADER_DMA_BUF_ADDR    0x070FC400u
-#define S5_LOADER_DMA_BUF_SIZE    2048u
-#define S5_MOD_LOAD_ADDR          0x07100000u
-#define S5_MOD_MAX_SIZE           0x00040000u  /* 256 KiB Core budget (0x07100000..0x0713FFFF) */
-#define S5_APP_STATE_ADDR         0x07200000u
-#define S5_BOOT_GUARD_ADDR        0x07202000u
-#define S5_PERSIST_LOG_ADDR       0x07202040u
-#define S5_LOW_TRAMP_POOL_ADDR    0x07204000u
-#define S5_LOW_TRAMP_POOL_SIZE    0x00001000u
-#define S5_HIGH_TRAMP_POOL_ADDR   0x879F7900u
-#define S5_HIGH_TRAMP_POOL_SIZE   0x00004000u
+#define S5_SAFE_GATE_ADDR         S5_MM_SAFE_GATE_BASE
+#define S5_LOADER_CODE_ADDR       S5_MM_LOADER_CODE_BASE
+#define S5_BOOT_ENV_ADDR          S5_MM_BOOT_ENV_BASE
+#define S5_LOADER_LOCK_ADDR       (S5_MM_BOOT_ENV_BASE + 0x0100u)
+#define S5_LOADER_DMA_BUF_ADDR    (S5_MM_BOOT_ENV_BASE + 0x0400u)
+#define S5_LOADER_DMA_BUF_SIZE    14336u /* 14 KiB (0x070FC400..0x070FFBFF, inside 16 KiB BootEnv) */
+#define S5_MOD_LOAD_ADDR          S5_MM_CORE_MOD_BASE
+#define S5_MOD_MAX_SIZE           S5_MM_CORE_MOD_SIZE /* 256 KiB Core budget (0x07100000..0x0713FFFF) */
+#define S5_APP_STATE_ADDR         S5_MM_APP_STATE_BASE
+#define S5_BOOT_GUARD_ADDR        S5_MM_BOOT_GUARD_BASE
+#define S5_PERSIST_LOG_ADDR       (S5_MM_BOOT_GUARD_BASE + 0x0040u)
+#define S5_LOW_TRAMP_POOL_ADDR    S5_MM_LOW_TRAMP_BASE
+#define S5_LOW_TRAMP_POOL_SIZE    S5_MM_LOW_TRAMP_SIZE
+#define S5_HIGH_TRAMP_POOL_ADDR   S5_MM_HIGH_TRAMP_HIGH_BASE
+#define S5_HIGH_TRAMP_POOL_SIZE   S5_MM_HIGH_TRAMP_SIZE
 
 #define S5_DK_HDR_MAGIC           0x4B443553u  /* "S5DK" */
 #define S5_DK_ENV_MAGIC           0x334B4453u  /* "SDK3" */
 #define S5_DK_ABI_MAJOR           3u
-#define S5_DK_ABI_MINOR           0u
+#define S5_DK_ABI_MINOR           1u
 #define S5_BOOT_GUARD_MAGIC       0x47423553u  /* "S5BG" */
 #define S5_BOOT_GUARD_MAX_FAILS   2u
 
@@ -68,7 +70,7 @@ typedef struct {
 typedef struct {
     uint32_t magic;            /* +0x00: S5_DK_ENV_MAGIC ("SDK3") */
     uint16_t abi_major;        /* +0x04: 3 */
-    uint16_t abi_minor;        /* +0x06: 0 */
+    uint16_t abi_minor;        /* +0x06: S5_DK_ABI_MINOR (1) */
     uint32_t struct_size;      /* +0x08: sizeof(S5BootstrapEnv) */
     uint8_t  loaded;           /* +0x0C: 1 once S5_DEVKIT.BIN init succeeded */
     uint8_t  safe_mode;        /* +0x0D: 1 if boot-loop breaker tripped -> stock only */
@@ -84,7 +86,12 @@ typedef struct {
     uint32_t (*crc32)(const uint8_t *buf, uint32_t len);
     void    *dma_bounce_buf;
     uint32_t dma_bounce_size;
+    /* ABI v3.1 telemetry (appended for 100% backward compatibility via struct_size) */
+    uint32_t stage1_ms;        /* Stage-1 SD read + CRC32 + BSS zero duration in ms */
 } S5BootstrapEnv;
+
+_Static_assert(S5_LOADER_DMA_BUF_ADDR + S5_LOADER_DMA_BUF_SIZE <= S5_MOD_LOAD_ADDR,
+               "Stage-1 DMA bounce buffer overflows BootEnv into Core slot");
 
 /* 32-byte binary header at offset 0 of A:\S5_DEVKIT.BIN / B:\S5_DEVKIT.BIN */
 typedef struct {

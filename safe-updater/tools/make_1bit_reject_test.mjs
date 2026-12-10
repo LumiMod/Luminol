@@ -25,8 +25,14 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
 const PROG_BASE_LOW = 0x06280000;
+const GATE_CAVE_VA = 0x070F8000;
 const FLIP_VA = 0x063CA951; // "b:\\%se.upd" 中的 'e' (0x65 -> 0x64, XOR 0x01)
 const AES5_KEY = Buffer.from('194364775255595d04e48de2b15e5c2c', 'hex');
+// 兼容 v2.0 (5,144 B) 与 v2.1 (5,224 B) 机内 Safe-To-Flash 硬门禁底座
+const KNOWN_GATES = [
+  { id: 'v2.1', size: 5224, sha256: '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668' },
+  { id: 'v2.0', size: 5144, sha256: 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1' },
+];
 const DEFAULT_SAFE_UPDATER_V2_SHA256 = 'c276590c4cba42de5b8e36a36313a8130924399df730ea20c8423e1d54729bd3';
 const EXPECTED_1BIT_V2_CRC32 = 0x63C086EE;
 const EXPECTED_1BIT_V2_SHA256 = '5c112144236376bb26391833ae1b2fe5c99b7efa6d7a299baf2f1ed5ed1f9a4b';
@@ -190,6 +196,11 @@ function main() {
   if (sha256(prog) !== sha3In) {
     throw new Error('输入固件组件 [3] program 明文 SHA-256 与容器表不符，拒绝生成测试包');
   }
+  const gateOff = GATE_CAVE_VA - PROG_BASE_LOW;
+  const matchedGate = KNOWN_GATES.find(
+    (g) => sha256(prog.subarray(gateOff, gateOff + g.size)) === g.sha256
+  );
+  const gateTag = matchedGate ? `${matchedGate.id} (${matchedGate.size} B)` : 'unknown/stock (未识别 v2.0/v2.1 门禁)';
   const flipOff = FLIP_VA - PROG_BASE_LOW;
   if (prog[flipOff] !== 0x65) {
     throw new Error(`预期 VA 0x${FLIP_VA.toString(16)} 为 0x65 ('e')，实得 0x${prog[flipOff].toString(16)}`);
@@ -218,9 +229,10 @@ function main() {
 
   fs.writeFileSync(output, pkg);
   console.log(`已生成单 bit 救砖区拦截测试包: ${output}`);
+  console.log(`  底座门禁 : ${gateTag}`);
   console.log(`  翻转位点 : VA 0x${FLIP_VA.toString(16).toUpperCase()} (0x65 -> 0x64, XOR 0x01)`);
   console.log(`  外层 CRC32: 0x${crcNew.toString(16).toUpperCase().padStart(8, '0')}`);
-  console.log(`  文件 SHA-256: ${outSha}${inSha === DEFAULT_SAFE_UPDATER_V2_SHA256 ? ' (精确匹配 v2 预期值)' : ''}`);
+  console.log(`  文件 SHA-256: ${outSha}${inSha === DEFAULT_SAFE_UPDATER_V2_SHA256 ? ' (精确匹配 v2.0 预期值)' : ''}`);
 }
 
 main();

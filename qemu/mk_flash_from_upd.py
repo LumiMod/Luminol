@@ -135,9 +135,12 @@ def build_flash_from_upd(
         loader3 = comp_files[2].read_bytes()
         program = comp_files[3].read_bytes()
 
-        assert len(loader1) == 2 * PAGE_DATA, f"Unexpected loader1 size {len(loader1)}"
-        assert len(loader2) == 19 * PAGE_DATA, f"Unexpected loader2 size {len(loader2)}"
-        assert len(loader3) == 24 * PAGE_DATA, f"Unexpected loader3 size {len(loader3)}"
+        if len(loader1) != 2 * PAGE_DATA:
+            raise RuntimeError(f"Unexpected loader1 size {len(loader1)} (expected {2 * PAGE_DATA})")
+        if len(loader2) != 19 * PAGE_DATA:
+            raise RuntimeError(f"Unexpected loader2 size {len(loader2)} (expected {19 * PAGE_DATA})")
+        if len(loader3) != 24 * PAGE_DATA:
+            raise RuntimeError(f"Unexpected loader3 size {len(loader3)} (expected {24 * PAGE_DATA})")
 
         out = bytearray(b"\xff" * (TOTAL_PAGES * PAGE_PHYS))
 
@@ -195,17 +198,19 @@ def build_flash_from_upd(
         # Linearly place logical block L at physical block 146 + L (well within 1000-block FTL)
         for logical, buf in sorted(l_data.items()):
             pblk = RES_PHYS_BLK_START + logical
-            assert pblk < 1000, f"Resource physical block {pblk} exceeds 1000-block FTL limit"
+            if pblk >= 1000:
+                raise RuntimeError(f"Resource physical block {pblk} exceeds 1000-block FTL limit")
             boff = pblk * BLK_PHYS
             out[boff:boff + BLK_PHYS] = _encode_resource_block(bytes(buf), logical)
 
-        # 5. Apply 3 emulator bring-up shims with exact pre-patch assertions
+        # 5. Apply 3 emulator bring-up shims with exact pre-patch verification (cannot be stripped by -O)
         for off, expected, repl, desc in SHIM_PATCHES:
             got = bytes(out[off:off + len(expected)])
-            assert got == expected, (
-                f"Unexpected bytes for shim '{desc}' @ {off:#x}: "
-                f"expected {expected.hex()}, got {got.hex()}"
-            )
+            if got != expected:
+                raise RuntimeError(
+                    f"Unexpected bytes for shim '{desc}' @ {off:#x}: "
+                    f"expected {expected.hex()}, got {got.hex()}"
+                )
             out[off:off + len(repl)] = repl
 
         out_flash.parent.mkdir(parents=True, exist_ok=True)

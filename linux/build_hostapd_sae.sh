@@ -25,6 +25,24 @@ CROSS="${CROSS_COMPILE:-arm-linux-gnueabi-}"
 HOSTAPD_VER="${HOSTAPD_VER:-2.11}"
 WOLFSSL_VER="${WOLFSSL_VER:-5.7.6-stable}"
 LIBNL_VER="${LIBNL_VER:-3.11.0}"
+LIBNL_SHA256="${LIBNL_SHA256:-bb726c6d7a08b121319196215a0a2433a5c3d6a22f3c4223a2090505b03d43a6}"
+WOLFSSL_SHA256="${WOLFSSL_SHA256:-}"
+HOSTAPD_SHA256="${HOSTAPD_SHA256:-206e7c799b678572c2e3d12030238784bc4a9f82323b0156b4c9466f1498915d}"
+
+verify_sha256() {
+    local file="$1" expected="$2" label="$3"
+    local actual
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+    if [ -n "$expected" ]; then
+        if [ "$actual" != "$expected" ]; then
+            echo "ERROR: SHA-256 mismatch for $label: expected $expected, got $actual" >&2
+            exit 1
+        fi
+        echo "[PASS] Verified $label SHA-256=$actual"
+    else
+        echo "[WARN] No pinned SHA-256 for $label (actual=$actual); set *_SHA256 to enforce."
+    fi
+}
 
 command -v "${CROSS}gcc" >/dev/null 2>&1 || {
     echo "ERROR: ${CROSS}gcc not found. Install gcc-arm-linux-gnueabi or set CROSS_COMPILE." >&2
@@ -42,6 +60,7 @@ COMMON_LDFLAGS="-static -Wl,--gc-sections"
 echo "[1/3] Building static soft-float libnl-${LIBNL_VER}..."
 curl -fsSL "https://github.com/thom311/libnl/releases/download/libnl${LIBNL_VER//./_}/libnl-${LIBNL_VER}.tar.gz" \
     -o "$WORK/libnl.tar.gz"
+verify_sha256 "$WORK/libnl.tar.gz" "$LIBNL_SHA256" "libnl-${LIBNL_VER}.tar.gz"
 tar xf "$WORK/libnl.tar.gz" -C "$WORK"
 (
     cd "$WORK/libnl-${LIBNL_VER}"
@@ -57,6 +76,7 @@ tar xf "$WORK/libnl.tar.gz" -C "$WORK"
 echo "[2/3] Building static soft-float wolfSSL ${WOLFSSL_VER}..."
 curl -fsSL "https://github.com/wolfSSL/wolfssl/archive/refs/tags/v${WOLFSSL_VER}.tar.gz" \
     -o "$WORK/wolfssl.tar.gz"
+verify_sha256 "$WORK/wolfssl.tar.gz" "$WOLFSSL_SHA256" "wolfssl-v${WOLFSSL_VER}.tar.gz"
 tar xf "$WORK/wolfssl.tar.gz" -C "$WORK"
 (
     cd "$WORK/wolfssl-${WOLFSSL_VER}"
@@ -72,6 +92,7 @@ tar xf "$WORK/wolfssl.tar.gz" -C "$WORK"
 
 echo "[3/3] Building static soft-float hostapd-${HOSTAPD_VER} (WPA3-SAE + MFP + VHT)..."
 curl -fsSL "https://w1.fi/releases/hostapd-${HOSTAPD_VER}.tar.gz" -o "$WORK/hostapd.tar.gz"
+verify_sha256 "$WORK/hostapd.tar.gz" "$HOSTAPD_SHA256" "hostapd-${HOSTAPD_VER}.tar.gz"
 tar xf "$WORK/hostapd.tar.gz" -C "$WORK"
 cat > "$WORK/hostapd-${HOSTAPD_VER}/hostapd/.config" <<'EOF'
 CONFIG_DRIVER_NL80211=y

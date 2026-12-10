@@ -11,9 +11,10 @@
  *       * Full 10 MiB official osdover.bin multi-language vector glyph set (SC/TC/JA/EN)
  *         rendered natively in the same OpenVG eglSwapBuffers pass!
  *   - Complete OpenVG state save/restore (13 scalar/paint states + VG_CLEAR_COLOR + 4 matrices)
- *   - Zero FPU/VFP instructions in Core, zero malloc, zero per-frame GPU handle leaks
+ *   - SoftFP-ABI, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
+#include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
@@ -100,29 +101,34 @@
 #define S5_FDL_CLOSE_WAIT_STEP_MS    2u
 #define S5_FDL_CLOSE_WAIT_MAX_ITERS  100u        /* 200 ms bounded quiescence wait against init/render */
 #define S5_FDL_REOPEN_MAX_FAILS      6u          /* Exponential backoff cap (250ms..8000ms) */
-#define S5_FDL_SIZE_MAIN             26u         /* Style 0: Header / list labels & values */
-#define S5_FDL_SIZE_SUB              20u         /* Style 1: Sub-captions / toast / hints */
+#define S5_FDL_SIZE_MAIN             32u         /* Style 0: Header / list labels & values (real-LCD ergonomics) */
+#define S5_FDL_SIZE_SUB              24u         /* Style 1: Sub-captions / toast / paging hints */
 
-/* Design Tokens (IEEE-754 float32 bit patterns — ZERO FPU/VFP!) */
-static const uint32_t C_BLACK[4]        = { F32_0_0,     F32_0_0,     F32_0_0,     F32_1_0 };
-static const uint32_t C_DIALOG_SCRIM[4] = { F32_0_0,     F32_0_0,     F32_0_0,     0x3F3851ECu }; /* 72% black scrim */
-static const uint32_t C_DIALOG_BG[4]    = { 0x3D9E9E9Fu, 0x3DAEB0B1u, 0x3DC8C8C9u, F32_1_0 };     /* #14161A card */
-static const uint32_t C_DIVIDER[4]      = { 0x3E2E2E2Fu, 0x3E323233u, 0x3E3C3C3Du, F32_1_0 };
-static const uint32_t C_DIVIDER_HI[4]   = { 0x3E808081u, 0x3E848485u, 0x3E909091u, F32_1_0 };
-static const uint32_t C_HIGHLIGHT[4]    = { 0x3F70F0F1u, 0x3F2D2D2Eu, 0x3DA0A0A1u, F32_1_0 };
-static const uint32_t C_TAB_ACT[4]      = { 0x3E121213u, 0x3E161617u, 0x3E1E1E1Fu, F32_1_0 }; /* #24262A active rail tab */
-static const uint32_t C_TAB_PREVIEW[4]  = { 0x3DD8D8D9u, 0x3DE0E0E1u, 0x3DF0F0F1u, F32_1_0 }; /* #1B1C1E L2 preview */
-static const uint32_t C_MUTED_ICON[4]   = { 0x3EE0E0E1u, 0x3EE8E8E9u, 0x3EF4F4F5u, F32_1_0 };
-static const uint32_t C_DARK_ICON[4]    = { 0x3D404041u, 0x3D484849u, 0x3D505051u, F32_1_0 };
-static const uint32_t C_TRACK[4]        = { 0x3DF0F0F1u, 0x3DF0F0F1u, 0x3E088889u, F32_1_0 };
-static const uint32_t C_THUMB[4]        = { 0x3EF0F0F1u, 0x3EF4F4F5u, 0x3F000000u, F32_1_0 };
-static const uint32_t C_KEYCAP_BG[4]    = { 0x3E088889u, 0x3E0E0E0Fu, 0x3E161617u, F32_1_0 };
-static const uint32_t C_KEYCAP_BD[4]    = { 0x3EC0C0C1u, 0x3EC8C8C9u, 0x3ED4D4D5u, F32_1_0 };
-static const uint32_t C_TOAST_BG[4]     = { 0x3DF0F0F1u, 0x3E000000u, 0x3E141415u, 0x3F733333u };
+/* IEEE-754 float32 color constants (passed as uint32_t bit-patterns via softfp OpenVG ABI)
+ * Pure neutral charcoal hierarchy (#000000/#141414/#1F1F1F/#282828/#383838) + Panasonic Amber (#FFB316) signal */
+static const uint32_t C_BLACK[4]        = { 0x00000000u, 0x00000000u, 0x00000000u, 0x3F800000u }; /* #000000 sunken */
+static const uint32_t C_SURF[4]         = { 0x3DA0A0A1u, 0x3DA0A0A1u, 0x3DA0A0A1u, 0x3F800000u }; /* #141414 surface */
+static const uint32_t C_SURF_RAISED[4]  = { 0x3DF8F8F9u, 0x3DF8F8F9u, 0x3DF8F8F9u, 0x3F800000u }; /* #1F1F1F raised */
+static const uint32_t C_SURF_MUTED[4]   = { 0x3E20A0A1u, 0x3E20A0A1u, 0x3E20A0A1u, 0x3F800000u }; /* #282828 muted */
+static const uint32_t C_ZEBRA[4]        = { 0x3DB0B0B1u, 0x3DB0B0B1u, 0x3DB0B0B1u, 0x3F800000u }; /* #161616 even row */
+static const uint32_t C_RAIL_FOOTER[4]  = { 0x3D909091u, 0x3D909091u, 0x3D909091u, 0x3F800000u }; /* #121212 rail footer */
+static const uint32_t C_LINE[4]         = { 0x3E60E0E1u, 0x3E60E0E1u, 0x3E60E0E1u, 0x3F800000u }; /* #383838 line */
+static const uint32_t C_LINE_STRONG[4]  = { 0x3EC4C4C5u, 0x3EC4C4C5u, 0x3EC4C4C5u, 0x3F800000u }; /* #626262 ancestor bar */
+static const uint32_t C_HIGHLIGHT[4]    = { 0x3F800000u, 0x3F33B3B4u, 0x3DB0B0B1u, 0x3F800000u }; /* #FFB316 Lumix amber */
+static const uint32_t C_DIALOG_SCRIM[4] = { 0x00000000u, 0x00000000u, 0x00000000u, 0x3F3D70A4u }; /* 74% black scrim */
+static const uint32_t C_DOT_SAVED[4]    = { 0x00000000u, 0x3F58D8D9u, 0x3EE4E4E5u, 0x3F800000u }; /* #00D872 saved */
+static const uint32_t C_DOT_ERR[4]      = { 0x3F77F7F8u, 0x3E808081u, 0x3E808081u, 0x3F800000u }; /* #F74040 no SD */
+static const uint32_t C_ARROW_DIM[4]    = { 0x3E78F8F9u, 0x3E78F8F9u, 0x3E78F8F9u, 0x3F800000u }; /* #3E3E3E dim arrow */
+static const uint32_t C_ARROW_LIT[4]    = { 0x3F5CDCDDu, 0x3F5CDCDDu, 0x3F5CDCDDu, 0x3F800000u }; /* #DCDCDC lit arrow */
+static const uint32_t C_TRACK[4]        = { 0x3E008081u, 0x3E008081u, 0x3E008081u, 0x3F800000u }; /* #202020 scroll track */
+static const uint32_t C_THUMB[4]        = { 0x3F0A8A8Bu, 0x3F0A8A8Bu, 0x3F0A8A8Bu, 0x3F800000u }; /* #8A8A8A scroll thumb */
+static const uint32_t C_MUTED_ICON[4]   = { 0x3F20A0A1u, 0x3F20A0A1u, 0x3F20A0A1u, 0x3F800000u }; /* #A0A0A0 */
+static const uint32_t C_DARK_ICON[4]    = { 0x3DC8C8C9u, 0x3DC8C8C9u, 0x3DC8C8C9u, 0x3F800000u }; /* #191919 */
 
-static volatile uint32_t s_render_busy = 0u;
+static volatile uint32_t s_render_busy   = 0u;
+static volatile uint32_t s_render_closed = 0u;
 static int32_t           s_cur_surf_h = 640;
-static S5UiHandle        s_render_vis_ids[S5_UI_MAX_ITEMS];
+static S5UiHandle        s_render_vis_ids[S5_UI_PAGE_MAX_VIS];
 static S5UiRailView      s_render_rail;
 
 #ifndef S5_HOST_TEST
@@ -329,17 +335,73 @@ static void ui_fill_solid_rect(int32_t surf_h, int32_t x, int32_t y_top, int32_t
     ui_draw_rect(surf_h, x, y_top, w, h, VG_FILL_PATH);
 }
 
+/* 45-degree chamfered top-right corner (mechanical action / active focus) */
+static void ui_fill_cut_tr(int32_t surf_h, int32_t x, int32_t y_top, int32_t w, int32_t h,
+                           int32_t cut, const uint32_t *col) {
+    if (w <= 0 || h <= 0) return;
+    if (cut <= 0) { ui_fill_solid_rect(surf_h, x, y_top, w, h, col); return; }
+    if (cut > w) cut = w;
+    if (cut > h) cut = h;
+    int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
+    int16_t y0 = (int16_t)(surf_h - y_top - h), y1 = (int16_t)(surf_h - y_top);
+    int16_t c  = (int16_t)cut;
+    static const uint8_t segs[6] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
+    int16_t coords[10] = {
+        x0, y1,
+        (int16_t)(x1 - c), y1,
+        x1, (int16_t)(y1 - c),
+        x1, y0,
+        x0, y0,
+    };
+    ui_set_solid(g_ui_state.paint_fill, col);
+    s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 6, segs, coords, VG_FILL_PATH);
+}
+
+/* double-slash editorial header prefix (two crisp 17-deg slanted parallelograms) */
+static void ui_draw_double_slash(int32_t surf_h, int32_t x, int32_t y_top, int32_t h,
+                                 const uint32_t *col) {
+    int32_t slant = 7, thick = 4, pitch = 9;
+    int16_t y1 = (int16_t)(surf_h - y_top);
+    int16_t y0 = (int16_t)(surf_h - (y_top + h));
+    static const uint8_t segs[5] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
+    ui_set_solid(g_ui_state.paint_fill, col);
+    for (int32_t i = 0; i < 2; ++i) {
+        int32_t bx = x + i * pitch;
+        int16_t coords[8] = {
+            (int16_t)(bx + slant),         y1,
+            (int16_t)(bx + slant + thick), y1,
+            (int16_t)(bx + thick),         y0,
+            (int16_t)bx,                   y0,
+        };
+        s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 5, segs, coords, VG_FILL_PATH);
+    }
+}
+
 static void ui_draw_chevron(int32_t surf_h, int32_t cx, int32_t cy_top, const uint32_t *col) {
     ui_set_solid(g_ui_state.paint_stroke, col);
     s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
     int16_t y = (int16_t)(surf_h - cy_top);
     static const uint8_t segs[3] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO };
     int16_t coords[6] = {
-        (int16_t)(cx - 5), (int16_t)(y + 8),
-        (int16_t)(cx + 4), y,
-        (int16_t)(cx - 5), (int16_t)(y - 8),
+        (int16_t)(cx - 6), (int16_t)(y + 10),
+        (int16_t)(cx + 5), y,
+        (int16_t)(cx - 6), (int16_t)(y - 10),
     };
     s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 3, segs, coords, VG_STROKE_PATH);
+}
+
+static void ui_draw_tri(int32_t surf_h, int32_t cx, int32_t cy_top, int32_t half_w, int32_t half_h,
+                        int dir_down, const uint32_t *col) {
+    ui_set_solid(g_ui_state.paint_fill, col);
+    int16_t y_apex = (int16_t)(surf_h - (dir_down ? (cy_top + half_h) : (cy_top - half_h)));
+    int16_t y_base = (int16_t)(surf_h - (dir_down ? (cy_top - half_h) : (cy_top + half_h)));
+    static const uint8_t segs[4] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
+    int16_t coords[6] = {
+        (int16_t)cx,            y_apex,
+        (int16_t)(cx - half_w), y_base,
+        (int16_t)(cx + half_w), y_base,
+    };
+    s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 4, segs, coords, VG_FILL_PATH);
 }
 
 /* ========================= NATIVE OFFICIAL FDL VECTOR FONT ENGINE ========================= */
@@ -353,6 +415,10 @@ static uint32_t ui_next_utf8(const uint8_t **pp) {
         cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu); *pp = p + 2;
     } else if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2]) {
         cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); *pp = p + 3;
+    } else if ((p[0] & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+        cp = ((uint32_t)(p[0] & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+             ((uint32_t)(p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+        *pp = p + 4;
     } else {
         cp = 0x20u; *pp = p + 1;
     }
@@ -361,22 +427,29 @@ static uint32_t ui_next_utf8(const uint8_t **pp) {
 
 static uint32_t ui_color_rgba(uint32_t color_id) {
     if (color_id == S5_UI_COL_DARK)
-        return 0x14161AFFu; /* #14161A */
+        return 0x191919FFu; /* #191919 --ef-on-action */
     if (color_id == S5_UI_COL_MUTED)
-        return 0xA2A8B2FFu; /* #A2A8B2 */
+        return 0xA8A8A8FFu; /* #A8A8A8 neutral ink-secondary */
     if (color_id == S5_UI_COL_AMBER)
-        return 0xF0AD14FFu; /* #F0AD14 Panasonic Amber */
+        return 0xFFB316FFu; /* #FFB316 Panasonic System Amber */
     if (color_id == S5_UI_COL_GREEN)
-        return 0x3CE07AFFu; /* #3CE07A */
+        return 0x00D872FFu; /* #00D872 --ef-success */
     if (color_id == S5_UI_COL_RED)
-        return 0xF53B3BFFu; /* #F53B3B */
+        return 0xF74040FFu; /* #F74040 --ef-danger */
     if (color_id == S5_UI_COL_CYAN)
         return 0x33E6F2FFu; /* #33E6F2 */
-    return 0xF4F6F9FFu;     /* #F4F6F9 */
+    return 0xFAFAFAFFu;     /* #FAFAFA --ef-ink (dark) */
 }
 
 static uint8_t ui_style_px(uint32_t style) {
     return (style == 1u) ? S5_FDL_SIZE_SUB : S5_FDL_SIZE_MAIN;
+}
+
+/* Exact vertical centering for real DC-S5 FDL vector font:
+ * Hardware-measured ink height is (size_px - 1) across FDL sizes (e.g. 26->25, 32->31, 24->23). */
+static int32_t ui_text_vcenter(int32_t box_y, int32_t box_h, uint32_t style) {
+    int32_t ink_h = (int32_t)ui_style_px(style) - 1;
+    return box_y + (box_h - ink_h) / 2;
 }
 
 static int ui_fdl_ready(void) {
@@ -498,12 +571,15 @@ static int ui_fdl_wait_render_idle(void) {
     return (s_render_busy == 0u && s_fdl_draw_busy == 0u) ? 1 : 0;
 }
 
+#define S5_FDL_SEM_TIMEOUT_MS 50
+
 static int ui_fdl_sem_lock(uint32_t *out_sem) {
     if (out_sem) *out_sem = 0u;
     uint32_t sem = *(const volatile uint32_t *)(uintptr_t)S5_FDL_SEM_ID_VA;
     if (sem < 1u || sem > 0x7FFEu)
         return 0;
-    if (s5_fw_rtos_wai_sem(sem) != 0)
+    /* Bounded timed wait (0x0677BAE2) prevents indefinite UI deadlock if stock holds FDL sem */
+    if (s5_fw_rtos_twai_sem(sem, S5_FDL_SEM_TIMEOUT_MS) != 0)
         return 0;
     if (out_sem) *out_sem = sem;
     return 1;
@@ -918,8 +994,15 @@ void s5_ui_ensure_cjk_font(void) {
 #endif
 }
 
+void s5_ui_render_reset(void) {
+    s_render_closed = 0u;
+    s5_dmb_sy();
+}
+
 /* Pure-RAM teardown for dram_sleep (0x0644F9BE): ZERO RTOS semaphore, ZERO NAND I/O, ZERO FDL calls! */
 void s5_ui_render_shutdown(void) {
+    s_render_closed = 1u;
+    s5_dmb_sy();
 #ifndef S5_HOST_TEST
     s_fdl_sc_ctx                 = 0u;
     s_fdl_sc_engine              = 0u;
@@ -943,7 +1026,7 @@ void s5_ui_render_shutdown(void) {
 #endif
 }
 
-/* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units (ZERO FPU!) */
+/* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units */
 static const uint8_t s_ascii_w32[95] = {
     10, 10, 13, 20, 19, 27, 23,  8, 12, 12, 16, 20, 10, 12, 10, 13, /* 0x20..0x2F: space..slash */
     19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 10, 10, 20, 20, 20, 18, /* 0x30..0x3F: 0-9 : ; < = > ? */
@@ -1247,51 +1330,90 @@ static void ui_fmt_page_counter(char *dst, uint32_t max_len, uint32_t cur_p, uin
     dst[p] = '\0';
 }
 
-/* ========================= MODAL DIALOG / POPUP RENDERER ========================= */
+/* ========================= MODAL DIALOG ========================= */
+
+/* Auto-wrap helper for dialog body: splits on explicit '\n' AND wraps cleanly at UTF-8 codepoint
+ * boundaries whenever a line exceeds max_w (guarantees DISP full-text viewer shows zero '...' truncation!). */
+static int ui_dialog_layout_lines(const char *msg, int32_t max_w, int max_lines,
+                                  const char **starts, uint32_t *lens) {
+    int n_lines = 0;
+    const char *p = msg;
+    while (p && *p && n_lines < max_lines) {
+        const char *line_start = p;
+        const char *line_end   = p;
+        int32_t cx = 0;
+        while (*p && *p != '\n') {
+            if (*p == '\r') { p++; continue; }
+            const uint8_t *up = (const uint8_t *)p;
+            uint32_t cp = ui_next_utf8(&up);
+            int32_t adv = ui_char_width_px(0u, cp);
+            if (cx > 0 && cx + adv > max_w && n_lines + 1 < max_lines) {
+                break;
+            }
+            cx += adv;
+            p = (const char *)up;
+            line_end = p;
+        }
+        starts[n_lines] = line_start;
+        lens[n_lines]   = (uint32_t)(line_end - line_start);
+        n_lines++;
+        if (*p == '\n') p++;
+    }
+    return n_lines;
+}
 
 static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
                              const S5UiDialogView *dlg) {
     if (!dlg || !dlg->active) return;
 
-    /* 1. Dimmed full-screen scrim so popup stands out cleanly over menu or viewfinder */
+    /* 1. Pure black 74% scrim (zero color tint, zero blur) */
     ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
 
-    /* 2. Centered floating dark card with solid Lumix amber border (centered inside visible viewport!) */
-    int32_t dw = (vp_w >= 680) ? 640 : (vp_w - 48);
-    int32_t dh = 286;
+    /* 2. Centered borderless square charcoal dialog over pure black 74% scrim (scaled for 3.0" LCD legibility) */
+    int32_t dw = (vp_w >= 760) ? 720 : (vp_w - 48);
+    int32_t dh = 344;
     int32_t dx = (vp_w - dw) / 2;
     int32_t dy = (vp_h - dh) / 2;
+    int32_t hdr_h = 80;
 
-    ui_set_solid(g_ui_state.paint_fill, C_DIALOG_BG);
-    ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
-    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
-    ui_draw_rrect(surf_h, dx, dy, dw, dh, 10, VG_FILL_PATH | VG_STROKE_PATH);
+    ui_fill_solid_rect(surf_h, dx, dy, dw, dh, C_SURF);
 
-    /* 3. Dialog Header & Hairline */
-    ui_fill_solid_rect(surf_h, dx + 22, dy + 18, 5, 28, C_HIGHLIGHT);
-    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 36, dy + 16, dw - 56, 0, dlg->title);
-    ui_fill_solid_rect(surf_h, dx + 18, dy + 62, dw - 36, 1, C_DIVIDER_HI);
+    /* 3. Clean elevated charcoal header (#1F1F1F) + full-width 3px amber underline (borderless) */
+    ui_fill_solid_rect(surf_h, dx, dy, dw, hdr_h, C_SURF_RAISED);
+    ui_fill_solid_rect(surf_h, dx, dy + hdr_h - 3, dw, 3, C_HIGHLIGHT);
 
-    /* 4. Multi-line Message Body (up to 3 lines split on '\n', overflow-safe) */
-    const char *p = dlg->message;
-    int32_t line_y = dy + 78;
-    for (int line = 0; line < 3 && p && *p; ++line) {
-        char lbuf[96];
-        uint32_t n = 0u;
-        while (*p && *p != '\n' && n + 1u < sizeof(lbuf)) {
-            if (*p != '\r') lbuf[n++] = *p;
-            p++;
-        }
-        lbuf[n] = '\0';
-        if (*p == '\n') p++;
-        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 26, line_y, dw - 52, 0, lbuf);
-        line_y += 38;
+    /* Clean white title horizontally & vertically centered in header */
+    int32_t title_w = s5_ui_gfx_measure_text(0u, dlg->title);
+    int32_t title_ty = ui_text_vcenter(dy, hdr_h - 3, 0u);
+    if (title_w <= dw - 64) {
+        ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, dx + (dw - title_w) / 2, title_ty, dlg->title);
+    } else {
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 32, title_ty, dw - 64, 0, dlg->title);
     }
 
-    /* 5. Action Buttons (1 centered or 2 side-by-side) */
-    int32_t by = dy + dh - 68;
-    int32_t bh = 48;
-    int32_t bw = 200;
+    /* 4. Multi-line Auto-Wrapped Message Body (up to 4 lines, UTF-8 safe, zero truncation for DISP full-text) */
+    int32_t body_max_w = dw - 68;
+    const char *lstarts[4];
+    uint32_t    llens[4];
+    int n_lines = ui_dialog_layout_lines(dlg->message, body_max_w, 4, lstarts, llens);
+    int32_t line_y    = (n_lines <= 2) ? (dy + hdr_h + 28) : ((n_lines == 3) ? (dy + hdr_h + 22) : (dy + hdr_h + 14));
+    int32_t line_step = (n_lines <= 2) ? 46 : ((n_lines == 3) ? 42 : 40);
+    for (int line = 0; line < n_lines; ++line) {
+        char lbuf[S5_UI_DIALOG_MSG_MAX];
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < llens[line] && n + 1u < sizeof(lbuf); ++i) {
+            char ch = lstarts[line][i];
+            if (ch != '\r') lbuf[n++] = ch;
+        }
+        lbuf[n] = '\0';
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 34, line_y, body_max_w, 0, lbuf);
+        line_y += line_step;
+    }
+
+    /* 5. Action Buttons — focused = cut-tr 12px Lumix Amber, unfocused = borderless muted charcoal */
+    int32_t by = dy + dh - 82;
+    int32_t bh = 58;
+    int32_t bw = 236;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
@@ -1299,143 +1421,279 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
         if (cnt == 1u) {
             bx = dx + (dw - bw) / 2;
         } else {
-            int32_t gap = 28;
+            int32_t gap = 32;
             int32_t total_w = bw * 2 + gap;
             bx = dx + (dw - total_w) / 2 + (int32_t)b * (bw + gap);
         }
 
         int focused = (b == dlg->focus_btn);
         if (focused) {
-            ui_set_solid(g_ui_state.paint_fill, C_HIGHLIGHT);
-            ui_draw_rrect(surf_h, bx, by, bw, bh, 6, VG_FILL_PATH);
+            ui_fill_cut_tr(surf_h, bx, by, bw, bh, 12, C_HIGHLIGHT);
         } else {
-            ui_set_solid(g_ui_state.paint_fill, C_KEYCAP_BG);
-            ui_set_solid(g_ui_state.paint_stroke, C_KEYCAP_BD);
-            s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
-            ui_draw_rrect(surf_h, bx, by, bw, bh, 6, VG_FILL_PATH | VG_STROKE_PATH);
+            ui_fill_solid_rect(surf_h, bx, by, bw, bh, C_SURF_MUTED);
         }
 
         int32_t tw = s5_ui_gfx_measure_text(0u, dlg->btn_labels[b]);
-        int32_t btn_pad = 10;
+        int32_t btn_pad = 12;
+        int32_t btn_ty = ui_text_vcenter(by, bh, 0u);
         if (tw <= bw - 2 * btn_pad) {
             ui_draw_text_col(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + (bw - tw) / 2, by + 7, dlg->btn_labels[b]);
+                             bx + (bw - tw) / 2, btn_ty, dlg->btn_labels[b]);
         } else {
             ui_draw_text_fit(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + btn_pad, by + 7, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
+                             bx + btn_pad, btn_ty, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
         }
     }
 }
 
-/* ========================= MAIN CONTROL PANEL RENDERER (PURE BLACK + LEFT L1/L2 RAILS, NO FOOTER) ========================= */
+/* Unified 4-sided LIST container padding (12px separating every list from dividers/header/footer/scrollbar)
+ * with seamless stacked 70px rows, symmetric 10px|4px|10px left accent bar spacing, and matching 4px scrollbar. */
+#define S5_UI_HDR_H            80
+#define S5_UI_L1_W             252 /* expanded L1 plugin rail (collapses to 40px when 3 columns exist & L3 focused) */
+#define S5_UI_L2_W             230 /* always-expanded L2 secondary menu width */
+#define S5_UI_LIST_PAD         12  /* uniform 4-sided list outer padding & symmetric L/R padding around scrollbar */
+#define S5_UI_ROW_H            70
+#define S5_UI_ROW_STEP         70  /* seamless rows inside each list container */
+#define S5_UI_ROW_BAR_INSET    10  /* equal 10px left & 10px right spacing around the 4px vertical accent bar */
+#define S5_UI_ROW_BAR_W        4
+#define S5_UI_ROW_TEXT_PAD     (S5_UI_ROW_BAR_INSET + S5_UI_ROW_BAR_W + S5_UI_ROW_BAR_INSET) /* 24px */
+#define S5_UI_SB_W             S5_UI_ROW_BAR_W /* 4px scrollbar matching selected-row vertical accent bar */
+#define S5_UI_L1_COLLAPSED_PAD 18              /* generous symmetric L/R padding around collapsed L1 vertical bars */
+#define S5_UI_L1_COLLAPSED_W   (S5_UI_L1_COLLAPSED_PAD + S5_UI_ROW_BAR_W + S5_UI_L1_COLLAPSED_PAD) /* 40px */
+#define S5_UI_DOT_RIGHT_OFFSET 32              /* comfortable 21px margin from outer LED ring (r=11) to right screen edge */
 
-static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h) {
+/* Exact layout-matched ellipsis truncation detector used by DISP full-text viewer in s5_ui_mgr.c */
+int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
+                                 const char *label, const char *value,
+                                 int *out_lbl_trunc, int *out_val_trunc) {
+    int lbl_t = 0, val_t = 0;
+    int32_t vp_w = (g_ui_diag.used_w >= 320 && g_ui_diag.used_w <= 1920) ? g_ui_diag.used_w : 960;
+
+    if (focus_zone == S5_UI_FOCUS_L1) {
+        int32_t max_w = (S5_UI_L1_W - S5_UI_LIST_PAD * 2) - S5_UI_ROW_TEXT_PAD - 2;
+        if (label && label[0] && s5_ui_gfx_measure_text(0u, label) > max_w)
+            lbl_t = 1;
+    } else if (focus_zone == S5_UI_FOCUS_L2) {
+        int32_t max_w = (S5_UI_L2_W - S5_UI_LIST_PAD * 2) - S5_UI_ROW_TEXT_PAD - 2;
+        if (label && label[0] && s5_ui_gfx_measure_text(0u, label) > max_w)
+            lbl_t = 1;
+    } else {
+        int32_t sb_x = vp_w - S5_UI_LIST_PAD - S5_UI_SB_W;
+        int32_t div_x = has_l2 ? (S5_UI_L1_COLLAPSED_W + 1 + S5_UI_L2_W) : S5_UI_L1_W;
+        int32_t rx = div_x + 1 + S5_UI_LIST_PAD;
+        int32_t rw = (sb_x - S5_UI_LIST_PAD) - rx;
+        int32_t val_right_pad = show_chevron ? (S5_UI_ROW_TEXT_PAD + 22) : S5_UI_ROW_TEXT_PAD;
+        int32_t content_w = rw - S5_UI_ROW_TEXT_PAD - val_right_pad;
+        if (content_w < 0) content_w = 0;
+        int32_t lw = (label && label[0]) ? s5_ui_gfx_measure_text(0u, label) : 0;
+        int32_t vw = (value && value[0]) ? s5_ui_gfx_measure_text(0u, value) : 0;
+        if (vw == 0) {
+            if (lw > content_w) lbl_t = 1;
+        } else {
+            int32_t avail = content_w - 16;
+            if (avail < 0) avail = 0;
+            if (lw + vw > avail) {
+                int32_t half = avail / 2;
+                int32_t lbl_w, val_w;
+                if (lw <= half)      { lbl_w = lw;   val_w = avail - lw; }
+                else if (vw <= half) { val_w = vw;   lbl_w = avail - vw; }
+                else                 { lbl_w = half; val_w = avail - half; }
+                if (lw > lbl_w) lbl_t = 1;
+                if (vw > val_w) val_t = 1;
+            }
+        }
+    }
+
+    if (out_lbl_trunc) *out_lbl_trunc = lbl_t;
+    if (out_val_trunc) *out_val_trunc = val_t;
+    return (lbl_t || val_t) ? 1 : 0;
+}
+
+/* ========================= VERTICAL RAIL HELPER (RECTILINEAR + DYNAMIC L1 BAR-ONLY COLLAPSE) ========================= */
+
+static void ui_render_rail_col(int32_t surf_h, int32_t vp_h, int32_t hdr_h, int32_t rail_x, int32_t rail_w,
+                               const S5UiHandle *ids, uint8_t count, uint8_t sel, uint8_t scroll,
+                               int is_focused_col, int is_direct_parent, int is_collapsed) {
+    int overflow = (count > S5_UI_RAIL_ROWS_MAX) ? 1 : 0;
+    int32_t row_y0   = hdr_h + S5_UI_LIST_PAD;
+    int32_t row_h    = S5_UI_ROW_H;
+    int32_t row_step = S5_UI_ROW_STEP;
+    int32_t box_x    = rail_x + S5_UI_LIST_PAD;
+    int32_t box_w    = rail_w - S5_UI_LIST_PAD * 2;
+    int32_t bar_h    = row_h / 2;
+
+    uint32_t vis = (count > scroll) ? (uint32_t)(count - scroll) : 0u;
+    if (vis > S5_UI_RAIL_ROWS_MAX) vis = S5_UI_RAIL_ROWS_MAX;
+
+    if (is_collapsed) {
+        /* Collapsed rail: show ONLY the 4px vertical bars (amber = active tab, grey = inactive tabs) */
+        int32_t bar_x = rail_x + (rail_w - S5_UI_ROW_BAR_W) / 2;
+        for (uint32_t r = 0u; r < vis; ++r) {
+            uint32_t idx = (uint32_t)scroll + r;
+            int32_t ty = row_y0 + (int32_t)r * row_step;
+            int32_t bar_y = ty + (row_h - bar_h) / 2;
+            const uint32_t *bcol = (idx == sel) ? C_HIGHLIGHT : C_LINE_STRONG;
+            ui_fill_solid_rect(surf_h, bar_x, bar_y, S5_UI_ROW_BAR_W, bar_h, bcol);
+        }
+        if (overflow) {
+            int can_up = (scroll > 0u) ? 1 : 0;
+            int can_dn = ((uint32_t)scroll + S5_UI_RAIL_ROWS_MAX < (uint32_t)count) ? 1 : 0;
+            int32_t band_y0 = row_y0 + (int32_t)S5_UI_RAIL_ROWS_MAX * row_step + S5_UI_LIST_PAD;
+            int32_t band_h = vp_h - band_y0;
+            if (band_h > 48) band_h = 48;
+            if (band_h < 28) band_h = 28;
+            int32_t cx = rail_x + rail_w / 2;
+            ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, band_h, C_RAIL_FOOTER);
+            ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, 1, C_LINE);
+            ui_draw_tri(surf_h, cx, band_y0 + band_h / 2 - 7, 5, 4, 0, can_up ? C_ARROW_LIT : C_ARROW_DIM);
+            ui_draw_tri(surf_h, cx, band_y0 + band_h / 2 + 7, 5, 4, 1, can_dn ? C_ARROW_LIT : C_ARROW_DIM);
+        }
+        return;
+    }
+
+    for (uint32_t r = 0u; r < vis; ++r) {
+        uint32_t idx = (uint32_t)scroll + r;
+        int32_t ty = row_y0 + (int32_t)r * row_step;
+        int32_t bar_y = ty + (row_h - bar_h) / 2;
+        int is_act = (idx == sel);
+        int is_foc = (is_act && is_focused_col);
+        uint32_t tcol = S5_UI_COL_MUTED;
+
+        if (is_foc) {
+            /* Seamless Panasonic Amber row inside padded list container + 4px half-height dark accent bar */
+            ui_fill_solid_rect(surf_h, box_x, ty, box_w, row_h, C_HIGHLIGHT);
+            ui_fill_solid_rect(surf_h, box_x + S5_UI_ROW_BAR_INSET, bar_y, S5_UI_ROW_BAR_W, bar_h, C_DARK_ICON);
+            tcol = S5_UI_COL_DARK;
+        } else if (is_act && is_direct_parent) {
+            ui_fill_solid_rect(surf_h, box_x, ty, box_w, row_h, C_SURF_RAISED);
+            ui_fill_solid_rect(surf_h, box_x + S5_UI_ROW_BAR_INSET, bar_y, S5_UI_ROW_BAR_W, bar_h, C_HIGHLIGHT);
+            tcol = S5_UI_COL_WHITE;
+        } else if (is_act) {
+            ui_fill_solid_rect(surf_h, box_x, ty, box_w, row_h, C_SURF);
+            ui_fill_solid_rect(surf_h, box_x + S5_UI_ROW_BAR_INSET, bar_y, S5_UI_ROW_BAR_W, bar_h, C_LINE_STRONG);
+            tcol = S5_UI_COL_WHITE;
+        }
+
+        const char *tname = s5_ui_get_page_title(ids[idx]);
+        ui_draw_text_fit(surf_h, tcol, 0u, box_x + S5_UI_ROW_TEXT_PAD, ui_text_vcenter(ty, row_h, 0u),
+                         box_w - S5_UI_ROW_TEXT_PAD - 2, 0, tname);
+    }
+
+    /* Unified bidirectional bottom paging footer ("▲   sel/count   ▼") separated by uniform 12px bottom list padding */
+    if (overflow) {
+        int can_up = (scroll > 0u) ? 1 : 0;
+        int can_dn = ((uint32_t)scroll + S5_UI_RAIL_ROWS_MAX < (uint32_t)count) ? 1 : 0;
+        const uint32_t *up_col = can_up ? (is_focused_col ? C_HIGHLIGHT : C_ARROW_LIT) : C_ARROW_DIM;
+        const uint32_t *dn_col = can_dn ? (is_focused_col ? C_HIGHLIGHT : C_ARROW_LIT) : C_ARROW_DIM;
+        char ctxt[12];
+        ui_fmt_page_counter(ctxt, sizeof(ctxt), (uint32_t)sel + 1u, (uint32_t)count);
+        int32_t cw = s5_ui_gfx_measure_text(1u, ctxt);
+
+        int32_t band_y0 = row_y0 + (int32_t)S5_UI_RAIL_ROWS_MAX * row_step + S5_UI_LIST_PAD;
+        int32_t band_h = vp_h - band_y0;
+        if (band_h > 48) band_h = 48;
+        if (band_h < 28) band_h = 28;
+        int32_t band_cy = band_y0 + band_h / 2;
+
+        ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, band_h, C_RAIL_FOOTER);
+        ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, 1, C_LINE);
+        ui_draw_tri(surf_h, rail_x + 30, band_cy, 7, 5, 0, up_col);
+        ui_draw_text_col(surf_h, is_focused_col ? S5_UI_COL_AMBER : S5_UI_COL_MUTED, 1u,
+                         rail_x + (rail_w - cw) / 2, ui_text_vcenter(band_y0, band_h, 1u), ctxt);
+        ui_draw_tri(surf_h, rail_x + rail_w - 30, band_cy, 7, 5, 1, dn_col);
+    }
+}
+
+/* ========================= MAIN CONTROL PANEL ========================= */
+
+static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h, int has_toast) {
     uint32_t cursor = 0u, scroll_top = 0u, depth = 1u;
     S5UiHandle nav_stack[S5_UI_NAV_DEPTH];
     s5_ui_get_rail_view(&s_render_rail);
     s5_ui_get_nav_view(&cursor, &scroll_top, nav_stack, &depth);
     S5UiHandle cur_page = nav_stack[depth - 1u];
 
-    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_MAX_ITEMS);
+    uint32_t total_items = s5_ui_collect_visible_items(cur_page, s_render_vis_ids, S5_UI_PAGE_MAX_VIS);
 
     /* 1. Fixed Full-Screen Pure Black Backdrop via hardware vgClear()
      *    (ignores mask, blend & matrices — 100.0% opaque coverage on every frame!) */
     s5_fw_vg_setfv(VG_CLEAR_COLOR, 4, C_BLACK);
     s5_fw_vg_clear(0, 0, surf_w, surf_h);
 
-    /* 2. Top Header Bar (y=0..64) — Fixed "Luminol" Title and Page Counter */
-    int32_t hdr_h = 64;
-    ui_fill_solid_rect(surf_h, 0, hdr_h, vp_w, 1, C_DIVIDER_HI);
-    ui_fill_solid_rect(surf_h, 20, 17, 5, 30, C_HIGHLIGHT);
-    ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, 36, 15, "Luminol");
+    /* 2. Top Header Bar (y=0..79, 80px) // Editorial Title anchored over S5_UI_L1_W + Top Toast + Precision Status LED */
+    int32_t hdr_h = S5_UI_HDR_H;
+    int list_focused = (s_render_rail.focus_zone == S5_UI_FOCUS_LIST);
+    int l1_focused   = (s_render_rail.focus_zone == S5_UI_FOCUS_L1);
+    int l2_focused   = (s_render_rail.focus_zone == S5_UI_FOCUS_L2);
+    /* Dynamic L1 collapse: when all 3 columns (L1 + L2 + L3) exist and focus enters rightmost L3 list,
+     * collapse leftmost L1 plugin rail to a 40px vertical bar-only rail while keeping L2 expanded! */
+    int l1_collapsed = (s_render_rail.has_l2 && list_focused) ? 1 : 0;
+    int32_t l1_w     = l1_collapsed ? S5_UI_L1_COLLAPSED_W : S5_UI_L1_W;
+    int32_t l2_x     = l1_w + 1;
+    int32_t l2_w     = S5_UI_L2_W;
 
-    /* Header right: dynamic page counter */
-    uint32_t total_pages = (total_items == 0u) ? 1u : ((total_items + S5_UI_ROWS_PER_PAGE - 1u) / S5_UI_ROWS_PER_PAGE);
-    uint32_t cur_p = (cursor / S5_UI_ROWS_PER_PAGE) + 1u;
-    if (cur_p > total_pages) cur_p = total_pages;
-    char ptxt[12];
-    ui_fmt_page_counter(ptxt, sizeof(ptxt), cur_p, total_pages);
-
-    int32_t pw = s5_ui_gfx_measure_text(1u, ptxt);
-    int32_t px = vp_w - 24 - pw;
-    ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 1u, px, 19, ptxt);
-
-    /* 3. Left Primary Vertical Rail (L1 一级菜单纵向条, x=0..163, y=65..vp_h) */
-    int32_t l1_w = 164;
-    int32_t rail_y0 = 72;
-    int32_t rail_h  = 70;
-    int32_t rail_step = 78;
-
-    ui_fill_solid_rect(surf_h, l1_w, hdr_h + 1, 1, vp_h - (hdr_h + 1), C_DIVIDER);
-    uint32_t l1_vis = (s_render_rail.l1_count > s_render_rail.l1_scroll)
-        ? (uint32_t)(s_render_rail.l1_count - s_render_rail.l1_scroll) : 0u;
-    if (l1_vis > S5_UI_RAIL_ROWS_MAX) l1_vis = S5_UI_RAIL_ROWS_MAX;
-
-    for (uint32_t r = 0u; r < l1_vis; ++r) {
-        uint32_t idx = (uint32_t)s_render_rail.l1_scroll + r;
-        int32_t ty = rail_y0 + (int32_t)r * rail_step;
-        int is_act = (idx == s_render_rail.l1_sel);
-        int is_foc = (is_act && s_render_rail.focus_zone == S5_UI_FOCUS_L1);
-        uint32_t tcol = S5_UI_COL_MUTED;
-
-        if (is_foc) {
-            ui_fill_solid_rect(surf_h, 0, ty, l1_w, rail_h, C_HIGHLIGHT);
-            tcol = S5_UI_COL_DARK;
-        } else if (is_act) {
-            ui_fill_solid_rect(surf_h, 0, ty, l1_w, rail_h, C_TAB_ACT);
-            ui_fill_solid_rect(surf_h, 0, ty, 5, rail_h, C_HIGHLIGHT);
-            tcol = S5_UI_COL_WHITE;
-        } else {
-            ui_fill_solid_rect(surf_h, 14, ty + rail_h - 1, l1_w - 28, 1, C_DIVIDER);
-        }
-
-        const char *tname = s5_ui_get_page_title(s_render_rail.l1_ids[idx]);
-        ui_draw_text_fit(surf_h, tcol, 0u, 16, ty + 18, l1_w - 26, 0, tname);
+    ui_fill_solid_rect(surf_h, 0, hdr_h - 1, vp_w, 1, C_LINE);
+    const char *hdr_title = "Luminol";
+    if (depth > 1u) {
+        const char *st = s5_ui_get_page_title(cur_page);
+        if (st && st[0]) hdr_title = st;
     }
+    /* Optical centering over fixed S5_UI_L1_W [0..252] so "// Luminol" stays rock-steady when L1 collapses/expands */
+    int32_t slash_w = 20;
+    int32_t gap_w   = 13;
+    int32_t raw_tw  = s5_ui_gfx_measure_text(0u, hdr_title);
+    int32_t l1_txt_cap = S5_UI_L1_W - slash_w - gap_w - 24;
+    int32_t hdr_max_w = (raw_tw <= l1_txt_cap || has_toast) ? l1_txt_cap : (vp_w - 190);
+    if (hdr_max_w < 80) hdr_max_w = 80;
+    int32_t drawn_tw = (raw_tw <= hdr_max_w) ? raw_tw : hdr_max_w;
+    int32_t block_x = (S5_UI_L1_W - (gap_w + drawn_tw)) / 2;
+    int32_t slash_x = block_x - slash_w;
+    if (slash_x < 12) {
+        slash_x = 12;
+        block_x = slash_x + slash_w;
+    }
+    ui_draw_double_slash(surf_h, slash_x, (hdr_h - 1 - 24) / 2, 24, C_HIGHLIGHT);
+    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, block_x + gap_w, ui_text_vcenter(0, hdr_h - 1, 0u), hdr_max_w, 0, hdr_title);
 
-    /* 4. Optional Left Secondary Vertical Rail (L2 二级菜单纵向条, x=165..327)
-     *    Automatically rendered ONLY when the selected L1 tab has L2 sub-tabs! */
-    int32_t l2_x = l1_w + 1;
-    int32_t l2_w = 163;
+    /* Header right: minimalist precision config save status LED with comfortable right margin (dot_cx = vp_w - 32)
+     * Permanent 4px right scrollbar has symmetric 12px left & 12px right padding (sb_x = 944..948). */
+    int is_dirty = (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u) ? 1 : 0;
+    int is_err   = (!is_dirty && g_ui_state.cfg_status == S5_UI_CFG_NO_SD) ? 1 : 0;
+    const uint32_t *dot_col  = is_dirty ? C_HIGHLIGHT : (is_err ? C_DOT_ERR : C_DOT_SAVED);
+    const uint32_t *ring_col = is_dirty ? C_HIGHLIGHT : (is_err ? C_DOT_ERR : C_LINE);
+    int32_t sb_x   = vp_w - S5_UI_LIST_PAD - S5_UI_SB_W; /* 944..948 */
+    int32_t dot_cx = vp_w - S5_UI_DOT_RIGHT_OFFSET;      /* 928 — comfortable 21px from outer ring (r=11) to 960 */
+    int32_t dot_cy = (hdr_h - 1) / 2;
+    ui_set_solid(g_ui_state.paint_fill, C_SURF_RAISED);
+    ui_set_solid(g_ui_state.paint_stroke, ring_col);
+    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
+    ui_draw_rrect(surf_h, dot_cx - 11, dot_cy - 11, 22, 22, 11, VG_FILL_PATH | VG_STROKE_PATH);
+    ui_set_solid(g_ui_state.paint_fill, dot_col);
+    ui_draw_rrect(surf_h, dot_cx - 6, dot_cy - 6, 12, 12, 6, VG_FILL_PATH);
+
+    /* 3. Dynamic Left Primary Rail (L1: collapses to 40px bar-only rail on 3-col L3 focus) & Expanded L2 Rail */
+    ui_fill_solid_rect(surf_h, l1_w, hdr_h, 1, vp_h - hdr_h, C_LINE);
+    int l1_is_parent = s_render_rail.has_l2 ? l2_focused : list_focused;
+    ui_render_rail_col(surf_h, vp_h, hdr_h, 0, l1_w,
+                       s_render_rail.l1_ids, s_render_rail.l1_count,
+                       s_render_rail.l1_sel, s_render_rail.l1_scroll,
+                       l1_focused, l1_is_parent, l1_collapsed);
+
     if (s_render_rail.has_l2) {
-        ui_fill_solid_rect(surf_h, l2_x + l2_w, hdr_h + 1, 1, vp_h - (hdr_h + 1), C_DIVIDER);
-        uint32_t l2_vis = (s_render_rail.l2_count > s_render_rail.l2_scroll)
-            ? (uint32_t)(s_render_rail.l2_count - s_render_rail.l2_scroll) : 0u;
-        if (l2_vis > S5_UI_RAIL_ROWS_MAX) l2_vis = S5_UI_RAIL_ROWS_MAX;
-
-        for (uint32_t r = 0u; r < l2_vis; ++r) {
-            uint32_t idx = (uint32_t)s_render_rail.l2_scroll + r;
-            int32_t ty = rail_y0 + (int32_t)r * rail_step;
-            int is_act = (idx == s_render_rail.l2_sel);
-            int is_foc = (is_act && s_render_rail.focus_zone == S5_UI_FOCUS_L2);
-            uint32_t tcol = S5_UI_COL_MUTED;
-
-            if (is_foc) {
-                ui_fill_solid_rect(surf_h, l2_x, ty, l2_w, rail_h, C_HIGHLIGHT);
-                tcol = S5_UI_COL_DARK;
-            } else if (is_act && s_render_rail.focus_zone == S5_UI_FOCUS_LIST) {
-                ui_fill_solid_rect(surf_h, l2_x, ty, l2_w, rail_h, C_TAB_ACT);
-                ui_fill_solid_rect(surf_h, l2_x, ty, 4, rail_h, C_HIGHLIGHT);
-                tcol = S5_UI_COL_WHITE;
-            } else if (is_act) {
-                ui_fill_solid_rect(surf_h, l2_x, ty, l2_w, rail_h, C_TAB_PREVIEW);
-                ui_fill_solid_rect(surf_h, l2_x, ty, 3, rail_h, C_DIVIDER_HI);
-                tcol = S5_UI_COL_WHITE;
-            } else {
-                ui_fill_solid_rect(surf_h, l2_x + 14, ty + rail_h - 1, l2_w - 28, 1, C_DIVIDER);
-            }
-
-            const char *tname = s5_ui_get_page_title(s_render_rail.l2_ids[idx]);
-            ui_draw_text_fit(surf_h, tcol, 0u, l2_x + 16, ty + 18, l2_w - 26, 0, tname);
-        }
+        ui_fill_solid_rect(surf_h, l2_x + l2_w, hdr_h, 1, vp_h - hdr_h, C_LINE);
+        ui_render_rail_col(surf_h, vp_h, hdr_h, l2_x, l2_w,
+                           s_render_rail.l2_ids, s_render_rail.l2_count,
+                           s_render_rail.l2_sel, s_render_rail.l2_scroll,
+                           l2_focused, list_focused, 0);
     }
 
-    /* 5. Right Main Content List (7 rows/page, ZERO bottom footer bar!) */
-    int32_t rx = s_render_rail.has_l2 ? (l2_x + l2_w + 14) : (l1_w + 16);
-    int32_t rw = vp_w - rx - 36;
-    int32_t ry0 = 72;
-    int32_t rh = 70;
-    int32_t rstep = 78;
+    /* 4. Right Main Content List — uniform 12px outer list padding on ALL 4 sides (left from divider, top below header,
+     *    right to permanent 4px scrollbar, bottom above footer line) with seamless 70px stacked rows */
+    int32_t rx = (s_render_rail.has_l2 ? (l2_x + l2_w + 1) : (l1_w + 1)) + S5_UI_LIST_PAD;
+    int32_t rw = (sb_x - S5_UI_LIST_PAD) - rx;
+    int32_t ry0 = hdr_h + S5_UI_LIST_PAD;
+    int32_t rh = S5_UI_ROW_H;
+    int32_t rstep = S5_UI_ROW_STEP;
 
     uint32_t rows_to_draw = (total_items > scroll_top) ? (total_items - scroll_top) : 0u;
     if (rows_to_draw > S5_UI_ROWS_PER_PAGE) rows_to_draw = S5_UI_ROWS_PER_PAGE;
@@ -1447,10 +1705,10 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     if (rows_to_draw == 0u) {
         const char *empty_msg = "当前分类暂无项目";
         int32_t ew = s5_ui_gfx_measure_text(0u, empty_msg);
-        ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u, rx + (rw - ew) / 2, vp_h / 2 - 14, empty_msg);
+        ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u,
+                         rx + (rw - ew) / 2, ui_text_vcenter(hdr_h, vp_h - hdr_h, 0u), empty_msg);
     }
 
-    int list_focused = (s_render_rail.focus_zone == S5_UI_FOCUS_LIST);
     for (uint32_t r = 0u; r < rows_to_draw; ++r) {
         uint32_t idx = scroll_top + r;
         S5UiHandle item_id = s_render_vis_ids[idx];
@@ -1458,16 +1716,24 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         if (!sp) continue;
 
         int32_t ry = ry0 + (int32_t)r * rstep;
+        int32_t rbar_h = rh / 2;
+        int32_t rbar_y = ry + (rh - rbar_h) / 2;
         int sel = (list_focused && idx == cursor);
+        int preview_sel = (!list_focused && idx == cursor);
 
         if (sel) {
             ui_fill_solid_rect(surf_h, rx, ry, rw, rh, C_HIGHLIGHT);
+            ui_fill_solid_rect(surf_h, rx + S5_UI_ROW_BAR_INSET, rbar_y, S5_UI_ROW_BAR_W, rbar_h, C_DARK_ICON);
         } else {
-            ui_fill_solid_rect(surf_h, rx, ry + rh - 1, rw, 1, C_DIVIDER);
+            if ((r & 1u) != 0u)
+                ui_fill_solid_rect(surf_h, rx, ry, rw, rh, C_ZEBRA);
+            if (preview_sel)
+                ui_fill_solid_rect(surf_h, rx + S5_UI_ROW_BAR_INSET, rbar_y, S5_UI_ROW_BAR_W, rbar_h, C_HIGHLIGHT);
         }
 
         uint32_t lbl_col = sel ? S5_UI_COL_DARK
-                               : ((sp->flags & S5_UI_FLAG_DISABLED) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
+                               : (preview_sel ? S5_UI_COL_AMBER
+                                              : ((sp->flags & S5_UI_FLAG_DISABLED) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE));
 
         char vbuf[S5_UI_VAL_TEXT_MAX];
         int is_active = 0;
@@ -1475,14 +1741,15 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
         int show_chevron = (sp->kind != S5_UI_INFO);
         uint32_t val_col = sel ? S5_UI_COL_DARK
-                               : (is_active ? S5_UI_COL_WHITE : S5_UI_COL_MUTED);
+                               : (preview_sel ? S5_UI_COL_AMBER
+                                              : (is_active ? S5_UI_COL_WHITE : S5_UI_COL_MUTED));
 
-        int32_t pad_l = 18;
-        int32_t val_right_pad = show_chevron ? 44 : 22;
+        int32_t pad_l = S5_UI_ROW_TEXT_PAD;
+        int32_t val_right_pad = show_chevron ? (S5_UI_ROW_TEXT_PAD + 22) : S5_UI_ROW_TEXT_PAD;
         int32_t lbl_x = rx + pad_l;
         int32_t val_right_x = rx + rw - val_right_pad;
         int32_t content_w = val_right_x - lbl_x;
-        int32_t text_y = ry + 18;
+        int32_t text_y = ui_text_vcenter(ry, rh, 0u);
 
         if (vbuf[0] == '\0') {
             ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, content_w, 0, sp->label);
@@ -1527,37 +1794,66 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             ui_draw_text_fit(surf_h, val_col, 0u, val_right_x - val_w, text_y, val_w, 1, vbuf);
         }
 
-        if (show_chevron)
-            ui_draw_chevron(surf_h, rx + rw - 20, ry + rh / 2, sel ? C_DARK_ICON : C_MUTED_ICON);
+        if (show_chevron) {
+            const uint32_t *chev_col = sel ? C_DARK_ICON : (preview_sel ? C_HIGHLIGHT : C_MUTED_ICON);
+            ui_draw_chevron(surf_h, rx + rw - (S5_UI_ROW_TEXT_PAD + 5), ry + rh / 2, chev_col);
+        }
     }
 
-    /* 6. Right Vertical Scrollbar (full height, y=74..vp_h-20) */
-    if (total_items > 1u) {
-        int32_t trk_h = vp_h - 94;
-        if (trk_h < 120) trk_h = 120;
-        ui_fill_solid_rect(surf_h, vp_w - 20, 74, 6, trk_h, C_TRACK);
+    /* 5. Permanent Right Vertical Scrollbar (4px wide — exact match to selected-row vertical bar;
+     *    equal 12px left & right padding; spans Row 0 top through Row 6 bottom) */
+    int32_t trk_h = (int32_t)S5_UI_ROWS_PER_PAGE * rstep;
+    if (ry0 + trk_h > vp_h - S5_UI_LIST_PAD) trk_h = vp_h - ry0 - S5_UI_LIST_PAD;
+    if (trk_h < 120) trk_h = 120;
+    ui_fill_solid_rect(surf_h, sb_x, ry0, S5_UI_SB_W, trk_h, C_TRACK);
+    if (total_items > S5_UI_ROWS_PER_PAGE) {
         int32_t inner_h = trk_h - 4;
-        int32_t thumb_h = (total_items > S5_UI_ROWS_PER_PAGE)
-            ? ((inner_h * (int32_t)S5_UI_ROWS_PER_PAGE) / (int32_t)total_items)
-            : 110;
+        int32_t thumb_h = (inner_h * (int32_t)S5_UI_ROWS_PER_PAGE) / (int32_t)total_items;
         if (thumb_h < 48) thumb_h = 48;
-        int32_t thumb_y = 76 + ((inner_h - thumb_h) * (int32_t)cursor) / (int32_t)(total_items - 1u);
-        ui_fill_solid_rect(surf_h, vp_w - 20, thumb_y, 6, thumb_h, C_THUMB);
+        uint32_t cur_clamped = (cursor < total_items) ? cursor : (total_items - 1u);
+        int32_t thumb_y = ry0 + 2 + ((inner_h - thumb_h) * (int32_t)cur_clamped) / (int32_t)(total_items - 1u);
+        ui_fill_solid_rect(surf_h, sb_x, thumb_y, S5_UI_SB_W, thumb_h, C_THUMB);
+    } else {
+        ui_fill_solid_rect(surf_h, sb_x, ry0, S5_UI_SB_W, trk_h, C_LINE);
     }
+}
 
-    /* 7. Optional Floating Toast Banner (shown ONLY when active; NO permanent bottom button bar!) */
-    const char *toast = s5_ui_get_active_toast();
-    if (toast) {
-        int32_t tw = s5_ui_gfx_measure_text(1u, toast) + 32;
-        if (tw > rw) tw = rw;
-        int32_t tx = rx + (rw - tw) / 2;
-        if (tx < 16) tx = 16;
-        int32_t ty = vp_h - 48;
-        ui_set_solid(g_ui_state.paint_fill, C_TOAST_BG);
-        ui_set_solid(g_ui_state.paint_stroke, C_HIGHLIGHT);
-        s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
-        ui_draw_rrect(surf_h, tx, ty, tw, 38, 6, VG_FILL_PATH | VG_STROKE_PATH);
-        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 1u, tx + 16, ty + 6, tw - 32, 0, toast);
+/* Top Open Editorial Toast — clean borderless text right-aligned with breathing room left of the save status LED
+ * + full-screen-width 3px amber notification rail along the header divider (falls back to clean centered dark strip
+ * when floating over Live View with panel closed). */
+static void ui_render_toast(int32_t vp_w, int32_t surf_h, const char *toast, int panel_open) {
+    if (!toast || !toast[0]) return;
+    int32_t hdr_h = S5_UI_HDR_H;
+    if (panel_open) {
+        int32_t dot_cx = vp_w - S5_UI_DOT_RIGHT_OFFSET; /* 928 */
+        int32_t slot_l = S5_UI_L1_W + 24;
+        int32_t slot_r = dot_cx - 11 - 24; /* 893 — 24px clean gap left of save LED outer ring (917) */
+        if (slot_r - slot_l < 120) {
+            slot_l = 16;
+            slot_r = vp_w - 64;
+        }
+        int32_t max_w = slot_r - slot_l;
+        if (max_w < 80) max_w = 80;
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 1u, slot_l,
+                         ui_text_vcenter(0, hdr_h - 3, 1u), max_w, 1, toast);
+        ui_fill_solid_rect(surf_h, 0, hdr_h - 3, vp_w, 3, C_HIGHLIGHT);
+    } else {
+        int32_t slot_l = 32;
+        int32_t slot_r = vp_w - 32;
+        int32_t max_w = slot_r - slot_l;
+        if (max_w < 120) max_w = 120;
+        int32_t raw_tw = s5_ui_gfx_measure_text(1u, toast);
+        int32_t max_txt_w = max_w - 48;
+        if (max_txt_w < 60) max_txt_w = 60;
+        int32_t txt_w = (raw_tw <= max_txt_w) ? raw_tw : max_txt_w;
+        int32_t plate_w = txt_w + 48;
+        int32_t plate_x = (vp_w - plate_w) / 2;
+        int32_t ty = 14;
+        int32_t th = 50;
+        ui_fill_solid_rect(surf_h, plate_x, ty, plate_w, th, C_SURF);
+        ui_fill_solid_rect(surf_h, plate_x, ty + th - 3, plate_w, 3, C_HIGHLIGHT);
+        ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 1u, plate_x + 24,
+                         ui_text_vcenter(ty, th - 3, 1u), txt_w, 0, toast);
     }
 }
 
@@ -1621,9 +1917,15 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 
 /* ========================= EGL SWAP ENTRYPOINT (COMPLETE STATE SAVE/RESTORE) ========================= */
 
+static S5UiDialogView s_render_dlg_snap;
+static char           s_render_toast_snap[S5_UI_TOAST_MAX];
+
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
-    const S5UiDialogView *dlg = s5_ui_get_active_dialog();
-    if (!g_ui_state.visible && !dlg && !s5_ui_has_active_huds())
+    if (s_render_closed)
+        return;
+    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
+    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
+    if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
         return;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
@@ -1641,6 +1943,9 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     }
     s_render_busy = 1u;
 #endif
+    s5_dmb_sy();
+    if (s_render_closed)
+        goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();
     uint32_t cur_ctx  = s5_fw_egl_get_current_ctx();
@@ -1756,14 +2061,17 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         goto out_restore;
     }
 
-    /* 3. Render Control Panel or active HUDs, then float Modal Dialog Popup on top! */
+    /* 3. Render Control Panel or active HUDs, then float Modal Dialog & Top Toast on top! */
     if (g_ui_state.visible)
-        ui_render_panel(vp_w, vp_h, surf_w, surf_h);
+        ui_render_panel(vp_w, vp_h, surf_w, surf_h, has_toast);
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
-    if (dlg)
-        ui_render_dialog(vp_w, vp_h, surf_w, surf_h, dlg);
+    if (has_dlg)
+        ui_render_dialog(vp_w, vp_h, surf_w, surf_h, &s_render_dlg_snap);
+
+    if (has_toast)
+        ui_render_toast(vp_w, surf_h, s_render_toast_snap, g_ui_state.visible ? 1 : 0);
 
     if (ui_check_vg_err(S5_UI_VG_STAGE_DRAW, cur_ctx, surf) == 0x1000u /* VG_BAD_HANDLE_ERROR */) {
         ui_reset_gpu_handles();
