@@ -1,6 +1,6 @@
 # Luminol DC-S5 (MC801 V2.9) 跨核 Wi-Fi / 蓝牙（`s5_net` + `s5_bt`）与轻量级网络调试插件技术与安全白皮书
 
-> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），基准底包 `S5___V29_DEVKIT_BASE.bin` → 网络与蓝牙扩展底包 `out/S5___V29_DEVKIT_NET.bin`（`S5_NET_SHM_VERSION = 2`，含 `s5netd` v2：TCP 12 槽 / UDP 6 槽 + 实际绑定端口回传 / Plan A+B 零拷贝 / MT6630 原始 BLE 广播 / 独立 `ap0` 5 GHz WPA3-SAE & WPA2-PSK AP 控制 + `s5_sae.ko` 内核补丁模块）。  
+> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），统一对外底座 `out/S5___V29_DEVKIT_NET.bin`（基于内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 注入 `[30] rootfs1`；`S5_NET_SHM_VERSION = 2`，含 `s5netd` v2：TCP 12 槽 / UDP 6 槽 + 实际绑定端口回传 / Plan A+B 零拷贝 / MT6630 原始 BLE 广播 / 独立 `ap0` 5 GHz WPA3-SAE & WPA2-PSK AP 控制 + `s5_sae.ko` 内核补丁模块）。  
 > **安全定位声明（Wire v2.0 明文调试协议）**：`netssh.s5p` 采用极简帧化明文 TCP 协议 **S5Wire v2.0**（非 SSH-2.0，不含加密传输层，零密码学膨胀），配合全局跨会话失败退避熔断（5 次失败锁定 30s，10+ 次锁定 120s），**仅限相机独立热点或受信局域网内的开发者高速远程调试使用**（通过配套工具 [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 连接）。  
 > **验证等级标注**：本文所有硬件地址、内核机制、协议行为均显式标注证据等级——`[反汇编]`（基于原厂 V2.9 固件/驱动静态反汇编实证）、`[QEMU]`（Cortex-A7 QEMU 端到端实测）、`[Host]`（宿主机原生单测实测）、`[实机验证]`（已在真实 DC-S5 机身完成验证）。
 
@@ -172,7 +172,7 @@ if (s_api->net_is_enabled()) {
 
 | 产物 | 关键指标 | 构建与门禁命令 |
 | :--- | :--- | :--- |
-| `out/S5___V29_DEVKIT_NET.bin` | `90,238,464 B`；46/48 分区与官方 0 B 差异；`[30] rootfs1` 仅精确 `+4` 文件（`s5netd` + `S99-s5netd` + `s5_sae.ko` + `hostapd_sae`） | `python3 tools/build_net_firmware.py --official <S5___V29.bin>`<br>`node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1` |
+| `out/S5___V29_DEVKIT_NET.bin` | `90,238,464 B`；46/48 分区与官方 0 B 差异；`[30] rootfs1` 仅精确 `+4` 文件（`s5netd` + `S99-s5netd` + `s5_sae.ko` + `hostapd_sae`） | `python3 tools/build_devkit.py --official <S5___V29.bin>`（或单独重打 `python3 tools/build_net_firmware.py`）<br>`node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1` |
 | `build/s5netd` | ~28 KiB 静态零 glibc ARMv7 ELF（`e_flags=0x05000200`，0 VFP/NEON，0 Thumb） | 随 `build_net_firmware.py` 构建并逐文件审计权限与 `O_CLOEXEC` |
 | `build/s5_sae.ko` | Linux 3.18 ARMv7 内核模块（`wlan_gen3.ko` **11 处代码补丁 + 3 处 IE 表槽 + 6 项 `mtk_p2p_ops` cfg80211 回调**、`try_module_get` 锁定、`rmmod` 完整还原 + `/proc/s5_dma` 缓存直读节点） | `python3 tools/verify_s5_sae.py --strict`（强制 `nm -u == ["kallsyms_lookup_name", "printk"]`、Zero-FPU） |
 | `out/S5_DK.BIN` & `.s5p` | 256 KiB Core + `netssh.s5p` / `lumixlab.s5p`（`NEON-VFPv4 (softfp)` / Zero-ARM-BLX / `max_stack <= 1024 B`） | `python3 tools/build_devkit.py --mod-only --all-tests`（覆盖 Host 单测与 QEMU `core`/`netssh`/`lumixlab` 全回归） |

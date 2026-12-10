@@ -2,7 +2,7 @@
 """Fast preflight doctor for lumix-s5-devkit (< 1s, never launches QEMU or writes workspace).
 
 Checks toolchain health, QEMU (L2 HLE & L3 pvc03v) availability, font backend status,
-built artifact integrity (S5___V29_DEVKIT_BASE.bin, S5_DK.BIN, *.s5p, LIST.TXT),
+built artifact integrity (S5___V29_DEVKIT_NET.bin, S5_DK.BIN, *.s5p, LIST.TXT),
 MOD_CODE 256 KiB headroom, FAT32 8.3 compliance, and documentation integrity.
 
 Exit codes:
@@ -136,16 +136,26 @@ def _check_artifacts() -> list[dict]:
     else:
         add("source.plugins_83", "PASS", f"{len(plugin_srcs)} plugin source(s) comply with FAT32 8.3")
 
-    # 2. DevKit base firmware
-    fw_path = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
-    if not fw_path.is_file():
-        add("artifacts.devkit_base", "SKIP", "out/S5___V29_DEVKIT_BASE.bin not built yet")
-    else:
+    # 2. Luminol base firmware (unified out/S5___V29_DEVKIT_NET.bin, or internal --no-net intermediate)
+    net_fw = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin"
+    internal_base = DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin"
+    legacy_base = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+    if net_fw.is_file():
+        sz = net_fw.stat().st_size
+        if sz != EXPECTED_UPD_SIZE:
+            add("artifacts.devkit_base", "FAIL", f"out/S5___V29_DEVKIT_NET.bin size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
+        else:
+            add("artifacts.devkit_base", "PASS", f"out/S5___V29_DEVKIT_NET.bin ({sz:,} B)")
+    elif internal_base.is_file() or legacy_base.is_file():
+        fw_path = internal_base if internal_base.is_file() else legacy_base
+        rel = fw_path.relative_to(DEVKIT_ROOT)
         sz = fw_path.stat().st_size
         if sz != EXPECTED_UPD_SIZE:
-            add("artifacts.devkit_base", "FAIL", f"size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
+            add("artifacts.devkit_base", "FAIL", f"{rel} size={sz} B (expected {EXPECTED_UPD_SIZE} B)")
         else:
-            add("artifacts.devkit_base", "PASS", f"out/S5___V29_DEVKIT_BASE.bin ({sz:,} B)")
+            add("artifacts.devkit_base", "PASS", f"{rel} ({sz:,} B, internal --no-net base)")
+    else:
+        add("artifacts.devkit_base", "SKIP", "out/S5___V29_DEVKIT_NET.bin not built yet")
 
     # 3. Stage-2 Core S5_DK.BIN + MOD_CODE headroom
     mod_path = DEVKIT_ROOT / "out" / "S5_DK.BIN"

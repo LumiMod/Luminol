@@ -148,8 +148,9 @@ def _save_failure_bundle(
         "repro_cmd": repro_cmd,
         "git": _git_info(),
         "artifacts_sha256": {
-            "S5___V29_DEVKIT_BASE.bin": _sha256_if_exists(Path(args.firmware)),
+            "active_firmware": _sha256_if_exists(Path(args.firmware)),
             "S5___V29_DEVKIT_NET.bin": _sha256_if_exists(out_dir / "S5___V29_DEVKIT_NET.bin"),
+            "S5___V29_DEVKIT_BASE.bin": _sha256_if_exists(DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin"),
             "S5_DK.BIN": _sha256_if_exists(Path(args.mod_bin)),
             "lut17.s5p": _sha256_if_exists(mods_dir / "lut17.s5p"),
             "hdrgm.s5p": _sha256_if_exists(mods_dir / "hdrgm.s5p"),

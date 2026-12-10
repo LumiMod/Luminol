@@ -8,11 +8,11 @@
 
 ## 一、DevKit 整体架构、内存版图与 5 门禁工具链
 
-### 1.1 三层解耦架构（47/48 分区与原厂 0 字节差异）
+### 1.1 三层解耦架构（对外统一 NET 底座，46/48 分区与原厂 0 字节差异）
 
 | 层级 | 部署载体 | 核心组件与职责 | 刷写 / 迭代频率 |
 | :--- | :--- | :--- | :--- |
-| **L1：防变砖底座** | 机身 NAND（仅改 `[3]program`，其余 47/48 分区原封不动） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2.1 机内硬门禁（`5,224 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（`984 B`，零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传） | **仅刷一次**，永不因业务迭代重刷 NAND |
+| **L1：防变砖底座** | 机身 NAND（统一底座 `out/S5___V29_DEVKIT_NET.bin` 仅改 `[3]program` + `[30]rootfs1`，其余 46/48 分区原封不动；内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 仅改 `[3]program`） | `0x070F8000`（8 KB 锁定）：Safe-Updater v2.1 机内硬门禁（`5,224 B`）<br/>`0x070FA000`（8 KB）：Stage-1 极简纯 C 引导器（零业务 Hook，仅挂 `0x064759C6` / `0x06642F5C` 透传）<br/>`[30] rootfs1`：零开销 CPU3 `s5netd` + `s5_sae.ko`（未开网络时 0% CPU） | **仅刷一次**，永不因业务迭代重刷 NAND |
 | **L2：Stage-2 核心运行时** | SD 卡 `A:\S5_DK.BIN`（回退 `B:\`） | 加载至 `0x07100000`（`256 KiB` 槽位，实占 ~134 KB）：尾插双向链表 Hook 引擎、显式 `LIST.TXT` 插件加载器、**Core 托管 `16 MiB` 官方动态 DRAM 堆（`s5_heap`）**、USB-C PTP DevLink、全屏纯黑 OpenVG UI 框架 + **原生官方 FDL 矢量字库**（0 TTF 依赖）、统一 A/B KV 存储、关机热启清理 | 拷入 SD 卡或 DevLink 推送即可升级，拔卡 100% 退回纯净原厂 |
 | **L3：独立可重定位插件** | SD 卡 `A:\MODS\*.s5p` + `LIST.TXT` | `"S5P3"` ABI v3 零基址重定位二进制（`R_ARM_ABS32`），由 **Best-Fit + 卸载立即合并空闲段** 分配器装入 **3 段式 `1,012 KiB` 插件竞技场**（Arena 0 `0x07205000` 392K + Arena 1 `0x07140000` 512K + Arena 2 `0x070DD000` 108K，上限 24 个），大缓冲区一律经 `S5HeapSvc::alloc()` 落入 `16 MiB` 官方 Bank-0 DRAM 堆，**零外部链接依赖** | 单插件秒级 DevLink 热推送或拷贝；调整 `LIST.TXT` 行序即可变更 Hook 与 UI 优先级 |
 
@@ -36,7 +36,7 @@
   1. **Gate 1**：解包 Safe-Updater v2.1 基线，核验 SSOT 注册表 **`128` 函数符号 + `26` RAM 变量 + `30` Hook 指纹**（与 `53+2` 保护红线）及内存版图零重叠（原生官方 FDL 字库，0 TTF 构建步骤）。
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储、DevLink PTP、托管动态 DRAM 堆 `s5_heap`）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**SoftFP-ABI 强检（禁 `hard`，Stage-1 Loader 强检 Zero-FPU）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充与 `> 64 KiB` 静态 `.bss` 膨胀警告。
-  4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包 + `safe-updater v2.1 --strict`（`FAIL=0, WARN=0`）硬门禁。
+  4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包内部中间 ROM（`build/S5___V29_DEVKIT_BASE.bin`，`--strict`）+ 注入 `[30] rootfs1` 产出对外唯一底座 `out/S5___V29_DEVKIT_NET.bin`（`safe-updater v2.1 --strict --allow-partition rootfs1`，`FAIL=0, WARN=0`；无 `squashfs-tools` 时可传 `--no-net` 仅产出内部中间产物）。
   5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + **20 个 L2 套件**（含 `cnlang` 及官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`testing-and-qemu.md`](testing-and-qemu.md)）。
 
 ---

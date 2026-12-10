@@ -40,6 +40,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 from qemu_common import (  # noqa: E402
     QmpUnixClient,
+    default_firmware_path,
     ensure_pvc03v_flash,
     qemu_capabilities,
     resolve_qemu_bin,
@@ -84,8 +85,8 @@ def _verify_live_dram_anchors(qmp: QmpUnixClient, prog_bytes: bytes) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="L3 full-chain pvc03v QEMU smoke test for S5___V29_DEVKIT_BASE.bin")
-    ap.add_argument("--firmware", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
+    ap = argparse.ArgumentParser(description="L3 full-chain pvc03v QEMU smoke test for Luminol base firmware")
+    ap.add_argument("--firmware", type=Path, default=default_firmware_path())
     ap.add_argument("--qemu", type=Path, default=None, help="Path to pvc03v-enabled qemu-system-arm")
     ap.add_argument("--cache-dir", type=Path, default=DEVKIT_ROOT / "build" / "pvc03v", help="SHA-256 NAND flash cache directory")
     ap.add_argument("--no-cache", action="store_true", help="Always rebuild flash in a temporary directory")

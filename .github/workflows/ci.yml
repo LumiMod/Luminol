@@ -296,11 +296,12 @@ jobs:
           curl -fsSL "$FW_URL" -o /tmp/S5___V29.bin
           echo "b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1  /tmp/S5___V29.bin" | sha256sum -c -
 
-      - name: Build Base ROM + Safe-Updater --strict + Gate 5 Core QEMU
+      - name: Build Unified NET Base ROM + Safe-Updater --strict + Gate 5 Core QEMU
         if: steps.fw.outputs.available == 'true'
         run: |
           python3 tools/build_devkit.py --official /tmp/S5___V29.bin --sanitize-host
-          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs build/S5___V29_DEVKIT_BASE.bin --strict
+          node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1
 
       - name: Run full L2 QEMU plugin & subsystem matrix
         if: steps.fw.outputs.available == 'true'
@@ -319,4 +320,4 @@ jobs:
 
       - name: Clean up official firmware binary
         if: always() && steps.fw.outputs.available == 'true'
-        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin
+        run: rm -f /tmp/S5___V29.bin out/S5___V29_DEVKIT_NET.bin out/S5___V29_DEVKIT_BASE.bin build/S5___V29_DEVKIT_BASE.bin build/S5___V29_SAFE_UPDATER_V2.bin

@@ -44,7 +44,7 @@ dualiso.s5p
 ```
 
 ```text
-# 模板 C：全能无线联机版（需刷入 DEVKIT_NET 底座）
+# 模板 C：全能无线联机版
 lut17.s5p
 v_patch.s5p
 sfx.s5p
@@ -126,13 +126,13 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 ### 10. 电子快门连拍解锁与测速 — `burst.s5p`（可选）
 解除原厂 H 档电子快门（AFS/MF）被刻意插入的 `4 VD` 人为帧间等待限制（可选 `极速解锁 0VD` / `高稳 1VD` / `保守 2VD` / `原厂默认 4VD`），机械快门、EFC、AFC 与 M/L 档完全保持原厂行为并保留千张热保护；内置逐帧耗时与实测 FPS 统计，支持导出 `A:\BURST.LOG`（回退 `B:\BURST.LOG`）。
 
-### 11. 官方 LUMIX Lab App 兼容 — `lumixlab.s5p`（可选，需 `DEVKIT_NET` 底座）
+### 11. 官方 LUMIX Lab App 兼容 — `lumixlab.s5p`（可选）
 无需修改官方手机端 LUMIX Lab（v3.1.0），在零改写相机 EEPROM 前提下提供：
 - **蓝牙 BLE 配对与快速唤醒**
 - **USB-C 有线**与**独立 5GHz/2.4GHz Wi-Fi 热点（内置 HTTPS）**高速传图、传视频
 - **手机端 LUT 直传**：从 App 发送 LUT 自动写入 `A:\LUT\` 并联动 `lut17.s5p` 实时生效。
 
-### 12. 无线文件传输与调试 — `netssh.s5p`（可选，需 `DEVKIT_NET` 底座）
+### 12. 无线文件传输与调试 — `netssh.s5p`（可选）
 开启局域网/热点无线桥接，配合电脑端 [`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py) 实现不插线、不拔卡的 SD 文件收发、日志查看与安全重启。
 
 ### 13. SpektraFilm 物理胶片模拟 — `spktr.s5p` [Beta]（可选，与 `lut17` 互斥）
