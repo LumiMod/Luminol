@@ -15,7 +15,7 @@
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~130 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`NEON-VFPv4 (softfp)` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/guides/devlink-debugging.md`](../guides/devlink-debugging.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `24` 个并发插件 |
 | **运行时防火墙** (`s5_redlines.h`) | **`55` 个不可 Hook 红线区间**（53 固件/内核/MMU/OSD 红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + **22 大 QEMU 套件**（L2 20 套件：`core` 14 / `fdl_cjk` 12 / `neon` 15 / `vpatch` 16 / `lut17` 17 / `hdrgm` 3 / `sfx` 6 / `flash` 5 / `shutoff` 6 / `burst` 7 / `sdfix` 6 / `menubg` 5 / `cnlang` 4 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 18 / `netssh` 6 / `lumixlab` 7；L3 2 套件：`pvc03v` 6 实机锚点 + `deploy`） |
+| **自动化验证矩阵** | `doctor.py` 12 项体检及 L2 / L3 QEMU 回归，详见 [`testing-and-qemu.md`](../guides/testing-and-qemu.md)。 |
 
 ---
 

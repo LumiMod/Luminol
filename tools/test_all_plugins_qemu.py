@@ -46,7 +46,7 @@ UI_MAX_HUDS = 24
 
 # Built-in plugin set shipped in plugins/*.c (order = LIST.TXT order used here).
 ALL_PLUGINS = [
-    "hdrgm.s5p", "lut17.s5p", "v_patch.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
+    "hdrgm.s5p", "lut17.s5p", "v_patch.s5p", "hrexp.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p", "cn_lang.s5p",
     "burst.s5p", "sd_fix.s5p", "netssh.s5p", "lumixlab.s5p", "lidareye.s5p", "neontst.s5p",
 ]
@@ -199,8 +199,10 @@ def main() -> None:
             assert vq.read_ui_state(g, ui_state_addr)["dialog_open"] == 0, \
                 "DISP must NOT trigger global reset dialog on non-truncated item!"
 
-            # Navigate L1 -> last tab "全局设置" (idx == len(plugins)) -> L2 "配置管理" (idx 1) -> L3 "恢复默认设置" (idx 1) -> SET!
-            for _ in range(len(plugins) - 8):
+            # hrexp participates in the load ledger without registering a menu tab.
+            # Navigate from L1 index 8 to "全局设置", then open the reset dialog.
+            plugin_tabs = len(plugins) - 1
+            for _ in range(plugin_tabs - 8):
                 press_gate(0x08)  # DOWN -> last tab ("全局设置")
             press_gate(0x02)  # RIGHT -> L2 ("插件列表")
             press_gate(0x08)  # DOWN  -> L2 ("配置管理")
