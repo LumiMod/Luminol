@@ -453,10 +453,27 @@ def main() -> None:
                 mt6630_ops.append(("pwr", gg.rreg(0)))
                 gg.wreg(0, 0)
 
+            rtc_writes: list[bytes] = []
+            VA_RTC_BUF = SCRATCH_VA + 128
+            g.wmem(VA_RTC_BUF, bytes([26, 1, 1, 0, 0, 0]))
+            g.wmem(0x08CC637C, b"\x00" * 8)
+            g.wmem(0x062B08FC, b"\x00" * 8)
+
+            def h_pmic_rtc_set(gg: vq.GDB) -> None:
+                raw6 = gg.rmem(gg.rreg(0), 6)
+                rtc_writes.append(raw6)
+                gg.wmem(VA_RTC_BUF, raw6)
+                gg.wreg(0, 0)
+
+            def h_pmic_rtc_get(gg: vq.GDB) -> None:
+                gg.wreg(0, VA_RTC_BUF)
+
             h[VA_ICC_WRITE] = h_icc_write
             h[0x065C6CFC]   = h_mkdir
             h[0x06549C14]   = h_pmic_gpio
             h[0x06745B84]   = h_wlan_pwr
+            h[0x064D08A2]   = h_pmic_rtc_set
+            h[0x064D0764]   = h_pmic_rtc_get
 
             ptp = PtpHarness(g, h)
 
@@ -959,6 +976,188 @@ def main() -> None:
             print(f"[PASS] QEMU Test 6 (Route C BLE->AP_STATE + Real OpenSSL {client_result['version']} {client_result['cipher'][0]} + /auth + /gallery + 206 Range + /lut): 100% PASS!")
 
             # ------------------------------------------------------------------
+            # Test 6e: Geotagging (BLE 16B + USB-C PTP 30B) -> REAL DC-S5 0x066F0D72 -> 0x08D0B800 EXIF!
+            # ------------------------------------------------------------------
+            VA_GPS_VALID = 0x08CC1E7E
+            VA_EXIF_CTRL = 0x08AA78B0
+            VA_EXIF_DBUF = 0x08D0B800
+            EXIF_SLOT_SZ = 0x590
+
+            def run_hb_at(t_ms: int) -> None:
+                g.wmem(0x08AB6394, struct.pack("<I", t_ms))
+                vq.run_thumb(g, hb_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+
+            def read_active_exif_gps() -> tuple[int, int, int, bytes]:
+                valid_b = g.rmem(VA_GPS_VALID, 1)[0]
+                ctrl = g.rmem(VA_EXIF_CTRL, 12)
+                init_f = ctrl[0]
+                active_slot = struct.unpack_from("<I", ctrl, 8)[0] & 1
+                slot_bytes = g.rmem(VA_EXIF_DBUF + active_slot * EXIF_SLOT_SZ, EXIF_SLOT_SZ)
+                return valid_b, init_f, active_slot, slot_bytes
+
+            # 1) BLE GPS_ACTION_START_CMD (0x004C) = {0x01} -> expects GPS_ACTION_NOTIFICATION (0x005D) = {0x01}
+            ntf_on = ble_send_att(struct.pack("<BH", 0x52, 0x004C) + b"\x01")
+            assert any(p == b"\x1b\x5d\x00\x01" for p in ntf_on), f"Missing BLE GPS_NOTIFY=0x01: {[x.hex() for x in ntf_on]}"
+            run_hb_at(3100)
+
+            # 2) Null Island (0, 0, 'A') fallback packet MUST be rejected (must not pollute EXIF!)
+            null_pkt = struct.pack("<IiihBB", 1450000000, 0, 0, 0, ord("A"), 0)
+            ble_send_att(struct.pack("<BH", 0x52, 0x004A) + null_pkt)
+            run_hb_at(3200)
+            assert g.rmem(VA_GPS_VALID, 1)[0] == 0, "Null Island (0,0) packet polluted 0x08CC1E7E!"
+
+            # 3) Valid BLE 16B Tokyo Station (35.6812362N, 139.7671248E, alt=12m) -> REAL 0x066F0D72!
+            g.wmem(0x08AB6394, struct.pack("<I", 4000))
+            tokyo_pkt = struct.pack("<IiihBB", 1450000000, 356812362, 1397671248, 12, ord("A"), 0)
+            ble_send_att(struct.pack("<BH", 0x52, 0x004A) + tokyo_pkt)
+            run_hb_at(4020)
+            v_b, init_f, _slot, ex = read_active_exif_gps()
+            assert v_b == 1 and init_f == 1, f"DC-S5 GPS apply failed: valid={v_b} init={init_f}"
+            assert struct.unpack_from("<I", ex, 0x000)[0] == 1 and struct.unpack_from("<I", ex, 0x358)[0] == 1
+            assert ex[0x374:0x375] == b"N" and ex[0x390:0x391] == b"E"
+            lat_d, lat_d_den, lat_m, lat_m_den, lat_s, lat_s_den = struct.unpack_from("<6I", ex, 0x35C)
+            lon_d, lon_d_den, lon_m, lon_m_den, lon_s, lon_s_den = struct.unpack_from("<6I", ex, 0x378)
+            assert (lat_d, lat_d_den, lat_m, lat_m_den, lat_s_den) == (35, 1, 40, 1, 100), f"Bad EXIF Lat: {(lat_d, lat_m, lat_s)}"
+            assert (lon_d, lon_d_den, lon_m, lon_m_den, lon_s_den) == (139, 1, 46, 1, 100), f"Bad EXIF Lon: {(lon_d, lon_m, lon_s)}"
+            assert ex[0x4DE:0x4DF] == b"A" and ex[0x4E2:0x4E8] == b"WGS-84"
+
+            # 3b) 150 s BLE refresh nudge (0x03) MUST fire between 150 s and 180 s, then 180 s expires!
+            shm_pop_tx(g)
+            run_hb_at(159000)  # 155 s after 4000 ms
+            ref_pkts = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert any(b"\x1b\x5d\x00\x03" in p for p in ref_pkts), f"Missing 150s BLE GPS refresh 0x03: {[x.hex() for x in ref_pkts]}"
+            assert g.rmem(VA_GPS_VALID, 1)[0] == 1, "GPS cleared prematurely at 155s!"
+            run_hb_at(186000)  # 182 s after 4000 ms -> expired!
+            v_exp, _, _, ex_exp = read_active_exif_gps()
+            assert v_exp == 0 and struct.unpack_from("<I", ex_exp, 0x000)[0] == 0
+
+            # 3c) BLE disconnect clears BLE fix; BLE reconnect + SD_CARD_SLOTS read auto-pushes GPS_NOTIFY=0x01!
+            g.wmem(0x08AB6394, struct.pack("<I", 187000))
+            ble_send_att(struct.pack("<BH", 0x52, 0x004A) + tokyo_pkt)
+            run_hb_at(187020)
+            assert g.rmem(VA_GPS_VALID, 1)[0] == 1
+            ev_disc = bytes([0x04, 0x05, 0x04, 0x00, 0x40, 0x00, 0x13])
+            shm_push_rx(g, MSG_BT_HCI_RX, 0, ev_disc)
+            pump_poll()
+            run_hb_at(187100)
+            assert g.rmem(VA_GPS_VALID, 1)[0] == 0, "BLE disconnect failed to clear BLE GPS fix!"
+            # Reconnect while gps.enabled == 1 -> reading SD_CARD_SLOTS (0x0020) queues GPS_NOTIFY=0x01
+            shm_push_rx(g, MSG_BT_HCI_RX, 0, ev_conn)
+            pump_poll()
+            ble_send_att(struct.pack("<BH", 0x0A, 0x0020))
+            run_hb_at(187200)
+            reconn_pkts = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert any(b"\x1b\x5d\x00\x01" in p for p in reconn_pkts), f"Missing reconnect GPS_NOTIFY=0x01: {[x.hex() for x in reconn_pkts]}"
+
+            # 4) BLE GPS_ACTION_START_CMD = {0x02} -> notifies 0x02 AND clears DC-S5 EXIF GPS!
+            ntf_off = ble_send_att(struct.pack("<BH", 0x52, 0x004C) + b"\x02")
+            assert any(p == b"\x1b\x5d\x00\x02" for p in ntf_off), f"Missing BLE GPS_NOTIFY=0x02: {[x.hex() for x in ntf_off]}"
+            run_hb_at(187800)
+            v_b2, _, _, ex2 = read_active_exif_gps()
+            assert v_b2 == 0 and struct.unpack_from("<I", ex2, 0x000)[0] == 0 and struct.unpack_from("<I", ex2, 0x358)[0] == 0
+
+            # 5) USB-C PTP Route B: 0x940A -> 0, 0x940B(1) -> 0x940A==1, 0x9411 30B with network status '4' (-33.8688S, -122.4194W)
+            rc_g0, _, g0 = ptp.transact(0x940A, (0x0800001C,))
+            assert rc_g0 == 0x2001 and struct.unpack("<IIH", g0) == (0x0800001C, 2, 0)
+            rc_s1, _, _ = ptp.transact(0x940B, (0x0800001C,), data_out=struct.pack("<IIH", 0x0800001C, 2, 1))
+            assert rc_s1 == 0x2001
+            rc_g1, _, g1 = ptp.transact(0x940A, (0x0800001C,))
+            assert rc_g1 == 0x2001 and struct.unpack("<IIH", g1) == (0x0800001C, 2, 1)
+            g.wmem(0x08AB6394, struct.pack("<I", 188500))
+            ptp_gps = struct.pack("<IIHH Iii hHH", 0x01000021, 22, 0x0100, 0,
+                                  1450000123, -338688197, -1224194155, 45, 0x0034, 0)
+            rc_p1, _, _ = ptp.transact(0x9411, (0x01000021,), data_out=ptp_gps)
+            assert rc_p1 == 0x2001
+            run_hb_at(189100)  # >= 500 ms after 187800 -> also persists en_gps=1 into in-RAM KV!
+            v_b3, _, _, ex3 = read_active_exif_gps()
+            assert v_b3 == 1 and struct.unpack_from("<I", ex3, 0x000)[0] == 1
+            assert ex3[0x374:0x375] == b"S" and ex3[0x390:0x391] == b"W"
+            # Leave active USB-C GPS fix live entering Test 7 so Round 1 hot-unload proves live GPS teardown
+            # and Round 2 hot-load proves "en_gps"=1 KV persistence!
+            print("[PASS] QEMU Test 6e (Geotagging BLE 16B + 150s 0x03 + 180s Expire + Reconnect 0x01 + USB-C PTP 30B '4'->'A' + REAL 0x066F0D72 -> 0x08D0B800 EXIF): 100% PASS!")
+
+            # ------------------------------------------------------------------
+            # Test 6f: Auto Clock Sync (BLE 10B LE + TIME_ACTION_NOTIFICATION + USB-C PTP TimeSetting/HomeSetting)
+            # ------------------------------------------------------------------
+            VA_HOME_AREA_RAM = 0x08CC637E
+            VA_HOME_DST_RAM  = 0x08CC637F
+            VA_HOME_AREA_EEP = 0x062B08FE
+            VA_HOME_DST_EEP  = 0x062B08FF
+            VA_EXIF_TZ_RAM   = 0x08AA96F6
+            VA_LOCAL_DT_RAM  = 0x08CC0DA0
+
+            # 1) USB-C 0x9107/0x9108 HomeSetting capability (group 0x08000010 -> tag 0x08000014 enum 0..38)
+            home_caps = parse_cap_u16_enum(0x08000010, 0x08000014)
+            assert home_caps == list(range(39)), f"Bad HomeSetting cap enum: {home_caps}"
+
+            # 2) Invalid BLE 10B (2026-02-29 non-leap) MUST be dropped without RTC write or notify
+            rtc_before = len(rtc_writes)
+            shm_pop_tx(g)
+            bad_clk = struct.pack("<HBBBBBhB", 2026, 2, 29, 12, 0, 0, 480, 0)
+            ble_send_att(struct.pack("<BH", 0x52, 0x003D) + bad_clk)
+            run_hb_at(189200)
+            assert len(rtc_writes) == rtc_before, "Invalid BLE clock packet triggered RTC write!"
+            bad_ntf = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert not any(b"\x1b\x66\x00\x01" in p for p in bad_ntf), "Invalid BLE clock packet sent ack notify!"
+
+            # 3) Valid BLE 10B LE UTC 2026-12-10 11:45:30, tz=+480 (UTC+8 -> area 13), dst=0
+            shm_pop_tx(g)
+            ble_clk = struct.pack("<HBBBBBhB", 2026, 12, 10, 11, 45, 30, 480, 0)
+            ble_send_att(struct.pack("<BH", 0x52, 0x003D) + ble_clk)
+            run_hb_at(189400)
+            assert g.rmem(VA_HOME_AREA_RAM, 1)[0] == 13 and g.rmem(VA_HOME_AREA_EEP, 1)[0] == 13, (
+                f"Expected area=13 (UTC+8), got RAM={g.rmem(VA_HOME_AREA_RAM, 1)[0]} EEP={g.rmem(VA_HOME_AREA_EEP, 1)[0]}"
+            )
+            assert g.rmem(VA_HOME_DST_RAM, 1)[0] == 0 and g.rmem(VA_HOME_DST_EEP, 1)[0] == 0
+            assert len(rtc_writes) > rtc_before, "BLE clock sync did not write PMIC RTC!"
+            ble_rtc = list(rtc_writes[-1])
+            assert ble_rtc == [26, 12, 10, 11, 45, 30], f"Unexpected BLE PMIC RTC bytes: {ble_rtc}"
+            exif_tz_ble = struct.unpack("<hB", g.rmem(VA_EXIF_TZ_RAM, 3))
+            assert exif_tz_ble == (480, 0), f"Bad EXIF TZ after BLE sync: {exif_tz_ble}"
+            local_ble = struct.unpack("<HBBBBB", g.rmem(VA_LOCAL_DT_RAM, 7))
+            assert local_ble == (2026, 12, 10, 19, 45, 30), f"Bad local DT after BLE sync: {local_ble}"
+            clk_ntf = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert any(b"\x1b\x66\x00\x01" in p for p in clk_ntf), f"Missing TIME_ACTION_NOTIFICATION 0x0066: {[x.hex() for x in clk_ntf]}"
+
+            # 3b) Unknown timezone (+525 = UTC+8:45, not in DC-S5 39-entry list) falls back safely to area=39 (UTC+0)
+            unk_clk = struct.pack("<HBBBBBhB", 2026, 12, 10, 12, 0, 0, 525, 0)
+            ble_send_att(struct.pack("<BH", 0x52, 0x003D) + unk_clk)
+            run_hb_at(189500)
+            assert g.rmem(VA_HOME_AREA_RAM, 1)[0] == 39 and g.rmem(VA_HOME_AREA_EEP, 1)[0] == 39
+            assert struct.unpack("<hB", g.rmem(VA_EXIF_TZ_RAM, 3)) == (0, 0)
+
+            # 3c) P1-1 regression: BLE TIME_INFORMATION followed immediately by BLE disconnect BEFORE heartbeat
+            #     MUST apply RTC without latching notify_pending -> next BLE reconnect MUST NOT emit stale 0x0066!
+            shm_pop_tx(g)
+            ble_send_att(struct.pack("<BH", 0x52, 0x003D) + ble_clk)
+            shm_push_rx(g, MSG_BT_HCI_RX, 0, ev_disc)
+            pump_poll()
+            run_hb_at(189600)  # Applies RTC while disconnected -> must drain notify_pending!
+            shm_pop_tx(g)
+            shm_push_rx(g, MSG_BT_HCI_RX, 0, ev_conn)
+            pump_poll()
+            run_hb_at(189700)
+            stale_ntf = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert not any(b"\x1b\x66\x00\x01" in p for p in stale_ntf), f"Stale TIME_ACTION_NOTIFICATION emitted on reconnect: {[x.hex() for x in stale_ntf]}"
+
+            # 4) USB-C PTP 0x940B TimeSetting (local 2026-07-04 15:30:45) + HomeSetting (area=32 UTC-5, dst=1)
+            rtc_before_ptp = len(rtc_writes)
+            g.wmem(0x08AB6394, struct.pack("<I", 189800))
+            ptp_time_pay = struct.pack("<II6H", 0x08000011, 12, 2026, 7, 4, 15, 30, 45)
+            ptp_home_pay = struct.pack("<II2H", 0x08000014, 4, 32, 1)
+            assert ptp.transact(0x940B, (0x08000011,), data_out=ptp_time_pay)[0] == 0x2001
+            assert ptp.transact(0x940B, (0x08000014,), data_out=ptp_home_pay)[0] == 0x2001
+            run_hb_at(190000)
+            assert g.rmem(VA_HOME_AREA_RAM, 1)[0] == 32 and g.rmem(VA_HOME_AREA_EEP, 1)[0] == 32
+            assert g.rmem(VA_HOME_DST_RAM, 1)[0] == 1 and g.rmem(VA_HOME_DST_EEP, 1)[0] == 1
+            assert len(rtc_writes) > rtc_before_ptp, "USB-C PTP clock sync did not write PMIC RTC!"
+            ptp_rtc = list(rtc_writes[-1])
+            assert ptp_rtc == [26, 7, 4, 19, 30, 45], f"Unexpected PTP PMIC RTC bytes: {ptp_rtc}"
+            assert struct.unpack("<hB", g.rmem(VA_EXIF_TZ_RAM, 3)) == (-300, 1)
+            assert struct.unpack("<HBBBBB", g.rmem(VA_LOCAL_DT_RAM, 7)) == (2026, 7, 4, 15, 30, 45)
+            print(f"[PASS] QEMU Test 6f (Auto Clock Sync BLE 10B LE->area 13+EXIF+480+Local 19:45+ack 0x0066 + unk->39 + disc/reconn P1-1 + USB-C 0x9108/0x940B->area 32 DST=1+RTC 19:30): BLE_RTC={ble_rtc} PTP_RTC={ptp_rtc}!")
+
+            # ------------------------------------------------------------------
             # Test 7: 2-Round Hot-Load / Hot-Unload (deinit) Atomic Restore + Zero Heap Leak + DevLink Alive!
             # ------------------------------------------------------------------
             baseline_heap: list[tuple[int, int]] = []
@@ -990,7 +1189,10 @@ def main() -> None:
                     )
 
             check_zero_heap_and_restored(1)
-            # Round 2: hot-reload lumixlab.s5p -> verify clean re-init -> hot-unload -> still 0-byte heap leak!
+            # Active GPS fix from Test 6e MUST be cleared by Round 1 hot-unload!
+            v_u1, _, _, ex_u1 = read_active_exif_gps()
+            assert v_u1 == 0 and struct.unpack_from("<I", ex_u1, 0x000)[0] == 0 and struct.unpack_from("<I", ex_u1, 0x358)[0] == 0
+            # Round 2: hot-reload lumixlab.s5p -> verify "en_gps"=1 KV restored & clean re-init -> hot-unload -> still 0-byte heap leak!
             lab_raw = lab_bin.read_bytes()
             s5p_buf_va = 0x0A120000
             g.wmem(SCRATCH_VA, b"lumixlab.s5p\x00")
@@ -999,6 +1201,8 @@ def main() -> None:
             vq.run_thumb(g, hot_load_fn, 0x0A002FE8, {RET_TRAP}, h,
                          r0=SCRATCH_VA, r1=s5p_buf_va, r2=len(lab_raw), r3=0, lr=RET_TRAP)
             assert g.rreg(0) == 0, f"Round 2 hot-load failed: rc={g.rreg(0)}"
+            rc_gr, _, gr = ptp.transact(0x940A, (0x0800001C,))
+            assert rc_gr == 0x2001 and struct.unpack("<IIH", gr) == (0x0800001C, 2, 1), f"en_gps KV not restored across reload: {gr.hex()}"
             check_zero_heap_and_restored(2)
 
             rc_dl2, _, pay_dl2 = ptp.transact(0x9D01)

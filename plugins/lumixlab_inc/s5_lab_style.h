@@ -229,6 +229,12 @@ static uint32_t lab_style_build_cap_info(uint32_t group, uint8_t *out, uint32_t 
             my_ids[i] = (uint16_t)(19u + i);
         pos = lab_cap_entry_u16(out, pos, cap, 0x02000223u, 19u, my_ids, LAB_MYSTYLE_COUNT);
         cnt = 1u;
+    } else if (group == 0x08000010u) {
+        /* w.HomeSetting (0x08000014): 39 timezone area indices 0..38 (C1410v.D0 / DC-S5 @ 0x06EE5CF0) */
+        uint16_t tz_ids[39];
+        for (uint32_t i = 0u; i < 39u; ++i) tz_ids[i] = (uint16_t)i;
+        pos = lab_cap_entry_u16(out, pos, cap, 0x08000014u, 0u, tz_ids, 39u);
+        cnt = 1u;
     }
 
     if (out_cnt) *out_cnt = cnt;
@@ -252,6 +258,9 @@ static uint32_t lab_style_build_cap_size(uint32_t group, uint8_t *out, uint32_t 
     } else if (group == 0x02000220u) {
         cnt = 1u;
         sz += 28u + 38u + LAB_MYSTYLE_COUNT * 2u;
+    } else if (group == 0x08000010u) {
+        cnt = 1u;
+        sz += 28u + 38u + 39u * 2u;
     }
     for (uint32_t i = 0u; i < 28u; ++i) out[i] = 0u;
     s5_wr_u32le(out + 0u,  sz);
