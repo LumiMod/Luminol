@@ -127,8 +127,28 @@ static S5HookId            s_hk_init_lang   = S5_HOOK_INVALID_ID;
 static S5SchedHandle       s_pb1_timer      = S5_SCHED_INVALID_HANDLE;
 static uint32_t            s_pb1_wait_ticks = 0u;
 static volatile uint32_t   s_deinit         = 0u;
+static volatile uint8_t    s_kv_stock_dirty = 0u;
 static osd_set_lang_fn     s_next_set_lang  = 0;
 static get_saved_lang_fn   s_next_init_lang = 0;
+
+static inline uint32_t cn_rd32_hw2(uint32_t va) {
+    uint32_t lo = (uint32_t)*(const volatile uint16_t *)(uintptr_t)va;
+    uint32_t hi = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(va + 2u);
+    return lo | (hi << 16);
+}
+
+static void cn_lang_deferred_kv_flush(void *ctx) {
+    (void)ctx;
+    if (s_deinit || !s_kv_stock_dirty) return;
+    s_kv_stock_dirty = 0u;
+    if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32) {
+        (void)s_kv->set_i32(s_kv_h, "_ui.1", MODE_STOCK);
+        if (s_kv->flush)
+            (void)s_kv->flush();
+    } else if (s_ui && s_ui->mark_cfg_dirty) {
+        s_ui->mark_cfg_dirty();
+    }
+}
 
 static void ui_invalidate_if_open(void) {
     if (s_ui && s_ui->invalidate && (!s_ui->is_open || s_ui->is_open()))
@@ -175,12 +195,11 @@ static void hook_pb1_set_lang(uint32_t lang_id) {
         s_last_stock_lang = lid;
         if (s_lang_mode != MODE_STOCK) {
             s_lang_mode = MODE_STOCK;
-            /* Sync persisted item_id=1 ("_ui.1") immediately so cold reboot stays in Stock;
-             * can be replaced once Core exposes a dedicated UI item persistence helper. */
-            if (!s_deinit && s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32) {
-                (void)s_kv->set_i32(s_kv_h, "_ui.1", MODE_STOCK);
-                if (s_kv->flush)
-                    (void)s_kv->flush();
+            /* Defer SD KV flush off stock OSD language hook onto uiTSK scheduler job
+             * so native Setup -> Language never blocks on SD card I/O inside OSD task! */
+            s_kv_stock_dirty = 1u;
+            if (s_sched && s_sched->post_deferred) {
+                (void)s_sched->post_deferred(0u, 0u, cn_lang_deferred_kv_flush, 0);
             } else if (s_ui && s_ui->mark_cfg_dirty) {
                 s_ui->mark_cfg_dirty();
             }
@@ -234,7 +253,7 @@ static int apply_live_lang_if_ready(void) {
     cn_lang_try_attach();
     if (*(const volatile uint32_t *)(uintptr_t)VA_OSD_READY_FLAG == 0u)
         return -1;
-    if (*(const volatile uint32_t *)(uintptr_t)VA_PB1_OSD_SET_LANG != STOCK_OSD_SET_LANG_PROL)
+    if (cn_rd32_hw2(VA_PB1_OSD_SET_LANG) != STOCK_OSD_SET_LANG_PROL)
         return -2;
 
     uint32_t want;
@@ -296,7 +315,7 @@ static void set_ext_langs(void *ctx, int32_t v) {
 
 static void format_active_osd_lang(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
-    cn_lang_try_attach();
+    /* Pure read-only UI render callback: PB1 attach is driven by cn_lang_pb1_timer_cb / on_config_ready. */
     uint8_t cur = *(const volatile uint8_t *)(uintptr_t)VA_OSD_LANG_ID;
     const char *code = (cur < 29u) ? LANG_ID_CODES[cur] : "??";
     char tmp[16];
@@ -362,6 +381,7 @@ static int cn_lang_on_register(const S5PluginCtx *ctx) {
         return -2;
 
     s_deinit         = 0u;
+    s_kv_stock_dirty = 0u;
     s_pb1_wait_ticks = 0u;
     s_pb1_timer      = S5_SCHED_INVALID_HANDLE;
     s_kv_h           = (s_kv && s_kv->struct_size >= (uint32_t)sizeof(S5KvSvc) && s_kv->open_self)

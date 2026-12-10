@@ -472,7 +472,9 @@ static void set_tcp_keepalive(int fd) {
     int idle = 15;
     int intvl = 5;
     int cnt = 3;
-    int uto = 20000;
+    /* Strictly shorter than RTOS 15s Plan-B DMA watchdog so CPU3 never accesses
+     * a freed/reused RTOS physical buffer after RTOS watchdog expiration! */
+    int uto = 9000;
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     (void)sys_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
@@ -778,7 +780,10 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
                 k_memset(&sa, 0, sizeof(sa));
                 sa.sin_family = AF_INET;
                 sa.sin_port = htons16(req.port);
-                sa.sin_addr = 0u; /* INADDR_ANY */
+                uint32_t bind_ip = 0u; /* INADDR_ANY unless optional trailing bind_ipv4_be provided */
+                if (fh->len >= sizeof(S5NetListenReq) + 4u)
+                    k_memcpy(&bind_ip, payload + sizeof(S5NetListenReq), 4u);
+                sa.sin_addr = bind_ip;
                 if (sys_bind(fd, &sa, sizeof(sa)) == 0 &&
                     sys_listen(fd, req.backlog ? req.backlog : 4) == 0) {
                     s_listeners[lid].fd = fd;
@@ -1034,13 +1039,14 @@ static void write_sysctl(const char *path, const char *val) {
 }
 
 static void tune_tcp_sysctls(void) {
-    /* Bounded for 47 MiB CPU3 Linux RAM (prevent OOM across 8 concurrent HTTPS sockets) */
-    write_sysctl("/proc/sys/net/core/wmem_max", "1048576\n");
-    write_sysctl("/proc/sys/net/core/rmem_max", "1048576\n");
-    write_sysctl("/proc/sys/net/core/wmem_default", "131072\n");
-    write_sysctl("/proc/sys/net/core/netdev_max_backlog", "1024\n");
-    write_sysctl("/proc/sys/net/ipv4/tcp_wmem", "4096 131072 1048576\n");
-    write_sysctl("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 1048576\n");
+    /* Conservatively bounded for CPU3's 47 MiB exclusive Linux RAM (prevent OOM across
+     * concurrent HTTPS/SSH sockets + hostapd_sae + wlan_gen3.ko + stock daemons). */
+    write_sysctl("/proc/sys/net/core/wmem_max", "524288\n");
+    write_sysctl("/proc/sys/net/core/rmem_max", "524288\n");
+    write_sysctl("/proc/sys/net/core/wmem_default", "65536\n");
+    write_sysctl("/proc/sys/net/core/netdev_max_backlog", "512\n");
+    write_sysctl("/proc/sys/net/ipv4/tcp_wmem", "4096 65536 524288\n");
+    write_sysctl("/proc/sys/net/ipv4/tcp_rmem", "4096 65536 524288\n");
     write_sysctl("/proc/sys/net/ipv4/tcp_window_scaling", "1\n");
     write_sysctl("/proc/sys/net/ipv4/tcp_low_latency", "1\n");
 }
@@ -1241,7 +1247,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                     if (free_cid < 0) {
                         (void)sys_close(cfd);
                     } else {
-                        int sndbuf = 262144; /* 256 KiB -> 512 KiB kernel; safe across 8 conns on 47 MiB CPU3 */
+                        int sndbuf = 131072; /* 128 KiB -> 256 KiB kernel; OOM-safe across 8 conns on 47 MiB CPU3 */
                         set_tcp_keepalive(cfd);
                         apply_tcp_quickack(cfd);
                         (void)sys_setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -1448,7 +1454,11 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     if (s_proc_dma_fd >= 0) { (void)sys_close(s_proc_dma_fd); s_proc_dma_fd = -1; }
     if (s_dma_cache_buf)    { (void)sys_munmap(s_dma_cache_buf, S5_DMA_CACHE_BUF_CAP); s_dma_cache_buf = 0; }
     s_dma_buf_busy = 0u;
-    wifi_unload_sae_module();
+    if (wifi_unload_sae_module() != 0) {
+        s5netd_bump_teardown_ticks();
+        sys_sleep_ms(60u);
+        (void)wifi_unload_sae_module();
+    }
     wifi_wmt_full_teardown();
     s_teardown_hdr = 0;
     hdr->linux_ready = 0u;

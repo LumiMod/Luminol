@@ -102,7 +102,9 @@
 #define VA_PHYS_SW_CHECK_INSN       0x06641F6Eu /* ldrb.w r0, [r6, #0x30] */
 #define VA_LOW_BATT_GET_FN          0x0653EFEAu /* returns *(u8*)0x08A9DA70 */
 #define VA_LOW_BATT_FLAG_U8         0x08A9DA70u
-#define VA_BATT_ADC_U16             0x062A9200u /* 10 mV / count */
+#define VA_BATT_ADC_U16             0x062A9200u /* raw 10-bit SAR ADC (0..1023) body battery */
+#define VA_AC_DC_ADC_U16            0x062A9218u /* raw 10-bit SAR ADC (>963 => AC/DC coupler) */
+#define VA_GRIP_BATT_ADC_U16        0x062A922Cu /* raw 10-bit SAR ADC (0..1023) grip battery */
 #define VA_RTOS_TICK_MS_U32         0x08AB6394u /* 1 ms monotonic SYSTIM */
 
 #define VA_EEP_MSHUT_T1_U16         0x0630AE64u /* stock 512 us */
@@ -178,10 +180,11 @@
 #define POFF_REASON_UNSAFE_MASK     0x0000059Cu
 #define PHYS_PWR_SW_ON_BIT          0x00000001u /* 1 = Switch ON, 0 = Switch OFF */
 
-/* Battery ADC bounds (10 mV/count; matches cinhud.c 400..1200 validity window) */
-#define SHTO_ADC_VALID_MIN_10MV     400u        /* 4.00 V telemetry plausibility min */
-#define SHTO_MIN_VBATT_10MV         680u        /* 6.80 V minimum safe actuation threshold */
-#define SHTO_MAX_VBATT_10MV         1200u       /* 12.00 V telemetry plausibility max */
+/* Battery SAR ADC bounds (0..1023 raw 10-bit ADC @ 0x062A9200/22C; AC/DC coupler >963 @ 0x062A9218) */
+#define SHTO_ADC_VALID_MIN_10MV     400u        /* Telemetry plausibility min */
+#define SHTO_MIN_VBATT_10MV         680u        /* Minimum safe actuation ADC threshold */
+#define SHTO_MAX_VBATT_10MV         1023u       /* 10-bit SAR ADC max */
+#define SHTO_AC_DC_MIN_ADC          964u        /* AC/DC coupler present threshold (>963) */
 
 /* Calibrated timing bounds (microseconds):
  *   Stock S2W1 (0x067B0404..0x067B041A) and Timer 4/6 arm (0x067B730E) use t1_us and t2_us as
@@ -490,10 +493,27 @@ static uint32_t shto_check_power_switch_reason(uint32_t *out_reason) {
 }
 
 static int shto_battery_safe(uint16_t *out_vbatt) {
-    uint16_t vbatt    = rd_u16(VA_BATT_ADC_U16);
+    uint16_t body_adc = rd_u16(VA_BATT_ADC_U16);
+    uint16_t grip_adc = rd_u16(VA_GRIP_BATT_ADC_U16);
+    uint16_t ac_adc   = rd_u16(VA_AC_DC_ADC_U16);
     uint32_t low_batt = ((u32_void_fn)(uintptr_t)(VA_LOW_BATT_GET_FN | 1u))();
+    if (low_batt != 0u) {
+        if (out_vbatt) *out_vbatt = body_adc;
+        return 0;
+    }
+    /* External AC/DC coupler present (0x062A9218 > 963) powers camera even when body slot is empty */
+    if (ac_adc >= SHTO_AC_DC_MIN_ADC && ac_adc <= SHTO_MAX_VBATT_10MV) {
+        if (out_vbatt) *out_vbatt = ac_adc;
+        return 1;
+    }
+    /* Use body battery ADC, or grip battery ADC if grip is healthy when body slot is low/empty */
+    uint16_t vbatt = body_adc;
+    if (grip_adc >= SHTO_MIN_VBATT_10MV && grip_adc <= SHTO_MAX_VBATT_10MV &&
+        (vbatt < SHTO_MIN_VBATT_10MV || (vbatt <= SHTO_MAX_VBATT_10MV && grip_adc > vbatt))) {
+        vbatt = grip_adc;
+    }
     if (out_vbatt) *out_vbatt = vbatt;
-    if (low_batt != 0u || vbatt < SHTO_MIN_VBATT_10MV || vbatt > SHTO_MAX_VBATT_10MV)
+    if (vbatt < SHTO_MIN_VBATT_10MV || vbatt > SHTO_MAX_VBATT_10MV)
         return 0;
     return 1;
 }

@@ -257,10 +257,16 @@ static uint32_t lab_lut_build_disp_setting(LabLutState *st, uint8_t *out, uint32
 
 /* Shared LUT mutation helpers (used by BOTH USB 0x9415 and Wi-Fi HTTPS /lut/... endpoints) */
 static void lab_lut_truncate_sd_file(LabLutState *st, const char *fname83) {
-    if (!st || !fname83 || !fname83[0] || !st->api || !st->api->file_open) return;
+    if (!st || !fname83 || !fname83[0] || !st->api) return;
     char path[32];
-    uint32_t fd = 0u;
     lab_lut_make_path(path, fname83);
+    /* Prefer real VFS unlink (ABI v3.1) so deleted slots do not leave 0-byte tombstones on SD. */
+    if (st->api->struct_size >= (uint32_t)(offsetof(S5CoreApi, file_unlink) + sizeof(st->api->file_unlink)) &&
+        st->api->file_unlink && st->api->file_unlink(path) == 0) {
+        return;
+    }
+    if (!st->api->file_open) return;
+    uint32_t fd = 0u;
     if (st->api->file_open(path, S5_FOPEN_WRITE, &fd) == 0)
         st->api->file_close(fd);
 }

@@ -182,10 +182,11 @@ static int wifi_ensure_sae_module(void) {
     return bt_file_exists(S5_WIFI_SAE_SYSFS);
 }
 
-static void wifi_unload_sae_module(void) {
-    if (!bt_file_exists(S5_WIFI_SAE_SYSFS)) return;
+static int wifi_unload_sae_module(void) {
+    if (!bt_file_exists(S5_WIFI_SAE_SYSFS)) return 0;
     char *av_rm[3] = { "/sbin/rmmod", "s5_sae", 0 };
-    bt_run_helper("/sbin/rmmod", av_rm, 0);
+    (void)bt_run_helper("/sbin/rmmod", av_rm, 0);
+    return bt_file_exists(S5_WIFI_SAE_SYSFS) ? -1 : 0;
 }
 
 /* Full stock-symmetric MT6630 teardown on session exit (ICC_DISABLE):
@@ -195,24 +196,26 @@ static void wifi_unload_sae_module(void) {
 static void wifi_wmt_full_teardown(void) {
     if (s_bt_mod_owned) {
         char *av_rmbt[4] = { "/sbin/modprobe", "-r", "mtk_stp_bt", 0 };
-        bt_run_helper("/sbin/modprobe", av_rmbt, 0);
-        s_bt_mod_owned = 0u;
+        if (bt_run_helper("/sbin/modprobe", av_rmbt, 0) == 0)
+            s_bt_mod_owned = 0u;
     }
     if (s_wmt_owned) {
         char *av_wdown[4] = { "/sbin/ifconfig", "wlan0", "down", 0 };
-        bt_run_helper("/sbin/ifconfig", av_wdown, 0);
+        (void)bt_run_helper("/sbin/ifconfig", av_wdown, 0);
         wifi_write_wmt("0", 1u);
         s5netd_bump_teardown_ticks();
         sys_sleep_ms(150u);
         s5netd_bump_teardown_ticks();
         char *av_stop[2] = { "/etc/init.d/netdevstop", 0 };
-        bt_run_helper("/etc/init.d/netdevstop", av_stop, 0);
-        s_wmt_owned = 0u;
+        if (bt_run_helper("/etc/init.d/netdevstop", av_stop, 0) == 0 &&
+            !bt_file_exists(S5_WIFI_SAE_SYSFS)) {
+            s_wmt_owned = 0u;
+        }
     }
     if (s_rfs2_mounted) {
         char *av_umnt[3] = { "/bin/umount", "/mnt/rfs2", 0 };
-        bt_run_helper("/bin/umount", av_umnt, 0);
-        s_rfs2_mounted = 0u;
+        if (bt_run_helper("/bin/umount", av_umnt, 0) == 0 || !bt_file_exists("/mnt/rfs2/lib"))
+            s_rfs2_mounted = 0u;
     }
 }
 

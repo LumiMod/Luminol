@@ -23,7 +23,12 @@ case "$1" in
       kill -TERM "$pid" 2>/dev/null || true
       i=0
       while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do
-        usleep 50000 2>/dev/null || sleep 1
+        # rootfs1.bin has neither usleep nor sleep in PATH; /bin/sh -> bash supports read -t
+        if [ -x /usr/pvc/bin/myMsleep ]; then
+          /usr/pvc/bin/myMsleep 50 2>/dev/null || read -t 0.05 < /dev/null 2>/dev/null || true
+        else
+          read -t 0.05 < /dev/null 2>/dev/null || true
+        fi
         i=$((i + 1))
       done
       kill -KILL "$pid" 2>/dev/null || true
