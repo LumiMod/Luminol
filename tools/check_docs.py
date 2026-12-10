@@ -142,6 +142,8 @@ def check_facts() -> list[str]:
         (r"twai_sem[^\n]{0,60}-31\b", "incorrect twai_sem timeout code -31 (real uITRON 4.0 E_TMOUT from 0x0677BACC mvn r4,#0x31 is -50)"),
         (r"0x066C1958[^\n]{0,40}(?:机型码|model_id)", "misidentified 0x066C1958 as model_id (0x066C1958 is gui_get_screen_state reading OSDMD 0x08A9288C; real MC801 getter is 0x067FF130)"),
         (r"0x00F00140[^\n]{0,30}(?:缓冲|VA)", "misidentified 0x00F00140 as a shared buffer VA (it is packed {u16 width=320, u16 height=240} in koutei DYC0 header)"),
+        (r"(?:49|53)\s*(?:个|区间)[^\n]{0,12}(?:保护区|红线|防火墙)|49\s*保护区", "stale runtime redline count (current S5_PROTECTED_RANGE_COUNT is 55 = 53 firmware/kernel + Safe-Updater gate + Stage-1 loader)"),
+        (r"Zero-FPU\s*默认红线|默认[^\n]{0,8}禁[^\n]{0,8}浮点|严禁[^\n]{0,12}(?:生成\s*VFP|VFP/NEON\s*指令|浮点指令)", "retired Zero-FPU default myth for Core/plugins (DC-S5 RTOS saves VFPv4-D32 + NEONv2 in softfp; only Stage-1 Loader and s5_sae.ko stay Zero-FPU)"),
     )
     for p in docs:
         rel_posix = p.relative_to(DEVKIT_ROOT).as_posix()

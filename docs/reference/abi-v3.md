@@ -9,7 +9,7 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `128` Thumb-2 函数符号 + `26` RAM 变量/数组（`22` 变量 + `4` 数组）+ `30` Hook 指纹 + `51` 固件/内核保护区间 |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `128` Thumb-2 函数符号 + `26` RAM 变量/数组（`22` 变量 + `4` 数组）+ `30` Hook 指纹 + `53` 固件/内核保护区间 |
 | **统一底座固件** (`S5___V29_DEVKIT_NET.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；仅改 `[03] program` + `[30] rootfs1`（46/48 分区与官方 0 字节差异，内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 为 47/48） |
 | **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
 | **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~130 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`NEON-VFPv4 (softfp)` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |

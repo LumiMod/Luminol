@@ -56,8 +56,8 @@ flowchart LR
 
 ### 2. 核查目标地址与三层内存资源预算
 
-- 查阅唯一真相源 [`registry/s5_v29.json`](../../registry/s5_v29.json)（`97` 函数符号 + `19` RAM 变量/数组 + `30` Hook 指纹；子系统地址见 [`hardware-and-fw.md`](../reference/hardware-and-fw.md)）。
-- **Hook 双硬红线**：不得落入 **49 个运行时保护区**（命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对指令/`IT` 块（命中返 `-5`，改对其调用点用 `hook_bl()`）。
+- 查阅唯一真相源 [`registry/s5_v29.json`](../../registry/s5_v29.json)（`128` 函数符号 + `26` RAM 变量/数组 + `30` Hook 指纹；子系统地址见 [`hardware-and-fw.md`](../reference/hardware-and-fw.md)）。
+- **Hook 双硬红线**：不得落入 **55 个运行时保护区**（命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对指令/`IT` 块（命中返 `-5`，改对其调用点用 `hook_bl()`）。
 - **三层内存预算**（完整地址边界与防泄漏守卫见 [`memory-map.md`](../reference/memory-map.md)）：
   - **Tier 0 — 3 段插件竞技场（`1,012 KiB`，仅放代码与小状态）**：上限 `24` 并发插件，Best-Fit + 卸载即合并；单 `.s5p` 链接上限 `384 KiB`（DevLink 热推送 `256 KiB - 32 B`），建议 `.bss <= 64 KiB`。
   - **Tier 1 — Core 托管动态 DRAM 堆（`16 MiB` 实机 / `4.53 MiB` PB3 兜底）**：`>= 16 KiB` 缓冲统一走 `api->heap_alloc(size, align)` / `heap_free(ptr)`，强制 `>= 64 B` 对齐、按调用者 PC 记账、卸载或初始化失败自动兜底回收。
