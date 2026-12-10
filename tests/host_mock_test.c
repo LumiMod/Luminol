@@ -293,9 +293,10 @@ uint32_t s5_fw_fs_fstat_raw(uint32_t fd, void *stat_buf_576) {
     memcpy((uint8_t *)stat_buf_576 + 0x20Cu, &hi, 4u);
     return 0u;
 }
+static int32_t v_twai_sem_rc = 0;
 int32_t s5_fw_rtos_twai_sem(uint32_t sem_id, int32_t timeout_ticks) {
     (void)sem_id; (void)timeout_ticks;
-    return 0;
+    return v_twai_sem_rc;
 }
 uint32_t s5_fw_egl_query_surface(uint32_t d, uint32_t s, uint32_t a, int32_t *v) { (void)d; (void)s; *v = (a == 0x3057u) ? 960 : 640; return 1u; }
 void     s5_fw_vg_seti(uint32_t p, int32_t v) { (void)p; (void)v; }
@@ -393,6 +394,9 @@ static void test_hook_engine(void) {
     assert(s5_hook_test_thumb32_safe(0xF9BFu, 0x0010u) == 0); /* LDRSH.W [PC] */
     assert(s5_hook_test_thumb32_safe(0xF85Du, 0xFB04u) == 0); /* LDR.W pc, [sp], #4 */
     assert(s5_hook_test_thumb32_safe(0xEB0Fu, 0x0001u) == 0); /* ADD.W r0, pc, r1 */
+    assert(s5_hook_test_thumb32_safe(0xEA0Fu, 0x0001u) == 0); /* AND.W r0, pc, r1 */
+    assert(s5_hook_test_thumb32_safe(0xEA4Fu, 0x0001u) == 1); /* MOV.W r0, r1 (Rn=15 unused) */
+    assert(s5_hook_test_thumb32_safe(0xEA6Fu, 0x0001u) == 1); /* MVN.W r0, r1 (Rn=15 unused) */
 
     /* Redline firewall bit-31 normalization, u32 wraparound, and new protected regions */
     assert(s5_addr_is_protected(0x862A0000u, 4u) == 1);
@@ -4156,6 +4160,12 @@ static void test_burst_logic(void) {
     s5_str_append_u32(guard_buf, &wrap_pos, sizeof(guard_buf), 123u);
     s5_str_append_hex(guard_buf, &wrap_pos, sizeof(guard_buf), 0xABu, 2u);
     assert(wrap_pos == 0xFFFFFFFFu && strcmp(guard_buf, "SAFE") == 0);
+
+    /* Regression: uITRON 4.0 twai_sem timeout code is E_TMOUT (-50 = ~0x31), not -31 */
+    v_twai_sem_rc = -50;
+    assert(s5_fw_rtos_twai_sem(0x138u, 0) == -50);
+    v_twai_sem_rc = 0;
+    assert(s5_fw_rtos_twai_sem(0x138u, 0) == 0);
 }
 
 int main(void) {

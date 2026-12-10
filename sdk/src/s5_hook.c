@@ -196,7 +196,9 @@ static int thumb32_is_reloc_safe(uint16_t hw1, uint16_t hw2) {
     if ((hw1 & 0xFF1Fu) == 0xED1Fu) return 0; /* VLDR [PC] */
     if ((hw1 & 0xFE50u) == 0xE810u && (hw1 & 0x0010u) && (hw2 & 0x8000u)) return 0; /* POP.W PC */
     if ((hw1 & 0xFE10u) == 0xF810u && (hw2 & 0xF000u) == 0xF000u) return 0; /* LDR.W pc, ... */
-    if ((hw1 & 0xFE0Fu) == 0xEA0Fu) return 0; /* Data-proc Rd, PC, Rm (0xEA0F / 0xEB0F) */
+    /* Reject Thumb-2 data-processing with Rn=PC (15), EXCEPT unary MOV.W/MVN.W
+     * (op=0b0010/0b0011, i.e. 0xEA4F / 0xEA5F / 0xEA6F / 0xEA7F) where Rn=15 is architecturally unused. */
+    if ((hw1 & 0xFE0Fu) == 0xEA0Fu && (hw1 & 0xFFC0u) != 0xEA40u) return 0;
     return 1;
 }
 
@@ -313,11 +315,17 @@ static void emit_abs_thumb_jump(volatile uint16_t *dst, uint32_t target_va) {
 }
 
 #ifndef S5_HOST_TEST
-static void hook_sync_patched_va(uint32_t va, uint32_t len) {
-    /* When patching High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF),
-     * clean+invalidate the Low-VA cached alias so D-cache & I-cache stay coherent. */
+static void hook_prepare_write_va(uint32_t va, uint32_t len) {
+    /* Before writing through High-VA Bank-0 uncached alias (0x80000000..0xBFFFFFFF),
+     * clean+invalidate the cached Low-VA alias FIRST so no dirty Low-VA cache line can
+     * later evict over our uncached write and subsequent Low-VA reads fetch fresh DRAM. */
     if (va >= 0x80000000u && va < 0xC0000000u)
         s5_dcache_clean_inv(va - 0x80000000u, len);
+}
+
+static void hook_sync_patched_va(uint32_t va, uint32_t len) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    /* Cleans D-cache at va (no-op for uncached High-VA, cleans Low-VA) + ICIALLUIS/BPIALLIS */
     s5_icache_sync_smp(va, len);
 }
 #endif
@@ -344,10 +352,12 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
         if (encode_thumb_branch24(target_va, s->tramp_addr, type_bits, &hw1, &hw2) != S5_HOOK_OK)
             return S5_HOOK_ERR_RANGE;
         volatile uint16_t *tp = tramp_ptr(s->pool_domain, s->tramp_idx, s->tramp_addr);
+        hook_prepare_write_va(s->tramp_addr, 8u);
         emit_abs_thumb_jump(&tp[0], head_va);
         hook_sync_patched_va(s->tramp_addr, 8u);
     }
 
+    hook_prepare_write_va(target_va, s->patch_len);
     if (s->patch_len == 4u && (target_va & 3u) == 0u) {
         /* Single-copy atomic 32-bit aligned Thumb-2 branch write on Cortex-A7 (zero torn halfwords) */
         *(volatile uint32_t *)(uintptr_t)target_va = ((uint32_t)hw2 << 16) | (uint32_t)hw1;
@@ -570,6 +580,7 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
 
     /* Build callable original-prologue trampoline at Entry B (slot + 8) */
     volatile uint16_t *tp = tramp_ptr(dom, tidx, tva);
+    hook_prepare_write_va(tva, TRAMP_SLOT_BYTES);
     tp[0] = 0xBF00u; tp[1] = 0xBF00u; tp[2] = 0xBF00u; tp[3] = 0xBF00u;
     uint32_t out_hw = 4u;
     for (uint32_t i = 0u; i < hw_count; ++i)
@@ -577,7 +588,7 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
     if (out_hw & 1u)
         tp[out_hw++] = 0xBF00u;
     emit_abs_thumb_jump(&tp[out_hw], target + copied_bytes);
-    s5_icache_sync_smp(tva, TRAMP_SLOT_BYTES);
+    hook_sync_patched_va(tva, TRAMP_SLOT_BYTES);
 
     s->in_use        = 1u;
     s->kind          = S5_HOOK_KIND_INLINE;
@@ -660,6 +671,7 @@ static int hook_remove_unlocked(S5HookId id) {
     /* If chain is now completely empty, atomically restore original stock bytes & free trampoline! */
     if (s->head_node < 0) {
 #ifndef S5_HOST_TEST
+        hook_prepare_write_va(s->target_addr, s->patch_len);
         if (s->patch_len == 4u && (s->target_addr & 3u) == 0u) {
             /* Single-copy atomic 32-bit aligned restore on Cortex-A7 (zero torn halfwords) */
             uint32_t orig_w = (uint32_t)s->orig_bytes[0]

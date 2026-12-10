@@ -354,8 +354,7 @@ static void wfm_ensure_pb1_hook(void) {
     if (s_pb1_hooked && wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK) {
         if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
             (void)s_hook->hook_remove(s_hk_wfm_upd);
-            s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
-    s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
+            s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
             s_next_wfm_upd = 0;
         }
         s_pb1_hooked = 0u;
@@ -630,7 +629,6 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
     s_opa_dirty    = 0u;
     s_last_type    = 0u;
     s_apply_hits   = 0u;
-    s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
     s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
     s_next_wfm_upd = 0;
     s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;

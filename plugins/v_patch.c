@@ -1222,11 +1222,13 @@ static void vp_on_deinit_reason(s5_deinit_reason_t reason, int remove_hooks) {
 
     /* 4. Restore touched firmware RAM state back to 100% stock ONLY when anchors & commit were valid.
      *    Re-sweep LV hook & heal timer after drain to prevent any late re-arm during POWER_OFF. */
-    if (remove_hooks)
+    if (remove_hooks) {
         vp_unhook_id(&s_hk_lv);
-    else
+        vp_og3k_update_heal_timer(0u);
+    } else {
         s_hk_lv = S5_HOOK_INVALID_ID;
-    vp_og3k_update_heal_timer(0u);
+        s_og3k_heal_tmr = S5_SCHED_INVALID_HANDLE;
+    }
     if (s_core_valid) {
         vp_og3k_sync_state(2);
     }
@@ -1708,7 +1710,9 @@ static int vp_on_register(const S5PluginCtx *ctx) {
 
 static void vp_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
-    vp_on_deinit_reason(reason, (reason != S5_DEINIT_UNLOAD) ? 1 : 0);
+    /* Core already detached owned hooks/timers on S5_DEINIT_UNLOAD, and handles
+     * pure-RAM lock-free teardown on S5_DEINIT_POWER_OFF (dram_sleep). */
+    vp_on_deinit_reason(reason, 0);
 }
 
 static const S5PluginDesc g_vp_desc = {

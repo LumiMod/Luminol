@@ -241,6 +241,13 @@ static int cmd_addr_is_executable(uint32_t addr, uint32_t len) {
 
 static void cmd_write_with_cache(const S5CoreApi *api, uint32_t addr, const uint8_t *data,
                                  uint32_t len, int is_code) {
+    int is_high = (addr >= 0x80000000u && addr < 0xC0000000u);
+    uint32_t low = is_high ? (addr - 0x80000000u) : addr;
+    if (is_high) {
+        /* Clean+invalidate cached Low-VA alias BEFORE uncached High-VA write so no dirty
+         * Low-VA cache line can later evict over our High-VA write! */
+        api->dcache_clean_inv(low, len);
+    }
     if (is_code && len == 2u && (addr & 1u) == 0u) {
         uint16_t hw = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
         *(volatile uint16_t *)(uintptr_t)addr = hw;
@@ -265,16 +272,14 @@ static void cmd_write_with_cache(const S5CoreApi *api, uint32_t addr, const uint
         volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)addr;
         for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
     }
-    int is_high = (addr >= 0x80000000u && addr < 0xC0000000u);
-    uint32_t low = is_high ? (addr - 0x80000000u) : addr;
-    if (is_high) {
-        /* Keep cached Low-VA alias coherent with uncached High-VA write */
-        api->dcache_clean_inv(low, len);
-    } else {
+#ifndef S5_HOST_TEST
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    if (!is_high) {
         api->dcache_clean(addr, len);
     }
     if (is_code) {
-        api->icache_sync_smp(low, len);
+        api->icache_sync_smp(addr, len);
     }
 }
 

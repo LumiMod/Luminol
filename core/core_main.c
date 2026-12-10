@@ -248,13 +248,16 @@ static volatile uint32_t        s_pre_poff_done  = 0u;
 static void dummy_stub(void) {}
 
 /* Pre-power-off flush (runs at BL 0x066BFE9A BEFORE EEPROM NAND commit & BEFORE SD unmount):
- * safely closes any active DevLink FILE_WRITE stream and flushes dirty KV to SD while mounted. */
+ * safely closes any active DevLink FILE_WRITE stream, flushes dirty KV to SD while mounted,
+ * and gracefully tears down s5_net / MT6630 while CPU3 Linux & PMIC SPI are still live. */
 static void core_pre_power_off_flush(void) {
     if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
         return;
     s5_devlink_flush_pre_poweroff();
     if (g_kv_state.initialized && g_kv_state.dirty)
         (void)s5_kv_flush();
+    s5_net_prepare_shutdown();
+    s5_net_shutdown();
 }
 
 static uint32_t core_hook_pre_poff_a(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
@@ -281,7 +284,7 @@ static void core_hook_power_off(void) {
         s5_ui_shutdown_poweroff();
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
-        s5_net_shutdown();
+        s5_net_shutdown_poweroff();
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
@@ -346,17 +349,17 @@ static void core_cold_reboot(void) {
     (void)s5_kv_flush();
     s5_devlink_flush_pre_poweroff();
     s5_net_prepare_shutdown();
-    s5_sched_shutdown_poweroff();
-    s5_devlink_shutdown_poweroff();
-    s5_ui_shutdown_poweroff();
-    s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
-    s5_service_shutdown_poweroff();
+    s5_sched_shutdown();
+    s5_devlink_shutdown();
+    s5_ui_shutdown();
+    s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
+    s5_service_shutdown();
     s5_net_shutdown();
     s5_key_shutdown();
-    s5_photo_shutdown_poweroff();
-    s5_hook_remove_all_poweroff();
-    s5_kv_shutdown_poweroff();
-    s5_heap_shutdown_poweroff();
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+    s5_kv_shutdown();
+    s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_b = S5_HOOK_INVALID_ID;

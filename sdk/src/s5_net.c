@@ -544,6 +544,51 @@ void s5_net_shutdown(void) {
     s_net.fast_shutdown = 0u;
 }
 
+/* Strictly pure-RAM non-blocking teardown for dram_sleep (0x0644F9BE):
+ * ZERO dly_tsk(), ZERO ICC kick, ZERO PMIC SPI IPC (CPU3 & PMIC teardown already ran in
+ * core_pre_power_off_flush() while RTOS/Linux were live). */
+void s5_net_shutdown_poweroff(void) {
+    s_net.enable_refcnt = 0u;
+    s_net.enabled       = 0u;
+    s_net.fast_shutdown = 0u;
+    net_dmb();
+    for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
+        s_net.listeners[i].used      = 0u;
+        s_net.listeners[i].on_accept = 0;
+        s_net.listeners[i].on_event  = 0;
+        s_net.listeners[i].ctx       = 0;
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        s_net.conns[i].used     = 0u;
+        s_net.conns[i].on_event = 0;
+        s_net.conns[i].ctx      = 0;
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        s_net.udps[i].used     = 0u;
+        s_net.udps[i].on_event = 0;
+        s_net.udps[i].ctx      = 0;
+    }
+    for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+        s_net.bt_listeners[i].used       = 0u;
+        s_net.bt_listeners[i].owner_slot = -1;
+        s_net.bt_listeners[i].on_event   = 0;
+        s_net.bt_listeners[i].ctx        = 0;
+    }
+    s_net.zc_rx_retained_mask = 0u;
+    s_net.last_linux_ready    = 0u;
+    s_net.bt_refcnt           = 0u;
+    uint8_t *bp = (uint8_t *)&s_net.bt_status;
+    for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
+    volatile uint8_t *shm = net_shm_base();
+    if (shm) {
+        S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+        if (hdr->magic == S5_NET_SHM_MAGIC) {
+            hdr->rtos_enabled = 0u;
+            net_dmb();
+        }
+    }
+}
+
 int s5_net_is_enabled(void) {
     return (int)s_net.enabled;
 }

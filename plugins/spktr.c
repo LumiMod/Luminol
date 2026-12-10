@@ -3713,9 +3713,12 @@ static void spktr_on_deinit(s5_deinit_reason_t reason) {
     s_opt_cache_valid      = 0u;
     s5_dmb_sy();
 
-    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM slot restore only —
-     * NEVER call hook_remove, SMP shutdown, AVIO IPC (0x066AE6BD), yield_ms, or heap_free! */
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): signal SMP workers to stop + pure RAM slot restore only —
+     * NEVER call hook_remove, SMP yield/shutdown, AVIO IPC (0x066AE6BD), yield_ms, or heap_free! */
     if (reason == S5_DEINIT_POWER_OFF) {
+        s_smp.shutting_down = 1u;
+        s_smp.running       = 0u;
+        s5_dsb_sy();
         s_exif_hook_id     = -1;
         s_hsp_hook_id      = -1;
         s_hsp_conv_hook_id = -1;

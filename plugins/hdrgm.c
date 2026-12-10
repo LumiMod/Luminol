@@ -1136,8 +1136,13 @@ static void hdrgm_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     s_enabled     = 0;
     s5_dsb_sy();
 
-    /* Fast power-off path (dram_sleep @ 0x0644F9BE): never sleep via yield_ms or free heap! */
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): bounded non-sleeping yield spin only
+     * (ZERO yield_ms / ZERO heap_free, since Core reclaims heap immediately after)! */
     if (reason == S5_DEINIT_POWER_OFF) {
+        for (uint32_t spin = 0u; s_bg_active != 0u && spin < 65536u; ++spin) {
+            s5_cpu_yield();
+            s5_dmb_sy();
+        }
         s_kick_timer = S5_SCHED_INVALID_HANDLE;
         s_photo_h    = S5_PHOTO_INVALID_HANDLE;
         return;

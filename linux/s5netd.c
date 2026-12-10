@@ -118,6 +118,15 @@ static void k_strncpy(char *dst, const char *src, uint32_t cap) {
     dst[i] = '\0';
 }
 
+static int k_streq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
 static inline void dmb_sy(void) {
     __asm__ volatile("dmb sy" ::: "memory");
 }
@@ -1506,8 +1515,24 @@ static void publish_boot_marker(void) {
     (void)sys_close(fd);
 }
 
-void _start(void) __attribute__((noreturn));
-void _start(void) {
+static void __attribute__((noreturn, used)) s5netd_main(const uint32_t *sp_args) {
+    /* Fast-exit helper mode for S99-s5netd stop polling when /usr/pvc/bin/myMsleep is absent:
+     * `s5netd --msleep <ms>` sleeps via ARM EABI sys_nanosleep (bounded 1..5000 ms) and exits. */
+    uint32_t argc = sp_args ? sp_args[0] : 0u;
+    if (argc >= 3u) {
+        const char *arg1 = (const char *)(uintptr_t)sp_args[2];
+        const char *arg2 = (const char *)(uintptr_t)sp_args[3];
+        if (k_streq(arg1, "--msleep") && arg2) {
+            uint32_t ms = 0u;
+            for (const char *p = arg2; *p >= '0' && *p <= '9'; ++p) {
+                ms = ms * 10u + (uint32_t)(*p - '0');
+                if (ms >= 5000u) { ms = 5000u; break; }
+            }
+            if (ms > 0u) sys_sleep_ms(ms);
+            sys_exit(0);
+        }
+    }
+
     struct linux_sigaction sa;
     k_memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigterm;
@@ -1550,4 +1575,12 @@ void _start(void) {
     }
     if (icc_fd >= 0) (void)sys_close(icc_fd);
     sys_exit(0);
+}
+
+void __attribute__((naked, noreturn)) _start(void) {
+    __asm__ volatile(
+        "mov r0, sp\n\t"
+        "bic sp, sp, #7\n\t"
+        "bl  s5netd_main\n\t"
+    );
 }

@@ -98,9 +98,26 @@ static uint8_t          s_eep_guard_ok   = 0u;
 static int32_t          s_diso_mode      = DISO_MODE_AUTO;
 static int32_t          s_hud_badge      = 1;
 
-/* Saved original [7:4] & [15:12] nibbles only (restored atomically on AUTO / unload / dram_sleep) */
-static uint8_t          s_diso_locked    = 0u;
-static uint32_t         s_orig_nibbles   = 0u;
+/* Saved original [7:4] & [15:12] nibbles only (restored atomically on AUTO / unload / dram_sleep).
+ * s_diso_lock serializes the tiny (~15-insn) state/word transitions across uiTSK and the async
+ * EEPROM flush task without ever being held across s_next_eep_async()! */
+static volatile uint8_t  s_diso_locked    = 0u;
+static volatile uint32_t s_orig_nibbles   = 0u;
+static volatile uint32_t s_eep_flushing   = 0u;
+static volatile uint32_t s_diso_lock      = 0u;
+
+static inline int diso_lock_try_bounded(uint32_t max_spins) {
+    for (uint32_t i = 0u; i < max_spins; ++i) {
+        if (__sync_lock_test_and_set(&s_diso_lock, 1u) == 0u)
+            return 1;
+        s5_cpu_yield();
+    }
+    return 0;
+}
+
+static inline void diso_lock_release(void) {
+    __sync_lock_release(&s_diso_lock);
+}
 
 static const char *const DISO_LABELS[DISO_MODE_COUNT] = {
     "自动 (原厂)", "强制低原生 (LOW)", "强制高原生 (HIGH)",
@@ -157,6 +174,7 @@ static void diso_apply_mode(int32_t req_mode) {
         return;
     }
     volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
+    int got_lock = diso_lock_try_bounded(65536u);
 
     if (mode == DISO_MODE_AUTO) {
         /* Never touch 0x063029D0 if AUTO was never locked away from stock! */
@@ -168,33 +186,46 @@ static void diso_apply_mode(int32_t req_mode) {
             s_diso_locked = 0u;
         }
         s_diso_mode = DISO_MODE_AUTO;
+        if (got_lock) diso_lock_release();
         return;
     }
 
-    uint32_t nib = ((uint32_t)(mode & 0x03u) << 4) | ((uint32_t)(mode & 0x03u) << 12);
-    uint32_t prev = diso_cas_nibbles(p_word, nib);
+    /* Fail-closed: if we could not acquire the tiny lock, do not touch 0x063029D0 */
+    if (!got_lock)
+        return;
+
+    /* Snapshot & publish stock nibbles BEFORE any mutation so concurrent pre-EEPROM hooks
+     * ALWAYS see s_diso_locked == 1 and valid s_orig_nibbles! */
     if (!s_diso_locked) {
-        s_orig_nibbles = prev & DISO_NIBBLE_MASK;
+        s_orig_nibbles = (*p_word) & DISO_NIBBLE_MASK;
         __asm__ volatile("dmb ish" ::: "memory");
         s_diso_locked  = 1u;
+        __asm__ volatile("dmb ish" ::: "memory");
     }
-    if (s_sys && s_sys->dcache_clean)
-        s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     s_diso_mode = (int32_t)mode;
+    if (s_eep_flushing == 0u) {
+        uint32_t nib = ((uint32_t)(mode & 0x03u) << 4) | ((uint32_t)(mode & 0x03u) << 12);
+        (void)diso_cas_nibbles(p_word, nib);
+        if (s_sys && s_sys->dcache_clean)
+            s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+    }
+    diso_lock_release();
 }
 
 static void diso_restore_stock(void) {
     /* Guaranteed pure-RAM unbounded CAS restore on pre-EEPROM power-off / dram_sleep / unload
      * (never gives up on timeout, never touches 0x063029D0 if never locked, preserves live low nibbles!). */
-    if (!s_diso_locked)
-        return;
-    __asm__ volatile("dmb ish" ::: "memory");
-    volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
-    (void)diso_cas_nibbles(p_word, s_orig_nibbles);
-    if (s_sys && s_sys->dcache_clean)
-        s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
-    s_diso_mode   = DISO_MODE_AUTO;
-    s_diso_locked = 0u;
+    int got_lock = diso_lock_try_bounded(4096u);
+    if (s_diso_locked) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
+        (void)diso_cas_nibbles(p_word, s_orig_nibbles);
+        if (s_sys && s_sys->dcache_clean)
+            s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
+        s_diso_locked = 0u;
+    }
+    s_diso_mode = DISO_MODE_AUTO;
+    if (got_lock) diso_lock_release();
 }
 
 /* Pre-EEPROM-flush power-off tail-call hooks (run BEFORE 0x066BFE9A -> 0x068323E6 eep_fix flush!) */
@@ -241,11 +272,12 @@ static uint32_t diso_hook_poff_ns46(uint32_t r0, uint32_t r1, uint32_t r2, uint3
 
 /* Runtime async EEPROM flush task (0x06475632: BL 0x068323E6):
  * Restore stock nibbles BEFORE 0x068323E6 copies 0x06300000..0x0631FFFF to NAND,
- * then re-apply user's active LOW/HIGH lock after NAND commit completes! */
+ * hold s_eep_flushing > 0 across the flush so diso_apply_mode() cannot write RAM mid-flush,
+ * then re-apply the latest active LOW/HIGH lock after NAND commit completes! */
 static uint32_t diso_hook_eep_async(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-    int32_t saved_mode = s_diso_mode;
-    int was_locked = (s_diso_locked != 0u);
-    if (was_locked) {
+    int got_pre = diso_lock_try_bounded(65536u);
+    s_eep_flushing++;
+    if (s_diso_locked != 0u) {
         __asm__ volatile("dmb ish" ::: "memory");
         volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
         (void)diso_cas_nibbles(p_word, s_orig_nibbles);
@@ -253,14 +285,20 @@ static uint32_t diso_hook_eep_async(uint32_t r0, uint32_t r1, uint32_t r2, uint3
             s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
         __asm__ volatile("dmb sy" ::: "memory");
     }
+    if (got_pre) diso_lock_release();
+
     uint32_t rc = s_next_eep_async ? s_next_eep_async(r0, r1, r2, r3) : 0u;
-    if (was_locked && !s_deinited && saved_mode != DISO_MODE_AUTO && s_diso_mode == saved_mode) {
-        uint32_t nib = ((uint32_t)(saved_mode & 0x03u) << 4) | ((uint32_t)(saved_mode & 0x03u) << 12);
+
+    int got_post = diso_lock_try_bounded(65536u);
+    if (s_eep_flushing > 0u) s_eep_flushing--;
+    if (s_eep_flushing == 0u && !s_deinited && s_diso_locked != 0u && s_diso_mode != DISO_MODE_AUTO) {
+        uint32_t nib = ((uint32_t)(s_diso_mode & 0x03u) << 4) | ((uint32_t)(s_diso_mode & 0x03u) << 12);
         volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
         (void)diso_cas_nibbles(p_word, nib);
         if (s_sys && s_sys->dcache_clean)
             s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     }
+    if (got_post) diso_lock_release();
     return rc;
 }
 
@@ -436,6 +474,8 @@ static int diso_on_register(const S5PluginCtx *ctx) {
     s_hud_badge      = 1;
     s_diso_locked    = 0u;
     s_orig_nibbles   = 0u;
+    s_eep_flushing   = 0u;
+    s_diso_lock      = 0u;
     s_hud_handle     = S5_UI_INVALID_HANDLE;
     s_hk_poff_s4     = S5_HOOK_INVALID_ID;
     s_hk_poff_s6     = S5_HOOK_INVALID_ID;

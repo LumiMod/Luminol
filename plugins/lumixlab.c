@@ -794,19 +794,50 @@ static void lab_finish_small_data_out(void) {
     lab_reply_now(S5_PTP_RC_OK, 0, 0u);
 }
 
-static void lab_handle_ptp_msg_locked(S5PtpMsg *msg);
+typedef struct {
+    int      forward;
+    int      do_c221;
+    int      do_c222;
+    uint32_t c221_j10;
+    uint32_t c222_j10;
+} LabPtpPostAction;
+
+static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post);
 
 static void lab_handle_ptp_msg(S5PtpMsg *msg) {
     if (!s_enable_lab || s_deinited || !msg || msg->type != 4u) {
         if (s_next_ptp) s_next_ptp(msg);
         return;
     }
+    LabPtpPostAction post = { 0, 0, 0, 0u, 0u };
     lab_state_lock_task();
-    lab_handle_ptp_msg_locked(msg);
+    lab_handle_ptp_msg_locked(msg, &post);
     lab_state_unlock();
+
+    /* Never invoke stock s_next_ptp() while holding s_lab_state_lock! */
+    if (post.forward && s_next_ptp)
+        s_next_ptp(msg);
+    if (post.do_c221 || post.do_c222) {
+        lab_state_lock_task();
+        if (!s_deinited) {
+            if (post.do_c221) lab_send_event_c221(post.c221_j10);
+            if (post.do_c222) {
+                uint32_t hw = lab_now_ms();
+                if (hw != 0u && post.c222_j10 == 1u) {
+                    /* Real HW: delay 0xC222(1) ~450 ms so CameraGalleryActivity finishes
+                     * onCreate/registerReceiver (MainActivity.I ignores it if on CameraFragment!) */
+                    s_c222_fire_ms = hw + 450u;
+                    s_c222_armed   = 1u;
+                } else {
+                    lab_send_intr_event(LAB_PTP_EV_CAM_MODE, post.c222_j10, 0u, 0u);
+                }
+            }
+        }
+        lab_state_unlock();
+    }
 }
 
-static void lab_handle_ptp_msg_locked(S5PtpMsg *msg) {
+static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
     uint32_t mid = msg->msg_id;
     S5PtpHdr *cmd = lab_cmd_hdr();
 
@@ -834,7 +865,7 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg) {
         if (!handled) {
             s_active_op = 0u;
             s_phase     = LAB_PH_IDLE;
-            if (s_next_ptp) s_next_ptp(msg);
+            post->forward = 1;
             return;
         }
 
@@ -1104,31 +1135,19 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg) {
 
     /* 3. Response completed (0x0009C05B): reset state, let stock re-arm Bulk-OUT, fire 0xC221/0xC222 */
     if (mid == S5_PTP_MSG_RESP_DONE && s_active_op != 0u) {
-        int do_c221 = s_fire_c221_next;
-        int do_c222 = s_fire_c222_next;
-        uint32_t j10 = s_c221_j10;
-        uint32_t m10 = s_c222_j10;
+        post->do_c221    = s_fire_c221_next;
+        post->do_c222    = s_fire_c222_next;
+        post->c221_j10   = s_c221_j10;
+        post->c222_j10   = s_c222_j10;
         s_fire_c221_next = 0u;
         s_fire_c222_next = 0u;
         s_active_op      = 0u;
         s_phase          = LAB_PH_IDLE;
-        if (s_next_ptp) s_next_ptp(msg);
-        if (do_c221) lab_send_event_c221(j10);
-        if (do_c222) {
-            uint32_t hw = lab_now_ms();
-            if (hw != 0u && m10 == 1u) {
-                /* Real HW: delay 0xC222(1) ~450 ms so CameraGalleryActivity finishes
-                 * onCreate/registerReceiver (MainActivity.I ignores it if on CameraFragment!) */
-                s_c222_fire_ms = hw + 450u;
-                s_c222_armed   = 1u;
-            } else {
-                lab_send_intr_event(LAB_PTP_EV_CAM_MODE, m10, 0u, 0u);
-            }
-        }
+        post->forward    = 1;
         return;
     }
 
-    if (s_next_ptp) s_next_ptp(msg);
+    post->forward = 1;
 }
 
 /* ============================================================================
@@ -1260,9 +1279,16 @@ static void lab_apply_model_spoof(int enable) {
     }
 }
 
+/* Safe 2-byte aligned Thumb-2 halfword pair read (avoids unaligned LDR at 4n+2 BL callsites) */
+static inline uint32_t lab_rd32_hw2(uint32_t va) {
+    uint32_t lo = (uint32_t)*(const volatile uint16_t *)(uintptr_t)va;
+    uint32_t hi = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(va + 2u);
+    return lo | (hi << 16);
+}
+
 static void lab_reinstall_bl_if_stock(uint32_t va, uint32_t stock_word, void *fn,
                                       S5HookId *hid, void **next_slot) {
-    if (s5_mmio_rd32(va) != stock_word) return;
+    if (lab_rd32_hw2(va) != stock_word) return;
     if (*hid != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(*hid);
         *hid = S5_HOOK_INVALID_ID;
@@ -1280,7 +1306,7 @@ static void lab_ensure_hooks(void) {
                               (void *)lab_hook_pid_b, &s_hk_pid_b, (void **)&s_next_pid_b);
     /* Chained BL hook on 0x07F6943E: wait until Core DevLink claims stock BL first
      * so s5_devlink_poll_heal() never misses 09_postboot5 reload/dram_sleep wake! */
-    uint32_t w_ptp = s5_mmio_rd32(S5_VA_PTP_MSG_CALLSITE);
+    uint32_t w_ptp = lab_rd32_hw2(S5_VA_PTP_MSG_CALLSITE);
     if (w_ptp == S5_PTP_MSG_CALLSITE_STOCK && s_hk_ptp != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(s_hk_ptp);
         s_hk_ptp = S5_HOOK_INVALID_ID;
@@ -1632,7 +1658,10 @@ static void lab_restore_all(int is_poweroff, int remove_owned) {
         s_lut.up_fd_open = 0u;
     }
     lab_http_stop_ex(&s_http, is_poweroff ? 0 : 1);
-    lab_gal_free(&s_gal);
+    if (is_poweroff)
+        lab_gal_reset_poweroff(&s_gal);
+    else
+        lab_gal_free(&s_gal);
     if (s_enable_ap || s_ap_net_held) {
         if (!is_poweroff)
             (void)lab_apply_ap(0);

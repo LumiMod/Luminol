@@ -1505,9 +1505,13 @@ static void vp_og3k_sync_state(int force_stock) {
 static void vp_og3k_teardown_detours(int remove_hooks) {
     s_og3k_mask = 0u;
     s5_dmb_sy();
-    vp_og3k_update_heal_timer(0u);
-    if (remove_hooks && s_api && s_hk_lv != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_lv);
+    if (remove_hooks) {
+        vp_og3k_update_heal_timer(0u);
+        if (s_api && s_hk_lv != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_hk_lv);
+        }
+    } else {
+        s_og3k_heal_tmr = S5_SCHED_INVALID_HANDLE;
     }
     s_hk_lv = S5_HOOK_INVALID_ID;
     if (!s_og3k_ever_touched || !s_og3k_p3_anchors)
