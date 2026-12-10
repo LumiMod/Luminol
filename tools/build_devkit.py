@@ -407,7 +407,7 @@ def main() -> None:
     )
     plugin_test_suites = [
         "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-        "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "hzoom",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -631,6 +631,7 @@ def main() -> None:
             "# shutoff.s5p\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
+            "# hzoom.s5p\n"
             "# sd_fix.s5p\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN; requires S5___V29_DEVKIT_NET.bin)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat (requires S5___V29_DEVKIT_NET.bin)\n"
@@ -763,7 +764,7 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
-            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "hzoom", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:

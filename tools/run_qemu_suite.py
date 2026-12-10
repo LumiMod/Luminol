@@ -21,6 +21,7 @@ Suites:
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
     - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
     - lumixlab : tools/test_lumixlab_qemu.py     (7 LUMIX Lab Route B USB-C + Route C TLS 1.2 Wi-Fi AP tests)
+    - hzoom    : tools/test_hzoom_qemu.py        (14 Hybrid/Crop Zoom ABI v3 8-BL + 1:1 LV/JPEG + EXIF 0xA405 + guards)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v   : tools/test_pvc03v_fullchain.py  (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
     - deploy   : tools/test_deploy_e2e.py        (offline SD + live pvc03v SVC EEPROM/unlock E2E)
@@ -81,13 +82,14 @@ SUITE_META = (
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
     ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("lumixlab","L2"," ~6s", "7 LUMIX Lab v3.1.0 compat (BLE GATT pairing, USB-C PTP LUT/Gallery/Style, TLS 1.2 HTTPS :443, 0B leak)"),
+    ("hzoom",  "L2", " ~4s", "14 Hybrid/Crop Zoom (hzoom.s5p ABI v3) 8-BL 0-Inline, caller-LR, PB3 EXIF 0xA405, self-heal & teardown tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "hzoom"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -164,6 +166,7 @@ def _save_failure_bundle(
             "neontst.s5p": _sha256_if_exists(mods_dir / "neontst.s5p"),
             "netssh.s5p": _sha256_if_exists(mods_dir / "netssh.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
+            "hzoom.s5p": _sha256_if_exists(mods_dir / "hzoom.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -218,6 +221,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "lumixlab":
         return [sys.executable, str(TOOLS_DIR / "test_lumixlab_qemu.py"), *common]
+    if suite == "hzoom":
+        return [sys.executable, str(TOOLS_DIR / "test_hzoom_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),
