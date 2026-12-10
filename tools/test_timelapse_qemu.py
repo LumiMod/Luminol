@@ -38,6 +38,7 @@ HOOK_SITES = (0x066AB30C, 0x066ABF9A, 0x0671051A)
 RUN_STATE = 0x08CC1C4D
 RUN_PHASE = 0x08CC1C4E
 FIXED_INTERVAL = 0x08CC5817
+START_MODE = 0x08CC1C60
 RELEASE_ACTIVE = 0x08AA0E42
 DRIVE_MODE = 0x08CC84E1
 TL_TYPE = 0x08CC5944
@@ -309,16 +310,43 @@ def main():
 
             put8(RELEASE_ACTIVE, 0)
             put8(RUN_PHASE, 0)
+            run(0x066AB304, r0=1)
+            put8(START_MODE, 1)
+            assert exposure(1024) == stock_result, "A scheduled start must wait for native release"
+            put8(START_MODE, 0)
+
+            put8(AE_PARAMS + 0x0C, 0)
+            put8(DRIVE_MODE, 0)
+            ordinary_ae = exposure(1024)
+            put8(DRIVE_MODE, 5)
+            assert exposure(1024) == ordinary_ae, "Unfrozen AE before a release must stay stock"
+            put8(AE_PARAMS + 0x0C, 2)
+
+            # The physical first shot uses frozen record AE while the native
+            # state still says ready. The transition to running follows it.
             put8(AE_CTX + 0xB7C, 0)
-            run(0x066AB304, r0=2)
+            assert exposure(-128) == bright, "A half-press can provision the first exposure"
+            assert exposure(1024) == first, "Start Now must clamp the first shot before state 2"
             assert exposure(1024) == first
+            run(0x066AB304, r0=2)
             assert exposure(1024) == first
             put8(AE_CTX + 0xB7C, 1)
             put8(RUN_PHASE, 1)
             assert exposure(1024) == stock_result, "Start Now must not affect idle AE after phase 0"
             release()
             assert exposure(1024) == second
-            print("[PASS] Start Now is limited to the first release and leaves idle AE stock")
+            print("[PASS] Start Now clamps the pre-transition shot and counts it once; idle AE stays stock")
+
+            run(0x066AB304, r0=1)
+            put8(RUN_PHASE, 0)
+            put8(RELEASE_ACTIVE, 0)
+            assert exposure(1024) == first
+            put8(START_MODE, 1)
+            run(0x066AB304, r0=2)
+            put8(RUN_PHASE, 1)
+            release()
+            assert exposure(-128) == bright, "A cancelled Start Now plan must not reach a scheduled shot"
+            put8(START_MODE, 0)
 
             # Select shutter priority with the same menu; switch can be tested
             # at the short fixed interval after two separate native releases.
