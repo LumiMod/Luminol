@@ -47,6 +47,9 @@
 | [`v3-architecture-rfc.md`](design/v3-architecture-rfc.md) | Luminol v3 运行时重构 RFC 与 M0–M5 实机启动加速基准（`1,258 ms → 106 ms`） |
 | [`vpatch-pitfalls.md`](design/vpatch-pitfalls.md) | 6K Open Gate 与 400M ALL-I 视频解锁实机踩坑复盘 |
 | [`sd-driver-speed-analysis.md`](design/sd-driver-speed-analysis.md) | DC-S5 原生 SDD 驱动深度逆向、UHS-I 200 mA 限流 Bug 与加速方案研究 |
+| [`dfd-focus-map.md`](design/dfd-focus-map.md) | DC-S5 DFD 深度码图只读定位、23×15 格式、相对深度标定与 `dofhud.s5p` 焦点图实现 |
+| [`dofhud-technical.md`](design/dofhud-technical.md) | `dofhud.s5p` 完整技术路线、全部参数（地址/码值/景深/渲染/性能）与文件说明 |
+| [`dfdlog.md`](design/dfdlog.md) | `dfdlog.s5p` 外场采集：记录格式、采样与落盘时序、SD 文件布局与 PC 解码 |
 
 ## 五、AI Agent 局部规则与贡献指南
 
