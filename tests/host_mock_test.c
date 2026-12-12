@@ -501,7 +501,7 @@ static void test_ui_framework(void) {
     s5_kv_init(0u);
     s5_ui_init();
     assert(g_ui_state.magic == S5_UI_STATE_MAGIC);
-    assert(strcmp(s5_ui_get_page_title(S5_UI_PAGE_ROOT), "插件功能") == 0);
+    assert(strcmp(s5_ui_get_page_title(S5_UI_PAGE_ROOT), "Plugin Features") == 0);
 
     /* 1. Register items under owner 0 & 1, plus failed owner 9 that MUST roll back cleanly */
     s5_ui_set_loading_owner(9);
@@ -633,8 +633,8 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L1 -> "全局设置" (has L2!) */
     s5_ui_get_rail_view(&rv);
     assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 3u);
-    assert(strcmp(s5_ui_get_page_title(rv.active_l1), "全局设置") == 0);
-    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "插件列表") == 0);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l1), "Global Settings") == 0);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "Plugin List") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> L2 */
     s5_ui_get_rail_view(&rv);
     assert(rv.focus_zone == S5_UI_FOCUS_L2);
@@ -651,7 +651,7 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "按键映射" */
     s5_ui_get_rail_view(&rv);
     assert(rv.l2_count == 3u && rv.l2_sel == 2u);
-    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "按键映射") == 0);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "Key Mapping") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L2 -> "配置管理" */
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* L2 -> L1 */
     assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* L1 -> "插件功能" */

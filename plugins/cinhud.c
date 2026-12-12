@@ -8,7 +8,9 @@
  *   2. Multi-Aspect Cinema Guides (电影画幅辅助线):
  *        - OFF / 2.39:1 / 9:16 / 2.39+9:16 Dual / 16:9 / 4:5 with 1px drop-shadow.
  *   3. Translucent Smoked-Glass Telemetry Status Bar (遥测状态栏, TOP or BOTTOM):
- *        - Exact Battery Voltage (0x062A9200, 10 mV/count) + Battery/Grip Temp (0x062A9226/30)
+ *        - Estimated Battery % (discharge-curve estimate from the pack voltage,
+ *          EMA-smoothed) + Exact Battery Voltage (0x062A9200, 10 mV/count)
+ *          + Battery/Grip Temp (0x062A9226/30)
  *        - Exact 3-Channel Overheat-Governing NTC Table-B Thermistors:
  *            S = Main/CMOS PCB (ADC ch2 @ 0x08C9A3FC, Warn 75.8C / Off 76.7C)
  *            B = Body/Chassis max (ADC ch30 @ 0x08C9A42C & ch29 @ 0x08C9A42A, Warn 56.0C)
@@ -132,18 +134,65 @@ static uint8_t          s_hud_vis_cur = 0u;
 static uint32_t         s_rec_t0_ms   = 0u;
 static uint32_t         s_last_hb_ms  = 0u;
 
+/* Battery % estimate state: EMA-smoothed pack voltage (10 mV << 4), sampled
+ * at most once per second; shown value only rises after a 3% jump. */
+static uint8_t          s_batt_have;
+static uint32_t         s_batt_last_ms;
+static uint32_t         s_batt_ema16;
+static int32_t          s_batt_shown = -1;
+
+/* Pack voltage (10 mV) -> percent, descending. Per-cell open-circuit curve x2
+ * (4.20 V = 100%, 3.84 V = 50%, 3.69 V = 10%, 3.40 V = 0%). */
+static const uint16_t k_batt_mv[]  = { 840, 830, 822, 816, 804, 796, 790, 782, 774, 770, 768,
+                                       764, 760, 758, 754, 750, 746, 742, 738, 722, 680 };
+static const uint8_t  k_batt_pct[] = { 100,  95,  90,  85,  80,  75,  70,  65,  60,  55,  50,
+                                        45,  40,  35,  30,  25,  20,  15,  10,   5,   0 };
+
 static const char *const ASPECT_LABELS[ASPECT_COUNT] = {
-    "关闭", "2.39:1 宽银幕", "9:16 竖屏", "2.39 + 9:16", "16:9 标框", "4:5 社媒",
+    "Off", "2.39:1 CinemaScope", "9:16 Portrait", "2.39 + 9:16", "16:9 Frame", "4:5 Social",
 };
 static const char *const TELEM_LABELS[TELEM_COUNT] = {
-    "关闭", "顶部 (推荐)", "底部",
+    "Off", "Top (Recommended)", "Bottom",
 };
 static const char *const GATE_LABELS[GATE_COUNT] = {
-    "仅视频/录影", "拍照+视频常显",
+    "Video/Rec Only", "Photo+Video Always",
 };
 
 static inline uint8_t ch_rd8(uint32_t va) {
     return *(const volatile uint8_t *)(uintptr_t)va;
+}
+
+static int32_t ch_batt_curve_pct(uint32_t v16) {
+    if (v16 >= (uint32_t)k_batt_mv[0] << 4) return 100;
+    for (uint32_t i = 1u; i < (sizeof(k_batt_mv) / sizeof(k_batt_mv[0])); ++i) {
+        uint32_t lo = (uint32_t)k_batt_mv[i] << 4;
+        if (v16 >= lo) {
+            uint32_t hi = (uint32_t)k_batt_mv[i - 1u] << 4;
+            int32_t p = (int32_t)k_batt_pct[i] +
+                (int32_t)(((v16 - lo) * (uint32_t)(k_batt_pct[i - 1u] - k_batt_pct[i]) + (hi - lo) / 2u) / (hi - lo));
+            return p;
+        }
+    }
+    return 0;
+}
+
+/* Feed the best pack voltage (10 mV) into the % estimator. Samples at most
+ * once per second; restarts from the raw value after a 30 s gap. */
+static void ch_batt_update(uint32_t raw_10mv) {
+    uint32_t t = s5_mmio_rd32(VA_RTOS_TICK_MS);
+    if (s_batt_have && (t - s_batt_last_ms) < 1000u) return;
+    if (raw_10mv < 500u || raw_10mv > 900u) { s_batt_have = 0u; s_batt_shown = -1; return; }
+    if (!s_batt_have || (t - s_batt_last_ms) > 30000u) {
+        s_batt_ema16 = raw_10mv << 4;
+        s_batt_shown = -1;
+    } else {
+        int32_t d = (int32_t)(raw_10mv << 4) - (int32_t)s_batt_ema16;
+        s_batt_ema16 = (uint32_t)((int32_t)s_batt_ema16 + (d >= 0 ? (d + 7) / 8 : (d - 7) / 8));
+    }
+    s_batt_have = 1u;
+    s_batt_last_ms = t;
+    int32_t p = ch_batt_curve_pct(s_batt_ema16);
+    if (s_batt_shown < 0 || p < s_batt_shown || p >= s_batt_shown + 3) s_batt_shown = p;
 }
 
 static int ch_ntc_b_adc_to_c(uint16_t adc, int32_t *out_c) {
@@ -436,7 +485,7 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
     if (grip_raw >= 400u && grip_raw <= 1023u &&
         (batt_raw < 400u || batt_raw > 1023u || grip_raw > batt_raw))
         batt_raw = grip_raw;
-    char batt_str[8];
+    char batt_str[16];
     uint8_t  batt_cid = S5_UI_COL_MUTED;
     uint32_t batt_dot = RGBA_DOT_MUTED;
     if (ac_raw > 963u && ac_raw <= 1023u) {
@@ -444,18 +493,34 @@ static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_
         batt_cid = S5_UI_COL_GREEN;
         batt_dot = RGBA_DOT_GREEN;
     } else if (batt_raw >= 400u && batt_raw <= 1023u) {
+        ch_batt_update(batt_raw);
         uint32_t volts = batt_raw / 100u;
         uint32_t cvolts = batt_raw % 100u;
         uint32_t p = 0u;
+        if (s_batt_shown >= 0) {
+            if (s_batt_shown >= 100) {
+                batt_str[p++] = '1'; batt_str[p++] = '0'; batt_str[p++] = '0';
+            } else if (s_batt_shown >= 10) {
+                batt_str[p++] = (char)('0' + (s_batt_shown / 10) % 10);
+                batt_str[p++] = (char)('0' + s_batt_shown % 10);
+            } else {
+                batt_str[p++] = (char)('0' + s_batt_shown % 10);
+            }
+            batt_str[p++] = '%';
+            batt_str[p++] = ' ';
+        }
         if (volts >= 10u) batt_str[p++] = (char)('0' + (volts / 10u) % 10u);
         batt_str[p++] = (char)('0' + (volts % 10u));
         batt_str[p++] = '.';
         ch_put2(batt_str + p, cvolts); p += 2u;
         batt_str[p++] = 'V';
         batt_str[p] = '\0';
-        if (batt_raw >= 710u)      { batt_cid = S5_UI_COL_GREEN; batt_dot = RGBA_DOT_GREEN; }
-        else if (batt_raw >= 650u) { batt_cid = S5_UI_COL_AMBER; batt_dot = RGBA_DOT_AMBER; }
-        else                       { batt_cid = S5_UI_COL_RED;   batt_dot = RGBA_DOT_RED;   }
+        if (s_batt_shown >= 30)      { batt_cid = S5_UI_COL_GREEN; batt_dot = RGBA_DOT_GREEN; }
+        else if (s_batt_shown >= 15) { batt_cid = S5_UI_COL_AMBER; batt_dot = RGBA_DOT_AMBER; }
+        else if (s_batt_shown >= 0)  { batt_cid = S5_UI_COL_RED;   batt_dot = RGBA_DOT_RED; }
+        else if (batt_raw >= 710u)   { batt_cid = S5_UI_COL_GREEN; batt_dot = RGBA_DOT_GREEN; }
+        else if (batt_raw >= 650u)   { batt_cid = S5_UI_COL_AMBER; batt_dot = RGBA_DOT_AMBER; }
+        else                         { batt_cid = S5_UI_COL_RED;   batt_dot = RGBA_DOT_RED; }
     } else {
         batt_str[0] = '-'; batt_str[1] = '-'; batt_str[2] = '.';
         batt_str[3] = '-'; batt_str[4] = 'V'; batt_str[5] = '\0';
@@ -776,10 +841,22 @@ static void ch_fmt_live_sensors(void *ctx, char *buf, uint32_t cap) {
     buf[0] = '\0';
 
     uint16_t batt = s5_mmio_rd16(VA_BATT_ADC_U16);
-    if (batt >= 400u && batt <= 1200u) {
-        s5_str_append_u32(buf, &pos, cap, batt / 100u);
+    uint16_t grip = s5_mmio_rd16(VA_GRIP_BATT_ADC_U16);
+    uint16_t best = batt;
+    if (grip >= 400u && grip <= 1023u &&
+        (best < 400u || best > 1023u || grip > best)) {
+        best = grip;
+    }
+    if (best >= 400u && best <= 1200u) {
+        ch_batt_update(best);
+        if (s_batt_shown >= 0) {
+            s5_str_append(buf, &pos, cap, "~");
+            s5_str_append_u32(buf, &pos, cap, (uint32_t)s_batt_shown);
+            s5_str_append(buf, &pos, cap, "% ");
+        }
+        s5_str_append_u32(buf, &pos, cap, best / 100u);
         s5_str_append_ch(buf, &pos, cap, '.');
-        uint32_t cv = batt % 100u;
+        uint32_t cv = best % 100u;
         if (cv < 10u) s5_str_append_ch(buf, &pos, cap, '0');
         s5_str_append_u32(buf, &pos, cap, cv);
         s5_str_append(buf, &pos, cap, "V | ");
@@ -813,11 +890,11 @@ static void ch_fmt_heat_state(void *ctx, char *buf, uint32_t cap) {
                  (th.main_ok && th.main_c >= 75) ||
                  (th.body_ok && th.body_c >= 55);
     if (is_hot) {
-        s5_str_append(buf, &pos, cap, "高温预警 (HOT)");
+        s5_str_append(buf, &pos, cap, "Overheat Warning (HOT)");
     } else if ((th.main_ok && th.main_c >= 62) || (th.body_ok && th.body_c >= 46)) {
-        s5_str_append(buf, &pos, cap, "偏热 (注意散热)");
+        s5_str_append(buf, &pos, cap, "Warm (Watch Cooling)");
     } else {
-        s5_str_append(buf, &pos, cap, "温度正常");
+        s5_str_append(buf, &pos, cap, "Temp Normal");
     }
 }
 
@@ -838,6 +915,10 @@ static int ch_on_register(const S5PluginCtx *ctx) {
     s_hud_vis_cur = 0u;
     s_rec_t0_ms   = 0u;
     s_last_hb_ms  = 0u;
+    s_batt_have   = 0u;
+    s_batt_last_ms = 0u;
+    s_batt_ema16  = 0u;
+    s_batt_shown  = -1;
     s_hb_timer    = S5_SCHED_INVALID_HANDLE;
     s_hud_handle  = S5_UI_INVALID_HANDLE;
 
@@ -860,7 +941,7 @@ static int ch_on_register(const S5PluginCtx *ctx) {
         (void)s_ui->set_hud_visible(s_hud_handle, want);
     }
 
-    S5UiHandle l1 = s_ui->add_l1_tab("录制HUD", FOURCC_CHUD);
+    S5UiHandle l1 = s_ui->add_l1_tab("Rec HUD", FOURCC_CHUD);
     if (l1 < 0) {
         ch_on_deinit();
         return -10;
@@ -870,27 +951,27 @@ static int ch_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "录制红框警示",
+            .label = "Recording Red Frame",
             .ctx = &s_rec_frame, .get_val = ch_get_i32, .set_val = ch_set_toggle,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "电影画幅辅助线",
+            .label = "Cinema Aspect Guides",
             .enum_labels = ASPECT_LABELS, .enum_count = ASPECT_COUNT,
             .ctx = &s_aspect, .get_val = ch_get_i32, .set_val = ch_set_aspect,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 3u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "遥测状态栏",
+            .label = "Telemetry Status Bar",
             .enum_labels = TELEM_LABELS, .enum_count = TELEM_COUNT,
             .ctx = &s_telem_pos, .get_val = ch_get_i32, .set_val = ch_set_telem,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 4u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "HUD生效场景",
+            .label = "HUD Active Scene",
             .enum_labels = GATE_LABELS, .enum_count = GATE_COUNT,
             .ctx = &s_gate, .get_val = ch_get_i32, .set_val = ch_set_gate,
         },
@@ -898,14 +979,14 @@ static int ch_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "实时电压与温度",
+            .label = "Live Voltage & Temp",
             .format_val = ch_fmt_live_sensors,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 6u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "过热监控状态",
+            .label = "Overheat Monitor Status",
             .format_val = ch_fmt_heat_state,
         },
     };

@@ -102,10 +102,10 @@ static BurstState s_snap_state;
 static char       s_log_buf[BURST_LOG_CAP] __attribute__((aligned(64)));
 
 static const char *const MODE_LABELS[BURST_MODE_COUNT] = {
-    "原厂默认 (4VD)",
-    "极速解锁 (0VD)",
-    "高稳模式 (1VD)",
-    "保守模式 (2VD)",
+    "Stock Default (4VD)",
+    "Max Unlock (0VD)",
+    "High Stable (1VD)",
+    "Conservative (2VD)",
 };
 
 static inline uint16_t rd_u16(uint32_t va) {
@@ -373,15 +373,15 @@ static void burst_fmt_counts(void *ctx, char *buf, uint32_t max_len) {
     s5_irq_lock_release(&s_lock, cpsr);
 
     if (scount == 0u && tframes == 0u) {
-        (void)s5_strcpy_lim(buf, "0组 0帧", max_len);
+        (void)s5_strcpy_lim(buf, "0 groups 0 frames", max_len);
         return;
     }
     uint32_t pos = 0u;
     s5_str_append_u32(buf, &pos, max_len, scount);
-    s5_str_append(buf, &pos, max_len, "组 ");
+    s5_str_append(buf, &pos, max_len, " groups ");
     s5_str_append_u32(buf, &pos, max_len, tframes);
-    s5_str_append(buf, &pos, max_len, "帧 (");
-    s5_str_append(buf, &pos, max_len, has_active ? burst_shutter_tag(st, afc) : "待机");
+    s5_str_append(buf, &pos, max_len, " frames (");
+    s5_str_append(buf, &pos, max_len, has_active ? burst_shutter_tag(st, afc) : "Standby");
     s5_str_append_ch(buf, &pos, max_len, ')');
 }
 
@@ -438,11 +438,11 @@ static void burst_act_export_log(void *ctx) {
     s5_trylock_release(&s_export_lock);
 
     if (written_slot == 1)
-        s_ui->toast("已导出 A:\\BURST.LOG", 1500u);
+        s_ui->toast("Exported A:\\BURST.LOG", 1500u);
     else if (written_slot == 2)
-        s_ui->toast("已导出 B:\\BURST.LOG", 1500u);
+        s_ui->toast("Exported B:\\BURST.LOG", 1500u);
     else
-        s_ui->toast("导出失败(未插卡)", 1500u);
+        s_ui->toast("Export failed (no card)", 1500u);
 }
 
 static void burst_act_clear(void *ctx) {
@@ -455,7 +455,7 @@ static void burst_act_clear(void *ctx) {
     if (s_ui) {
         if (s_ui->is_open && s_ui->is_open())
             s_ui->invalidate();
-        s_ui->toast("已清空测速记录", 1200u);
+        s_ui->toast("Speed records cleared", 1200u);
     }
 }
 
@@ -497,14 +497,14 @@ static int burst_on_register(const S5PluginCtx *ctx) {
     burst_state_reset(&s_snap_state);
 
     /* Register Luminol UI BEFORE hooks so UI failure never publishes live firmware hooks */
-    S5UiHandle l1 = s_ui->add_l1_tab("连拍速度", FOURCC_BRST);
+    S5UiHandle l1 = s_ui->add_l1_tab("Burst Speed", FOURCC_BRST);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[5] = {
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "电子快门连拍",
+            .label = "E-Shutter Burst",
             .enum_labels = MODE_LABELS, .enum_count = BURST_MODE_COUNT,
             .get_val = burst_get_mode, .set_val = burst_set_mode,
         },
@@ -512,24 +512,24 @@ static int burst_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_BRST, .item_id = 2u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "最近连拍实测",
+            .label = "Latest Burst Test",
             .format_val = burst_fmt_latest,
         },
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "已记录数据",
+            .label = "Recorded Data",
             .format_val = burst_fmt_counts,
         },
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 4u, .kind = S5_UI_ACTION,
-            .label = "导出测速日志",
+            .label = "Export Speed Log",
             .on_action = burst_act_export_log,
         },
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 5u, .kind = S5_UI_ACTION,
-            .label = "清空测速记录",
+            .label = "Clear Speed Records",
             .on_action = burst_act_clear,
         },
     };

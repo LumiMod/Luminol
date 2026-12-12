@@ -78,13 +78,13 @@ static uint32_t         s_last_dirty_rows = 0u;
 static const uint8_t OPACITY_ALPHA[BG_OPACITY_COUNT] = { 38u, 64u, 90u, 128u }; /* 15%, 25%, 35%, 50% */
 
 static const char *const BG_MODE_LABELS[BG_MODE_COUNT] = {
-    "关闭(原厂纯黑)", "内置暗纹",
-    "壁纸 01", "壁纸 02", "壁纸 03", "壁纸 04",
-    "壁纸 05", "壁纸 06", "壁纸 07", "壁纸 08",
+    "Off (Stock Black)", "Built-in Texture",
+    "Wallpaper 01", "Wallpaper 02", "Wallpaper 03", "Wallpaper 04",
+    "Wallpaper 05", "Wallpaper 06", "Wallpaper 07", "Wallpaper 08",
 };
 
 static const char *const BG_OPACITY_LABELS[BG_OPACITY_COUNT] = {
-    "15% (极淡)", "25% (标准)", "35% (清晰)", "50% (浓郁)",
+    "15% (Very Faint)", "25% (Standard)", "35% (Clear)", "50% (Strong)",
 };
 
 static inline int is_dark_page_marker(uint32_t v) {
@@ -587,10 +587,10 @@ static void bg_set_mode(void *ctx, int32_t v) {
     }
     if (s_ui && s_ui->is_open && s_ui->is_open()) {
         s_ui->invalidate();
-        if (rc == 0 && v > 0) s_ui->toast("退出回到官方菜单即生效", 1500u);
-        else if (rc == -10)   s_ui->toast("未找到 A:\\BG\\0X.S5B", 1500u);
-        else if (rc == -11)   s_ui->toast("动态内存池不足(需1.17MB)", 1600u);
-        else if (rc != 0)     s_ui->toast("壁纸格式无效(需960x640 RGB565)", 1500u);
+        if (rc == 0 && v > 0) s_ui->toast("Applies on return to stock menu", 1500u);
+        else if (rc == -10)   s_ui->toast("A:\\BG\\0X.S5B not found", 1500u);
+        else if (rc == -11)   s_ui->toast("Heap pool low (needs 1.17MB)", 1600u);
+        else if (rc != 0)     s_ui->toast("Invalid wallpaper (960x640 RGB565)", 1500u);
     }
 }
 
@@ -606,9 +606,9 @@ static void bg_act_reload(void *ctx) {
     int rc = bg_apply_current();
     if (s_ui) {
         s_ui->invalidate();
-        if (rc == 0) s_ui->toast(s_bg_ready ? "官方菜单壁纸已重载" : "已恢复原厂纯黑菜单", 1500u);
-        else if (rc == -10) s_ui->toast("未找到对应壁纸文件", 1500u);
-        else s_ui->toast("壁纸加载失败", 1500u);
+        if (rc == 0) s_ui->toast(s_bg_ready ? "Stock menu wallpaper reloaded" : "Stock black menu restored", 1500u);
+        else if (rc == -10) s_ui->toast("Wallpaper file not found", 1500u);
+        else s_ui->toast("Wallpaper load failed", 1500u);
     }
 }
 
@@ -618,7 +618,7 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (cap < 8u) return;
     buf[0] = '\0';
     if (!s_bg_ready || !s_bg_buf) {
-        str_append(buf, &pos, cap, "未启用 (0KB)");
+        str_append(buf, &pos, cap, "Not enabled (0KB)");
         return;
     }
     if (s_heap && s_heap->get_stats) {
@@ -646,21 +646,21 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
         return -1;
 
     /* Register UI BEFORE installing hooks/timers so UI failure never leaks live hooks! */
-    S5UiHandle l1 = s_ui->add_l1_tab("菜单美化", FOURCC_MNBG);
+    S5UiHandle l1 = s_ui->add_l1_tab("Menu Beautify", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[4] = {
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "官方菜单壁纸",
+            .label = "Stock Menu Wallpaper",
             .enum_labels = BG_MODE_LABELS, .enum_count = BG_MODE_COUNT,
             .ctx = &s_bg_mode, .get_val = bg_get_i32, .set_val = bg_set_mode,
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "壁纸不透明度",
+            .label = "Wallpaper Opacity",
             .enum_labels = BG_OPACITY_LABELS, .enum_count = BG_OPACITY_COUNT,
             .ctx = &s_opacity_idx, .get_val = bg_get_i32, .set_val = bg_set_opacity,
         },
@@ -668,12 +668,12 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "壁纸内存/耗时",
+            .label = "Wallpaper Memory/Time",
             .format_val = bg_fmt_status,
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 6u, .kind = S5_UI_ACTION,
-            .label = "重新加载当前壁纸",
+            .label = "Reload Current Wallpaper",
             .on_action = bg_act_reload,
         },
     };

@@ -120,7 +120,7 @@ static inline void diso_lock_release(void) {
 }
 
 static const char *const DISO_LABELS[DISO_MODE_COUNT] = {
-    "自动 (原厂)", "强制低原生 (LOW)", "强制高原生 (HIGH)",
+    "Auto (Stock)", "Force Low Native (LOW)", "Force High Native (HIGH)",
 };
 
 /* ========================= Atomic 32-bit LDREX/STREX CAS & Accessors ========================= */
@@ -170,7 +170,7 @@ static void diso_apply_mode(int32_t req_mode) {
     if (mode != DISO_MODE_AUTO && !s_eep_guard_ok) {
         s_diso_mode = DISO_MODE_AUTO;
         if (s_ui && s_ui->toast && s_ui->is_open && s_ui->is_open())
-            s_ui->toast("NAND守卫未就绪，已拒绝锁定", 1600u);
+            s_ui->toast("NAND guard not ready, lock refused", 1600u);
         return;
     }
     volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
@@ -498,14 +498,14 @@ static int diso_on_register(const S5PluginCtx *ctx) {
     s_hud_handle = s_ui->register_hud(&hud_spec);
     diso_sync_hud();
 
-    S5UiHandle l1 = s_ui->add_l1_tab("双原生ISO", FOURCC_DISO);
+    S5UiHandle l1 = s_ui->add_l1_tab("Dual Native ISO", FOURCC_DISO);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[3] = {
         {
             .plugin_fourcc = FOURCC_DISO, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "双原生ISO锁定",
+            .label = "Dual Native ISO Lock",
             .enum_labels = DISO_LABELS, .enum_count = DISO_MODE_COUNT,
             .ctx = &s_diso_mode, .get_val = diso_get_i32, .set_val = diso_set_mode,
         },
@@ -513,13 +513,13 @@ static int diso_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_DISO, .item_id = 2u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "实时电路(LV/Rec)",
+            .label = "Live Circuit (LV/Rec)",
             .format_val = diso_fmt_live_telemetry,
         },
         {
             .plugin_fourcc = FOURCC_DISO, .item_id = 3u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "取景器增益角标",
+            .label = "Viewfinder Gain Badge",
             .ctx = &s_hud_badge, .get_val = diso_get_i32, .set_val = diso_set_badge,
         },
     };
