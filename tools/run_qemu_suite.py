@@ -76,6 +76,7 @@ SUITE_META = (
     ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
     ("cnlang", "L2", " ~1s", "4 pure-RAM zero-EEPROM 27-language unlock + native Setup priority + PB1 restore tests"),
+    ("dofhud", "L2", " ~5s", "10 display-only DOF scale + DFD focus map (dofhud.s5p) math, fail-soft, gates, hot-unload tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "10 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/DRAM heap/09_postboot5 tests"),
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
@@ -87,7 +88,7 @@ SUITE_META = (
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
+    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "dofhud", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
     "l3": ("pvc03v", "deploy"),
 }
 
@@ -157,6 +158,7 @@ def _save_failure_bundle(
             "sfx.s5p": _sha256_if_exists(mods_dir / "sfx.s5p"),
             "wfm.s5p": _sha256_if_exists(mods_dir / "wfm.s5p"),
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
+            "dofhud.s5p": _sha256_if_exists(mods_dir / "dofhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
@@ -208,6 +210,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_custom_suite_qemu.py"), *common]
     if suite == "cnlang":
         return [sys.executable, str(TOOLS_DIR / "test_cnlang_qemu.py"), *common]
+    if suite == "dofhud":
+        return [sys.executable, str(TOOLS_DIR / "test_dofhud_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
     if suite == "devlink":
