@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-"""L2 Cortex-A7 QEMU E2E verification for dofhud.s5p (DFD focus map HUD).
+"""L2 Cortex-A7 QEMU E2E verification for dofhud.s5p (DOF Scale HUD).
 
 Verifies the real compiled ARMv7 Thumb-2 plugin against real decrypted stock
 MC801 V2.90 firmware:
 
   1. Clean ABI v3 load, pure-RAM registration, HUD handle valid.
-  2. Full-frame focus map only: the bottom DOF panel is gone, so no text and
-     no panel rectangle is drawn.
-  3. Map off -> compact NEAR/DOF/FAR legend, f=50mm N=2.8 s=1.20m gives
-     1.16m / 1.25m; meter/feet switch applies to those distances.
-  4. Invalid focus / invalid aperture fail soft to N/A; infinity uses ASCII
-     "INF" (U+221E is a tofu box on the FDL vector font).
-  5. Enable toggle suppresses and restores every draw.
+  2. Live focus distance (0x08B46B54) + APEX Q8 aperture (0x08B44746) produce
+     the expected near/far limits (f=50mm, N=2.8, s=1.20m -> 1.16m / 1.25m).
+  3. Focal-length UI setter updates the computed scale (85mm) and restores.
+  4. Invalid focus / invalid aperture fail soft to N/A and N?, never crash.
+  5. Meter/feet unit switch, bottom/top placement, opacity and enable toggle.
   6. DFD focus map: synthetic depth codes paint a five-band 48x30 grid,
      low-texture holes stay untouched, busy scenes stay inside the draw
      budget, native-resolution mode works, plus in-focus-only and off paths.
@@ -136,15 +134,10 @@ def main() -> None:
             base = led["records"][0]["load_base"]
             elf = DEVKIT_ROOT / "build" / "plg_dofhud.elf"
             set_units_va = (base + elf_sym_offset(elf, "dof_set_units")) | 1
+            set_pos_va = (base + elf_sym_offset(elf, "dof_set_position")) | 1
+            set_alpha_va = (base + elf_sym_offset(elf, "dof_set_alpha")) | 1
             set_en_va = (base + elf_sym_offset(elf, "dof_set_enabled")) | 1
-            set_fmap_va = (base + elf_sym_offset(elf, "dof_set_fmap")) | 1
-            set_fmap_mode_va = (base + elf_sym_offset(elf, "dof_set_fmap_mode")) | 1
-            set_fine_va = (base + elf_sym_offset(elf, "dof_set_fmap_fine")) | 1
             enabled_va = base + elf_sym_offset(elf, "s_enabled")
-            fmap_va = base + elf_sym_offset(elf, "s_fmap")
-            fmap_mode_va = base + elf_sym_offset(elf, "s_fmap_mode")
-            fine_va = base + elf_sym_offset(elf, "s_fmap_fine")
-            units_va = base + elf_sym_offset(elf, "s_units")
             print("[PASS] Test 1 (ABI v3 load + HUD registration): PASS!")
 
             def render() -> tuple[int, int, list[str]]:
@@ -157,76 +150,86 @@ def main() -> None:
                 assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak!"
                 return canvas.path_draws, canvas.fdl_draws, list(drawn_texts)
 
-            def rgb_at(x: int, y: int) -> tuple[float, float, float]:
-                px = canvas.fb[y, x, :3]
-                return float(px[0]), float(px[1]), float(px[2])
-
-            def write_dfd_map(vals: bytes) -> None:
-                g.wmem(VA_DFD_MAP, vals)
-
-            def set_fmap(on: int) -> None:
-                vq.run_thumb(g, set_fmap_va, 0x0A002FF0, {RET_TRAP}, h, r0=fmap_va, r1=on, lr=RET_TRAP)
-
-            # Uniform in-focus map: the whole frame is tinted green and, with the
-            # bottom panel gone, no FDL text is drawn at all.
-            uniform = bytearray([0x1F]) * DFD_MAP_BYTES
-            for rr in range(30):
-                for c in range(24):
-                    uniform[rr * 48 + c * 2] = 8
-                    uniform[rr * 48 + c * 2 + 1] = 8
-            write_dfd_map(bytes(uniform))
+            # 2. f=50 N=2.8 s=1.20m -> near 1.16m, far 1.25m
             pd, fd, texts = render()
-            assert pd >= 1 and fd == 0, f"Expected map only, no text (pd={pd}, fd={fd}, texts={texts})"
-            gm = rgb_at(480, 300)
-            gb = rgb_at(200, 580)
-            assert gm[1] > gm[0] + 0.03 and gm[1] > gm[2] + 0.02, f"Middle not green: {gm}"
-            assert gb[1] > 0.05 and abs(gb[1] - gm[1]) < 0.06, f"Bottom panel not removed: mid={gm}, bottom={gb}"
-            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_focusmap.png", crop=(960, 640))
-            print("[PASS] Test 2 (full-frame map, bottom panel removed): PASS!")
-
-            # 2b. Map off -> the compact NEAR/DOF/FAR legend returns and shows
-            # f=50 N=2.8 s=1.20m -> near 1.16m, far 1.25m.
-            set_fmap(0)
-            _, fd_leg, texts = render()
-            assert fd_leg >= 5, f"Legend text missing (fd={fd_leg}, texts={texts})"
-            assert any("NEAR" in t for t in texts) and any("DOF" in t for t in texts) and any("FAR" in t for t in texts), texts
+            assert pd >= 8 and fd >= 3, f"Expected DOF panel + bar + FDL labels, got pd={pd}, fd={fd}"
+            assert any("DOF" in t and "50mm" in t and "N2.8" in t and "1.20m" in t for t in texts), texts
             assert any("1.16m" in t for t in texts), texts
             assert any("1.25m" in t for t in texts), texts
-            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_legend.png", crop=(960, 640))
-            print("[PASS] Test 2b (map off -> NEAR/DOF/FAR legend, 1.16m/1.25m): PASS!")
+            px_panel = int((canvas.fb[540:626, 180:780, :3].max(axis=2) > 0.01).sum())
+            px_top = int((canvas.fb[0:70, 180:780, :3].max(axis=2) > 0.01).sum())
+            assert px_panel > 500 and px_top == 0, f"Expected bottom panel only (bottom={px_panel}, top={px_top})"
+            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_bottom.png", crop=(960, 640))
+            print("[PASS] Test 2 (f50/N2.8/s1.20m -> near 1.16m, far 1.25m, bottom panel): PASS!")
 
-            # 3. Feet switch applies to the legend distances.
-            vq.run_thumb(g, set_units_va, 0x0A002FF0, {RET_TRAP}, h, r0=units_va, r1=1, lr=RET_TRAP)
+            # 2b. Auto-only lens focal: 35 -> 150 -> no lens.
+            g.wmem(VA_LENS_FOCAL_MM, struct.pack("<H", 35))
+            g.wmem(VA_LENS_FOCAL_X10, struct.pack("<H", 350))
             _, _, texts = render()
-            assert any("3.79ft" in t for t in texts) and any("4.09ft" in t for t in texts), texts
-            vq.run_thumb(g, set_units_va, 0x0A002FF0, {RET_TRAP}, h, r0=units_va, r1=0, lr=RET_TRAP)
-            print("[PASS] Test 3 (feet/meters in legend): PASS!")
+            assert any("35mm" in t for t in texts), texts
+            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_auto35.png", crop=(960, 640))
+            g.wmem(VA_LENS_FOCAL_MM, struct.pack("<H", 150))
+            g.wmem(VA_LENS_FOCAL_X10, struct.pack("<H", 1500))
+            _, _, texts = render()
+            assert any("150mm" in t for t in texts), texts
+            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_auto150.png", crop=(960, 640))
+            g.wmem(VA_LENS_FOCAL_MM, struct.pack("<H", 0))
+            g.wmem(VA_LENS_FOCAL_X10, struct.pack("<H", 0))
+            _, _, texts = render()
+            assert any("--mm" in t for t in texts), texts
+            print("[PASS] Test 2b (auto-only 35 -> 150 -> no-lens --mm): PASS!")
 
-            # 4. Invalid focus / aperture fail soft; infinity renders ASCII INF.
+            # 3. 76 mm intermediate point.
+            g.wmem(VA_LENS_FOCAL_MM, struct.pack("<H", 76))
+            g.wmem(VA_LENS_FOCAL_X10, struct.pack("<H", 760))
+            _, _, texts = render()
+            assert any("76mm" in t for t in texts), texts
+            g.wmem(VA_LENS_FOCAL_MM, struct.pack("<H", 50))
+            g.wmem(VA_LENS_FOCAL_X10, struct.pack("<H", 500))
+            print("[PASS] Test 3 (auto 76 mm): PASS!")
+
+            # 4. Invalid focus / aperture fail soft.
             g.wmem(VA_FOCUS, struct.pack("<I", 0))
             _, _, texts = render()
-            assert sum("N/A" in t for t in texts) >= 2, texts
+            assert any("FOCUS @N/A" in t for t in texts) and sum("N/A" in t for t in texts) >= 3, texts
             canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_invalid.png", crop=(960, 640))
             g.wmem(VA_FOCUS, struct.pack("<I", 1200))
             g.wmem(VA_ACT_AV, struct.pack("<h", 0x7FFF))
             _, _, texts = render()
-            assert sum("N/A" in t for t in texts) >= 2, texts
+            assert any("N?" in t for t in texts), texts
             g.wmem(VA_ACT_AV, struct.pack("<h", 768))
+            print("[PASS] Test 4 (invalid focus -> N/A, invalid aperture -> N?): PASS!")
+
+            # 4b. Infinite focus must render ASCII "INF"; U+221E is tofu on the
+            # FDL vector font used by the HUD.
             g.wmem(VA_FOCUS, struct.pack("<I", 0xFFFF))
             _, _, texts = render()
-            assert any("INF" in t for t in texts), texts
+            assert any("FOCUS @INF" in t for t in texts), texts
+            assert any(t.endswith("FAR INF") or "FAR INF" in t for t in texts), texts
             g.wmem(VA_FOCUS, struct.pack("<I", 1200))
-            print("[PASS] Test 4 (N/A fail-soft, infinity -> ASCII INF): PASS!")
+            print("[PASS] Test 4b (infinity focus -> ASCII INF): PASS!")
 
-            # 5. Enable toggle: off draws nothing, on restores the map.
-            set_fmap(1)
+            # 5. Feet / top / opacity setters and enable toggle.
+            vq.run_thumb(g, set_units_va, 0x0A002FF0, {RET_TRAP}, h, r0=base + elf_sym_offset(elf, "s_units"), r1=1, lr=RET_TRAP)
+            _, _, texts = render()
+            assert any("3.94ft" in t for t in texts), texts
+
+            vq.run_thumb(g, set_pos_va, 0x0A002FF0, {RET_TRAP}, h, r0=base + elf_sym_offset(elf, "s_position"), r1=1, lr=RET_TRAP)
+            render()
+            px_top2 = int((canvas.fb[0:70, 180:780, :3].max(axis=2) > 0.01).sum())
+            assert px_top2 > 500, f"Top placement failed (top={px_top2})"
+            canvas.save_png(DEVKIT_ROOT / "out" / "dofhud_ui_top_ft.png", crop=(960, 640))
+            vq.run_thumb(g, set_units_va, 0x0A002FF0, {RET_TRAP}, h, r0=base + elf_sym_offset(elf, "s_units"), r1=0, lr=RET_TRAP)
+            vq.run_thumb(g, set_pos_va, 0x0A002FF0, {RET_TRAP}, h, r0=base + elf_sym_offset(elf, "s_position"), r1=0, lr=RET_TRAP)
+
+            vq.run_thumb(g, set_alpha_va, 0x0A002FF0, {RET_TRAP}, h, r0=base + elf_sym_offset(elf, "s_bg_alpha"), r1=80, lr=RET_TRAP)
+            render()
+
             vq.run_thumb(g, set_en_va, 0x0A002FF0, {RET_TRAP}, h, r0=enabled_va, r1=0, lr=RET_TRAP)
             pd_off, fd_off, _ = render()
             assert pd_off == 0 and fd_off == 0, f"Disable toggle must draw 0 (pd={pd_off}, fd={fd_off})"
             vq.run_thumb(g, set_en_va, 0x0A002FF0, {RET_TRAP}, h, r0=enabled_va, r1=1, lr=RET_TRAP)
-            pd_on, _, _ = render()
-            assert pd_on >= 1, f"Enable toggle did not restore the map (pd={pd_on})"
-            print("[PASS] Test 5 (enable toggle): PASS!")
+            print("[PASS] Test 5 (ft/m, top/bottom, opacity, enable toggle): PASS!")
 
             # 5b. DFD focus map: red near / green focus / blue far + modes.
             set_fmap_va = (base + elf_sym_offset(elf, "dof_set_fmap")) | 1
@@ -248,15 +251,15 @@ def main() -> None:
                     m[rr * 48 + c * 2] = v
                     m[rr * 48 + c * 2 + 1] = v
             write_dfd_map(bytes(m))
-            # The 3:1 temporal IIR needs a few frames to converge after a big
-            # scene change (the previous map was uniform code 8).
-            for _ in range(4):
-                render()
             pd_map, fd_map, _ = render()
-            # The 2-D mesh merges uniform areas, and the bottom panel is gone,
-            # so a clean scene costs only a handful of rectangles and no text.
-            assert pd_map >= 6 and fd_map == 0, f"Focus map not drawn (pd={pd_map}, fd={fd_map})"
+            # The 2-D mesh merges uniform areas, so a synthetic uniform scene
+            # costs only a handful of rectangles on top of the DOF panel.
+            assert pd_map >= 6 and fd_map >= 3, f"Focus map not drawn (pd={pd_map}, fd={fd_map})"
             print(f"[INFO] focus map draw calls: {pd_map}")
+
+            def rgb_at(x: int, y: int) -> tuple[float, float, float]:
+                px = canvas.fb[y, x, :3]
+                return float(px[0]), float(px[1]), float(px[2])
 
             rn, gn, bn = rgb_at(80, 300)
             rf, gf, bf = rgb_at(480, 300)
@@ -302,20 +305,20 @@ def main() -> None:
             write_dfd_map(bytes(m))  # restore the scene map
 
             # Native-resolution mode must still render.
+            set_fine_va = (base + elf_sym_offset(elf, "dof_set_fmap_fine")) | 1
+            fine_va = base + elf_sym_offset(elf, "s_fmap_fine")
             vq.run_thumb(g, set_fine_va, 0x0A002FF0, {RET_TRAP}, h, r0=fine_va, r1=0, lr=RET_TRAP)
             pd_nat, _, _ = render()
             assert pd_nat >= 6, f"Native-resolution map not drawn (pd={pd_nat})"
             vq.run_thumb(g, set_fine_va, 0x0A002FF0, {RET_TRAP}, h, r0=fine_va, r1=1, lr=RET_TRAP)
 
-            # All-invalid map (f/11 or featureless wall): nothing painted.
+            # All-invalid map: nothing painted, the DOF panel still renders.
             write_dfd_map(bytes([0x1F]) * DFD_MAP_BYTES)
             pd_none, fd_none, _ = render()
-            assert pd_none == 0 and fd_none == 0, f"All-invalid map drew overlay (pd={pd_none}, fd={fd_none})"
+            assert pd_none <= 25 and fd_none >= 3, f"All-invalid map drew overlay (pd={pd_none})"
             rn0, gn0, bn0 = rgb_at(480, 300)
             assert max(rn0, gn0, bn0) < 0.02, f"All-invalid map painted pixels: {(rn0, gn0, bn0)}"
             write_dfd_map(bytes(m))
-            for _ in range(4):
-                render()
 
             # In-focus-only mode leaves near/far untouched.
             vq.run_thumb(g, set_fmap_mode_va, 0x0A002FF0, {RET_TRAP}, h, r0=fmap_mode_va, r1=1, lr=RET_TRAP)

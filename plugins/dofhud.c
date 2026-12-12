@@ -1,19 +1,19 @@
-/* DOF HUD + DFD focus map plugin: dofhud.s5p (strict FAT32 8.3)
+/* DOF HUD (Depth-of-Field Scale) Plugin: dofhud.s5p (strict FAT32 8.3)
  *
- * A safe, display-only depth assistant for the DC-S5 / DC-S5D:
- *   - Reads the camera's own 24x15 DFD depth-code map and paints a full-frame
- *     focus map (red/orange = nearer, green = focus plane, blue = farther).
- *   - Reads focus distance, aperture and lens focal length for the optional
- *     compact NEAR/DOF/FAR legend (used when the focus map is switched off).
+ * A safe, display-only depth-of-field assistant for the DC-S5 / DC-S5D:
+ *   - Reads the live lens focus distance (mm) and the applied aperture (APEX Q8).
+ *   - Lets the user enter the lens focal length (the one value not exposed in a
+ *     verified CPU-readable status block yet).
+ *   - Computes hyperfocal / near / far limits with the standard thin-lens DOF
+ *     equations and draws a compact log/diopter scale on the viewfinder HUD:
  *
- * The bottom DOF scale panel (title + red/green/blue bar + NEAR/FAR labels)
- * was removed: it covered the lower part of the frame, and the focus map shows
- * the same information in place.
+ *        近 (red)  |  in-focus (green)  |  far (blue)
+ *                   ^ current focus
  *
  * Safety:
  *   - Pure display layer (ui_register_hud). No encoder, record, SD, NAND, EEPROM
  *     or sensor writes. Nothing is burned into the recorded video.
- *   - Zero firmware hooks, zero libm, stack well under 1 KiB, .bss under 6 KiB.
+ *   - Zero firmware hooks, zero libm, stack well under 1 KiB, .bss under 1 KiB.
  *   - 10 Hz refresh, hidden in playback/menu/Luminol panel.
  *
  * Verified MC801 V2.90 addresses reused from the shipped flash.s5p plugin:
@@ -146,6 +146,8 @@ static S5UiHandle      s_hud_handle = S5_UI_INVALID_HANDLE;
 static int32_t         s_enabled    = 1;
 static int32_t         s_coc_mode   = 0; /* 0=0.03 mm standard, 1=0.02 mm strict */
 static int32_t         s_units      = 0; /* 0=meters, 1=feet */
+static int32_t         s_position   = 0; /* 0=bottom, 1=top */
+static int32_t         s_bg_alpha   = 55;
 static int32_t         s_center     = 1; /* center DOF zone overlay */
 static int32_t         s_fmap       = 1; /* DFD focus map overlay */
 static int32_t         s_fmap_mode  = 0; /* 0=five-band, 1=in-focus only */
@@ -158,8 +160,6 @@ static uint8_t         s_deinited   = 0u;
  * band ids. 360 + 360 + 1440 + 1440 = 3,600 B, well inside the 64 KiB .bss. */
 static uint8_t         s_fmap_raw[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_smooth[DOF_FMAP_W * DOF_FMAP_H];
-static uint8_t         s_fmap_prev[DOF_FMAP_W * DOF_FMAP_H];
-static uint8_t         s_fmap_h1[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_out[DOF_FMAP_OW * DOF_FMAP_OH];
 static uint8_t         s_fmap_band[DOF_FMAP_OW * DOF_FMAP_OH];
 static uint8_t         s_fmap_done[DOF_FMAP_OW * DOF_FMAP_OH];
@@ -319,6 +319,23 @@ static void dof_fmt_dist(float mm_f, char *buf, uint32_t cap) {
     }
 }
 
+static void dof_fmt_aperture(int32_t ap_x10, char *buf, uint32_t cap) {
+    uint32_t pos = 0u;
+    if (!buf || cap < 4u) return;
+    buf[0] = '\0';
+    if (ap_x10 <= 0) {
+        s5_str_append(buf, &pos, cap, "N?");
+        return;
+    }
+    s5_str_append(buf, &pos, cap, "N");
+    s5_str_append_u32(buf, &pos, cap, (uint32_t)(ap_x10 / 10));
+    uint32_t frac = (uint32_t)(ap_x10 % 10);
+    if (frac != 0u) {
+        s5_str_append_ch(buf, &pos, cap, '.');
+        s5_str_append_u32(buf, &pos, cap, frac);
+    }
+}
+
 static void dof_fmt_focal(int32_t focal_x10, char *buf, uint32_t cap) {
     uint32_t pos = 0u;
     if (!buf || cap < 4u) return;
@@ -346,6 +363,39 @@ static int dof_is_clean_live_view(void) {
     if (dof_rd8(VA_OSD_STATE_BASE + 0x43u) != 0u ||
         dof_rd8(VA_OSD_STATE_BASE + 0x44u) != 0u) return 0;
     return 1;
+}
+
+/* Keep the near/far band readable even for very shallow DOF: show a window
+ * that is 5x the DOF width, centered on the near/far band. Red is the closer
+ * 2x band, green is the actual DOF, blue is the farther 2x band. */
+static void dof_window(const DofResult *r, float *lo, float *hi) {
+    *lo = (float)DOF_MIN_DIST_MM;
+    *hi = 10000.0f;
+    if (!r->valid) return;
+
+    float near = r->near_mm;
+    float far  = r->far_mm;
+    float span;
+    if (far >= 999999.0f) {
+        span = (near > 200.0f) ? (near * 0.25f) : 100.0f;
+        *lo = near - 2.0f * span;
+        *hi = near + 4.0f * span; /* far=infinity, green reaches the right edge */
+    } else {
+        span = far - near;
+        if (span < 1.0f) span = 1.0f;
+        *lo = near - 2.0f * span;
+        *hi = far  + 2.0f * span;
+    }
+    if (*lo < 100.0f) *lo = 100.0f;
+    if (*hi <= *lo + 1.0f) *hi = *lo + 100.0f;
+}
+
+static int32_t dof_scale_x(float mm_f, float lo, float hi, int32_t bar_x, int32_t bar_w) {
+    if (bar_w <= 1 || hi <= lo) return bar_x;
+    float unit = (mm_f - lo) / (hi - lo);
+    if (unit < 0.0f) unit = 0.0f;
+    if (unit > 1.0f) unit = 1.0f;
+    return bar_x + (int32_t)(unit * (float)(bar_w - 1) + 0.5f);
 }
 
 /* Center DOF-zone legend. This is deliberately a distance-zone gauge, not a
@@ -421,7 +471,7 @@ static void dof_draw_center_zones(const DofResult *r, const char *near_s,
  *   band 0  no DFD      (not drawn)
  *
  * Flicker control: 3x3 median on the native grid (kills isolated cells) plus a
- * 3-frame temporal median.
+ * 3:1 temporal IIR.
  * Draw cost control, in order:
  *   - greedy 2-D rectangle merge (one rect per same-band area);
  *   - if that needs more than DOF_FMAP_MAX_RECTS, collapse to three bands;
@@ -708,10 +758,7 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
         }
     }
 
-    /* 2. 3x3 spatial median + 3-frame temporal median over the last three
-     * INPUT samples. Invalid cells stay invalid. A temporal median removes
-     * single-frame +/-1 flicker and converges on a real scene change in two
-     * frames; an IIR quantised to the same integer could stick codes away. */
+    /* 2. 3x3 median + temporal IIR. Invalid cells stay invalid. */
     int32_t valid_cells = 0;
     for (int32_t r = 0; r < DOF_FMAP_H; ++r) {
         for (int32_t c = 0; c < DOF_FMAP_W; ++c) {
@@ -719,23 +766,11 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             uint8_t m = dof_fmap_median3(r, c);
             if (m == DOF_FMAP_INVALID) {
                 s_fmap_smooth[i] = DOF_FMAP_INVALID;
-                s_fmap_prev[i]   = DOF_FMAP_INVALID;
-                s_fmap_h1[i]     = DOF_FMAP_INVALID;
-            } else if (!s_fmap_init ||
-                       s_fmap_prev[i] == DOF_FMAP_INVALID ||
-                       s_fmap_h1[i] == DOF_FMAP_INVALID) {
-                s_fmap_prev[i]   = m;
-                s_fmap_h1[i]     = m;
+            } else if (!s_fmap_init || s_fmap_smooth[i] == DOF_FMAP_INVALID) {
                 s_fmap_smooth[i] = m;
                 ++valid_cells;
             } else {
-                uint8_t a = s_fmap_prev[i];
-                uint8_t b = s_fmap_h1[i];
-                uint8_t lo = (a < b) ? a : b;
-                uint8_t hi = (a < b) ? b : a;
-                s_fmap_smooth[i] = (m < lo) ? lo : ((m > hi) ? hi : m);
-                s_fmap_prev[i]   = b;
-                s_fmap_h1[i]     = m;
+                s_fmap_smooth[i] = (uint8_t)(((uint32_t)s_fmap_smooth[i] * 3u + m + 2u) >> 2);
                 ++valid_cells;
             }
         }
@@ -780,22 +815,28 @@ static void dof_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (!dof_is_clean_live_view())
         return;
 
-    /* The bottom DOF scale panel (title + red/green/blue bar + NEAR/FAR) was
-     * removed: it covered the lower part of the frame, and the DFD focus map
-     * already shows the same information in place. What remains is the
-     * full-frame focus map, with the compact NEAR/DOF/FAR legend as fallback
-     * when the map is switched off. */
-    if (s_fmap) {
-        dof_draw_focus_map(vp_w, vp_h);
-        return;
-    }
-
     DofResult r;
     dof_calc(&r);
 
+    char title[64];
     char near_s[16];
+    char focus_s[16];
     char far_s[16];
+    char near_lbl[24];
+    char far_lbl[24];
+    char focal_s[8];
+    char ap_s[8];
     uint32_t tp = 0u;
+
+    dof_fmt_aperture(r.ap_x10, ap_s, sizeof(ap_s));
+    dof_fmt_focal(r.focal_x10, focal_s, sizeof(focal_s));
+    if (r.focus_mm == (uint32_t)DOF_DIST_INVALID) {
+        uint32_t fp = 0u;
+        s5_str_append(focus_s, &fp, sizeof(focus_s), "N/A");
+    } else {
+        dof_fmt_dist((r.focus_mm == DOF_DIST_INF) ? 1.0e9f : (float)r.focus_mm,
+                     focus_s, sizeof(focus_s));
+    }
     if (r.valid) {
         dof_fmt_dist(r.near_mm, near_s, sizeof(near_s));
         dof_fmt_dist(r.far_mm, far_s, sizeof(far_s));
@@ -804,7 +845,122 @@ static void dof_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
         s5_str_append(far_s, &tp, sizeof(far_s), "N/A");
     }
 
-    dof_draw_center_zones(&r, near_s, far_s, vp_w, vp_h);
+    tp = 0u;
+    s5_str_append(title, &tp, sizeof(title), "DOF  ");
+    s5_str_append(title, &tp, sizeof(title), focal_s);
+    s5_str_append(title, &tp, sizeof(title), "mm  ");
+    s5_str_append(title, &tp, sizeof(title), ap_s);
+    s5_str_append(title, &tp, sizeof(title), "  FOCUS @");
+    s5_str_append(title, &tp, sizeof(title), focus_s);
+
+    tp = 0u;
+    s5_str_append(near_lbl, &tp, sizeof(near_lbl), "NEAR ");
+    s5_str_append(near_lbl, &tp, sizeof(near_lbl), near_s);
+    tp = 0u;
+    s5_str_append(far_lbl, &tp, sizeof(far_lbl), "FAR ");
+    s5_str_append(far_lbl, &tp, sizeof(far_lbl), far_s);
+
+    /* The DFD map replaces the center legend: it shows where objects really
+     * are, not just the optical distance bands. Fall back to the legend when
+     * the focus map is switched off. */
+    if (s_fmap)
+        dof_draw_focus_map(vp_w, vp_h);
+    else
+        dof_draw_center_zones(&r, near_s, far_s, vp_w, vp_h);
+
+    int32_t panel_w = vp_w - 24;
+    if (panel_w > 620) panel_w = 620;
+    if (panel_w < 240) panel_w = vp_w - 8;
+    int32_t panel_h = 78;
+    int32_t x = (vp_w - panel_w) / 2;
+    int32_t y = (s_position == 0) ? (vp_h - panel_h - 14) : 14;
+    if (y < 4) y = 4;
+
+    uint32_t bg = DOF_RGBA_PANEL | ((uint32_t)dof_clamp_i32(s_bg_alpha, 20, 80) & 0xFFu);
+
+    s_ui->gfx_fill_rrect(x + 2, y + 3, panel_w, panel_h, 8, DOF_RGBA_SHADOW);
+    s_ui->gfx_fill_rrect(x, y, panel_w, panel_h, 8, bg);
+    s_ui->gfx_fill_rrect(x, y, panel_w, 1, 0, DOF_RGBA_BORDER);
+    s_ui->gfx_fill_rrect(x, y + panel_h - 1, panel_w, 1, 0, DOF_RGBA_BORDER);
+    s_ui->gfx_fill_rrect(x, y, 1, panel_h, 0, DOF_RGBA_BORDER);
+    s_ui->gfx_fill_rrect(x + panel_w - 1, y, 1, panel_h, 0, DOF_RGBA_BORDER);
+
+    s_ui->gfx_draw_text(x + 12, y + 6, 1u, S5_UI_COL_WHITE, title);
+
+    int32_t bar_x = x + 14;
+    int32_t bar_y = y + 30;
+    int32_t bar_w = panel_w - 28;
+    int32_t bar_h = 14;
+
+    s_ui->gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 3, DOF_RGBA_BAR_BG);
+
+    if (r.valid) {
+        float lo = 0.0f;
+        float hi = 0.0f;
+        dof_window(&r, &lo, &hi);
+
+        int32_t x_near  = dof_scale_x(r.near_mm, lo, hi, bar_x, bar_w);
+        int32_t x_far   = dof_scale_x(r.far_mm, lo, hi, bar_x, bar_w);
+        int32_t x_focus = dof_scale_x((r.focus_mm == DOF_DIST_INF) ? 1.0e9f : (float)r.focus_mm,
+                                      lo, hi, bar_x, bar_w);
+
+        if (x_near < bar_x) x_near = bar_x;
+        if (x_near > bar_x + bar_w) x_near = bar_x + bar_w;
+        if (x_far < x_near) x_far = x_near;
+        if (x_far > bar_x + bar_w) x_far = bar_x + bar_w;
+        if (x_focus < bar_x) x_focus = bar_x;
+        if (x_focus > bar_x + bar_w) x_focus = bar_x + bar_w;
+
+        if (x_near > bar_x)
+            s_ui->gfx_fill_rrect(bar_x, bar_y, x_near - bar_x, bar_h, 3, DOF_RGBA_NEAR);
+        else if (x_far > bar_x)
+            s_ui->gfx_fill_rrect(bar_x, bar_y, 2, bar_h, 1, DOF_RGBA_NEAR);
+
+        if (x_far > x_near)
+            s_ui->gfx_fill_rrect(x_near, bar_y, x_far - x_near, bar_h, 0, DOF_RGBA_IN_FOCUS);
+        if (x_far < bar_x + bar_w)
+            s_ui->gfx_fill_rrect(x_far, bar_y, (bar_x + bar_w) - x_far, bar_h, 3, DOF_RGBA_FAR);
+
+        s_ui->gfx_fill_rrect(x_focus - 1, bar_y - 4, 3, bar_h + 8, 1, DOF_RGBA_MARKER_EDGE);
+        s_ui->gfx_fill_rrect(x_focus, bar_y - 4, 1, bar_h + 8, 0, DOF_RGBA_MARKER);
+    } else {
+        s_ui->gfx_fill_rrect(bar_x, bar_y, bar_w, bar_h, 3, 0x70788080u);
+    }
+
+    int32_t ty = y + 52;
+    int32_t tw_far = s_ui->gfx_measure_text ? s_ui->gfx_measure_text(1u, far_lbl) : 0;
+    if (tw_far <= 0) tw_far = 56;
+
+    s_ui->gfx_draw_text(bar_x, ty, 1u, S5_UI_COL_RED, near_lbl);
+    s_ui->gfx_draw_text(bar_x + bar_w - tw_far, ty, 1u, S5_UI_COL_CYAN, far_lbl);
+}
+
+static void dof_fmt_live(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    if (!buf || cap < 16u) return;
+    uint32_t pos = 0u;
+    buf[0] = '\0';
+
+    DofResult r;
+    dof_calc(&r);
+    char ap_s[8], near_s[16], far_s[16], focal_s[8];
+    dof_fmt_aperture(r.ap_x10, ap_s, sizeof(ap_s));
+    dof_fmt_focal(r.focal_x10, focal_s, sizeof(focal_s));
+    if (r.valid) {
+        dof_fmt_dist(r.near_mm, near_s, sizeof(near_s));
+        dof_fmt_dist(r.far_mm, far_s, sizeof(far_s));
+    } else {
+        uint32_t p = 0u;
+        s5_str_append(near_s, &p, sizeof(near_s), "N/A"); p = 0u;
+        s5_str_append(far_s, &p, sizeof(far_s), "N/A");
+    }
+    s5_str_append(buf, &pos, cap, focal_s);
+    s5_str_append(buf, &pos, cap, "mm ");
+    s5_str_append(buf, &pos, cap, ap_s);
+    s5_str_append(buf, &pos, cap, " | near ");
+    s5_str_append(buf, &pos, cap, near_s);
+    s5_str_append(buf, &pos, cap, " | far ");
+    s5_str_append(buf, &pos, cap, far_s);
 }
 
 static void dof_fmt_focal_live(void *ctx, char *buf, uint32_t cap) {
@@ -882,6 +1038,16 @@ static void dof_set_units(void *ctx, int32_t v) {
     dof_refresh_panel();
 }
 
+static void dof_set_position(void *ctx, int32_t v) {
+    *(int32_t *)ctx = dof_clamp_i32(v, 0, 1);
+    dof_refresh_panel();
+}
+
+static void dof_set_alpha(void *ctx, int32_t v) {
+    *(int32_t *)ctx = dof_clamp_i32(v, 20, 80);
+    dof_refresh_panel();
+}
+
 static void dof_on_deinit(void) {
     s_deinited = 1u;
     if (s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
@@ -897,6 +1063,9 @@ static const char *const DOF_COC_LABELS[2] = {
 };
 static const char *const DOF_UNIT_LABELS[2] = {
     "米 (m)", "英尺 (ft)",
+};
+static const char *const DOF_POS_LABELS[2] = {
+    "底部", "顶部",
 };
 
 static int dof_on_register(const S5PluginCtx *ctx) {
@@ -919,6 +1088,8 @@ static int dof_on_register(const S5PluginCtx *ctx) {
     s_fmap_init = 0u;
     s_coc_mode = 0;
     s_units    = 0;
+    s_position = 0;
+    s_bg_alpha = 55;
     s_deinited = 0u;
     s_hud_handle = S5_UI_INVALID_HANDLE;
 
@@ -940,11 +1111,11 @@ static int dof_on_register(const S5PluginCtx *ctx) {
         return -10;
     }
 
-    static const S5UiItemSpec items[11] = {
+    static const S5UiItemSpec items[14] = {
         {
             .plugin_fourcc = FOURCC_DOFH, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "显示景深辅助",
+            .label = "显示景深标尺",
             .ctx = &s_enabled, .get_val = dof_get_i32, .set_val = dof_set_enabled,
         },
         {
@@ -1008,14 +1179,35 @@ static int dof_on_register(const S5PluginCtx *ctx) {
             .ctx = &s_units, .get_val = dof_get_i32, .set_val = dof_set_units,
         },
         {
+            .plugin_fourcc = FOURCC_DOFH, .item_id = 5u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "标尺位置",
+            .enum_labels = DOF_POS_LABELS, .enum_count = 2u,
+            .ctx = &s_position, .get_val = dof_get_i32, .set_val = dof_set_position,
+        },
+        {
+            .plugin_fourcc = FOURCC_DOFH, .item_id = 6u, .kind = S5_UI_INT,
+            .flags = S5_UI_FLAG_PERSIST,
+            .label = "背景不透明度",
+            .int_min = 20, .int_max = 80, .int_step = 5, .int_fast_step = 20, .int_unit = "%",
+            .ctx = &s_bg_alpha, .get_val = dof_get_i32, .set_val = dof_set_alpha,
+        },
+        {
             .plugin_fourcc = FOURCC_DOFH, .item_id = 9u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 100u,
             .label = "当前焦距",
             .format_val = dof_fmt_focal_live,
         },
+        {
+            .plugin_fourcc = FOURCC_DOFH, .item_id = 7u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
+            .refresh_ms = 250u,
+            .label = "实时景深",
+            .format_val = dof_fmt_live,
+        },
     };
-    for (uint32_t i = 0u; i < 11u; ++i) {
+    for (uint32_t i = 0u; i < 14u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0) {
             dof_on_deinit();
             return -11;
@@ -1024,7 +1216,7 @@ static int dof_on_register(const S5PluginCtx *ctx) {
 
     s_sys->trace_push('O');
     if (s_sys->log_str)
-        s_sys->log_str("[dofhud] DFD focus map ready (24x15 depth codes @0x08B317F8)\n");
+        s_sys->log_str("[dofhud] DOF scale + DFD focus map ready (24x15 depth codes @0x08B317F8)\n");
     return 0;
 }
 
