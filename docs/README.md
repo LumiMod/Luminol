@@ -50,6 +50,7 @@
 | [`dfd-focus-map.md`](design/dfd-focus-map.md) | DC-S5 DFD 深度码图只读定位、23×15 格式、相对深度标定与 `dofhud.s5p` 焦点图实现 |
 | [`dofhud-technical.md`](design/dofhud-technical.md) | `dofhud.s5p` 完整技术路线、全部参数（地址/码值/景深/渲染/性能）与文件说明 |
 | [`dfdlog.md`](design/dfdlog.md) | `dfdlog.s5p` 外场采集：记录格式、采样与落盘时序、SD 文件布局与 PC 解码 |
+| [`dfd-video-mode-research.md`](design/dfd-video-mode-research.md) | 视频模式焦点图研究：门控/更新率/事件时间线实测，缓存修复与 DFD 抽动悖论 |
 
 ## 五、AI Agent 局部规则与贡献指南
 
