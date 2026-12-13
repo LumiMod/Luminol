@@ -131,7 +131,10 @@ def main() -> int:
 
     t0 = recs[0]["tick_ms"]
     span = (recs[-1]["tick_ms"] - t0) / 1000.0
-    focus = [r["focus_mm"] for r in recs if r["focus_mm"]]
+    # 0 means "lens reports nothing"; 0x7FFFFFFF is the firmware's invalid
+    # sentinel. Neither is a measurable distance, so keep them out of the
+    # range summary (the raw value still stays in the CSV).
+    focus = [r["focus_mm"] for r in recs if 0 < r["focus_mm"] < 100000]
     print(f"records      : {len(recs)}  (bad crc {bad_crc}, bad header {bad_hdr})")
     print(f"span         : {span:.1f} s")
     if focus:

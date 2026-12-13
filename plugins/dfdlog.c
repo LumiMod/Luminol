@@ -6,7 +6,8 @@
  *
  * What is written
  * ---------------
- *   A:\DFD\Dnnnn.BIN    fixed 384-byte records, little-endian:
+ *   A:\DFD\Dnnnn.BIN    fixed 384-byte records, little-endian
+ *                       (B: instead when the camera booted from slot 2):
  *
  *     0   u32   magic "DFDR" (0x52444644)
  *     4   u16   record version (1)
@@ -72,7 +73,12 @@
 
 #define DFDL_BUF_RECS               16u   /* 16 x 384 B = 6 KiB RAM staging */
 #define DFDL_FLUSH_MIN              8u    /* write once this many are queued (~3 KiB) */
-#define DFDL_FLUSH_MAX_PER_JOB      16u
+/* Never drain the whole ring in one s5_sched callback: the tick budget is a
+ * hard 4 ms and the budget check can only run after the callback returns. Four
+ * records (1.5 KiB, four s5_fs->write calls) stay well inside it; the timer
+ * posts a job every sample, so the remainder drains within a few beats. */
+#define DFDL_FLUSH_MAX_PER_JOB      4u
+#define DFDL_ERR_STREAK_MAX         3u    /* stop after this many failed writes */
 
 static const S5SysSvc   *s_sys   = 0;
 static const S5UiSvc    *s_ui    = 0;
@@ -97,12 +103,15 @@ static volatile uint32_t s_dropped;
 static volatile uint32_t s_skipped;
 static volatile uint32_t s_written;
 static volatile uint32_t s_err;
+static uint32_t          s_err_streak; /* consecutive failed record writes */
 static volatile uint32_t s_head;
 static volatile uint32_t s_tail;
 static volatile uint32_t s_count;
-static uint8_t  s_deinited  = 0u;
+static volatile uint8_t s_deinited = 0u; /* read by sched/UI, set by unload */
 
 static uint8_t s_buf[DFDL_BUF_RECS][DFDL_REC_BYTES];
+
+static void dfdl_stop(int flush_now);
 
 static const uint32_t DFDL_INTERVALS[4] = { 100u, 200u, 500u, 1000u };
 
@@ -244,8 +253,10 @@ static void dfdl_flush(uint32_t max_recs) {
         int rc = s_fs->write(s_fd, s_buf[idx], DFDL_REC_BYTES);
         if (rc != 0) {
             ++s_err;
+            if (s_err_streak < 0xFFFFFFFFu) ++s_err_streak;
             break;
         }
+        s_err_streak = 0u;
         s_tail = (idx + 1u) % DFDL_BUF_RECS;
         --s_count;
         ++s_written;
@@ -258,6 +269,15 @@ static void dfdl_flush_job(void *ctx) {
     if (s_deinited) return;
     if (s_count >= DFDL_FLUSH_MIN)
         dfdl_flush(DFDL_FLUSH_MAX_PER_JOB);
+
+    /* A removed / full card would otherwise retry forever and keep the ring
+     * full, dropping every new sample behind a frozen "错 N" counter. Stop
+     * cleanly instead; the records already on the card stay valid. */
+    if (s_err_streak >= DFDL_ERR_STREAK_MAX && s_recording) {
+        dfdl_stop(0);
+        if (s_ui && s_ui->toast)
+            s_ui->toast("SD 写入失败，采集已停止", 2400u);
+    }
 }
 
 static void dfdl_timer_cb(void *ctx, uint32_t now_ms) {
@@ -265,19 +285,24 @@ static void dfdl_timer_cb(void *ctx, uint32_t now_ms) {
     if (s_deinited || !s_recording) return;
 
     if (!dfdl_live_view_ok()) { ++s_skipped; return; }
-    if (s_count >= DFDL_BUF_RECS) { ++s_dropped; return; }
 
-    uint32_t idx = s_head;
-    dfdl_fill_record(s_buf[idx]);
-    s_head = (idx + 1u) % DFDL_BUF_RECS;
-    ++s_count;
+    if (s_count >= DFDL_BUF_RECS) {
+        ++s_dropped;
+    } else {
+        uint32_t idx = s_head;
+        dfdl_fill_record(s_buf[idx]);
+        s_head = (idx + 1u) % DFDL_BUF_RECS;
+        ++s_count;
+    }
 
-    if (s_sched && s_sched->post_deferred)
+    /* Post even when the ring is full: an earlier post may have failed or the
+     * write may need retrying, and without a job the ring would stay stuck. */
+    if (s_count >= DFDL_FLUSH_MIN && s_sched && s_sched->post_deferred)
         (void)s_sched->post_deferred(0u, S5_SCHED_PRIO_LOW, dfdl_flush_job, 0);
 }
 
-static void dfdl_arm_timer(void) {
-    if (!s_sched || !s_sched->add_timer) return;
+static int dfdl_arm_timer(void) {
+    if (!s_sched || !s_sched->add_timer) return -1;
     if (s_timer != S5_SCHED_INVALID_HANDLE) {
         (void)s_sched->del_timer(s_timer);
         s_timer = S5_SCHED_INVALID_HANDLE;
@@ -285,6 +310,7 @@ static void dfdl_arm_timer(void) {
     uint32_t iv = DFDL_INTERVALS[(s_interval_i < 0) ? 0 :
                                  (s_interval_i > 3 ? 3 : s_interval_i)];
     s_timer = s_sched->add_timer(iv, dfdl_timer_cb, 0);
+    return (s_timer == S5_SCHED_INVALID_HANDLE) ? -1 : 0;
 }
 
 static void dfdl_disarm_timer(void) {
@@ -304,32 +330,48 @@ static void dfdl_close_file(void) {
 static int dfdl_open_session(void) {
     if (!s_fs || !s_fs->open) return -1;
 
-    uint32_t sess = s_session;
+    uint32_t base = s_session;
     if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->get_u32)
-        (void)s_kv->get_u32(s_kv_h, "sess", &sess);
+        (void)s_kv->get_u32(s_kv_h, "sess", &base);
 
     char path[24];
     char tag[8];
-    for (uint32_t tries = 0u; tries < 60u; ++tries) {
-        sess = (sess >= 9999u) ? 1u : (sess + 1u);
-        dfdl_session_tag(sess, tag);
-        path[0] = 'A'; path[1] = ':'; path[2] = '\\';
-        path[3] = 'D'; path[4] = 'F'; path[5] = 'D'; path[6] = '\\';
-        for (uint32_t i = 0u; i < 5u; ++i) path[7u + i] = tag[i]; /* "D0001" */
-        path[12] = '.'; path[13] = 'B'; path[14] = 'I'; path[15] = 'N';
-        path[16] = '\0';
+    /* A: first, then B:. The Stage-1 loader and the Core plugin loader both
+     * fall back to B:\MODS, so a camera booted from slot 2 must log to B: as
+     * well; writing unconditionally to A: would fail on that card. One open
+     * attempt per drive: an open error means the slot is absent, protected or
+     * full, and trying 60 more names there cannot help. */
+    for (uint32_t drive = 0u; drive < 2u; ++drive) {
+        uint32_t sess = base;
+        for (uint32_t tries = 0u; tries < 60u; ++tries) {
+            sess = (sess >= 9999u) ? 1u : (sess + 1u);
+            dfdl_session_tag(sess, tag);
+            path[0] = (char)('A' + (char)drive);
+            path[1] = ':'; path[2] = '\\';
+            path[3] = 'D'; path[4] = 'F'; path[5] = 'D'; path[6] = '\\';
+            for (uint32_t i = 0u; i < 5u; ++i) path[7u + i] = tag[i]; /* "D0001" */
+            path[12] = '.'; path[13] = 'B'; path[14] = 'I'; path[15] = 'N';
+            path[16] = '\0';
 
-        if (s_fs->file_exists && s_fs->file_exists(path)) continue;
+            /* R1: validate the dynamically built 8.3 path before touching SD.
+             * The builder is fixed, so a rejection is a code fault, not a
+             * user-recoverable condition. */
+            if (s_fs->validate_83 && s_fs->validate_83(path) != 0)
+                return -1;
 
-        uint32_t fd = 0u;
-        int rc = s_fs->open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd);
-        if (rc == 0) {
-            s_fd = fd;
-            s_fd_open = 1u;
-            s_session = sess;
-            if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_u32)
-                (void)s_kv->set_u32(s_kv_h, "sess", sess);
-            return 0;
+            if (s_fs->file_exists && s_fs->file_exists(path)) continue;
+
+            uint32_t fd = 0u;
+            int rc = s_fs->open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd);
+            if (rc == 0) {
+                s_fd = fd;
+                s_fd_open = 1u;
+                s_session = sess;
+                if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_u32)
+                    (void)s_kv->set_u32(s_kv_h, "sess", sess);
+                return 0;
+            }
+            break;
         }
     }
     return -1;
@@ -340,6 +382,7 @@ static void dfdl_start(void) {
     if (!s_sys || !s_fs) return;
 
     s_seq = 0u; s_dropped = 0u; s_skipped = 0u; s_written = 0u; s_err = 0u;
+    s_err_streak = 0u;
     s_head = 0u; s_tail = 0u; s_count = 0u;
 
     if (dfdl_open_session() != 0) {
@@ -348,7 +391,13 @@ static void dfdl_start(void) {
         return;
     }
     s_recording = 1;
-    dfdl_arm_timer();
+    if (dfdl_arm_timer() != 0) {
+        /* All scheduler timer slots are owned by other plugins: do not claim
+         * to record when no sample can ever be taken. */
+        dfdl_stop(0);
+        if (s_ui && s_ui->toast) s_ui->toast("采集启动失败：定时器不可用", 2400u);
+        return;
+    }
     if (s_ui && s_ui->toast) s_ui->toast("DFD 采集已开始", 1500u);
 }
 
@@ -358,7 +407,10 @@ static void dfdl_stop(int flush_now) {
     dfdl_disarm_timer();
     if (flush_now) dfdl_flush(DFDL_BUF_RECS);
     dfdl_close_file();
-    if (was && s_ui && s_ui->toast) s_ui->toast("DFD 采集已停止", 1500u);
+    /* On deinit the UI is already quiesced/shut down; do not touch UI state
+     * from the teardown path. */
+    if (was && !s_deinited && s_ui && s_ui->toast)
+        s_ui->toast("DFD 采集已停止", 1500u);
 }
 
 /* ---------------- menu items ---------------- */
@@ -377,7 +429,10 @@ static void dfdl_set_interval(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v > 3) v = 3;
     *(int32_t *)ctx = v;
-    if (s_recording) dfdl_arm_timer();
+    if (s_recording && dfdl_arm_timer() != 0) {
+        dfdl_stop(1);
+        if (s_ui && s_ui->toast) s_ui->toast("采样定时器不可用，采集已停止", 2400u);
+    }
 }
 
 static void dfdl_set_label(void *ctx, int32_t v) {
@@ -528,21 +583,27 @@ static int dfdl_on_register(const S5PluginCtx *ctx) {
     }
 
     if (s_sys->log_str)
-        s_sys->log_str("[dfdlog] DFD field logger ready (A:\\DFD\\Dnnnn.BIN)\n");
+        s_sys->log_str("[dfdlog] DFD field logger ready (A:/B: DFD\\Dnnnn.BIN)\n");
     return 0;
 }
 
 static void dfdl_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
     s_deinited = 1u;
-    if (s_ui && s_hud >= 0 && s_ui->set_hud_visible)
-        (void)s_ui->set_hud_visible(s_hud, 0);
+    s5_dmb_sy(); /* publish the stop flag before touching timer/file state */
+    /* Do not call set_hud_visible() here. Both Core paths have already removed
+     * this plugin's HUD: hot-unload runs s5_ui_rollback_owner() before
+     * on_deinit(), and core_shutdown()/power-off run s5_ui_shutdown() first.
+     * set_hud_visible() would call ui_commit_now() -> s5_fw_commit_ui() after
+     * the renderer is closed. */
     s_hud = S5_UI_INVALID_HANDLE;
 
     if (reason == S5_DEINIT_UNLOAD) {
         dfdl_stop(1);
     } else {
-        /* POWER_OFF: no SD I/O by contract (see file header). */
+        /* POWER_OFF: no SD I/O by contract (see file header). The open fd is
+         * simply abandoned with the unmounted FS; at most the last buffered
+         * records are lost. */
         s_recording = 0;
         dfdl_disarm_timer();
     }

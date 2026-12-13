@@ -9,6 +9,8 @@ Verifies the compiled plugin against the real decrypted MC801 V2.90 firmware:
      size, sequence, lens fields and CRC32.
   3. Stop recording: no further bytes are appended.
   4. Hot-unload closes the session cleanly and leaves the ledger empty.
+  5. POWER_OFF (real `0x0644F9BE` dram_sleep hook) writes nothing to SD and
+     leaves env->loaded = 0 for the next cold boot.
 
 No NAND/EEPROM write; the only file I/O is the emulated SD image.
 """
@@ -215,7 +217,55 @@ def main() -> None:
             assert rc == 0, f"Unload failed: rc={rc}"
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 0, f"Plugin still loaded: {led}"
-            print(f"[PASS] Test 4 (clean hot-unload): PASS! -> {time.perf_counter()-t0:.2f}s")
+            print("[PASS] Test 4 (clean hot-unload): PASS!")
+
+            # 5. POWER_OFF deinit: hot-reload, start a fresh session, then fire
+            # the real Core dram_sleep hook. POWER_OFF must not touch SD.
+            stage_va = 0x0A010000
+            log_bytes = log_bin.read_bytes()
+            g.wmem(stage_va, log_bytes)
+            sp_hl = 0x0A002FE0
+            g.wmem(sp_hl, struct.pack("<II", 0, 0))
+            _, hl_rc = vq.run_thumb(
+                g, int(exp["s5_plugin_hot_load"], 16) | 1, sp_hl, {RET_TRAP}, h,
+                r0=name_va, r1=stage_va, r2=len(log_bytes), r3=0, lr=RET_TRAP,
+            )
+            assert hl_rc == 0, f"Hot-reload failed: rc={hl_rc}"
+            led2 = vq.read_ledger(g, ledger_addr)
+            rec2 = next(r for r in led2["records"]
+                        if r["name"] == "dfdlog.s5p" and r["status"] == 0)
+            base2 = rec2["load_base"]
+            set_rec_va2 = (base2 + elf_sym_offset(elf, "dfdl_set_recording")) | 1
+            rec_va2 = base2 + elf_sym_offset(elf, "s_recording")
+
+            before = set(sd)
+            vq.run_thumb(g, set_rec_va2, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=rec_va2, r1=1, lr=RET_TRAP)
+            new_keys = [k for k in sd if k.startswith("A:\\DFD\\") and k not in before]
+            assert len(new_keys) == 1, f"Power-off session not created: {new_keys}"
+            key2 = new_keys[0]
+            # The flush job only runs once FLUSH_MIN (8) records are queued.
+            heartbeat(10, 250)
+            size_before_po = len(sd[key2])
+            if size_before_po == 0:
+                dbg = {
+                    "rec": struct.unpack("<i", g.rmem(base2 + elf_sym_offset(elf, "s_recording"), 4))[0],
+                    "timer": struct.unpack("<i", g.rmem(base2 + elf_sym_offset(elf, "s_timer"), 4))[0],
+                    "fd_open": g.rmem(base2 + elf_sym_offset(elf, "s_fd_open"), 1)[0],
+                    "count": struct.unpack("<I", g.rmem(base2 + elf_sym_offset(elf, "s_count"), 4))[0],
+                    "skipped": struct.unpack("<I", g.rmem(base2 + elf_sym_offset(elf, "s_skipped"), 4))[0],
+                    "err": struct.unpack("<I", g.rmem(base2 + elf_sym_offset(elf, "s_err"), 4))[0],
+                }
+                raise AssertionError(f"No records before POWER_OFF (dbg={dbg})")
+
+            VA_POWER_OFF = 0x0644F9BE
+            g.wmem(VA_POWER_OFF + 4, b"\x00\xbf\x00\xbf")
+            g.bp(VA_POWER_OFF + 4)
+            vq.run_thumb(g, VA_POWER_OFF, 0x0A002FF0, {VA_POWER_OFF + 4}, h, lr=RET_TRAP)
+            assert len(sd[key2]) == size_before_po, \
+                f"POWER_OFF appended SD bytes ({size_before_po} -> {len(sd[key2])})"
+            assert g.rmem(0x070FC000 + 0x0C, 1)[0] == 0, "env->loaded not cleared on POWER_OFF"
+            print(f"[PASS] Test 5 (POWER_OFF: no SD I/O, clean teardown): PASS! -> {time.perf_counter()-t0:.2f}s")
 
 
 if __name__ == "__main__":

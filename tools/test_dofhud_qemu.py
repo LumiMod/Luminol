@@ -16,6 +16,8 @@ MC801 V2.90 firmware:
   8. All-invalid map (f/11 or featureless wall) draws nothing.
   9. Playback/menu gate suppresses every HUD draw.
  10. Hot-unload leaves no HUD/GPU state behind.
+ 11. POWER_OFF (real `0x0644F9BE` dram_sleep hook) tears down without drawing
+     or touching SD, and clears env->loaded.
 
 No SD write, no NAND/EEPROM write, no encoder/record path is touched.
 """
@@ -282,7 +284,34 @@ def main() -> None:
             assert rc == 0, f"Unload failed: rc={rc}"
             led = vq.read_ledger(g, ledger_addr)
             assert led["loaded_count"] == 0, f"Plugin still loaded: {led}"
-            print(f"[PASS] Test 10 (clean hot-unload, 0 loaded): PASS! -> {time.perf_counter()-t0:.2f}s")
+            print("[PASS] Test 10 (clean hot-unload, 0 loaded): PASS!")
+
+            # 11. POWER_OFF deinit: hot-reload, draw once, then fire the real
+            # Core dram_sleep hook. on_deinit(POWER_OFF) must be pure RAM.
+            stage_va = 0x0A010000
+            dof_bytes = dof_bin.read_bytes()
+            g.wmem(stage_va, dof_bytes)
+            sp_hl = 0x0A002FE0
+            g.wmem(sp_hl, struct.pack("<II", 0, 0))
+            _, hl_rc = vq.run_thumb(
+                g, int(exp["s5_plugin_hot_load"], 16) | 1, sp_hl, {RET_TRAP}, h,
+                r0=name_va, r1=stage_va, r2=len(dof_bytes), r3=0, lr=RET_TRAP,
+            )
+            assert hl_rc == 0, f"Hot-reload failed: rc={hl_rc}"
+            led2 = vq.read_ledger(g, ledger_addr)
+            rec2 = next(r for r in led2["records"]
+                        if r["name"] == "dofhud.s5p" and r["status"] == 0)
+            assert rec2["load_base"] != 0
+            settle(2)
+            pd_po, _, _ = render()
+            assert pd_po >= 1, f"Reloaded HUD did not draw (pd={pd_po})"
+
+            VA_POWER_OFF = 0x0644F9BE
+            g.wmem(VA_POWER_OFF + 4, b"\x00\xbf\x00\xbf")
+            g.bp(VA_POWER_OFF + 4)
+            vq.run_thumb(g, VA_POWER_OFF, 0x0A002FF0, {VA_POWER_OFF + 4}, h, lr=RET_TRAP)
+            assert g.rmem(0x070FC000 + 0x0C, 1)[0] == 0, "env->loaded not cleared on POWER_OFF"
+            print(f"[PASS] Test 11 (POWER_OFF: pure-RAM HUD teardown): PASS! -> {time.perf_counter()-t0:.2f}s")
 
 
 if __name__ == "__main__":

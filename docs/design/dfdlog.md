@@ -89,17 +89,18 @@ CSV 列：`seq, t_s, focus_mm, f_number, focal_mm, mode, video, movie_rec, label
 ## 6. 资源与验证
 
 ```text
-payload 3,560 B   .bss 6,224 B   relocs 133   max_stack 72 B   总 4,124 B
+payload 3,900 B   .bss 6,228 B   relocs 140   max_stack 72 B   总 4,492 B
 ```
 
-QEMU 专项（`tools/test_dfdlog_qemu.py`，4 项）：
+QEMU 专项（`tools/test_dfdlog_qemu.py`，5 项）：
 
 1. ABI v3 加载 + HUD/菜单注册；
-2. 开始采集后写入 8 条记录，魔数、长度、序号、镜头字段、有效格数、CRC 全部校验；
+2. 开始采集后写入记录，魔数、长度、序号、镜头字段、有效格数、CRC 全部校验；
 3. 停止后不再追加字节；
-4. 热卸载干净。
+4. 热卸载干净；
+5. 真机 `0x0644F9BE` POWER_OFF 路径不写 SD、`env->loaded` 清零。
 
-全插件共载 21 个，arena 530,944 / 1,036,288 B。
+全插件共载 20 个，arena 531,456 / 1,036,288 B。
 
 ---
 
@@ -112,5 +113,6 @@ EEPROM/NAND      0
 MC801e.upd       未生成、未使用
 通道 4           未使用
 20_osdover       未触碰
-SD 写入          仅 A:\DFD\Dnnnn.BIN
+SD 写入          仅 A:\DFD\Dnnnn.BIN（B: 启动时写 B:\DFD\Dnnnn.BIN）
+POWER_OFF        不写 SD、不 close（最多丢失 RAM 中未落盘的记录）
 ```

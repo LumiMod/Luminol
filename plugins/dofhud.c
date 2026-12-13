@@ -76,7 +76,7 @@ static int32_t         s_fmap_anchor = DOF_FMAP_ANCHOR;
 static int32_t         s_fmap_tol    = 1;
 static int32_t         s_fmap_fine   = 1; /* 2x bilinear grid */
 static int32_t         s_fmap_dof    = 1; /* 1=physical in-focus band, 0=manual tol */
-static uint8_t         s_deinited   = 0u;
+static volatile uint8_t s_deinited  = 0u; /* read by HUD render, set by unload */
 /* Focus-map filters: raw snapshot, smoothed 23x15, two temporal history
  * frames, 46x30 Q3 render grid, band ids and the merge scratch mask.
  * 360*4 + 1440*3 = 5,760 B, well inside the 64 KiB .bss budget. */
@@ -630,6 +630,11 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             s_fmap_hold[i]   = DOF_FMAP_INVALID;
             s_fmap_age[i]    = 3u;
         }
+        /* Also drop the hysteresis history: a stale 46x30 band map would
+         * otherwise hold a returning cell in its pre-blackout band for a
+         * frame. */
+        for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH; ++i)
+            s_band_prev[i] = 0u;
         return;
     }
 
@@ -770,8 +775,11 @@ static void dof_set_fmap_dof(void *ctx, int32_t v) {
 
 static void dof_on_deinit(void) {
     s_deinited = 1u;
-    if (s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
-        (void)s_ui->set_hud_visible(s_hud_handle, 0);
+    s5_dmb_sy(); /* publish the stop flag before returning to Core */
+    /* The HUD is already gone before on_deinit on both paths: hot-unload runs
+     * s5_ui_rollback_owner() first, and core_shutdown()/power-off run
+     * s5_ui_shutdown() first. Calling set_hud_visible() here would invoke
+     * ui_commit_now() -> s5_fw_commit_ui() after the renderer is closed. */
     s_hud_handle = S5_UI_INVALID_HANDLE;
 }
 
