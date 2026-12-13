@@ -16,7 +16,7 @@
 | 文档 | 主题 |
 | :--- | :--- |
 | [`install-and-rescue.md`](user/install-and-rescue.md) | 新机首刷部署、EEPROM 备份、SD 卡体检、日常热更新与通道 4 离线救砖 |
-| [`plugins.md`](user/plugins.md) | 全部 13 个内置插件操作说明、`LIST.TXT` 预设模板与 FAQ |
+| [`plugins.md`](user/plugins.md) | 全部内置插件操作说明、`LIST.TXT` 预设模板与 FAQ |
 | [`flash-guide.md`](user/flash-guide.md) | `flash.s5p` 闪光灯四合一优化与多品牌机内调参 |
 
 ## 二、开发者任务指南（`docs/guides/`）
