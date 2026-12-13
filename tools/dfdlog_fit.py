@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Fit the DFD log-depth slope from dfdlog captures without known distances.
 
 Method
