@@ -1713,11 +1713,30 @@ def main() -> None:
             g.wmem(C_ADDR, orig_c[:W * (H // 2)])
             _, bw33_nv12_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
             assert max(bw33_nv12_c[:W * (H // 2)]) == 0, "33^3 NV12 mono chroma not exact 0!"
+
+            # Independent 160x120 EXIF buffers have a 256-byte pitch. Reuse each
+            # address with a black first row but fresh pixels below the border.
+            ty, tc = 0x10400000, 0x10410000
+            for fmt, c_rows in ((1, 120), (0, 60)):
+                for level in (64, 96):
+                    y = bytes(256) + (bytes([level]) * 160 + b"\xab" * 96) * 119
+                    chroma = bytes(256) + (b"\x10\xf0" * 80 + b"\xab" * 96) * (c_rows - 1)
+                    g.wmem(ty, y)
+                    g.wmem(tc, chroma)
+                    thumb = dict(w=160, hgt=120, fmt_48=fmt, y_addr=ty, c_addr=tc, read_back=False)
+                    run_shot(qb, g, h, site=VA_CDU_B, **thumb)
+                    graded = dump_frame(qb, 256, 120, ty, tc, fmt)
+                    assert graded[0] != y and graded[1] == bytes(256) + (
+                        bytes(160) + b"\xab" * 96) * (c_rows - 1), "Thumbnail LUT or padding mismatch"
+                    run_shot(qb, g, h, site=VA_CDU_A, ch=1, **thumb)
+                    assert dump_frame(qb, 256, 120, ty, tc, fmt) == graded, "Thumbnail double-baked"
+
             for _ in range(9):
                 key(b0=K_DOWN)  # row 1 -> row 10 (导出诊断日志)
             key(b0=K_SET)
             log13 = sd_nv12.get("A:\\LUT17.LOG", b"").decode("utf-8", errors="replace")
             assert "grid=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
+            assert "160x120" not in log13, "EXIF thumbnail counted as a still"
             print("[PASS] QEMU Test 13 (NV12 17^3/33^3 Vertical Chroma Avg NEON+Tail=0-LSB EXACT + 33^3 Mono NV16/NV12): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
@@ -2108,11 +2127,51 @@ def main() -> None:
             assert sorted(ring_all + ["Plain A"]) == sorted([""] + all_titles), (
                 f"生效格调=全部照片格调 should list every LUT, got {ring_all!r}"
             )
-            print("[PASS] QEMU Test 15 (生效格调=匹配当前格调: S5L hdr / .CUB #LUMIXPHOTOSTYLE / title suffix tags, "
-                  "all 16 supported tags, V-Log alias, legacy Cinelike/HLG Photo/unknown fallback, mismatched LUT not applied, "
-                  "全部照片格调 -> full list) -> out/lut17_picker_filter_{std,vlog,nat}.png")
+
+            # 15D. Match + Follow keeps the V-Log row reachable from Standard.
+            # Half-shutter cancels the pending style change and preserves the picker save.
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r1=1)
+            key(b0=0)
+            for row in range(1, 14):
+                key(b0=K_DOWN)
+                if row in (6, 13):  # Match, then Follow
+                    key(b0=K_SET)
+            assert flt_tick(b0=0x100) == 0
+            flt_tick()
+            g.wmem(0x08CC1864, b"\x00")
+            snapshots = []
+            for ms, steps, expected in ((1000, (2, 2), "Log Title (VLOG)"), (1100, (1, 1, 1), "")):
+                assert flt_tick(b0=0x00200000) == 1
+                flt_tick()
+                for dial in steps:  # Plain A -> Std Hdr -> Log Title, then back to OFF
+                    assert flt_tick(b1=dial) == 1
+                    flt_tick()
+                if expected:
+                    canvas.fb[:, :, :3] = 0.0
+                    canvas.fb[:, :, 3] = 1.0
+                    vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+                    canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_follow.png")
+                assert flt_active_title() == "", "Hidden/mismatched LUT or OFF applied in Standard"
+                assert flt_tick(b0=0x100) == 0
+                flt_tick()
+                g.wmem(0x08AB6394, struct.pack("<I", ms))
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+                snapshots.append((sd_flt.copy(), expected))
         finally:
             qb.__exit__(None, None, None)
+
+        # Fresh RAM, only the simulated SD survives. No pre-poweroff flush.
+        for card, expected in snapshots:
+            qb, g, h, _, _, _ = boot_lut17(card)
+            try:
+                assert g.rmem(0x08CC1864, 1) == b"\x00" and flt_active_title() == "", "Boot forced a LUT"
+                for addr in (0x08CC185A, 0x08CC1864, 0x08CC4B7B):
+                    g.wmem(addr, b"\x0a")
+                assert flt_active_title() == expected, f"Wrong picker choice after reboot: expected {expected!r}"
+            finally:
+                qb.__exit__(None, None, None)
+        print("[PASS] QEMU Test 15 (all 16 style tags, picker filtering, Follow, V-Log and OFF restore) "
+              "-> out/lut17_picker_filter_{std,vlog,nat}.png")
 
         # --- Scenario 16: measured High Resolution JPEG layouts, both image banks ---
         high_sd = {

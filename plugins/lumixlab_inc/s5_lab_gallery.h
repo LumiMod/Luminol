@@ -92,6 +92,7 @@ typedef struct {
 
     /* Stats */
     uint32_t         files_sent;
+    int32_t          preview_mode;    /* 0=by request, 1=prefer large, 2=EXIF */
 } LabGalState;
 
 static inline char lab_g_upper(char c) {
@@ -853,6 +854,24 @@ static uint32_t lab_gal_measure_jpeg(const uint8_t *buf, uint32_t n) {
     return 0u;
 }
 
+/* Panasonic RW2 IFD0 tag 0x002e points at an embedded JPEG. */
+static void lab_gal_rw2_jpeg(const uint8_t *buf, uint32_t n, uint32_t *off, uint32_t *len) {
+    if (n < 8u || buf[0] != 'I' || buf[1] != 'I' || s5_rd_u16le(buf + 2u) != 0x0055u) return;
+    uint32_t dir = s5_rd_u32le(buf + 4u);
+    if (dir < 8u || dir > n - 2u) return;
+    uint32_t count = s5_rd_u16le(buf + dir);
+    uint32_t avail = (n - dir - 2u) / 12u;
+    if (count > avail) count = avail;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t *entry = buf + dir + 2u + i * 12u;
+        if (s5_rd_u16le(entry) == 0x002Eu) {
+            *len = s5_rd_u32le(entry + 4u);
+            *off = s5_rd_u32le(entry + 8u);
+            return;
+        }
+    }
+}
+
 /* Parse JPEG APP1/EXIF IFD1, embedded JPEG/IFD1 in .RW2, or udta/PANA JPEG in .MP4/.MOV.
  * Reads directly into `out` (caller passes 64-128 KiB scratch/work buffer). */
 static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
@@ -962,23 +981,7 @@ static uint32_t lab_gal_extract_exif_thumb(LabGalState *g, uint32_t obj_id,
      *    That embedded preview JPEG itself contains a compact 160x120 EXIF IFD1 thumbnail! */
     if (open_raw) {
         uint32_t jfr_off = 0u, jfr_len = 0u;
-        if (out[0] == 'I' && out[1] == 'I' && s5_rd_u16le(out + 2u) == 0x0055u) {
-            uint32_t ifd0 = s5_rd_u32le(out + 4u);
-            if (ifd0 <= n && n - ifd0 >= 2u) {
-                uint32_t cnt0 = s5_rd_u16le(out + ifd0);
-                uint32_t max_k = (n - ifd0 - 2u) / 12u;
-                if (cnt0 > max_k) cnt0 = max_k;
-                for (uint32_t k = 0u; k < cnt0; ++k) {
-                    uint32_t ep = ifd0 + 2u + k * 12u;
-                    uint16_t tag = s5_rd_u16le(out + ep);
-                    if (tag == 0x002Eu) {
-                        jfr_len = s5_rd_u32le(out + ep + 4u);
-                        jfr_off = s5_rd_u32le(out + ep + 8u);
-                        break;
-                    }
-                }
-            }
-        }
+        lab_gal_rw2_jpeg(out, n, &jfr_off, &jfr_len);
         /* Fallback: scan for embedded FF D8 FF inside read buffer */
         if (jfr_off == 0u) {
             for (uint32_t i = 16u; i + 64u < n; ++i) {

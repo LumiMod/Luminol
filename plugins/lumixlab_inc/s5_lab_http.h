@@ -29,6 +29,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_lab_tls.h"
 #include "s5_lab_gallery.h"
+#include "s5_lab_preview.h"
 #include "s5_lab_lut.h"
 
 #define LAB_HTTP_PORT           443u
@@ -780,6 +781,24 @@ static void lht_tcache_put(LabHttpServer *h, uint32_t obj_id, const LabGalItem *
     ltls_memcpy(e->data, src, len);
 }
 
+/* Success takes ownership of fd at its current offset. Transfer just the
+ * selected byte range using the existing backpressure-aware file pump. */
+static void lht_send_octets(LabHttpServer *h, uint32_t idx, uint32_t fd, uint32_t len) {
+    LabHttpSlot *s = &h->slots[idx];
+    uint32_t pos = 0u;
+    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
+               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ");
+    lht_append_u32(s->stage, &pos, LAB_HTTP_FILE_CHUNK, len);
+    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
+               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
+    s->fd        = fd;
+    s->fd_open   = 1u;
+    s->file_rem  = len;
+    s->stage_len = pos;
+    s->tx_mode   = LAB_HTTP_TX_FILE;
+    lht_pump_slot(h, idx);
+}
+
 static void lht_handle_gallery_thumb(LabHttpServer *h, uint32_t idx, const char *body, uint32_t blen) {
     LabHttpSlot *s = &h->slots[idx];
     uint32_t obj_id = 0u;
@@ -789,6 +808,20 @@ static void lht_handle_gallery_thumb(LabHttpServer *h, uint32_t idx, const char 
     }
     const uint32_t body_off = 256u;
     const LabGalItem *it = lab_gal_find(h->gal, obj_id);
+    /* Wi-Fi gallery requests use 1 for the grid and explicit 0 for detail.
+     * Keep 2 compatible. A missing category must not promote a grid request. */
+    uint32_t category = 0u;
+    int has_category = lht_json_get_u32(body, blen, "ThumbnailCategory", &category);
+    int detail = has_category && (category == 0u || category == 2u);
+    /* Probe the embedded preview before consulting the small-thumbnail cache. */
+    if (lab_wants_preview(h->gal, detail)) {
+        uint32_t fd = 0u;
+        uint32_t bytes = lab_open_preview(h->gal, it, h->thumb_scratch, &fd);
+        if (bytes) {
+            lht_send_octets(h, idx, fd, bytes);
+            return;
+        }
+    }
     uint32_t tlen = lht_tcache_get(h, obj_id, it, s->resp_buf + body_off, LAB_HTTP_RESP_CAP - body_off);
     if (tlen == 0u) {
         tlen = lab_gal_extract_exif_thumb(h->gal, obj_id,
@@ -927,7 +960,6 @@ static void lht_handle_lut_info(LabHttpServer *h, uint32_t idx) {
 }
 
 static void lht_handle_lut_file(LabHttpServer *h, uint32_t idx, const char *body, uint32_t blen) {
-    LabHttpSlot *s = &h->slots[idx];
     uint32_t lut_id = 0u;
     if (!lht_json_get_u32(body, blen, "LutId", &lut_id) || lut_id < 1u || lut_id > LAB_LUT_MAX_SLOTS) {
         lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":404,\"Messages\":\"bad slot\"}}");
@@ -946,18 +978,7 @@ static void lht_handle_lut_file(LabHttpServer *h, uint32_t idx, const char *body
         lht_send_small_json(h, idx, "{\"Header\":{\"ResponseCode\":500,\"Messages\":\"open\"}}");
         return;
     }
-    uint32_t pos = 0u;
-    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
-               "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ");
-    lht_append_u32(s->stage, &pos, LAB_HTTP_FILE_CHUNK, sl->file_size);
-    lht_append(s->stage, &pos, LAB_HTTP_FILE_CHUNK,
-               s->close_after_tx ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
-    s->fd        = fd;
-    s->fd_open   = 1u;
-    s->file_rem  = sl->file_size;
-    s->stage_len = pos;
-    s->tx_mode   = LAB_HTTP_TX_FILE;
-    lht_pump_slot(h, idx);
+    lht_send_octets(h, idx, fd, sl->file_size);
 }
 
 static int lht_check_auth_hdr(const LabHttpServer *h, const char *val, uint32_t vlen) {

@@ -241,7 +241,7 @@ static S5PtpHdr         s_cmd_snap;
 static uint8_t          s_rx_small[LAB_RX_SMALL_CAP] __attribute__((aligned(4)));
 static uint8_t          s_intr_evt_buf[32] __attribute__((aligned(64)));
 
-/* Multi-chunk Bulk-IN file streaming state (0x9917 / 0x9921) */
+/* Multi-chunk Bulk-IN file streaming state (0x9915 / 0x9917 / 0x9921) */
 static uint32_t         s_tx_fd          = 0u;
 static uint8_t          s_tx_fd_open     = 0u;
 static uint8_t          s_tx_direct_dma  = 0u;
@@ -502,31 +502,13 @@ static int32_t lab_fs_read_direct(uint32_t fd, uint32_t cached_va, uint32_t want
 #endif
 }
 
-static void lab_begin_stream_file_in(const char *path, uint32_t file_off, uint32_t req_len,
-                                     const uint8_t *prefix, uint32_t prefix_len,
-                                     uint32_t resp_p0, uint32_t resp_npar) {
-    lab_close_tx_stream();
+/* Consume an already positioned SD stream. No change to the current
+ * gallery download selection when serving a separate preview request. */
+static void lab_stream_open_fd(uint32_t fd, void *tx, uint32_t req_len,
+                               const uint8_t *prefix, uint32_t prefix_len,
+                               uint32_t resp_p0, uint32_t resp_npar) {
     uint32_t cva = lab_get_tx_cached_va();
-    void *tx = lab_get_tx_buf();
-    if (!tx || !s_api || !s_api->file_open) {
-        lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
-        return;
-    }
-    if (file_off >= 0x80000000u || prefix_len > 0xFFFFFFFFu - 12u ||
-        req_len > 0xFFFFFFFFu - 12u - prefix_len) {
-        lab_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
-        return;
-    }
-    if (s_api->file_open(path, S5_FOPEN_READ, &s_tx_fd) != 0) {
-        lab_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
-        return;
-    }
-    if (file_off > 0u && s_api->file_seek && s_api->file_seek(s_tx_fd, (int32_t)file_off, S5_SEEK_SET) != 0) {
-        s_api->file_close(s_tx_fd);
-        lab_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
-        return;
-    }
-
+    s_tx_fd = fd;
     s_tx_fd_open     = 1u;
     s_tx_file_rem    = req_len;
     s_tx_buf_pos     = 0u;
@@ -552,7 +534,11 @@ static void lab_begin_stream_file_in(const char *path, uint32_t file_off, uint32
     if (first_want > s_tx_file_rem) first_want = s_tx_file_rem;
 
     uint32_t got = (first_want > 0u) ? s_api->file_read(s_tx_fd, dst + hdr_bytes, first_want) : 0u;
-    if (first_want > 0u && got == 0u) {
+    if (got > first_want || (got < first_want && (!got || s_cmd_snap.opcode == 0x9915u))) {
+        /* A short read may already have dirtied the cached alias of the
+         * USB work buffer. Discard it before the next uncached response. */
+        if (s_tx_direct_dma && s_api->dcache_clean_inv)
+            s_api->dcache_clean_inv(cva, (hdr_bytes + first_want + 63u) & ~63u);
         lab_close_tx_stream();
         lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
         return;
@@ -563,13 +549,41 @@ static void lab_begin_stream_file_in(const char *path, uint32_t file_off, uint32
         /* Adjust PTP Data container total length on short first read to avoid framing error */
         s5_wr_u32le(dst + 0u, hdr_bytes + got);
     }
-    if (is_last) lab_close_tx_stream();
-
+    /* Closing resets s_tx_direct_dma. Publish even a single-slice preview
+     * to the uncached USB alias before releasing that state. */
     if (s_tx_direct_dma && s_api && s_api->dcache_clean)
         s_api->dcache_clean(cva, (hdr_bytes + got + 63u) & ~63u);
+    if (is_last) lab_close_tx_stream();
 
     s_phase = LAB_PH_STREAM_IN;
     lab_post_data_in(tx, hdr_bytes + got, is_last);
+}
+
+static void lab_begin_stream_file_in(const char *path, uint32_t file_off, uint32_t req_len,
+                                     const uint8_t *prefix, uint32_t prefix_len,
+                                     uint32_t resp_p0, uint32_t resp_npar) {
+    lab_close_tx_stream();
+    void *tx = lab_get_tx_buf();
+    if (!tx || !s_api || !s_api->file_open) {
+        lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
+        return;
+    }
+    if (file_off >= 0x80000000u || prefix_len > 0xFFFFFFFFu - 12u ||
+        req_len > 0xFFFFFFFFu - 12u - prefix_len) {
+        lab_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
+        return;
+    }
+    if (s_api->file_open(path, S5_FOPEN_READ, &s_tx_fd) != 0) {
+        lab_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
+        return;
+    }
+    if (file_off > 0u && s_api->file_seek && s_api->file_seek(s_tx_fd, (int32_t)file_off, S5_SEEK_SET) != 0) {
+        s_api->file_close(s_tx_fd);
+        lab_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
+        return;
+    }
+
+    lab_stream_open_fd(s_tx_fd, tx, req_len, prefix, prefix_len, resp_p0, resp_npar);
 }
 
 static void lab_continue_stream_file_in(void) {
@@ -1007,8 +1021,18 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
             lab_send_data_in_single(9u, S5_PTP_RC_OK, 0, 0u);
             return;
         }
-        case 0x9915u: { /* LumixGalleryGetThumbnail -> real EXIF JPEG thumbnail (strict 64 KiB TX slab!) */
+        case 0x9915u: { /* Gallery thumbnail or chunked embedded JPEG preview */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
+            uint32_t cat = s_cmd_snap.length >= 20u ? s_cmd_snap.param[1] : 0u;
+            if (lab_wants_preview(&s_gal, cat == 2u)) {
+                const LabGalItem *it = lab_gal_find(&s_gal, s_cmd_snap.param[0]);
+                uint32_t fd = 0u;
+                uint32_t bytes = lab_open_preview(&s_gal, it, pay, &fd);
+                if (bytes) {
+                    lab_stream_open_fd(fd, tx, bytes, 0, 0u, 0u, 0u);
+                    return;
+                }
+            }
             uint32_t tlen = lab_gal_extract_exif_thumb(&s_gal, s_cmd_snap.param[0], pay, LAB_TX_USB_SLICE - 12u);
             if (tlen == 0u) {
                 lab_reply_now(S5_PTP_RC_OBJ_NOT_FOUND, 0, 0u);
@@ -1728,6 +1752,11 @@ static int32_t lab_get_i32(void *ctx) {
     return ctx ? *(int32_t *)ctx : 0;
 }
 
+static void lab_set_preview(void *ctx, int32_t v) {
+    (void)ctx;
+    s_gal.preview_mode = (v >= 0 && v <= 2) ? v : 0;
+}
+
 static int32_t lab_get_ble(void *ctx) {
     (void)ctx;
     return s_ble.bt_active ? 1 : 0;
@@ -2125,7 +2154,8 @@ static int lab_on_register(const S5PluginCtx *ctx) {
         return -10;
     }
 
-    static const S5UiItemSpec items[7] = {
+    static const char *const preview_labels[] = { "自动", "优先高清", "仅缩略图" };
+    static const S5UiItemSpec items[] = {
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 1u, .kind = S5_UI_TOGGLE,
             /* Persisted directly via "en_lab" KV (single source of truth; avoids UI_FLAG_PERSIST race) */
@@ -2170,8 +2200,15 @@ static int lab_on_register(const S5PluginCtx *ctx) {
             .label = "清除已配对手机",
             .on_action = lab_act_clear_pair,
         },
+        {
+            .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_ENUM,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "相册预览",
+            .enum_labels = preview_labels, .enum_count = 3u,
+            .ctx = &s_gal.preview_mode, .get_val = lab_get_i32, .set_val = lab_set_preview,
+        },
     };
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < sizeof(items) / sizeof(items[0]); ++i) {
         if (api->ui_register_item(l1, &items[i]) < 0) {
             lab_deinit(0, 1);
             return -11;
