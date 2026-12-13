@@ -310,7 +310,11 @@ def main() -> int:
         cmd = _build_suite_cmd(suite, args, qemu_bin)
         print(f"\n>>> [{suite}] {' '.join(cmd)}")
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        # Test scripts print UTF-8 (including Chinese diagnostics). Decode
+        # explicitly: the Windows zh-CN default is GBK, and a decode failure
+        # leaves proc.stdout = None, which then crashes the [SKIP] check.
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
         dt_s = time.perf_counter() - t0
         if proc.stdout:
             sys.stdout.write(proc.stdout)
