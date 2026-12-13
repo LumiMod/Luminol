@@ -1322,7 +1322,7 @@ int s5_net_poll(void) {
                         s_net.udps[i].ctx = 0;
                     }
                     bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
-                    s5_ui_toast("需要NET底座固件(未检测到s5netd)", 2600u);
+                    s5_ui_toast("NET base firmware needed (no s5netd)", 2600u);
                     __sync_lock_release(&s_net.poll_busy);
                     return 0;
                 }

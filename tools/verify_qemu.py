@@ -1598,8 +1598,8 @@ def main() -> None:
 
             # Phantom SET guard check + release tick
             def_gate(0x10); def_gate(0x00)
-            # L1 tabs: ["LUT", "视频解锁", "全局设置"] -> render v_patch UI tab first!
-            def_gate(0x01); def_gate(0x08); def_gate(0x02)
+            # L1 tabs: ["LUT", "Look Editor", "视频解锁", "全局设置"] -> render v_patch UI tab first!
+            def_gate(0x01); def_gate(0x08); def_gate(0x08); def_gate(0x02)
             paints_f1, imgs_f1 = len(canvas.paints), len(canvas.images)
             run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             assert canvas.snapshot_vg_state() == vg_def_pre
@@ -1835,8 +1835,8 @@ def main() -> None:
             canvas.save_png(hw_1024_png)
 
             # 13C: Run neontst.s5p 15/15 NEON hardware suite using native enable_normal_mmu CPACR/FPEXC + dly_tsk!
-            # lut17 is L1-only: clear open_guard -> LEFT(LIST->L1) -> DOWN("LUT" -> "NEON测试") -> RIGHT(L1->LIST) -> SET!
-            press_phys(g, h, (0x00, 0x01, 0x08, 0x02, 0x10))
+            # lut17 is L1-only: clear open_guard -> LEFT(LIST->L1) -> DOWN("LUT" -> "Look Editor") -> DOWN(-> "NEON Test") -> RIGHT(L1->LIST) -> SET!
+            press_phys(g, h, (0x00, 0x01, 0x08, 0x08, 0x02, 0x10))
             neon_log = sd_13_hw.get("A:\\NEON.LOG", b"").decode("utf-8", errors="replace")
             assert "PASS=15/15 FAIL=0" in neon_log, f"13C NEON failed in authentic QEMU:\n{neon_log}"
             assert c["dly_tsk"] >= 16 and c["dly_ms"] >= 170, f"13C dly_tsk not exercised: {c}"

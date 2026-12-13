@@ -12,6 +12,9 @@
  *      and 9^3 0xBEEF Live View ISP table (works for ALL built-in presets & SD .S5L slots!).
  *   5. Direct CDU Hardware JPEG Encoder hooks (03_program @ 0x06890D38 & 0x0677A6E6) with
  *      Pass-2 rate-control deduplication (zero double-baking, zero 07_postboot3 touches).
+ *   6. HSLFX on-camera look editor (Caduceus E-P7 port): per-LUT Saturation /
+ *      Hue / Light sectors + Tone / Split / WB / Mix, re-baked into the active
+ *      LUT nodes (JPEG + Live View BEEF9), persisted per LUT in KV.
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
@@ -473,6 +476,8 @@ static const uint16_t BEEF9_SLOT_OFF[729] = {
     112, 221, 113, 222, 114, 223, 115, 224, 124
 };
 
+static uint8_t s_hsl_beef_force_fwd; /* HSLFX: 1 = BEEF9 fallback rebuild (defined with HSLFX state below) */
+
 /* Pack active 9^3 0xBEEF ISP Live View table from pristine s_lut_buf->beef9 (100% or
  * fast RGB linear blend at <100% strength), falling back to YCbCr sampling if needed.
  * Keeps s_beef_act[0..1] == {0xBEEF, 1} intact throughout rebuilds and cleans D-Cache. */
@@ -486,7 +491,8 @@ static void rebuild_beef9_active(void) {
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
 
-    if ((s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
+    if (!s_hsl_beef_force_fwd &&
+        (s_lut_buf->hdr.flags & S5L_FLAG_BEEF9) != 0u &&
         s_lut_buf->beef9[0] == 0xBEEFu && s_lut_buf->beef9[1] == 1u) {
         if (pct == 100) {
             for (uint32_t i = 2u; i < S5L_BEEF9_WORDS; ++i)
@@ -595,6 +601,676 @@ static void rebuild_beef9_active(void) {
     s_beef_ready = 1u;
 }
 
+/* ============================================================================
+ * HSLFX On-Camera Look Editor (Caduceus E-P7 HSLFX port, LUT-bake edition)
+ *
+ * Caduceus edits Olympus COLOR profiles on the stock Colour Profile wheel
+ * (Film / Saturation / Hue / Light / Extras pages, INFO cycles, "*" marks a
+ * modified look). Lumix has no equivalent wheel to hijack, so HSLFX lives as
+ * L2 pages under the LUT tab and edits the ACTIVE .S5L look by re-baking its
+ * nodes:  ycbcr_raw -> WB -> colour mix -> tone -> HSL sectors -> split tone
+ * -> strength blend -> ycbcr (+ BEEF9 fallback rebuild for Live View).
+ *
+ * LUT-expressible FX only. Grain / halo / bloom / clarity / Art Effects / NR /
+ * sharpening / vignette need spatial processing and are intentionally absent
+ * (shown as an INFO row so nobody expects fake sliders).
+ *
+ * Sector geometry (Caduceus preview.ts sectorLut, firmware COLOR table):
+ *   CENTRE/WIDTH in 1/32768 of 360 deg, +15 deg ANGLE_OFFSET, cosine weights.
+ *   Saturation -5..+5 (GAIN_POS/GAIN_NEG per sector, SAT_SCALE 1.5),
+ *   Hue -7..+7 steps x 5.5 deg, Light -7..+7 via L_LUT (native sum / 4096).
+ * Tone H/S/M/B/W uses a smooth sine-bend approximation (the bit-exact Olympus
+ * spline needs its ROM gain tables, which do not exist on Lumix); Blacks/
+ * Whites curve-end remap is ported integer-exact from Caduceus tone.ts.
+ * Split toning ports Caduceus split.ts SPLIT_K weights as per-channel RGB
+ * curve bends. Colour mixes port NAMED_MIXES (1/128 grey-preserving matrix).
+ * Per-LUT edits persist in one KV blob ("hslfx", 16 slots, LRU eviction).
+ * ============================================================================ */
+
+#define HSLFX_SECTORS        12u
+#define HSLFX_BINS           360u
+#define HSLFX_SLOTS          16u
+#define HSLFX_MAGIC          0x584C5348u /* "HSLX" */
+#define HSLFX_SAT_MAX        5
+#define HSLFX_HUE_MAX        7
+#define HSLFX_LIGHT_MAX      7
+#define HSLFX_TONE_HSM_MAX   7
+#define HSLFX_TONE_BW_MAX    5
+#define HSLFX_SPLIT_MAX      10 /* half-steps: UI 0..10 = look 0..5.0 */
+#define HSLFX_WB_MAX         7
+#define HSLFX_MIX_STRENGTH_MAX 10
+
+typedef struct {
+    int8_t  sat[HSLFX_SECTORS];    /* -5..+5 */
+    int8_t  hue[HSLFX_SECTORS];    /* -7..+7 (x5.5 deg) */
+    int8_t  light[HSLFX_SECTORS];  /* -7..+7 (L_LUT) */
+    int8_t  tone_h;                /* -7..+7 highlights */
+    int8_t  tone_s;                /* -7..+7 shadows */
+    int8_t  tone_m;                /* -7..+7 midtones */
+    int8_t  tone_b;                /* -5..+5 blacks */
+    int8_t  tone_w;                /* -5..+5 whites */
+    int8_t  split_sh_col;          /* 0..11 */
+    int8_t  split_sh;              /* 0..10 half-steps */
+    int8_t  split_hl_col;          /* 0..11 */
+    int8_t  split_hl;              /* 0..10 half-steps */
+    int8_t  split_bal;             /* -5..+5 tone balance */
+    int8_t  wb_ab;                 /* -7..+7 amber/blue */
+    int8_t  wb_gm;                 /* -7..+7 green/magenta */
+    uint8_t mix_idx;               /* 0=Off, 1..4 = NAMED_MIXES */
+    uint8_t mix_str;               /* 0..10 (0..100%) */
+    uint8_t _pad[2];
+} HslFxLook;
+
+typedef struct {
+    char      fname[16]; /* catalog fname (8.3 or long), "" = empty slot */
+    HslFxLook look;
+} HslFxSlot;
+
+typedef struct {
+    uint32_t  magic;
+    uint32_t  version;
+    uint32_t  lru_tick;
+    uint32_t  slot_tick[HSLFX_SLOTS];
+    HslFxSlot slots[HSLFX_SLOTS];
+} HslFxStore;
+
+static HslFxLook  s_hsl;                 /* active LUT's look (RAM working copy) */
+static HslFxStore s_hsl_store;           /* persisted table (KV blob mirror) */
+static uint8_t    s_hsl_loaded;          /* store loaded from KV */
+static uint8_t    s_hsl_beef_force;      /* 1 while HSLFX modifies nodes (BEEF9 fallback) */
+static char       s_hsl_fname[16];       /* fname the working copy belongs to ("" = none) */
+
+/* Sector names in Caduceus wheel order (pack.ts SECTORS) */
+static const char *const HSLFX_SECTOR_NAMES[HSLFX_SECTORS] = {
+    "Yellow", "Orange", "Orange-red", "Red", "Magenta", "Violet",
+    "Blue", "Blue-cyan", "Cyan", "Green-cyan", "Green", "Yellow-green",
+};
+static const char *const HSLFX_SPLIT_NAMES[HSLFX_SECTORS] = {
+    "Yellow", "Orange", "Orange-red", "Red", "Magenta", "Violet",
+    "Blue", "Blue-cyan", "Cyan", "Green-cyan", "Green", "Yellow-green",
+};
+static const char *const HSLFX_MIX_NAMES[5] = {
+    "Off", "Warm film", "Cool separation", "Muted", "Punchy",
+};
+
+/* Firmware COLOR table (preview.ts): centre/width in 1/32768 of 360 deg */
+static const uint16_t HSLFX_CENTRE[HSLFX_SECTORS] = {
+    12197u, 9466u, 8192u, 6736u, 3095u, 30401u,
+    28945u, 27489u, 24212u, 20753u, 16111u, 15019u,
+};
+static const uint16_t HSLFX_WIDTH[HSLFX_SECTORS] = {
+    3823u, 5461u, 3959u, 2685u, 5006u, 9057u,
+    6872u, 2867u, 4642u, 6690u, 8055u, 5643u,
+};
+static const uint16_t HSLFX_GAIN_POS[HSLFX_SECTORS] = {
+    240u, 240u, 240u, 256u, 369u, 328u, 382u, 382u, 300u, 615u, 400u, 656u,
+};
+static const uint16_t HSLFX_GAIN_NEG[HSLFX_SECTORS] = {
+    385u, 385u, 395u, 493u, 513u, 395u, 385u, 385u, 395u, 395u, 395u, 395u,
+};
+static const int16_t HSLFX_L_LUT[15] = {
+    -300, -250, -200, -150, -100, -50, -25, 0, 25, 50, 100, 150, 200, 250, 300,
+};
+/* Named mixes [m01 m02 m10 m12 m20 m21] in 1/128 (pack.ts NAMED_MIXES) */
+static const int8_t HSLFX_MIXES[4][6] = {
+    {  6, -10,   4,  -6,  -8,   4 }, /* Warm film */
+    { -8,   4,  -4,   6,   6,  -8 }, /* Cool separation */
+    { 14,  10,  10,   8,  10,  12 }, /* Muted */
+    {-12,  -6,  -8,  -6,  -6, -10 }, /* Punchy */
+};
+/* Split toning K per strength step (R,G,B), split.ts SPLIT_K */
+static const int16_t HSLFX_SPLIT_K[HSLFX_SECTORS][3] = {
+    {  7,   7, -57 }, { 26,  -4, -47 }, { 37, -12, -33 }, { 43, -18, -18 },
+    { 39, -26,  29 }, { 17, -19,  53 }, { -11,  -5,  56 }, { -33,   9,  39 },
+    { -43,  18,  18 }, { -45,  24,  -5 }, { -36,  25, -36 }, { -13,  17, -55 },
+};
+
+/* --- Minimal freestanding float helpers (spktr_math.h style, hsl_ prefix) --- */
+#define HSL_PI       3.14159265358979323846f
+#define HSL_TWO_PI   6.28318530717958647692f
+#define HSL_HALF_PI  1.57079632679489661923f
+#define HSL_INV_2PI  0.15915494309189533577f
+
+static inline float hsl_clampf(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+static inline float hsl_absf(float x) { return (x < 0.0f) ? -x : x; }
+
+static inline float hsl_sqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+#if defined(__ARM_FP) && (__ARM_FP & 4)
+    float r;
+    __asm__("vsqrt.f32 %0, %1" : "=t"(r) : "t"(x));
+    return r;
+#else
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    float y = v.f;
+    (void)y;
+    union { float f; uint32_t u; } g;
+    g.u = 0x1FBD1DF5u + (v.u >> 1);
+    float yy = g.f;
+    yy = 0.5f * (yy + x / yy);
+    yy = 0.5f * (yy + x / yy);
+    yy = 0.5f * (yy + x / yy);
+    return yy;
+#endif
+}
+
+static inline void hsl_sincosf(float x, float *out_sin, float *out_cos) {
+    float k = x * HSL_INV_2PI;
+    int32_t ki = (int32_t)(k + (k >= 0.0f ? 0.5f : -0.5f));
+    float r = x - (float)ki * HSL_TWO_PI;
+    float csign = 1.0f;
+    if (r > HSL_HALF_PI) { r = HSL_PI - r; csign = -1.0f; }
+    else if (r < -HSL_HALF_PI) { r = -HSL_PI - r; csign = -1.0f; }
+    float r2 = r * r;
+    float s = 2.75573192e-6f;
+    s = s * r2 - 1.98412698e-4f;
+    s = s * r2 + 8.33333333e-3f;
+    s = s * r2 - 1.66666667e-1f;
+    s = r + r * r2 * s;
+    float c = 2.48015873e-5f;
+    c = c * r2 - 1.38888889e-3f;
+    c = c * r2 + 4.16666667e-2f;
+    c = c * r2 - 5.00000000e-1f;
+    c = (1.0f + r2 * c) * csign;
+    if (out_sin) *out_sin = s;
+    if (out_cos) *out_cos = c;
+}
+
+static inline float hsl_atan_unit(float z) {
+    float z2 = z * z;
+    float p = 0.0208351f;
+    p = p * z2 - 0.0851330f;
+    p = p * z2 + 0.1801410f;
+    p = p * z2 - 0.3302995f;
+    p = p * z2 + 0.9998660f;
+    return z * p;
+}
+
+static inline float hsl_atan2f(float y, float x) {
+    if (x == 0.0f && y == 0.0f) return 0.0f;
+    float ax = hsl_absf(x);
+    float ay = hsl_absf(y);
+    float a;
+    if (ax >= ay) a = hsl_atan_unit(ay / ax);
+    else a = HSL_HALF_PI - hsl_atan_unit(ax / ay);
+    if (x < 0.0f) a = HSL_PI - a;
+    if (y < 0.0f) a = -a;
+    return a;
+}
+
+static inline int32_t hsl_clampi32(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void hslfx_look_zero(HslFxLook *l) {
+    uint32_t i;
+    for (i = 0u; i < (uint32_t)sizeof(*l); ++i)
+        ((uint8_t *)l)[i] = 0u;
+}
+
+static void hslfx_look_copy(HslFxLook *dst, const HslFxLook *src) {
+    uint32_t i;
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (i = 0u; i < (uint32_t)sizeof(*dst); ++i)
+        d[i] = s[i];
+}
+
+static int hslfx_look_is_zero(const HslFxLook *l) {
+    uint32_t i;
+    const uint8_t *p = (const uint8_t *)l;
+    for (i = 0u; i < (uint32_t)sizeof(*l); ++i) {
+        if (p[i] != 0u) return 0;
+    }
+    return 1;
+}
+
+static void hslfx_look_sanitize(HslFxLook *l) {
+    uint32_t i;
+    for (i = 0u; i < HSLFX_SECTORS; ++i) {
+        l->sat[i]   = (int8_t)hsl_clampi32(l->sat[i], -HSLFX_SAT_MAX, HSLFX_SAT_MAX);
+        l->hue[i]   = (int8_t)hsl_clampi32(l->hue[i], -HSLFX_HUE_MAX, HSLFX_HUE_MAX);
+        l->light[i] = (int8_t)hsl_clampi32(l->light[i], -HSLFX_LIGHT_MAX, HSLFX_LIGHT_MAX);
+    }
+    l->tone_h = (int8_t)hsl_clampi32(l->tone_h, -HSLFX_TONE_HSM_MAX, HSLFX_TONE_HSM_MAX);
+    l->tone_s = (int8_t)hsl_clampi32(l->tone_s, -HSLFX_TONE_HSM_MAX, HSLFX_TONE_HSM_MAX);
+    l->tone_m = (int8_t)hsl_clampi32(l->tone_m, -HSLFX_TONE_HSM_MAX, HSLFX_TONE_HSM_MAX);
+    l->tone_b = (int8_t)hsl_clampi32(l->tone_b, -HSLFX_TONE_BW_MAX, HSLFX_TONE_BW_MAX);
+    l->tone_w = (int8_t)hsl_clampi32(l->tone_w, -HSLFX_TONE_BW_MAX, HSLFX_TONE_BW_MAX);
+    if (l->split_sh_col < 0 || l->split_sh_col > 11) l->split_sh_col = 0;
+    if (l->split_hl_col < 0 || l->split_hl_col > 11) l->split_hl_col = 0;
+    l->split_sh = (int8_t)hsl_clampi32(l->split_sh, 0, HSLFX_SPLIT_MAX);
+    l->split_hl = (int8_t)hsl_clampi32(l->split_hl, 0, HSLFX_SPLIT_MAX);
+    l->split_bal = (int8_t)hsl_clampi32(l->split_bal, -5, 5);
+    l->wb_ab = (int8_t)hsl_clampi32(l->wb_ab, -HSLFX_WB_MAX, HSLFX_WB_MAX);
+    l->wb_gm = (int8_t)hsl_clampi32(l->wb_gm, -HSLFX_WB_MAX, HSLFX_WB_MAX);
+    if (l->mix_idx > 4u) l->mix_idx = 0u;
+    if (l->mix_str > HSLFX_MIX_STRENGTH_MAX) l->mix_str = HSLFX_MIX_STRENGTH_MAX;
+    if (l->mix_idx == 0u) l->mix_str = 0u;
+}
+
+/* --- Per-LUT persistence (single KV blob, 16 slots, LRU) --- */
+static void hslfx_store_load(void) {
+    uint32_t got = 0u;
+    s_hsl_loaded = 0u;
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_get_blob)
+        return;
+    if (s_api->kv_get_blob(s_kv, "hslfx", &s_hsl_store, (uint32_t)sizeof(s_hsl_store), &got) == S5_KV_OK &&
+        got == (uint32_t)sizeof(s_hsl_store) && s_hsl_store.magic == HSLFX_MAGIC) {
+        s_hsl_loaded = 1u;
+    }
+}
+
+static void hslfx_store_save(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_set_blob)
+        return;
+    s_hsl_store.magic = HSLFX_MAGIC;
+    s_hsl_store.version = 1u;
+    (void)s_api->kv_set_blob(s_kv, "hslfx", &s_hsl_store, (uint32_t)sizeof(s_hsl_store));
+    if (s_api->ui_mark_cfg_dirty)
+        s_api->ui_mark_cfg_dirty();
+}
+
+static int hslfx_fname_eq(const char *a, const char *b) {
+    uint32_t i = 0u;
+    if (!a || !b) return 0;
+    while (a[i] && b[i]) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 'A' + 'A');
+        if (ca != cb) return 0;
+        ++i;
+    }
+    return (a[i] == '\0' && b[i] == '\0') ? 1 : 0;
+}
+
+static void hslfx_copy_fname(char *dst, const char *src) {
+    uint32_t i = 0u;
+    if (!dst) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (src[i] && i < 15u) { dst[i] = src[i]; ++i; }
+    dst[i] = '\0';
+}
+
+/* Load the working look for fname (zeros when never edited). */
+static void hslfx_load_for(const char *fname) {
+    uint32_t i;
+    hslfx_look_zero(&s_hsl);
+    hslfx_copy_fname(s_hsl_fname, fname ? fname : "");
+    if (!s_hsl_loaded || !fname || !fname[0])
+        return;
+    for (i = 0u; i < HSLFX_SLOTS; ++i) {
+        if (s_hsl_store.slots[i].fname[0] && hslfx_fname_eq(s_hsl_store.slots[i].fname, fname)) {
+            hslfx_look_copy(&s_hsl, &s_hsl_store.slots[i].look);
+            hslfx_look_sanitize(&s_hsl);
+            s_hsl_store.slot_tick[i] = ++s_hsl_store.lru_tick;
+            return;
+        }
+    }
+}
+
+/* Persist the working look under its fname (zero look removes the slot). */
+static void hslfx_save_current(void) {
+    uint32_t i, free_slot = HSLFX_SLOTS, lru_slot = 0u, lru_tick = 0xFFFFFFFFu;
+    if (!s_hsl_loaded) {
+        for (i = 0u; i < (uint32_t)sizeof(s_hsl_store); ++i)
+            ((uint8_t *)&s_hsl_store)[i] = 0u;
+        s_hsl_loaded = 1u;
+    }
+    if (!s_hsl_fname[0])
+        return;
+    hslfx_look_sanitize(&s_hsl);
+    for (i = 0u; i < HSLFX_SLOTS; ++i) {
+        if (s_hsl_store.slots[i].fname[0] && hslfx_fname_eq(s_hsl_store.slots[i].fname, s_hsl_fname)) {
+            if (hslfx_look_is_zero(&s_hsl)) {
+                s_hsl_store.slots[i].fname[0] = '\0';
+                hslfx_look_zero(&s_hsl_store.slots[i].look);
+                s_hsl_store.slot_tick[i] = 0u;
+            } else {
+                hslfx_look_copy(&s_hsl_store.slots[i].look, &s_hsl);
+                s_hsl_store.slot_tick[i] = ++s_hsl_store.lru_tick;
+            }
+            hslfx_store_save();
+            return;
+        }
+        if (!s_hsl_store.slots[i].fname[0] && free_slot == HSLFX_SLOTS)
+            free_slot = i;
+        if (s_hsl_store.slot_tick[i] < lru_tick) {
+            lru_tick = s_hsl_store.slot_tick[i];
+            lru_slot = i;
+        }
+    }
+    if (hslfx_look_is_zero(&s_hsl))
+        return;
+    i = (free_slot != HSLFX_SLOTS) ? free_slot : lru_slot;
+    hslfx_copy_fname(s_hsl_store.slots[i].fname, s_hsl_fname);
+    hslfx_look_copy(&s_hsl_store.slots[i].look, &s_hsl);
+    s_hsl_store.slot_tick[i] = ++s_hsl_store.lru_tick;
+    hslfx_store_save();
+}
+
+static int hslfx_active(void) {
+    return !hslfx_look_is_zero(&s_hsl);
+}
+
+static int hslfx_modified(void) {
+    return hslfx_active();
+}
+
+/* --- Bake tables (rebuilt per rebuild_active_lut call) --- */
+static float   s_hsl_satmul[HSLFX_BINS];
+static float   s_hsl_shift[HSLFX_BINS];  /* radians */
+static float   s_hsl_lsum[HSLFX_BINS];
+static uint8_t s_hsl_tone[256];
+static uint8_t s_hsl_split[3][256];
+static float   s_hsl_wb[3];
+static float   s_hsl_mix[3][3];
+
+static void hslfx_build_tables(void) {
+    uint32_t b, k;
+    float sc[HSLFX_SECTORS];
+    float centre[HSLFX_SECTORS];
+    float width[HSLFX_SECTORS];
+    for (k = 0u; k < HSLFX_SECTORS; ++k) {
+        int32_t s = s_hsl.sat[k];
+        float gain = (s >= 0) ? (float)HSLFX_GAIN_POS[k] : (float)HSLFX_GAIN_NEG[k];
+        sc[k] = ((float)s * gain / 5.0f) * 1.5f;
+        centre[k] = (float)(((uint32_t)HSLFX_CENTRE[k] * 360u) / 32768u) + 15.0f;
+        if (centre[k] >= 360.0f) centre[k] -= 360.0f;
+        width[k] = (float)(((uint32_t)HSLFX_WIDTH[k] * 360u) / 32768u);
+        if (width[k] < 1.0f) width[k] = 1.0f;
+    }
+    for (b = 0u; b < HSLFX_BINS; ++b) {
+        float h = ((float)b + 0.5f) * (360.0f / (float)HSLFX_BINS);
+        float wsum = 0.0f;
+        float wgt[HSLFX_SECTORS];
+        float s_acc = 0.0f, hs_acc = 0.0f, l_acc = 0.0f;
+        for (k = 0u; k < HSLFX_SECTORS; ++k) {
+            float d = h - centre[k];
+            while (d > 180.0f) d -= 360.0f;
+            while (d < -180.0f) d += 360.0f;
+            float x = d / width[k];
+            if (x < -1.0f) x = -1.0f;
+            if (x > 1.0f) x = 1.0f;
+            float sn, cs;
+            hsl_sincosf(x * (HSL_PI * 0.5f), &sn, &cs);
+            (void)sn;
+            wgt[k] = (cs > 0.0f) ? cs : 0.0f;
+            wsum += wgt[k];
+        }
+        for (k = 0u; k < HSLFX_SECTORS; ++k) {
+            float wk = (wsum > 1e-6f) ? (wgt[k] / wsum) : (1.0f / 12.0f);
+            int32_t li = hsl_clampi32(s_hsl.light[k], -7, 7) + 7;
+            s_acc += wk * sc[k];
+            hs_acc += wk * (float)s_hsl.hue[k] * 5.5f;
+            l_acc += wk * (float)HSLFX_L_LUT[li];
+        }
+        s_hsl_satmul[b] = hsl_clampf(1.0f + s_acc / 1000.0f, 0.0f, 3.0f);
+        s_hsl_shift[b] = hs_acc * (HSL_PI / 180.0f);
+        s_hsl_lsum[b] = l_acc / 4096.0f;
+    }
+    /* Tone: smooth H/S/M sine bends + integer-exact B/W end remap (tone.ts) */
+    {
+        float hh = (float)s_hsl.tone_h * 0.012f;
+        float ss = (float)s_hsl.tone_s * 0.012f;
+        float mm = (float)s_hsl.tone_m * 0.012f;
+        uint32_t i;
+        int32_t prev = 0;
+        for (i = 0u; i < 256u; ++i) {
+            float y = (float)i / 255.0f;
+            float sn, cs;
+            hsl_sincosf(2.0f * HSL_PI * (y - 0.5f), &sn, &cs);
+            (void)cs;
+            float v = y + 0.5f * mm * sn;
+            hsl_sincosf(HSL_PI * y, &sn, &cs);
+            v += hh * sn * y;
+            v += ss * sn * (1.0f - y);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            int32_t q = (int32_t)(v * 255.0f + 0.5f);
+            if (q < prev) q = prev;
+            if (q > 255) q = 255;
+            prev = q;
+            s_hsl_tone[i] = (uint8_t)q;
+        }
+        /* Blacks/Whites remap on 10-bit scale then back to 8-bit (tone.ts remapBW) */
+        {
+            int32_t B = hsl_clampi32(s_hsl.tone_b, -5, 5);
+            int32_t W = hsl_clampi32(s_hsl.tone_w, -5, 5);
+            int32_t lo = (B > 0) ? 8 * B : 0;
+            int32_t hi = (W < 0) ? 1023 + 10 * W : 1023;
+            int32_t cB = (B < 0) ? -12 * B : 0;
+            int32_t cW = (W > 0) ? 12 * W : 0;
+            if (B != 0 || W != 0) {
+                int32_t K = (hi - lo) * 1025;
+                int32_t p2 = 0;
+                for (i = 0u; i < 256u; ++i) {
+                    int32_t y10 = ((int32_t)s_hsl_tone[i] * 1023 + 127) / 255;
+                    int32_t t = 1023 - y10;
+                    y10 -= (cB * ((((t * t) >> 10) * t) >> 10)) >> 10;
+                    if (y10 < 0) y10 = 0;
+                    y10 += (cW * ((((y10 * y10) >> 10) * y10) >> 10)) >> 10;
+                    if (y10 > 1023) y10 = 1023;
+                    y10 = lo + (int32_t)(((int64_t)y10 * K + 0xFFFFF) >> 20);
+                    if (y10 < p2) y10 = p2;
+                    p2 = y10;
+                    s_hsl_tone[i] = (uint8_t)((y10 * 255 + 511) / 1023);
+                }
+            }
+        }
+    }
+    /* Split toning per-channel RGB bends (split.ts bendSplit, balance c) */
+    {
+        float ks[3], kh[3];
+        uint32_t ch;
+        int32_t bal = hsl_clampi32(s_hsl.split_bal, -5, 5);
+        float cpos = 2048.0f - 256.0f * (float)bal;
+        for (ch = 0u; ch < 3u; ++ch) {
+            ks[ch] = (float)HSLFX_SPLIT_K[s_hsl.split_sh_col][ch] * ((float)s_hsl.split_sh * 0.5f);
+            kh[ch] = (float)HSLFX_SPLIT_K[s_hsl.split_hl_col][ch] * ((float)s_hsl.split_hl * 0.5f);
+        }
+        for (ch = 0u; ch < 3u; ++ch) {
+            float mx = 0.0f;
+            uint32_t i;
+            for (i = 0u; i < 256u; ++i) {
+                float t = (float)i * (4095.0f / 255.0f);
+                float u = (t < cpos) ? (t * 2048.0f / cpos)
+                                     : (2048.0f + (t - cpos) * 2047.0f / (4095.0f - cpos));
+                float r = 4095.0f - u;
+                float ws = (u * r / 4096.0f) * (r / 4096.0f);
+                float wh = (u * u / 4096.0f) * (r / 4096.0f);
+                float v = t + (ks[ch] * ws + kh[ch] * wh) / 256.0f;
+                if (v < 0.0f) v = 0.0f;
+                if (v > 4095.0f) v = 4095.0f;
+                if (v < mx) v = mx;
+                mx = v;
+                s_hsl_split[ch][i] = (uint8_t)(v * (255.0f / 4095.0f) + 0.5f);
+            }
+        }
+    }
+    /* WB gains (preview.ts: 1 +/- 0.015*step) */
+    s_hsl_wb[0] = 1.0f + 0.015f * (float)s_hsl.wb_ab;
+    s_hsl_wb[1] = 1.0f + 0.015f * (float)s_hsl.wb_gm;
+    s_hsl_wb[2] = 1.0f - 0.015f * (float)s_hsl.wb_ab;
+    /* Colour mix matrix (grey-preserving, 1/128) */
+    {
+        float m[6];
+        uint32_t i;
+        for (i = 0u; i < 6u; ++i) m[i] = 0.0f;
+        if (s_hsl.mix_idx >= 1u && s_hsl.mix_idx <= 4u && s_hsl.mix_str > 0u) {
+            for (i = 0u; i < 6u; ++i) {
+                int32_t v = HSLFX_MIXES[s_hsl.mix_idx - 1u][i];
+                int32_t a = (v < 0) ? -v : v;
+                int32_t r = (a * (int32_t)s_hsl.mix_str + 5) / 10;
+                m[i] = ((v < 0) ? -(float)r : (float)r) / 128.0f;
+            }
+        }
+        s_hsl_mix[0][0] = 1.0f - m[0] - m[1]; s_hsl_mix[0][1] = m[0]; s_hsl_mix[0][2] = m[1];
+        s_hsl_mix[1][0] = m[2]; s_hsl_mix[1][1] = 1.0f - m[2] - m[3]; s_hsl_mix[1][2] = m[3];
+        s_hsl_mix[2][0] = m[4]; s_hsl_mix[2][1] = m[5]; s_hsl_mix[2][2] = 1.0f - m[4] - m[5];
+    }
+}
+
+/* One node: packed YCbCr u8 -> HSLFX -> packed YCbCr u8 (BT.601 full-range). */
+static inline uint32_t hslfx_node(uint32_t v) {
+    int32_t y = (int32_t)(v & 0xFFu);
+    int32_t cb = (int32_t)((v >> 8) & 0xFFu) - 128;
+    int32_t cr = (int32_t)((v >> 16) & 0xFFu) - 128;
+    /* YCbCr -> RGB (BT.601 full, rebake coefficients) */
+    int32_t r = y + ((359 * cr + 128) >> 8);
+    int32_t g = y - ((88 * cb + 183 * cr + 128) >> 8);
+    int32_t b = y + ((454 * cb + 128) >> 8);
+    r = hsl_clampi32(r, 0, 255);
+    g = hsl_clampi32(g, 0, 255);
+    b = hsl_clampi32(b, 0, 255);
+    /* WB + mix (display RGB) */
+    float fr = (float)r * s_hsl_wb[0];
+    float fg = (float)g * s_hsl_wb[1];
+    float fb = (float)b * s_hsl_wb[2];
+    float mr = s_hsl_mix[0][0] * fr + s_hsl_mix[0][1] * fg + s_hsl_mix[0][2] * fb;
+    float mg = s_hsl_mix[1][0] * fr + s_hsl_mix[1][1] * fg + s_hsl_mix[1][2] * fb;
+    float mb = s_hsl_mix[2][0] * fr + s_hsl_mix[2][1] * fg + s_hsl_mix[2][2] * fb;
+    int32_t ir = hsl_clampi32((int32_t)(mr + 0.5f), 0, 255);
+    int32_t ig = hsl_clampi32((int32_t)(mg + 0.5f), 0, 255);
+    int32_t ib = hsl_clampi32((int32_t)(mb + 0.5f), 0, 255);
+    /* RGB -> YCbCr (BT.601 full, preview.ts coefficients scaled to 255) */
+    float fy = 0.299f * (float)ir + 0.587f * (float)ig + 0.114f * (float)ib;
+    float fcb = -0.168736f * (float)ir - 0.331264f * (float)ig + 0.5f * (float)ib;
+    float fcr = 0.5f * (float)ir - 0.418688f * (float)ig - 0.081312f * (float)ib;
+    /* Tone on luminance only */
+    int32_t iy = hsl_clampi32((int32_t)(fy + 0.5f), 0, 255);
+    fy = (float)s_hsl_tone[iy];
+    /* HSL sectors in CbCr plane */
+    float chroma = hsl_sqrtf(fcb * fcb + fcr * fcr);
+    if (chroma > 0.01f) {
+        float hd = hsl_atan2f(fcr, fcb) * (180.0f / HSL_PI);
+        if (hd < 0.0f) hd += 360.0f;
+        uint32_t bin = (uint32_t)(hd * ((float)HSLFX_BINS / 360.0f));
+        if (bin >= HSLFX_BINS) bin = HSLFX_BINS - 1u;
+        float ang = hsl_atan2f(fcr, fcb) + s_hsl_shift[bin];
+        float ch = chroma * s_hsl_satmul[bin];
+        float lf = s_hsl_lsum[bin] * (chroma / 0.25f > 1.0f ? 1.0f : chroma / 0.25f);
+        fy += lf * 255.0f;
+        float sn, cs;
+        hsl_sincosf(ang, &sn, &cs);
+        fcb = ch * cs;
+        fcr = ch * sn;
+    }
+    /* Back to RGB for split bends */
+    float rr = fy + 1.402f * fcr;
+    float gg = fy - 0.344136f * fcb - 0.714136f * fcr;
+    float bb = fy + 1.772f * fcb;
+    int32_t sr = hsl_clampi32((int32_t)(rr + 0.5f), 0, 255);
+    int32_t sg = hsl_clampi32((int32_t)(gg + 0.5f), 0, 255);
+    int32_t sb = hsl_clampi32((int32_t)(bb + 0.5f), 0, 255);
+    sr = s_hsl_split[0][sr];
+    sg = s_hsl_split[1][sg];
+    sb = s_hsl_split[2][sb];
+    /* RGB -> YCbCr out */
+    int32_t oy = hsl_clampi32((int32_t)(0.299f * (float)sr + 0.587f * (float)sg + 0.114f * (float)sb + 0.5f), 0, 255);
+    int32_t ocb = hsl_clampi32((int32_t)(-0.168736f * (float)sr - 0.331264f * (float)sg + 0.5f * (float)sb + 0.5f) + 128, 0, 255);
+    int32_t ocr = hsl_clampi32((int32_t)(0.5f * (float)sr - 0.418688f * (float)sg - 0.081312f * (float)sb + 0.5f) + 128, 0, 255);
+    return ((uint32_t)oy & 0xFFu) | (((uint32_t)ocb & 0xFFu) << 8) | (((uint32_t)ocr & 0xFFu) << 16);
+}
+
+typedef struct {
+    uint32_t grid;
+} HslFxBakeCtx;
+
+static void hslfx_bake_range(void *user_ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
+    const HslFxBakeCtx *ctx = (const HslFxBakeCtx *)user_ctx;
+    uint32_t grid = ctx->grid;
+    uint32_t g2 = grid * grid;
+    uint32_t cr_i;
+    (void)worker_idx;
+    for (cr_i = u0; cr_i < u1; ++cr_i) {
+        uint32_t i, base = cr_i * g2;
+        if (s_unloading)
+            return;
+        for (i = 0u; i < g2; ++i) {
+            uint32_t idx = base + i;
+            s_lut_buf->ycbcr[idx] = hslfx_node(s_lut_buf->ycbcr_raw[idx]);
+        }
+    }
+}
+
+/* Apply HSLFX + strength to ycbcr[] from pristine ycbcr_raw[].
+ * Returns 1 when HSLFX modified the look (BEEF9 must use fallback path). */
+static int hslfx_apply_active(void) {
+    uint32_t grid, nodes, i;
+    int32_t pct;
+    if (!s_lut_ready || !s_lut_buf)
+        return 0;
+    grid = (s_lut_grid == 33u) ? 33u : 17u;
+    nodes = grid * grid * grid;
+    pct = hsl_clampi32(s_strength, 0, 100);
+    if (!hslfx_active()) {
+        if (pct == 100) {
+            for (i = 0u; i < nodes; ++i)
+                s_lut_buf->ycbcr[i] = s_lut_buf->ycbcr_raw[i];
+        } else {
+            uint32_t sh = (grid == 33u) ? 3u : 4u;
+            uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
+            uint32_t inv = 256u - alpha;
+            uint32_t idx = 0u;
+            uint32_t cr_i, cb_i, y_i;
+            for (cr_i = 0u; cr_i < grid; ++cr_i) {
+                uint32_t id_cr = (cr_i == grid - 1u) ? 255u : (cr_i << sh);
+                for (cb_i = 0u; cb_i < grid; ++cb_i) {
+                    uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
+                    for (y_i = 0u; y_i < grid; ++y_i) {
+                        uint32_t id_y = (y_i == grid - 1u) ? 255u : (y_i << sh);
+                        uint32_t raw = s_lut_buf->ycbcr_raw[idx];
+                        uint32_t oy = (((raw & 0xFFu) * alpha) + id_y * inv + 128u) >> 8;
+                        uint32_t ocb = ((((raw >> 8) & 0xFFu) * alpha) + id_cb * inv + 128u) >> 8;
+                        uint32_t ocr = ((((raw >> 16) & 0xFFu) * alpha) + id_cr * inv + 128u) >> 8;
+                        s_lut_buf->ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    hslfx_build_tables();
+    {
+        HslFxBakeCtx bctx;
+        S5SmpRunStats st;
+        bctx.grid = grid;
+        s5_smp_pool_run(&s_smp, s_smp_en, grid, 4u, grid, hslfx_bake_range, &bctx, &st);
+    }
+    if (pct < 100) {
+        uint32_t sh = (grid == 33u) ? 3u : 4u;
+        uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
+        uint32_t inv = 256u - alpha;
+        uint32_t idx = 0u;
+        uint32_t cr_i, cb_i, y_i;
+        for (cr_i = 0u; cr_i < grid; ++cr_i) {
+            uint32_t id_cr = (cr_i == grid - 1u) ? 255u : (cr_i << sh);
+            for (cb_i = 0u; cb_i < grid; ++cb_i) {
+                uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
+                for (y_i = 0u; y_i < grid; ++y_i) {
+                    uint32_t id_y = (y_i == grid - 1u) ? 255u : (y_i << sh);
+                    uint32_t v = s_lut_buf->ycbcr[idx];
+                    uint32_t oy = (((v & 0xFFu) * alpha) + id_y * inv + 128u) >> 8;
+                    uint32_t ocb = ((((v >> 8) & 0xFFu) * alpha) + id_cb * inv + 128u) >> 8;
+                    uint32_t ocr = ((((v >> 16) & 0xFFu) * alpha) + id_cr * inv + 128u) >> 8;
+                    s_lut_buf->ycbcr[idx++] = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+
 /* Blend pristine s_lut_buf->ycbcr_raw -> active s_lut_buf->ycbcr according to s_strength (0..100%)
  * without mutating ycbcr_raw (zero SD re-read or .VLT/.CUBE re-bake on strength adjustment).
  * Also detects 100% monochrome LUTs (all nodes Cb==128 && Cr==128) for bit-exact L1-only fast path. */
@@ -605,55 +1281,21 @@ static void rebuild_active_lut(void) {
         return;
     }
 
-    int32_t pct = s_strength;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-
     const uint32_t grid = (s_lut_grid == 33u) ? 33u : 17u;
-    const uint32_t sh   = (grid == 33u) ? 3u : 4u;
+    const uint32_t nodes = grid * grid * grid;
     int is_mono = 1;
+    uint32_t i;
 
-    if (pct == 100) {
-        const uint32_t nodes = grid * grid * grid;
-        for (uint32_t i = 0u; i < nodes; ++i) {
-            uint32_t v = s_lut_buf->ycbcr_raw[i];
-            if ((v & 0x00FFFF00u) != 0x00808000u)
-                is_mono = 0;
-            s_lut_buf->ycbcr[i] = v;
-            if (grid == 17u)
-                s_lut_buf->y17[i] = (uint8_t)(v & 0xFFu);
-        }
-        s_lut_is_mono = (uint8_t)is_mono;
-        rebuild_beef9_active();
-        return;
-    }
+    /* HSLFX bake (raw -> HSL -> strength) or plain strength blend. */
+    s_hsl_beef_force = hslfx_apply_active() ? 1u : 0u;
+    s_hsl_beef_force_fwd = s_hsl_beef_force;
 
-    uint32_t alpha = (uint32_t)((pct * 256 + 50) / 100);
-    uint32_t inv   = 256u - alpha;
-    uint32_t idx   = 0u;
-
-    for (uint32_t cr_i = 0u; cr_i < grid; ++cr_i) {
-        uint32_t id_cr = (cr_i == grid - 1u) ? 255u : (cr_i << sh);
-        for (uint32_t cb_i = 0u; cb_i < grid; ++cb_i) {
-            uint32_t id_cb = (cb_i == grid - 1u) ? 255u : (cb_i << sh);
-            for (uint32_t y_i = 0u; y_i < grid; ++y_i) {
-                uint32_t id_y = (y_i == grid - 1u) ? 255u : (y_i << sh);
-                uint32_t raw  = s_lut_buf->ycbcr_raw[idx];
-                uint32_t ry   = raw & 0xFFu;
-                uint32_t rcb  = (raw >> 8) & 0xFFu;
-                uint32_t rcr  = (raw >> 16) & 0xFFu;
-
-                uint32_t oy   = (ry * alpha + id_y * inv + 128u) >> 8;
-                uint32_t ocb  = (rcb * alpha + id_cb * inv + 128u) >> 8;
-                uint32_t ocr  = (rcr * alpha + id_cr * inv + 128u) >> 8;
-                uint32_t outv = (oy & 0xFFu) | ((ocb & 0xFFu) << 8) | ((ocr & 0xFFu) << 16);
-                if ((outv & 0x00FFFF00u) != 0x00808000u)
-                    is_mono = 0;
-                if (grid == 17u)
-                    s_lut_buf->y17[idx] = (uint8_t)oy;
-                s_lut_buf->ycbcr[idx++] = outv;
-            }
-        }
+    for (i = 0u; i < nodes; ++i) {
+        uint32_t v = s_lut_buf->ycbcr[i];
+        if ((v & 0x00FFFF00u) != 0x00808000u)
+            is_mono = 0;
+        if (grid == 17u)
+            s_lut_buf->y17[i] = (uint8_t)(v & 0xFFu);
     }
     s_lut_is_mono = (uint8_t)is_mono;
     rebuild_beef9_active();
@@ -2078,6 +2720,200 @@ static void lut17_on_exif(void *ctx, char *out_note, uint32_t cap) {
     lut17_format_exif_note(do_lut, do_stamp, out_note, cap);
 }
 
+/* ============================================================================
+ * EXIF ImageDescription (0x010E) — LUT name visible in camera playback info.
+ * The stock JPEG IFD0 table (19 entries @ 0x0B3CC530) has no 0x010E entry, so
+ * we prepend one (same table-swap technique as spktr.c) and let the firmware
+ * IFD writer @ 0x078B061E emit it. Playback "detailed info" shows
+ * ImageDescription; the Software (0x0131) stamp above is not displayed there.
+ * ============================================================================ */
+#define VA_LUT_EXIF_IFD_WRITE   0x078B061Eu /* push {r3-r7,lr}; mov r4,r0; ldr r0,[r0,#4]; mov r5,r1 */
+#define LUT_EXIF_IFD_WRITE_SIG0 0x4604B5F8u /* f8 b5 04 46 */
+#define LUT_EXIF_IFD_WRITE_SIG1 0x460D6840u /* 40 68 0d 46 */
+#define VA_LUT_EXIF_JPEG_IFD0   0x0B3CC530u /* 19-entry JPEG IFD0 table in 07_postboot3 .data */
+#define LUT_EXIF_JPEG_IFD0_CNT  19u
+#define LUT_EXIF_TAG_IMAGE_DESC 0x010Eu
+#define LUT_EXIF_DESC_MAX       96u /* incl. NUL; entry data area is writer-managed */
+
+typedef struct {
+    uint16_t magic;       /* +0x00: 0x002A */
+    uint16_t pad;
+    uint8_t *tiff_base;   /* +0x04: TIFF header base ("II*\0") */
+    uint32_t endian;      /* +0x08: 0=LE ("II"), 1=BE ("MM") */
+} LutTiffCtx;
+
+typedef struct LutExifTagDesc LutExifTagDesc;
+typedef struct LutIfdDesc LutIfdDesc;
+
+typedef int (*lut_exif_tag_fn)(LutTiffCtx *tiff, uint32_t entry_off,
+                               LutIfdDesc *ifd_desc, LutExifTagDesc *tag_desc,
+                               uint32_t field_off);
+
+struct LutExifTagDesc {
+    uint16_t       tag;       /* +0x00 */
+    uint16_t       type;      /* +0x02: 2=ASCII */
+    uint32_t       count;     /* +0x04 */
+    uint32_t       field_off; /* +0x08 */
+    lut_exif_tag_fn writer;   /* +0x0C: Thumb |1 */
+};
+
+struct LutIfdDesc {
+    void            *meta_ctx; /* +0x00 */
+    uint32_t         unk04;    /* +0x04 */
+    LutExifTagDesc  *table;    /* +0x08 */
+    uint32_t         count;    /* +0x0C */
+    uint32_t         ifd_off;  /* +0x10 */
+    uint32_t         data_off; /* +0x14 */
+};
+
+typedef struct {
+    LutTiffCtx *tiff;         /* +0x00 */
+    LutIfdDesc *ifd_desc;     /* +0x04 */
+    uint32_t    entry_cursor; /* +0x08 */
+    uint32_t    next_ifd_off; /* +0x0C */
+} LutIfdWriterState;
+
+typedef void (*lut_exif_ifd_write_fn)(LutIfdWriterState *state, uint32_t *out_end_off);
+
+static LutExifTagDesc        s_lut_ifd0_tbl[LUT_EXIF_JPEG_IFD0_CNT + 1u];
+static char                  s_lut_exif_desc[LUT_EXIF_DESC_MAX];
+static lut_exif_ifd_write_fn s_lut_orig_ifd_wr = 0;
+static S5HookId              s_lut_exif_hook_id = S5_HOOK_INVALID_ID;
+static volatile uint8_t      s_lut_exif_lock = 0u;
+static uint32_t              s_lut_exif_hits = 0u;
+
+static void lut_put16(uint8_t *dst, uint16_t v, uint32_t big_endian) {
+    if (big_endian == 1u) {
+        dst[0] = (uint8_t)(v >> 8);
+        dst[1] = (uint8_t)(v & 0xFFu);
+    } else {
+        dst[0] = (uint8_t)(v & 0xFFu);
+        dst[1] = (uint8_t)(v >> 8);
+    }
+}
+
+static void lut_put32(uint8_t *dst, uint32_t v, uint32_t big_endian) {
+    if (big_endian == 1u) {
+        dst[0] = (uint8_t)(v >> 24);
+        dst[1] = (uint8_t)((v >> 16) & 0xFFu);
+        dst[2] = (uint8_t)((v >> 8) & 0xFFu);
+        dst[3] = (uint8_t)(v >> 24);
+    } else {
+        dst[0] = (uint8_t)(v & 0xFFu);
+        dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+        dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+        dst[3] = (uint8_t)(v >> 24);
+    }
+}
+
+/* "LUT: <title> (<strength>%)" — same sanitised name as the Software stamp. */
+static uint32_t lut_format_exif_desc(char *buf, uint32_t cap) {
+    char note[S5_PHOTO_EXIF_NOTE_MAX];
+    lut17_format_exif_note(1, 0, note, sizeof(note));
+    if (note[0] == '\0')
+        return 0u;
+    uint32_t pos = 0u;
+    buf[0] = '\0';
+    str_append(buf, &pos, cap, "LUT: ");
+    str_append(buf, &pos, cap, note);
+    return pos;
+}
+
+static int lut_write_img_desc(LutTiffCtx *tiff, uint32_t entry_off,
+                              LutIfdDesc *ifd_desc, LutExifTagDesc *tag_desc,
+                              uint32_t field_off) {
+    (void)field_off;
+    if (!tiff || !tiff->tiff_base || !ifd_desc || !tag_desc)
+        return 0; /* Skip entry -> stock IFD0 without ImageDescription */
+    if (!s_enabled || !s_lut_ready || s_lut_buf == 0 || s_strength <= 0 ||
+        !lut17_style_allows(s5_photo_style_read()))
+        return 0;
+
+    uint32_t len = lut_format_exif_desc(s_lut_exif_desc, (uint32_t)sizeof(s_lut_exif_desc));
+    if (len == 0u)
+        return 0;
+
+    uint32_t count = len + 1u; /* TIFF ASCII count includes NUL terminator */
+    tag_desc->count = count;
+
+    uint8_t *entry = tiff->tiff_base + entry_off;
+    lut_put16(entry + 0u, (uint16_t)LUT_EXIF_TAG_IMAGE_DESC, tiff->endian);
+    lut_put16(entry + 2u, 2u, tiff->endian); /* TIFF ASCII */
+    lut_put32(entry + 4u, count, tiff->endian);
+
+    if (count <= 4u) {
+        for (uint32_t i = 0u; i < 4u; ++i)
+            entry[8u + i] = (i < count) ? (uint8_t)s_lut_exif_desc[i] : 0u;
+    } else {
+        uint32_t data_off = ifd_desc->data_off;
+        lut_put32(entry + 8u, data_off, tiff->endian);
+        uint8_t *dst = tiff->tiff_base + data_off;
+        for (uint32_t i = 0u; i < count; ++i)
+            dst[i] = (uint8_t)s_lut_exif_desc[i];
+        if (count & 1u) {
+            dst[count] = 0u;
+            data_off += count + 1u;
+        } else {
+            data_off += count;
+        }
+        ifd_desc->data_off = data_off;
+    }
+
+    s_lut_exif_hits++;
+    return 1; /* Written! (dispatcher: nonzero = entry emitted, cursor += 12) */
+}
+
+static void lut_hook_exif_ifd_write(LutIfdWriterState *state, uint32_t *out_end_off) {
+    if (!s_lut_orig_ifd_wr)
+        return;
+
+    if (state && state->ifd_desc &&
+        state->ifd_desc->table == (LutExifTagDesc *)(uintptr_t)VA_LUT_EXIF_JPEG_IFD0 &&
+        state->ifd_desc->count == LUT_EXIF_JPEG_IFD0_CNT &&
+        s_enabled && s_lut_ready && s_lut_buf != 0 && s_strength > 0 &&
+        lut17_style_allows(s5_photo_style_read())) {
+        s_lut_ifd0_tbl[0].tag       = (uint16_t)LUT_EXIF_TAG_IMAGE_DESC;
+        s_lut_ifd0_tbl[0].type      = 2u;
+        s_lut_ifd0_tbl[0].count     = 0u;
+        s_lut_ifd0_tbl[0].field_off = 0u;
+        s_lut_ifd0_tbl[0].writer    = lut_write_img_desc;
+        mem_copy_u8(&s_lut_ifd0_tbl[1], (const void *)(uintptr_t)VA_LUT_EXIF_JPEG_IFD0,
+                    LUT_EXIF_JPEG_IFD0_CNT * (uint32_t)sizeof(LutExifTagDesc));
+
+        state->ifd_desc->table = s_lut_ifd0_tbl;
+        state->ifd_desc->count = LUT_EXIF_JPEG_IFD0_CNT + 1u;
+        s_lut_orig_ifd_wr(state, out_end_off);
+        /* Restore stock table ptr; keep actual written count for 0x07804526 next_ifd patch! */
+        state->ifd_desc->table = (LutExifTagDesc *)(uintptr_t)VA_LUT_EXIF_JPEG_IFD0;
+        return;
+    }
+
+    s_lut_orig_ifd_wr(state, out_end_off);
+}
+
+static void lut_ensure_exif_hook(void) {
+    if (!s_api || !s_api->hook_inline)
+        return;
+    if (__sync_lock_test_and_set(&s_lut_exif_lock, 1u) != 0u)
+        return;
+
+    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)VA_LUT_EXIF_IFD_WRITE;
+    if (p[0] == LUT_EXIF_IFD_WRITE_SIG0 && p[1] == LUT_EXIF_IFD_WRITE_SIG1) {
+        /* If 07_postboot3 reloaded on mode switch, retire stale hook slot first */
+        if (s_lut_exif_hook_id != S5_HOOK_INVALID_ID && s_api->hook_remove) {
+            (void)s_api->hook_remove(s_lut_exif_hook_id);
+            s_lut_exif_hook_id = S5_HOOK_INVALID_ID;
+        }
+        S5HookId id = S5_HOOK_INVALID_ID;
+        if (s_api->hook_inline(VA_LUT_EXIF_IFD_WRITE, (void *)(uintptr_t)lut_hook_exif_ifd_write,
+                               &id, (void **)&s_lut_orig_ifd_wr) == S5_HOOK_OK) {
+            s_lut_exif_hook_id = id;
+        }
+    }
+
+    __sync_lock_release(&s_lut_exif_lock);
+}
+
 /* Drain any in-flight CDU pass (and its s_smp usage) under Core lock before mutating s_lut_buf or s_smp */
 static void lut17_drain_cdu_for_reconfig(void) {
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
@@ -2119,14 +2955,14 @@ static void apply_current_mode(void) {
 
     if (s_catalog_cnt == 0u) {
         s_mode = MODE_OFF;
-        str_copy(s_active_title, "无可用LUT", sizeof(s_active_title));
+        str_copy(s_active_title, "No LUT Available", sizeof(s_active_title));
         lut17_sync_photo_state();
         sync_liveview_isp();
         return;
     }
 
     if (s_mode == MODE_OFF) {
-        str_copy(s_active_title, "关闭", sizeof(s_active_title));
+        str_copy(s_active_title, "Off", sizeof(s_active_title));
         lut17_sync_photo_state();
         sync_liveview_isp();
         return;
@@ -2139,11 +2975,12 @@ static void apply_current_mode(void) {
 
     if (load_catalog_s5l((uint32_t)(s_mode - 1))) {
         s_lut_ready = 1u;
+        hslfx_load_for(s_catalog[s_mode - 1].fname);
         rebuild_active_lut();
         s5_dmb_sy();
     } else {
         s_lut_ready = 0u;
-        str_copy(s_active_title, "SD加载失败", sizeof(s_active_title));
+        str_copy(s_active_title, "SD Load Failed", sizeof(s_active_title));
     }
     lut17_sync_photo_state();
     sync_liveview_isp();
@@ -4313,6 +5150,13 @@ static void lut17_on_deinit(s5_deinit_reason_t reason) {
         s_key_h = S5_KEY_INVALID_HANDLE;
     }
 
+    /* 0. Detach EXIF ImageDescription hook before photo unregister */
+    if (s_lut_exif_hook_id != S5_HOOK_INVALID_ID && s_api && s_api->hook_remove) {
+        (void)s_api->hook_remove(s_lut_exif_hook_id);
+        s_lut_exif_hook_id = S5_HOOK_INVALID_ID;
+    }
+    s_lut_orig_ifd_wr = 0;
+
     /* 1. Detach from Core Photo Pipeline Service (drains any in-flight CDU pass under Core lock) */
     if (s_photo_h != S5_PHOTO_INVALID_HANDLE && s_api &&
         s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, photo_unregister) + sizeof(s_api->photo_unregister)) &&
@@ -4508,23 +5352,23 @@ static int flush_diag_log(void) {
  * ============================================================================ */
 
 static const char *const STYLE_LABELS[3] = {
-    "仅V-Log/自定",
-    "全部照片格调",
-    "匹配当前格调",
+    "V-Log/Custom Only",
+    "All Photo Styles",
+    "Match Current Style",
 };
 
 static const char *const STAMP_SIZE_LABELS[3] = {
-    "小",
-    "中",
-    "大",
+    "Small",
+    "Medium",
+    "Large",
 };
 
 static const char *const PICKER_KEY_LABELS[5] = {
-    "对焦点键",
-    "Fn1(删除键)",
-    "Fn2(前键)",
-    "DISP键",
-    "关闭",
+    "AF Mode Key",
+    "Fn1 (Delete Key)",
+    "Fn2 (Front Key)",
+    "DISP Key",
+    "Off",
 };
 
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
@@ -4629,7 +5473,7 @@ static void rescan_sd_luts_live_locked(int show_toast, int force_reload) {
         if (s_picker_open && s_api && s_api->fw_commit_ui)
             s_api->fw_commit_ui();
         if (show_toast && s_api && s_api->ui_toast)
-            s_api->ui_toast((s_catalog_cnt > 0u) ? "已刷新LUT列表" : "A:\\LUT 无可用LUT", 1400u);
+            s_api->ui_toast((s_catalog_cnt > 0u) ? "LUT list refreshed" : "No LUT in A:\\LUT", 1400u);
     }
 }
 
@@ -4770,15 +5614,169 @@ static void set_mode(void *ctx, int32_t v) {
     if (!s_unloading)
         lut17_invalidate_hud();
     if (!s_unloading && s_sd_err != 0u && s_api && s_api->ui_toast) {
-        if (s_sd_err == 1u)      s_api->ui_toast("LUT 读取失败", 1600u);
-        else if (s_sd_err == 2u) s_api->ui_toast("LUT 文件头或格式异常", 1600u);
-        else                     s_api->ui_toast("LUT 校验失败", 1600u);
+        if (s_sd_err == 1u)      s_api->ui_toast("LUT read failed", 1600u);
+        else if (s_sd_err == 2u) s_api->ui_toast("LUT header/format error", 1600u);
+        else                     s_api->ui_toast("LUT verify failed", 1600u);
     } else if (!s_unloading && s_sd_err == 0u && s_last_rebaked && s_api && s_api->ui_toast &&
                s_api->ui_is_open && s_api->ui_is_open()) {
-        s_api->ui_toast("已烘焙并缓存 LUT", 1200u);
+        s_api->ui_toast("LUT baked & cached", 1200u);
     }
     lut17_reconfig_leave();
 }
+
+/* --- HSLFX UI setters/getters (non-PERSIST: blob-managed, rebuild on change) --- */
+static int32_t hsl_get_i8(void *ctx) { return (int32_t)(*(int8_t *)ctx); }
+
+static void hslfx_rebuild_now(void) {
+    if (!s_lut_ready || !s_lut_buf || s_unloading)
+        return;
+    lut17_drain_cdu_for_reconfig();
+    rebuild_active_lut();
+    s5_dmb_sy();
+    lut17_sync_photo_state();
+    sync_liveview_isp();
+    lut17_invalidate_hud();
+}
+
+static void hslfx_changed(void) {
+    hslfx_look_sanitize(&s_hsl);
+    hslfx_save_current();
+    if (!s_unloading)
+        hslfx_rebuild_now();
+}
+
+static void hsl_set_sat(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) {
+        *(int8_t *)ctx = (int8_t)hsl_clampi32(v, -HSLFX_SAT_MAX, HSLFX_SAT_MAX);
+        hslfx_changed();
+        lut17_reconfig_leave();
+    }
+}
+static void hsl_set_hue(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) {
+        *(int8_t *)ctx = (int8_t)hsl_clampi32(v, -HSLFX_HUE_MAX, HSLFX_HUE_MAX);
+        hslfx_changed();
+        lut17_reconfig_leave();
+    }
+}
+static void hsl_set_light(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) {
+        *(int8_t *)ctx = (int8_t)hsl_clampi32(v, -HSLFX_LIGHT_MAX, HSLFX_LIGHT_MAX);
+        hslfx_changed();
+        lut17_reconfig_leave();
+    }
+}
+static void hsl_set_tone_h(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.tone_h = (int8_t)hsl_clampi32(v, -7, 7); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_tone_s(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.tone_s = (int8_t)hsl_clampi32(v, -7, 7); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_tone_m(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.tone_m = (int8_t)hsl_clampi32(v, -7, 7); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_tone_b(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.tone_b = (int8_t)hsl_clampi32(v, -5, 5); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_tone_w(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.tone_w = (int8_t)hsl_clampi32(v, -5, 5); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_split_sh_col(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.split_sh_col = (int8_t)hsl_clampi32(v, 0, 11); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_split_sh(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.split_sh = (int8_t)hsl_clampi32(v, 0, HSLFX_SPLIT_MAX); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_split_hl_col(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.split_hl_col = (int8_t)hsl_clampi32(v, 0, 11); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_split_hl(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.split_hl = (int8_t)hsl_clampi32(v, 0, HSLFX_SPLIT_MAX); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_split_bal(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.split_bal = (int8_t)hsl_clampi32(v, -5, 5); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_wb_ab(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.wb_ab = (int8_t)hsl_clampi32(v, -HSLFX_WB_MAX, HSLFX_WB_MAX); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_wb_gm(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.wb_gm = (int8_t)hsl_clampi32(v, -HSLFX_WB_MAX, HSLFX_WB_MAX); hslfx_changed(); lut17_reconfig_leave(); }
+}
+static void hsl_set_mix(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) {
+        s_hsl.mix_idx = (uint8_t)hsl_clampi32(v, 0, 4);
+        if (s_hsl.mix_idx == 0u) s_hsl.mix_str = 0u;
+        else if (s_hsl.mix_str == 0u) s_hsl.mix_str = 10u;
+        hslfx_changed();
+        lut17_reconfig_leave();
+    }
+}
+static void hsl_set_mix_str(void *ctx, int32_t v) {
+    (void)ctx;
+    if (lut17_reconfig_enter()) { s_hsl.mix_str = (uint8_t)hsl_clampi32(v, 0, HSLFX_MIX_STRENGTH_MAX); hslfx_changed(); lut17_reconfig_leave(); }
+}
+
+static int32_t hsl_get_tone_h(void *ctx) { (void)ctx; return s_hsl.tone_h; }
+static int32_t hsl_get_tone_s(void *ctx) { (void)ctx; return s_hsl.tone_s; }
+static int32_t hsl_get_tone_m(void *ctx) { (void)ctx; return s_hsl.tone_m; }
+static int32_t hsl_get_tone_b(void *ctx) { (void)ctx; return s_hsl.tone_b; }
+static int32_t hsl_get_tone_w(void *ctx) { (void)ctx; return s_hsl.tone_w; }
+static int32_t hsl_get_split_sh_col(void *ctx) { (void)ctx; return s_hsl.split_sh_col; }
+static int32_t hsl_get_split_sh(void *ctx) { (void)ctx; return s_hsl.split_sh; }
+static int32_t hsl_get_split_hl_col(void *ctx) { (void)ctx; return s_hsl.split_hl_col; }
+static int32_t hsl_get_split_hl(void *ctx) { (void)ctx; return s_hsl.split_hl; }
+static int32_t hsl_get_split_bal(void *ctx) { (void)ctx; return s_hsl.split_bal; }
+static int32_t hsl_get_wb_ab(void *ctx) { (void)ctx; return s_hsl.wb_ab; }
+static int32_t hsl_get_wb_gm(void *ctx) { (void)ctx; return s_hsl.wb_gm; }
+static int32_t hsl_get_mix(void *ctx) { (void)ctx; return (int32_t)s_hsl.mix_idx; }
+static int32_t hsl_get_mix_str(void *ctx) { (void)ctx; return (int32_t)s_hsl.mix_str; }
+
+static void hsl_fmt_film(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    if (!buf || max_len < 8u) return;
+    buf[0] = '\0';
+    if (s_mode <= 0 || !s_catalog || (uint32_t)s_mode > s_catalog_cnt) {
+        str_append(buf, &pos, max_len, "No LUT selected");
+        return;
+    }
+    str_append(buf, &pos, max_len, s_active_title[0] ? s_active_title : s_catalog[s_mode - 1].fname);
+    if (hslfx_modified())
+        str_append(buf, &pos, max_len, " *");
+}
+
+static void hsl_fmt_note(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    if (!buf || max_len < 8u) return;
+    str_copy(buf, "Grain/bloom/NR/sharp: not in LUT path", max_len);
+}
+
+static void hsl_action_reset(void *ctx) {
+    (void)ctx;
+    if (!lut17_reconfig_enter()) return;
+    hslfx_look_zero(&s_hsl);
+    hslfx_changed();
+    lut17_reconfig_leave();
+    if (s_api && s_api->ui_toast)
+        s_api->ui_toast("Look reset", 1200u);
+}
+
 
 static void format_mode(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
@@ -4799,11 +5797,11 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
     }
     uint32_t pos = 0u;
     if (s_catalog_cnt == 0u) {
-        str_copy(buf, "无可用LUT", max_len);
+        str_copy(buf, "No LUT Available", max_len);
         return;
     }
     if (s_mode <= 0) {
-        str_copy(buf, "关闭 (直通)", max_len);
+        str_copy(buf, "Off (Passthrough)", max_len);
         return;
     }
     uint32_t idx = (uint32_t)s_mode;
@@ -4813,13 +5811,15 @@ static void format_mode(void *ctx, char *buf, uint32_t max_len) {
     str_append_u32(buf, &pos, max_len, s_catalog_cnt);
     str_append(buf, &pos, max_len, " ");
     if (s_sd_err != 0u) {
-        str_append(buf, &pos, max_len, "校验失败:");
+        str_append(buf, &pos, max_len, "Verify failed:");
         str_append_u32(buf, &pos, max_len, (uint32_t)s_sd_err);
     } else {
         str_append(buf, &pos, max_len, (s_loaded_drv == 0u) ? "A:" : "B:");
         if (s_lut_grid == 33u)
             str_append(buf, &pos, max_len, "[33]");
         str_append(buf, &pos, max_len, s_active_title);
+        if (hslfx_modified())
+            str_append(buf, &pos, max_len, " *");
     }
 }
 
@@ -4884,7 +5884,7 @@ static void set_stamp_fmt(void *ctx, int32_t v) {
 static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
     if (s_stamp_fmt <= 0) {
-        str_copy(buf, "关闭", max_len);
+        str_copy(buf, "Off", max_len);
         return;
     }
     S5ClockTime clk;
@@ -4941,7 +5941,7 @@ static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
         S5KeyBindingInfo bi;
         if (s_api->key_action_get_binding(s_act_h, &bi) == 0) {
             if (bi.key_id == 0u) {
-                str_copy(buf, "关闭", max_len);
+                str_copy(buf, "Off", max_len);
                 return;
             }
             if (bi.hold_key_id == 0u) {
@@ -4956,11 +5956,11 @@ static void format_picker_key(void *ctx, char *buf, uint32_t max_len) {
                 buf[0] = '\0';
                 if (bi.hold_key_id != 0u) {
                     const S5KeyDesc *hd = s_api->key_get_desc(bi.hold_key_id);
-                    str_append(buf, &pos, max_len, (hd && hd->label) ? hd->label : "组合");
+                    str_append(buf, &pos, max_len, (hd && hd->label) ? hd->label : "Combo");
                     str_append(buf, &pos, max_len, "+");
                 }
                 const S5KeyDesc *kd = s_api->key_get_desc(bi.key_id);
-                str_append(buf, &pos, max_len, (kd && kd->label) ? kd->label : "已绑定");
+                str_append(buf, &pos, max_len, (kd && kd->label) ? kd->label : "Bound");
                 return;
             }
         }
@@ -5164,7 +6164,7 @@ static void lut17_hud_render_badge(int32_t surf_w, int32_t surf_h) {
                s_active_title[0] ? s_active_title : "Custom");
     int paused = !lut17_style_allows(s5_photo_style_read());
     if (paused) {
-        str_append(badge, &pos, sizeof(badge), "  格调不符");
+        str_append(badge, &pos, sizeof(badge), "  Style Mismatch");
     } else if (s_strength < 100) {
         str_append(badge, &pos, sizeof(badge), "  ");
         str_append_u32(badge, &pos, sizeof(badge), (uint32_t)s_strength);
@@ -5221,10 +6221,10 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     uint32_t cpos = 0u;
     uint8_t cnt_col = S5_UI_COL_MUTED;
     if (s_sd_err != 0u) {
-        str_copy(cnt, "校验失败", sizeof(cnt));
+        str_copy(cnt, "Verify Failed", sizeof(cnt));
         cnt_col = S5_UI_COL_AMBER;
     } else if (sel == 0u) {
-        str_copy(cnt, "直通", sizeof(cnt));
+        str_copy(cnt, "Passthrough", sizeof(cnt));
     } else {
         /* Position within the filtered list; "-" when the active LUT is filtered out */
         if (sel_found)
@@ -5269,7 +6269,7 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
         int is_sel = (row == sel);
 
         const char *rlabel = (row == 0u || !s_catalog)
-            ? "关闭 (直通)"
+            ? "Off (Passthrough)"
             : (s_catalog[row - 1u].title[0] ? s_catalog[row - 1u].title : s_catalog[row - 1u].fname);
         const char *rtag = (row == 0u || !s_catalog)
             ? "OFF"
@@ -5307,7 +6307,7 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
 
     /* 4. Live Strength Bar (adjustable live via LEFT / RIGHT) */
     s_api->gfx_fill_rrect(cx + 16, cy + 358, cw - 32, 1, 0, 0xFFFFFF24u);
-    lut17_draw_text_trunc(cx + 20, cy + 370, 1u, S5_UI_COL_MUTED, 100, 0, "强度");
+    lut17_draw_text_trunc(cx + 20, cy + 370, 1u, S5_UI_COL_MUTED, 100, 0, "Strength");
 
     int32_t pct = s_strength;
     if (pct < 0) pct = 0;
@@ -5544,9 +6544,9 @@ static void on_export_log(void *ctx) {
     (void)ctx;
     if (!s_api || !lut17_reconfig_enter()) return;
     if (flush_diag_log() == 0)
-        s_api->ui_toast("已保存 LUT17.LOG", 1600u);
+        s_api->ui_toast("Saved LUT17.LOG", 1600u);
     else
-        s_api->ui_toast("LUT17.LOG 写入失败", 1600u);
+        s_api->ui_toast("LUT17.LOG write failed", 1600u);
     lut17_reconfig_leave();
 }
 
@@ -5555,11 +6555,11 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     uint32_t pos = 0u;
     uint32_t tot = s_calls_a + s_calls_b;
     if (s_photo_h == S5_PHOTO_INVALID_HANDLE) {
-        str_append(buf, &pos, max_len, "照片管线注册失败");
+        str_append(buf, &pos, max_len, "Photo pipeline register failed");
     } else if ((!s_enabled || !s_lut_ready) && s_stamp_fmt == 0) {
-        str_append(buf, &pos, max_len, "CDU待机");
+        str_append(buf, &pos, max_len, "CDU Standby");
     } else if (s_jpg_hits > 0u) {
-        str_append(buf, &pos, max_len, "已烘:");
+        str_append(buf, &pos, max_len, "Baked:");
         str_append_u32(buf, &pos, max_len, s_jpg_hits);
         if (s_prof.dim_w > 0u) {
             S5ProfSummary ps;
@@ -5570,7 +6570,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
             str_append_u32(buf, &pos, max_len, s_prof.dt_ms);
             str_append(buf, &pos, max_len, "ms ");
             str_append_u32(buf, &pos, max_len, ps.active_cores);
-            str_append(buf, &pos, max_len, "核");
+            str_append(buf, &pos, max_len, " cores");
         } else {
             str_append(buf, &pos, max_len, " ");
             str_append_u32(buf, &pos, max_len, s_last_w);
@@ -5578,12 +6578,12 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
             str_append_u32(buf, &pos, max_len, s_last_h);
         }
     } else if (tot > 0u) {
-        str_append(buf, &pos, max_len, "调:");
+        str_append(buf, &pos, max_len, "Calls:");
         str_append_u32(buf, &pos, max_len, tot);
-        str_append(buf, &pos, max_len, " 跳:");
+        str_append(buf, &pos, max_len, " Skipped:");
         str_append_u32(buf, &pos, max_len, s_last_skip);
     } else {
-        str_append(buf, &pos, max_len, "PH:OK 拍:0张");
+        str_append(buf, &pos, max_len, "PH:OK Shots:0");
     }
 }
 
@@ -5598,6 +6598,7 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     s_api      = api;
     s_hb_timer = S5_SCHED_INVALID_HANDLE;
     s_kv       = (api->kv_open_self) ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
+    hslfx_store_load();
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
@@ -5644,6 +6645,11 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
         return -2;
     lut17_sync_photo_state();
 
+    /* Best-effort EXIF ImageDescription (0x010E) hook on 07_postboot3: stamps the
+     * active LUT name where camera playback info can show it. Failure is non-fatal
+     * (Software 0x0131 stamp above still applies). */
+    lut_ensure_exif_hook();
+
     /* Register clean L1-only menu tab ("LUT") — hides L2 rail for wide readable layout */
     S5UiHandle l1 = api->ui_add_l1_tab("LUT", FOURCC_LUT17);
     if (l1 < 0)
@@ -5652,13 +6658,13 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_en = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 1u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "启用直出LUT",
+        .label = "Enable Direct LUT",
         .ctx = &s_enabled, .get_val = get_i32, .set_val = set_enabled,
     };
     static S5UiItemSpec it_mode = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 2u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "当前LUT",
+        .label = "Current LUT",
         .int_min = 0, .int_max = 0, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_mode, .get_val = get_i32, .set_val = set_mode, .format_val = format_mode,
     };
@@ -5667,34 +6673,34 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_str = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 3u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "LUT强度",
+        .label = "LUT Strength",
         .int_min = 0, .int_max = 100, .int_step = 5, .int_fast_step = 20, .int_unit = "%",
         .ctx = &s_strength, .get_val = get_i32, .set_val = set_strength,
     };
     static const S5UiItemSpec it_dith = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 4u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "Bayer防断层",
+        .label = "Bayer Anti-Banding",
         .ctx = &s_dither, .get_val = get_i32, .set_val = set_dither,
     };
     static const S5UiItemSpec it_sty = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 5u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "生效格调",
+        .label = "Active Photo Style",
         .enum_labels = STYLE_LABELS, .enum_count = 3u,
         .ctx = &s_all_styles, .get_val = get_i32, .set_val = set_all_styles,
     };
     static const S5UiItemSpec it_lv = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "实时预览",
+        .label = "Live Preview",
         .ctx = &s_lv_sync, .get_val = get_i32, .set_val = set_lv_sync,
     };
     static const S5UiItemSpec it_stamp = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 10u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
         .refresh_ms = 1000u,
-        .label = "时间水印",
+        .label = "Time Stamp",
         .int_min = 0, .int_max = 6, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_stamp_fmt, .get_val = get_i32, .set_val = set_stamp_fmt,
         .format_val = format_stamp_fmt,
@@ -5702,32 +6708,32 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_stsz = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 11u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "水印大小",
+        .label = "Stamp Size",
         .enum_labels = STAMP_SIZE_LABELS, .enum_count = 3u,
         .ctx = &s_stamp_size, .get_val = get_i32, .set_val = set_stamp_size,
     };
     static const S5UiItemSpec it_stat = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 7u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-        .label = "运行状态",
+        .label = "Status",
         .format_val = format_status,
     };
     static const S5UiItemSpec it_log = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 8u, .kind = S5_UI_ACTION,
         .flags = 0u,
-        .label = "导出诊断日志",
+        .label = "Export Diagnostic Log",
         .on_action = on_export_log,
     };
     static const S5UiItemSpec it_smp = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 9u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "多核SMP加速",
+        .label = "Multi-Core SMP Boost",
         .ctx = &s_smp_en, .get_val = get_i32, .set_val = set_smp_en,
     };
     static const S5UiItemSpec it_picker = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 12u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "快捷选择器",
+        .label = "Quick Picker",
         .enum_labels = PICKER_KEY_LABELS, .enum_count = 5u,
         .ctx = &s_picker_key, .get_val = get_i32, .set_val = set_picker_key,
         .format_val = format_picker_key,
@@ -5735,7 +6741,7 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_rescan = {
         .plugin_fourcc = FOURCC_LUT17, .item_id = 13u, .kind = S5_UI_ACTION,
         .flags = 0u,
-        .label = "刷新LUT列表",
+        .label = "Refresh LUT List",
         .on_action = on_rescan_luts,
     };
 
@@ -5756,13 +6762,217 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     /* Page 3 (row 12): live SD/LUMIX Lab LUT catalog rescan */
     if (api->ui_register_item(l1, &it_rescan) < 0) return -22;
 
+    /* --- HSLFX Look Editor (L2 pages under LUT tab; INFO cycles pages) --- */
+    {
+        static const S5UiItemSpec hsl_film_items[2] = {
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 20u, .kind = S5_UI_INFO,
+                .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
+                .label = "Film (active LUT)", .format_val = hsl_fmt_film,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 21u, .kind = S5_UI_ACTION,
+                .flags = 0u,
+                .label = "Reset Look", .on_action = hsl_action_reset,
+            },
+        };
+        static S5UiItemSpec hsl_sat_items[HSLFX_SECTORS];
+        static S5UiItemSpec hsl_hue_items[HSLFX_SECTORS];
+        static S5UiItemSpec hsl_light_items[HSLFX_SECTORS];
+        static const S5UiItemSpec hsl_extra_items[16] = {
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 60u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Tone Highlights", .int_min = -7, .int_max = 7, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_tone_h, .set_val = hsl_set_tone_h,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 61u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Tone Midtones", .int_min = -7, .int_max = 7, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_tone_m, .set_val = hsl_set_tone_m,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 62u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Tone Shadows", .int_min = -7, .int_max = 7, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_tone_s, .set_val = hsl_set_tone_s,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 63u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Tone Blacks", .int_min = -5, .int_max = 5, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_tone_b, .set_val = hsl_set_tone_b,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 64u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Tone Whites", .int_min = -5, .int_max = 5, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_tone_w, .set_val = hsl_set_tone_w,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 65u, .kind = S5_UI_ENUM,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Split Shadows Colour",
+                .enum_labels = HSLFX_SPLIT_NAMES, .enum_count = 12u,
+                .ctx = 0, .get_val = hsl_get_split_sh_col, .set_val = hsl_set_split_sh_col,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 66u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Split Shadows", .int_min = 0, .int_max = 10, .int_step = 1, .int_fast_step = 2,
+                .ctx = 0, .get_val = hsl_get_split_sh, .set_val = hsl_set_split_sh,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 67u, .kind = S5_UI_ENUM,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Split Highlights Colour",
+                .enum_labels = HSLFX_SPLIT_NAMES, .enum_count = 12u,
+                .ctx = 0, .get_val = hsl_get_split_hl_col, .set_val = hsl_set_split_hl_col,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 68u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Split Highlights", .int_min = 0, .int_max = 10, .int_step = 1, .int_fast_step = 2,
+                .ctx = 0, .get_val = hsl_get_split_hl, .set_val = hsl_set_split_hl,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 69u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Split Balance", .int_min = -5, .int_max = 5, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_split_bal, .set_val = hsl_set_split_bal,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 70u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "WB Amber-Blue", .int_min = -7, .int_max = 7, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_wb_ab, .set_val = hsl_set_wb_ab,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 71u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "WB Green-Magenta", .int_min = -7, .int_max = 7, .int_step = 1, .int_fast_step = 1,
+                .ctx = 0, .get_val = hsl_get_wb_gm, .set_val = hsl_set_wb_gm,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 72u, .kind = S5_UI_ENUM,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Colour Mix",
+                .enum_labels = HSLFX_MIX_NAMES, .enum_count = 5u,
+                .ctx = 0, .get_val = hsl_get_mix, .set_val = hsl_set_mix,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 73u, .kind = S5_UI_INT,
+                .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+                .label = "Mix Strength", .int_min = 0, .int_max = 10, .int_step = 1, .int_fast_step = 1, .int_unit = "%",
+                .ctx = 0, .get_val = hsl_get_mix_str, .set_val = hsl_set_mix_str,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 74u, .kind = S5_UI_INFO,
+                .flags = S5_UI_FLAG_LIVE, .refresh_ms = 1000u,
+                .label = "FX Note", .format_val = hsl_fmt_note,
+            },
+            {
+                .plugin_fourcc = FOURCC_LUT17, .item_id = 75u, .kind = S5_UI_ACTION,
+                .flags = 0u,
+                .label = "Reset Look", .on_action = hsl_action_reset,
+            },
+        };
+        S5UiHandle hsl_l1 = api->ui_add_l1_tab("Look Editor", FOURCC_LUT17);
+        S5UiHandle l2_film;
+        if (hsl_l1 < 0) return -33;
+        l2_film = api->ui_add_l2_tab(hsl_l1, "Film");
+        S5UiHandle l2_sat, l2_hue, l2_light, l2_extra;
+        uint32_t si;
+        if (l2_film < 0) return -23;
+        for (si = 0u; si < 2u; ++si) {
+            if (api->ui_register_item(l2_film, &hsl_film_items[si]) < 0) return -24;
+        }
+        for (si = 0u; si < HSLFX_SECTORS; ++si) {
+            hsl_sat_items[si].plugin_fourcc = FOURCC_LUT17;
+            hsl_sat_items[si].item_id = (uint16_t)(30u + si);
+            hsl_sat_items[si].kind = S5_UI_INT;
+            hsl_sat_items[si].flags = S5_UI_FLAG_HIGHLIGHT_ON;
+            hsl_sat_items[si].label = HSLFX_SECTOR_NAMES[si];
+            hsl_sat_items[si].enum_labels = 0;
+            hsl_sat_items[si].enum_count = 0u;
+            hsl_sat_items[si].int_min = -5; hsl_sat_items[si].int_max = 5;
+            hsl_sat_items[si].int_step = 1; hsl_sat_items[si].int_fast_step = 1;
+            hsl_sat_items[si].int_unit = 0;
+            hsl_sat_items[si].target_page = S5_UI_INVALID_HANDLE;
+            hsl_sat_items[si].refresh_ms = 0u;
+            hsl_sat_items[si].ctx = &s_hsl.sat[si];
+            hsl_sat_items[si].get_val = hsl_get_i8;
+            hsl_sat_items[si].set_val = hsl_set_sat;
+            hsl_sat_items[si].format_val = 0;
+            hsl_sat_items[si].is_visible = 0;
+
+            hsl_hue_items[si].plugin_fourcc = FOURCC_LUT17;
+            hsl_hue_items[si].item_id = (uint16_t)(42u + si);
+            hsl_hue_items[si].kind = S5_UI_INT;
+            hsl_hue_items[si].flags = S5_UI_FLAG_HIGHLIGHT_ON;
+            hsl_hue_items[si].label = HSLFX_SECTOR_NAMES[si];
+            hsl_hue_items[si].enum_labels = 0;
+            hsl_hue_items[si].enum_count = 0u;
+            hsl_hue_items[si].int_min = -7; hsl_hue_items[si].int_max = 7;
+            hsl_hue_items[si].int_step = 1; hsl_hue_items[si].int_fast_step = 1;
+            hsl_hue_items[si].int_unit = 0;
+            hsl_hue_items[si].target_page = S5_UI_INVALID_HANDLE;
+            hsl_hue_items[si].refresh_ms = 0u;
+            hsl_hue_items[si].ctx = &s_hsl.hue[si];
+            hsl_hue_items[si].get_val = hsl_get_i8;
+            hsl_hue_items[si].set_val = hsl_set_hue;
+            hsl_hue_items[si].format_val = 0;
+            hsl_hue_items[si].is_visible = 0;
+
+            hsl_light_items[si].plugin_fourcc = FOURCC_LUT17;
+            hsl_light_items[si].item_id = (uint16_t)(54u + si);
+            hsl_light_items[si].kind = S5_UI_INT;
+            hsl_light_items[si].flags = S5_UI_FLAG_HIGHLIGHT_ON;
+            hsl_light_items[si].label = HSLFX_SECTOR_NAMES[si];
+            hsl_light_items[si].enum_labels = 0;
+            hsl_light_items[si].enum_count = 0u;
+            hsl_light_items[si].int_min = -7; hsl_light_items[si].int_max = 7;
+            hsl_light_items[si].int_step = 1; hsl_light_items[si].int_fast_step = 1;
+            hsl_light_items[si].int_unit = 0;
+            hsl_light_items[si].target_page = S5_UI_INVALID_HANDLE;
+            hsl_light_items[si].refresh_ms = 0u;
+            hsl_light_items[si].ctx = &s_hsl.light[si];
+            hsl_light_items[si].get_val = hsl_get_i8;
+            hsl_light_items[si].set_val = hsl_set_light;
+            hsl_light_items[si].format_val = 0;
+            hsl_light_items[si].is_visible = 0;
+        }
+        l2_sat = api->ui_add_l2_tab(hsl_l1, "Saturation");
+        if (l2_sat < 0) return -25;
+        for (si = 0u; si < HSLFX_SECTORS; ++si) {
+            if (api->ui_register_item(l2_sat, &hsl_sat_items[si]) < 0) return -26;
+        }
+        l2_hue = api->ui_add_l2_tab(hsl_l1, "Hue");
+        if (l2_hue < 0) return -27;
+        for (si = 0u; si < HSLFX_SECTORS; ++si) {
+            if (api->ui_register_item(l2_hue, &hsl_hue_items[si]) < 0) return -28;
+        }
+        l2_light = api->ui_add_l2_tab(hsl_l1, "Light");
+        if (l2_light < 0) return -29;
+        for (si = 0u; si < HSLFX_SECTORS; ++si) {
+            if (api->ui_register_item(l2_light, &hsl_light_items[si]) < 0) return -30;
+        }
+        l2_extra = api->ui_add_l2_tab(hsl_l1, "Extras");
+        if (l2_extra < 0) return -31;
+        for (si = 0u; si < 16u; ++si) {
+            if (api->ui_register_item(l2_extra, &hsl_extra_items[si]) < 0) return -32;
+        }
+    }
+
+
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register_action) + sizeof(api->key_register_action)) &&
         api->key_register_action) {
         static const S5KeyActionSpec act_spec = {
             .plugin_fourcc   = FOURCC_LUT17,
             .action_id       = 1u,
             .long_press_ms   = 0u,
-            .label           = "LUT 快捷选择器",
+            .label           = "LUT Quick Picker",
             .default_key_id  = S5_KEY_ID_AF_MODE,
             .default_hold_id = 0u,
             .scope_mask      = S5_KEY_SCOPE_LIVEVIEW,

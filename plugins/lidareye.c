@@ -280,11 +280,11 @@ static void eye_set_lidar(void *ctx, int32_t v) {
     if (s_ui && s_ui->is_open && s_ui->is_open()) {
         s_ui->invalidate();
         if (!v)
-            s_ui->toast("已恢复原厂 S5 PTP 行为", 1500u);
+            s_ui->toast("Stock S5 PTP restored", 1500u);
         else if (s_pb5_hooked)
-            s_ui->toast("LidarEye 对焦通道已开启", 1500u);
+            s_ui->toast("LidarEye focus channel on", 1500u);
         else
-            s_ui->toast("已开启(等待 PB5 加载)", 1600u);
+            s_ui->toast("On (waiting for PB5)", 1600u);
     }
 }
 
@@ -294,11 +294,11 @@ static void eye_set_spoof(void *ctx, int32_t v) {
     if (s_ui && s_ui->is_open && s_ui->is_open()) {
         s_ui->invalidate();
         if (!v)
-            s_ui->toast("已还原DC-S5(重插USB生效)", 1600u);
+            s_ui->toast("Restored DC-S5 (replug USB)", 1600u);
         else if (s_spoof_applied == 5u)
-            s_ui->toast("DC-S5D 伪装开(重插USB生效)", 1600u);
+            s_ui->toast("DC-S5D spoof on (replug USB)", 1600u);
         else
-            s_ui->toast("伪装待PB5就绪(锚点未齐)", 1700u);
+            s_ui->toast("Spoof pending PB5 (anchors missing)", 1700u);
     }
 }
 
@@ -310,21 +310,21 @@ static void eye_fmt_status(void *ctx, char *buf, uint32_t cap) {
 
     /* Strictly read-only inside OpenVG UI render callback (PB5 attach runs on eye_timer_cb) */
     if (!s_pb5_hooked) {
-        s5_str_append(buf, &pos, cap, "待PB5就绪 锚点");
+        s5_str_append(buf, &pos, cap, "Waiting PB5 anchors ");
         s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
         s5_str_append(buf, &pos, cap, "/4");
         return;
     }
 
-    s5_str_append(buf, &pos, cap, s_enable_lidar ? "通道开 " : "通道关 ");
+    s5_str_append(buf, &pos, cap, s_enable_lidar ? "Channel On " : "Channel Off ");
     if (s_spoof_s5d && s_spoof_applied == 5u) {
         s5_str_append(buf, &pos, cap, "S5D(5/5)");
     } else if (s_spoof_s5d) {
-        s5_str_append(buf, &pos, cap, "伪装");
+        s5_str_append(buf, &pos, cap, "Spoof ");
         s5_str_append_u32(buf, &pos, cap, s_spoof_applied);
         s5_str_append(buf, &pos, cap, "/5");
     } else {
-        s5_str_append(buf, &pos, cap, "原厂DC-S5");
+        s5_str_append(buf, &pos, cap, "Stock DC-S5");
     }
 }
 
@@ -355,7 +355,7 @@ static void eye_fmt_last_params(void *ctx, char *buf, uint32_t cap) {
     if (s_last_cmd_id == 0u) {
         uint16_t flg  = s5_mmio_rd16(VA_EEP_OW_S5D_FLAG);
         uint16_t dest = s5_mmio_rd16(VA_EEP_OW_DEST_CODE);
-        s5_str_append(buf, &pos, cap, "无包 F=");
+        s5_str_append(buf, &pos, cap, "No packet F=");
         s5_str_append_u32(buf, &pos, cap, flg);
         s5_str_append(buf, &pos, cap, " D=0x");
         s5_str_append_hex16(buf, &pos, cap, dest);
@@ -375,7 +375,7 @@ static void eye_fmt_version(void *ctx, char *buf, uint32_t cap) {
     uint32_t pos = 0u;
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
-    s5_str_append(buf, &pos, cap, "不稳定测试版(待实机验证)");
+    s5_str_append(buf, &pos, cap, "Unstable Test (Unverified)");
 }
 
 static void eye_act_reset_recheck(void *ctx) {
@@ -390,9 +390,9 @@ static void eye_act_reset_recheck(void *ctx) {
     if (s_ui) {
         s_ui->invalidate();
         if (s_pb5_hooked)
-            s_ui->toast("遥测已清零，LidarEye 通道就绪", 1500u);
+            s_ui->toast("Telemetry cleared, LidarEye ready", 1500u);
         else
-            s_ui->toast("等待 09_postboot5 就绪", 1500u);
+            s_ui->toast("Waiting for 09_postboot5", 1500u);
     }
 }
 
@@ -435,45 +435,45 @@ static int eye_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "LiDAR对焦通道",
+            .label = "LiDAR Focus Channel",
             .ctx = &s_enable_lidar, .get_val = eye_get_i32, .set_val = eye_set_lidar,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "伪装DC-S5D型号",
+            .label = "Spoof DC-S5D Model",
             .ctx = &s_spoof_s5d, .get_val = eye_get_i32, .set_val = eye_set_spoof,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "通道与伪装状态",
+            .label = "Channel & Spoof Status",
             .format_val = eye_fmt_status,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 4u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "雷达指令遥测",
+            .label = "LiDAR Command Telemetry",
             .format_val = eye_fmt_telemetry,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "最近对焦参数",
+            .label = "Latest Focus Params",
             .format_val = eye_fmt_last_params,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 6u, .kind = S5_UI_ACTION,
-            .label = "清零遥测并重检",
+            .label = "Clear Telemetry & Recheck",
             .on_action = eye_act_reset_recheck,
         },
         {
             .plugin_fourcc = FOURCC_LEYE, .item_id = 7u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_DISABLED,
-            .label = "版本与状态",
+            .label = "Version & Status",
             .format_val = eye_fmt_version,
         },
     };

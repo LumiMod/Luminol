@@ -1703,7 +1703,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
 
     if (rows_to_draw == 0u) {
-        const char *empty_msg = "当前分类暂无项目";
+        const char *empty_msg = "No items in this category";
         int32_t ew = s5_ui_gfx_measure_text(0u, empty_msg);
         ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u,
                          rx + (rw - ew) / 2, ui_text_vcenter(hdr_h, vp_h - hdr_h, 0u), empty_msg);

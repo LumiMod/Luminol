@@ -1861,7 +1861,7 @@ static void maybe_ensure_exif_hook(void) {
  * ============================================================================ */
 
 static void str_append_hex8(char *dst, uint32_t *pos, uint32_t cap, uint8_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[17] = "0123456789ABCDEF";
     if (*pos + 2u < cap) {
         dst[(*pos)++] = HEX[(v >> 4) & 0xFu];
         dst[(*pos)++] = HEX[v & 0xFu];

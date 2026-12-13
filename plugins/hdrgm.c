@@ -76,7 +76,7 @@ enum {
 /* Peak headroom presets (index -> max_stops_q2) */
 static const uint8_t k_headroom_q2[3] = { 8u, 12u, 16u }; /* +2.0, +3.0, +4.0 EV */
 static const char *const k_headroom_lbl[3] = { "+2.0 EV", "+3.0 EV", "+4.0 EV" };
-static const char *const k_filter_lbl[3]   = { "自动(V-Log/HLG)", "仅 V-Log", "仅 HLG" };
+static const char *const k_filter_lbl[3]   = { "Auto (V-Log/HLG)", "V-Log Only", "HLG Only" };
 
 /* ---- Static state (~18.5 KiB .bss including 16 KiB VFS-safe bg worker stack) ---- */
 static S5CoreApi        s_api_store;
@@ -822,7 +822,7 @@ static void hdrgm_bg_worker_entry(uint32_t stacd) {
             if (rc == 0 && s_api && s_api->ui_toast) {
                 uint32_t p = 0u;
                 s_toast_txt[0] = '\0';
-                str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), "已生成 ");
+                str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), "Created ");
                 str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), s_dst_name);
                 s_api->ui_toast(s_toast_txt, 1800u);
             }
@@ -1045,7 +1045,7 @@ static void ui_set_enabled(void *ctx, int32_t v) {
     if (en == s_enabled) return;
     if (en) {
         if (!hdrgm_ensure_slab()) {
-            if (s_api && s_api->ui_toast) s_api->ui_toast("HDR 内存申请失败", 1800u);
+            if (s_api && s_api->ui_toast) s_api->ui_toast("HDR memory alloc failed", 1800u);
             return;
         }
         s_bg_stop   = 0u;
@@ -1096,13 +1096,13 @@ static void ui_action_inject(void *ctx) {
     (void)ctx;
     if (!s_api) return;
     if (!s_has_slot) {
-        s_api->ui_toast("请先在 V-Log/HLG 下拍一张照片", 2000u);
+        s_api->ui_toast("Shoot a photo in V-Log/HLG first", 2000u);
         return;
     }
     s_manual_req = 1u;
     s5_dsb_sy();
     hdrgm_bg_kick();
-    s_api->ui_toast("已提交后台注入最新照片", 1500u);
+    s_api->ui_toast("Latest photo queued for injection", 1500u);
 }
 
 static void ui_format_status(void *ctx, char *buf, uint32_t max_len) {
@@ -1110,13 +1110,13 @@ static void ui_format_status(void *ctx, char *buf, uint32_t max_len) {
     uint32_t p = 0u;
     if (max_len == 0u) return;
     buf[0] = '\0';
-    str_app(buf, &p, max_len, "拍:");
+    str_app(buf, &p, max_len, "Shots:");
     str_app_u32(buf, &p, max_len, s_shots_done);
-    str_app(buf, &p, max_len, " 注:");
+    str_app(buf, &p, max_len, " Inj:");
     str_app_u32(buf, &p, max_len, s_inject_done);
     uint32_t pend = s_q_head - s_q_tail;
     if (pend > 0u || s_bg_active) {
-        str_app(buf, &p, max_len, " 队列:");
+        str_app(buf, &p, max_len, " Queue:");
         str_app_u32(buf, &p, max_len, pend);
     } else if (s_last_rc < 0) {
         str_app(buf, &p, max_len, " err=");
@@ -1201,44 +1201,44 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     }
 
     int err = 0;
-    S5UiHandle tab = api->ui_add_l1_tab("HDR增益图", FOURCC_HDRGM);
+    S5UiHandle tab = api->ui_add_l1_tab("HDR Gain Map", FOURCC_HDRGM);
     if (tab < 0) { err = -3; goto fail; }
 
     static const S5UiItemSpec it_en = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 1u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "启用 HDR 增益图",
+        .label = "Enable HDR Gain Map",
         .ctx = (void *)&s_enabled, .get_val = ui_get_i32, .set_val = ui_set_enabled,
     };
     static const S5UiItemSpec it_auto = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "拍后自动注入",
+        .label = "Auto-Inject After Shot",
         .ctx = (void *)&s_auto_inject, .get_val = ui_get_i32, .set_val = ui_set_auto_inject,
     };
     static const S5UiItemSpec it_hr = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 2u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST,
-        .label = "HDR 峰值余量",
+        .label = "HDR Peak Headroom",
         .enum_count = 3u, .enum_labels = k_headroom_lbl,
         .ctx = (void *)&s_headroom_idx, .get_val = ui_get_i32, .set_val = ui_set_headroom,
     };
     static const S5UiItemSpec it_flt = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 3u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST,
-        .label = "源照片格调",
+        .label = "Source Photo Profile",
         .enum_count = 3u, .enum_labels = k_filter_lbl,
         .ctx = (void *)&s_filter_mode, .get_val = ui_get_i32, .set_val = ui_set_filter,
     };
     static const S5UiItemSpec it_inj = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 4u, .kind = S5_UI_ACTION,
-        .label = "手动注入最新照片",
+        .label = "Inject Latest Photo",
         .on_action = ui_action_inject,
     };
     static const S5UiItemSpec it_st = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 5u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-        .label = "运行状态",
+        .label = "Status",
         .format_val = ui_format_status,
     };
 

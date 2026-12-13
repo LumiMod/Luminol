@@ -334,9 +334,9 @@ static volatile uint32_t s_config_ready = 0u;
 ShtoDiagState g_shto_diag;
 
 static const char *const SHTO_MODE_LABELS[SHTO_MODE_COUNT] = {
-    "关",
-    "仅下一次关机",
-    "每次关机",
+    "Off",
+    "Next Power-Off Only",
+    "Every Power-Off",
 };
 
 /* ========================= Safe Volatile & Formatting Helpers ========================= */
@@ -1143,11 +1143,11 @@ static void shto_set_mode(void *ctx, int32_t v) {
         s_ui->invalidate();
         if (changed) {
             if (v == SHTO_MODE_OFF)
-                s_ui->toast("关机快门帘：已关闭", 1200u);
+                s_ui->toast("Power-Off Curtain: Off", 1200u);
             else if (v == SHTO_MODE_ONCE)
-                s_ui->toast("待命：仅下一次关机闭合快门帘", 1500u);
+                s_ui->toast("Armed: close curtain next power-off", 1500u);
             else
-                s_ui->toast("已启用：每次关机闭合快门帘", 1500u);
+                s_ui->toast("On: close curtain every power-off", 1500u);
         }
     }
 }
@@ -1159,11 +1159,11 @@ static void shto_fmt_armed_state(void *ctx, char *buf, uint32_t max_len) {
     buf[0] = '\0';
     uint32_t st = s_state;
     if (st == SHTO_ST_ARMED_ALWAYS || st == SHTO_ST_RUNNING_ALWAYS || st == SHTO_ST_DONE_ALWAYS)
-        s5_str_append(buf, &pos, max_len, "常驻待命 (每次关机)");
+        s5_str_append(buf, &pos, max_len, "Armed Always (Every Power-Off)");
     else if (st == SHTO_ST_ARMED_ONCE || st == SHTO_ST_RUNNING_ONCE)
-        s5_str_append(buf, &pos, max_len, "待命 (仅下一次关机)");
+        s5_str_append(buf, &pos, max_len, "Armed (Next Power-Off Only)");
     else
-        s5_str_append(buf, &pos, max_len, "未启用 (常开)");
+        s5_str_append(buf, &pos, max_len, "Not Enabled (Always Open)");
 }
 
 /* Pure RAM hardware snapshot (zero firmware function calls during UI hash/render!) */
@@ -1186,23 +1186,23 @@ static void shto_fmt_hw_health(void *ctx, char *buf, uint32_t max_len) {
     }
 
     if (rd_u16(VA_EEP_MSHUT_SIM_U16) != 0u) {
-        s5_str_append(buf, &pos, max_len, "模拟模式");
+        s5_str_append(buf, &pos, max_len, "Simulation Mode");
     } else if (rd_u8(VA_MSHUT_LOCKOUT_U8) != 0u) {
-        s5_str_append(buf, &pos, max_len, "故障锁定");
+        s5_str_append(buf, &pos, max_len, "Fault Lockout");
     } else if (rd_u8(VA_MSHUT_ERR_U8) != 0u ||
                rd_u8(VA_MSHUT_DISABLED_U8) != 0u ||
                rd_u8(VA_MSHUT_INVALID_U8) != 0u) {
-        s5_str_append(buf, &pos, max_len, "快门异常");
+        s5_str_append(buf, &pos, max_len, "Shutter Error");
     } else if (!mshut_hw_flags_valid() || !mshut_eep_bounds_valid(0, 0)) {
-        s5_str_append(buf, &pos, max_len, "校准异常");
+        s5_str_append(buf, &pos, max_len, "Calibration Error");
     } else if (!vbatt_plausible) {
-        s5_str_append(buf, &pos, max_len, "电压异常");
+        s5_str_append(buf, &pos, max_len, "Voltage Error");
     } else if (rd_u8(VA_LOW_BATT_FLAG_U8) != 0u || vbatt < SHTO_MIN_VBATT_10MV) {
-        s5_str_append(buf, &pos, max_len, "低电保护");
+        s5_str_append(buf, &pos, max_len, "Low Battery Protection");
     } else if (rd_s32(VA_MSHUT_STAGE_S32) != 0 || !mshut_workers_idle()) {
-        s5_str_append(buf, &pos, max_len, "快门非空闲");
+        s5_str_append(buf, &pos, max_len, "Shutter Not Idle");
     } else {
-        s5_str_append(buf, &pos, max_len, "正常就绪");
+        s5_str_append(buf, &pos, max_len, "Normal Ready");
     }
 }
 
@@ -1234,7 +1234,7 @@ static int shto_on_register(const S5PluginCtx *ctx) {
     g_shto_diag.magic = SHTO_DIAG_MAGIC;
 
     /* Register Luminol UI BEFORE installing any live hooks so UI failure never publishes code! */
-    S5UiHandle l1 = s_ui->add_l1_tab("关机快门帘", FOURCC_SHTO);
+    S5UiHandle l1 = s_ui->add_l1_tab("Power-Off Curtain", FOURCC_SHTO);
     if (l1 < 0)
         return -10;
 
@@ -1244,7 +1244,7 @@ static int shto_on_register(const S5PluginCtx *ctx) {
             .item_id       = 1u,
             .kind          = S5_UI_ENUM,
             .flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label         = "关机关闭快门帘",
+            .label         = "Close Curtain on Power-Off",
             .enum_labels   = SHTO_MODE_LABELS,
             .enum_count    = SHTO_MODE_COUNT,
             .get_val       = shto_get_mode,
@@ -1255,7 +1255,7 @@ static int shto_on_register(const S5PluginCtx *ctx) {
             .item_id       = 2u,
             .kind          = S5_UI_INFO,
             .flags         = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label         = "当前运行状态",
+            .label         = "Current Status",
             .get_val       = shto_get_mode,
             .format_val    = shto_fmt_armed_state,
         },
@@ -1264,7 +1264,7 @@ static int shto_on_register(const S5PluginCtx *ctx) {
             .item_id       = 3u,
             .kind          = S5_UI_INFO,
             .flags         = S5_UI_FLAG_NONE,
-            .label         = "硬件安全检测",
+            .label         = "Hardware Safety Check",
             .format_val    = shto_fmt_hw_health,
         },
     };

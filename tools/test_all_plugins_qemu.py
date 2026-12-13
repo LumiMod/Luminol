@@ -147,10 +147,10 @@ def main() -> None:
                 assert float(canvas.fb[641:, :, :3].max()) == 0.0, f"{tag}: leaked below 640!"
                 canvas.save_png(DEVKIT_ROOT / "out" / out_name, crop=(960, 640))
 
-            # 1) Open panel (17 L1 tabs -> overflow L1 ▲/▼ + 1/17 paging cue, top-right green saved dot)
+            # 1) Open panel (20 L1 tabs incl. lut17 Look Editor -> overflow L1 ▲/▼ + paging cue, top-right green saved dot)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             render_frame("allplg_list", "ui_allplg_list.png")
-            # Verify L1 bottom unified bidirectional paging footer ("▲  1/17  ▼", y=594..640, l1_w=252)
+            # Verify L1 bottom unified bidirectional paging footer ("▲  1/20  ▼", y=594..640, l1_w=252)
             assert float(canvas.fb[608:628, 20:40, :3].max()) > 0.15, "L1 bottom ▲ cue missing!"
             assert float(canvas.fb[602:634, 88:168, :3].max()) > 0.15, "L1 bottom counter missing!"
             assert float(canvas.fb[608:628, 212:234, :3].max()) > 0.15, "L1 bottom ▼ cue missing!"
@@ -163,24 +163,25 @@ def main() -> None:
             # Top right toast slot (x=276..894, y=14..64) MUST be empty before Toast
             assert float(canvas.fb[14:64, 276:894, :3].max()) == 0.0, "Top header toast slot not clean!"
 
-            # 2) Move focus to L1, navigate to "闪光灯优化" (idx 6 -> has L2 rail) -> verify expanded L1/L2 & dynamic collapsed L1 on L3 focus
+            # 2) Move focus to L1, navigate to "闪光灯优化" (idx 7 -> has L2 rail) -> verify expanded L1/L2 & dynamic collapsed L1 on L3 focus
             press_gate(0x00)  # clear open guard
             press_gate(0x01)  # LEFT -> L1
-            for _ in range(6):
-                press_gate(0x08)  # DOWN -> idx 6 (flash)
+            for _ in range(7):
+                press_gate(0x08)  # DOWN -> idx 7 (flash; lut17 Look Editor tab shifts flash 6->7)
             press_gate(0x02)  # RIGHT -> L2 focus (expanded 252px L1 + 230px L2 rail)
             render_frame("allplg_l2_focus", "ui_allplg_l2_focus.png")
             press_gate(0x02)  # RIGHT -> L3 list focus (L1 dynamically collapses to 40px bar-only rail; L2 stays 230px; L3 expands to 648px!)
             render_frame("allplg_l3_collapsed_l1", "ui_allplg_l3_collapsed_l1.png")
-            # Verify collapsed L1 rail (x=18..22, w=40px): Row 0 = grey inactive bar, Row 6 ("闪光灯优化") = amber active bar,
+            # Verify collapsed L1 rail (x=18..22, w=40px): visible Row 0 = grey inactive bar, visible Row 6
+            # ("闪光灯优化", tab idx 7 scrolled into view) = amber active bar,
             # L2 stays expanded at x=41..271 (active bar at x=63..67), expanded L3 starts at x=284
             l1_bar0 = canvas.fb[109:144, 18:22, :3]
-            l1_bar6 = canvas.fb[529:564, 18:22, :3]
+            l1_bar7 = canvas.fb[529:564, 18:22, :3]
             l2_bar0 = canvas.fb[109:144, 63:67, :3]
             l3_exp0 = canvas.fb[100:150, 290:360, :3]
             assert 0.3 < float(l1_bar0[:, :, 0].max()) < 0.5 and abs(float(l1_bar0[:, :, 0].max()) - float(l1_bar0[:, :, 2].max())) < 0.05, \
                 "Collapsed L1 inactive plugin should show neutral grey vertical bar!"
-            assert float(l1_bar6[:, :, 0].max()) > 0.9 and float(l1_bar6[:, :, 2].max()) < 0.2, \
+            assert float(l1_bar7[:, :, 0].max()) > 0.9 and float(l1_bar7[:, :, 2].max()) < 0.2, \
                 "Collapsed L1 active plugin should show amber vertical bar!"
             assert float(l2_bar0[:, :, 0].max()) > 0.9 and float(l2_bar0[:, :, 2].max()) < 0.2, \
                 "Expanded L2 active tab should keep amber direct-parent vertical bar!"
@@ -189,7 +190,7 @@ def main() -> None:
             press_gate(0x01)  # LEFT -> back to L2
             press_gate(0x01)  # LEFT -> back to L1
             for _ in range(2):
-                press_gate(0x08)  # DOWN -> idx 8 (l1_scroll > 0, both ▲ and ▼ lit!)
+                press_gate(0x08)  # DOWN -> idx 9 (l1_scroll > 0, both ▲ and ▼ lit!)
             render_frame("allplg_l1_scrolled", "ui_allplg_l1_scroll.png")
             # Amber ▲ & ▼ in bottom paging footer when L1 focused & scrolled down (R > 0.9)
             assert float(canvas.fb[608:628, 20:40, 0].max()) > 0.9, "L1 bottom ▲ not amber when focused & scrolled!"

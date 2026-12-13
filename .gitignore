@@ -41,3 +41,6 @@ node_modules/
 *.CUBE
 *.wav
 *.WAV
+
+# Personal camera backup — never commit
+my_s5_eeprom_backup/
