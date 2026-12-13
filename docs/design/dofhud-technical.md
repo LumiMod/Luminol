@@ -1,4 +1,4 @@
-﻿# dofhud 技术路线、参数分析与文件说明
+# dofhud 技术路线、参数分析与文件说明
 
 状态：**纯焦点图版**（插件 `dofhud.s5p`，3,460 B）。景深刻度功能已完全移除，插件只负责全画面 DFD 焦点图。  
 适用：Panasonic LUMIX DC-S5 / DC-S5D（MC801，固件 V2.90，Luminol ABI v3）。  

@@ -1,4 +1,4 @@
-﻿/* DFD field-data logger: dfdlog.s5p (strict FAT32 8.3)
+/* DFD field-data logger: dfdlog.s5p (strict FAT32 8.3)
  *
  * Records the camera's own DFD depth map plus the lens telemetry that explains
  * it, straight to the SD card, so calibration data can be collected outdoors

@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """L2 Cortex-A7 QEMU E2E verification for dofhud.s5p (DFD focus map only).
 
 Verifies the real compiled ARMv7 Thumb-2 plugin against real decrypted stock

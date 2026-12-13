@@ -1,4 +1,4 @@
-﻿/* DFD focus map plugin: dofhud.s5p (strict FAT32 8.3)
+/* DFD focus map plugin: dofhud.s5p (strict FAT32 8.3)
  *
  * A safe, display-only focus visualiser for the DC-S5 / DC-S5D:
  *   - Reads the camera's own 23x15 DFD depth-code map (0x08B317F8).
