@@ -31,7 +31,7 @@ MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin + 09_postboot5.
        streams back exact 12B TLV header + full .cube payload!
   5. Gallery (0x9911..0x9917 + Real EXIF Thumbnail + 16B Param1=totalSize Response) & Remote PhotoStyle:
      - Seeds A:\DCIM\100_PANA\P1000001.JPG (with real APP1/EXIF IFD1 thumbnail) & .RW2.
-     - Verifies 0x9912 count=1, 0x9913 601B entry (RAW+JPG), 0x9915 exact EXIF JPEG thumb,
+     - Verifies 0x9912 count=1, 0x9913 601B entry (RAW+JPG), 0x9915 EXIF/MPF selection and fallback,
        0x9916 + 0x9917 full JPEG streaming + 16B Response Param1=totalFileSize!
      - Verifies 0x9403 updates live 0x08CC1864 PhotoStyle & 0x9402 (0x020001F0) reads back LUT1 slot/opacity!
   6. Route C Wireless Wi-Fi AP + Real OpenSSL TLS 1.2 HTTPS :443 Server:
@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import socket
 import ssl
@@ -56,6 +57,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from PIL import Image
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -191,8 +194,18 @@ def scramble_ble(key4: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
-def build_jpeg_with_exif_thumb(thumb_jpeg: bytes) -> bytes:
-    """Build a valid minimal JPEG containing an APP1/EXIF TIFF header with IFD1 pointing to thumb_jpeg."""
+def build_gallery_jpeg() -> tuple[bytes, bytes, bytes]:
+    """Return a synthetic DC-S5-style JPEG, its EXIF thumbnail and its MPF preview."""
+    def jpeg(size: tuple[int, int], color: str) -> bytes:
+        out = io.BytesIO()
+        Image.new("RGB", size, color).save(out, "JPEG")
+        return out.getvalue()
+
+    thumb_jpeg = jpeg((160, 120), "blue")
+    preview = jpeg((1920, 1280), "green")
+    # A JPEG comment makes the preview plus its 12-byte PTP header span two USB slices.
+    padding = 65525 - len(preview) - 4
+    preview = preview[:2] + b"\xff\xfe" + struct.pack(">H", padding + 2) + bytes(padding) + preview[2:]
     # TIFF layout inside APP1 (after "Exif\0\0"):
     #   +0..7   : "II", 0x002A, ifd0_off=8
     #   +8..25  : IFD0 (1 dummy tag = 2 + 12 + 4 = 18 B), next_ifd = 26
@@ -212,7 +225,18 @@ def build_jpeg_with_exif_thumb(thumb_jpeg: bytes) -> bytes:
     assert len(tiff) == 56
     tiff += thumb_jpeg
     app1_body = b"Exif\x00\x00" + bytes(tiff)
-    return b"\xFF\xD8\xFF\xE1" + struct.pack(">H", len(app1_body) + 2) + app1_body + b"\xFF\xDA\x00\x08MAIN_IMG\xFF\xD9"
+    prefix = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
+    main = jpeg((2160, 1440), "red")[2:]
+    # APP2 MP Index: 8-byte prefix + 50-byte TIFF directory + two 16-byte MP entries.
+    primary_size = len(prefix) + 90 + len(main)
+    mp = struct.pack("<2sHIH", b"II", 42, 8, 3)
+    mp += struct.pack("<HHI4s", 0xb000, 7, 4, b"0100")
+    mp += struct.pack("<HHII", 0xb001, 4, 1, 2)
+    mp += struct.pack("<HHIII", 0xb002, 7, 32, 50, 0)
+    mp += struct.pack("<IIII", 0x030000, primary_size, 0, 0)
+    mp += struct.pack("<IIII", 0x010002, len(preview), primary_size - (len(prefix) + 8), 0)
+    app2 = b"\xff\xe2" + struct.pack(">H", len(mp) + 6) + b"MPF\0" + mp
+    return prefix + app2 + main + preview, thumb_jpeg, preview
 
 
 class PtpHarness:
@@ -385,15 +409,22 @@ def main() -> None:
         stock_pid_a = pb5_bytes[VA_PB5_PID_A - 0x07F07000 : VA_PB5_PID_A - 0x07F07000 + 4]
         stock_pid_b = pb5_bytes[VA_PB5_PID_B - 0x07F07000 : VA_PB5_PID_B - 0x07F07000 + 4]
 
-        fake_thumb = b"\xFF\xD8\xFF\xDB" + b"LUMIX_EXIF_THUMB_PAYLOAD_" * 4 + b"\xFF\xD9"
-        fake_jpg   = build_jpeg_with_exif_thumb(fake_thumb)
+        fake_jpg, fake_thumb, preview = build_gallery_jpeg()
+        jpg_path = r"A:\DCIM\100_PANA\P1000001.JPG"
+        # Same ID and size throughout: cached EXIF cannot satisfy a detail request,
+        # and a bad preview EOI must fall back without poisoning the next request.
+        gallery_cases = (
+            (None, fake_jpg, fake_thumb), (0, fake_jpg, fake_thumb), (1, fake_jpg, fake_thumb),
+            (2, fake_jpg, preview), (2, fake_jpg[:-2] + b"\0\0", fake_thumb),
+            (2, fake_jpg, preview), (1, fake_jpg, fake_thumb),
+        )
         fake_rw2   = b"IIU\x00" + b"RAW_SENSOR_DATA_" * 64
 
         sd: dict[str, bytes] = {
             "A:\\S5_DK.BIN":                mod_bin.read_bytes(),
             "A:\\MODS\\LIST.TXT":           b"lumixlab.s5p\n",
             "A:\\MODS\\lumixlab.s5p":       lab_bin.read_bytes(),
-            "A:\\DCIM\\100_PANA\\P1000001.JPG": fake_jpg,
+            jpg_path: fake_jpg,
             "A:\\DCIM\\100_PANA\\P1000001.RW2": fake_rw2,
         }
 
@@ -663,10 +694,14 @@ def main() -> None:
             assert gi[8 + 37] == 3  # RAW+JPG
             g_date = gi[8 + 39 : 8 + 56].decode("ascii")
             assert len(g_date) == 17 and g_date.isdigit(), f"Bad gallery date {g_date!r} (C1410v.o requires 17 digits!)"
-            rc_gt, _, gt = ptp.transact(0x9915, (1, 0, 0))
-            assert rc_gt == 0x2001 and gt == fake_thumb, f"EXIF thumb mismatch: len={len(gt)}"
             rc_gs, _, _ = ptp.transact(0x9916, (1, 0, 0, 1))
             assert rc_gs == 0x2001
+            # Interleaved previews must preserve the original selection for 0x9917.
+            for category, photo, expected in gallery_cases:
+                sd[jpg_path] = photo
+                params = (1,) if category is None else (1, category, 0)
+                rc_gt, _, gt = ptp.transact(0x9915, params)
+                assert rc_gt == 0x2001 and gt == expected, f"USB preview mismatch: {category=}, {len(gt)=}"
             rc_gd, rpar_gd, gd = ptp.transact(0x9917, (0, 0, 524288000))
             assert rc_gd == 0x2001 and rpar_gd == (len(fake_jpg),) and gd == fake_jpg
 
@@ -884,9 +919,14 @@ def main() -> None:
                         st, _, bd = do_post("/media/gallery/info", b'{"StartIndex":0,"Limit":50}')
                         jinfo = json.loads(bd)
                         assert st == 200 and jinfo["Data"]["DataList"][0]["OriginalFileName"] == "P1000001.JPG"
-                        st, _, tb = do_post("/media/gallery/thumbnail", b'{"ImageId":"1","ThumbnailCategory":1}')
-                        assert st == 200 and tb == fake_thumb
-                        # 3. /media/image with Range (2 chunks simulating 16 MiB Range video download!)
+                        for category, photo, expected in gallery_cases:
+                            sd[jpg_path] = photo
+                            body = {"ImageId": "1"}
+                            if category is not None:
+                                body["ThumbnailCategory"] = category
+                            st, _, tb = do_post("/media/gallery/thumbnail", json.dumps(body).encode())
+                            assert st == 200 and tb == expected, f"HTTP preview mismatch: {category=}, {len(tb)=}"
+                        # 3. /media/image with Range must return the complete original, including the MPF.
                         half = len(fake_jpg) // 2
                         st1, rh1, p1 = do_post("/media/image", b'{"ImageId":"1","Type":2,"ImageSize":1}', {"Range": f"bytes=0-{half-1}"}, "application/octet-stream")
                         assert st1 == 206 and "application/octet-stream" in rh1["content-type"] and rh1.get("content-range") == f"bytes {len(fake_jpg)}"
