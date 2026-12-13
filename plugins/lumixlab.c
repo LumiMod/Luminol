@@ -1024,7 +1024,7 @@ static void lab_handle_ptp_msg_locked(S5PtpMsg *msg, LabPtpPostAction *post) {
         case 0x9915u: { /* Gallery thumbnail or chunked embedded JPEG preview */
             if (!pay) { lab_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u); return; }
             uint32_t cat = s_cmd_snap.length >= 20u ? s_cmd_snap.param[1] : 0u;
-            if (lab_wants_preview(&s_gal, cat)) {
+            if (lab_wants_preview(&s_gal, cat == 2u)) {
                 const LabGalItem *it = lab_gal_find(&s_gal, s_cmd_snap.param[0]);
                 uint32_t fd = 0u;
                 uint32_t bytes = lab_open_preview(&s_gal, it, pay, &fd);

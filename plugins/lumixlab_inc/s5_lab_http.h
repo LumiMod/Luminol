@@ -808,10 +808,13 @@ static void lht_handle_gallery_thumb(LabHttpServer *h, uint32_t idx, const char 
     }
     const uint32_t body_off = 256u;
     const LabGalItem *it = lab_gal_find(h->gal, obj_id);
-    /* Never serve a cached 160x120 response for a valid detail request. */
+    /* Wi-Fi gallery requests use 1 for the grid and explicit 0 for detail.
+     * Keep 2 compatible. A missing category must not promote a grid request. */
     uint32_t category = 0u;
-    (void)lht_json_get_u32(body, blen, "ThumbnailCategory", &category);
-    if (lab_wants_preview(h->gal, category)) {
+    int has_category = lht_json_get_u32(body, blen, "ThumbnailCategory", &category);
+    int detail = has_category && (category == 0u || category == 2u);
+    /* Probe the embedded preview before consulting the small-thumbnail cache. */
+    if (lab_wants_preview(h->gal, detail)) {
         uint32_t fd = 0u;
         uint32_t bytes = lab_open_preview(h->gal, it, h->thumb_scratch, &fd);
         if (bytes) {

@@ -414,9 +414,17 @@ def main() -> None:
         # Same ID and size throughout: cached EXIF cannot satisfy a detail request,
         # and a bad preview EOI must fall back without poisoning the next request.
         gallery_cases = (
-            (None, fake_jpg, fake_thumb), (0, fake_jpg, fake_thumb), (1, fake_jpg, fake_thumb),
+            (None, fake_jpg, fake_thumb), (1, fake_jpg, fake_thumb),
             (2, fake_jpg, preview), (2, fake_jpg[:-2] + b"\0\0", fake_thumb),
             (2, fake_jpg, preview), (1, fake_jpg, fake_thumb),
+        )
+        usb_cases = gallery_cases + ((0, fake_jpg, fake_thumb),)
+        # Replay Wi-Fi grid -> detail for the same cached ID. In addition to 2,
+        # an explicit 0 (number or string) requests detail. A missing key does not.
+        wifi_cases = gallery_cases + (
+            (0, fake_jpg, preview), (1, fake_jpg, fake_thumb),
+            (0, fake_jpg[:-2] + b"\0\0", fake_thumb), ("0", fake_jpg, preview),
+            (None, fake_jpg, fake_thumb), ("invalid", fake_jpg, fake_thumb),
         )
         fake_rw2   = b"IIU\x00" + b"RAW_SENSOR_DATA_" * 64
 
@@ -697,7 +705,7 @@ def main() -> None:
             rc_gs, _, _ = ptp.transact(0x9916, (1, 0, 0, 1))
             assert rc_gs == 0x2001
             # Interleaved previews must preserve the original selection for 0x9917.
-            for category, photo, expected in gallery_cases:
+            for category, photo, expected in usb_cases:
                 sd[jpg_path] = photo
                 params = (1,) if category is None else (1, category, 0)
                 rc_gt, _, gt = ptp.transact(0x9915, params)
@@ -919,7 +927,7 @@ def main() -> None:
                         st, _, bd = do_post("/media/gallery/info", b'{"StartIndex":0,"Limit":50}')
                         jinfo = json.loads(bd)
                         assert st == 200 and jinfo["Data"]["DataList"][0]["OriginalFileName"] == "P1000001.JPG"
-                        for category, photo, expected in gallery_cases:
+                        for category, photo, expected in wifi_cases:
                             sd[jpg_path] = photo
                             body = {"ImageId": "1"}
                             if category is not None:

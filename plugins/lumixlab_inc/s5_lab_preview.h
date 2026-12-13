@@ -6,11 +6,10 @@
 /* Both transports use the same bounded, read-only JPEG selection. Only the
  * existing EXIF path populates the small-thumbnail cache. A preview stays
  * on SD and is streamed from its own file descriptor, never from sel_path. */
-static inline int lab_wants_preview(const LabGalState *g, uint32_t category) {
-    /* Category 1 is the existing gallery request. Treat 2 as detail; the
-     * override also covers clients reusing one request for both views. */
+static inline int lab_wants_preview(const LabGalState *g, int detail) {
+    /* Each transport decodes its own request before applying the UI mode. */
     int32_t mode = g->preview_mode;
-    return mode == 1 || (mode == 0 && category == 2u);
+    return mode == 1 || (mode == 0 && detail);
 }
 
 #define LAB_PREVIEW_WINDOW 4096u
