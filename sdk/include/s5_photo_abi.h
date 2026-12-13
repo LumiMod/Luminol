@@ -116,6 +116,7 @@ typedef struct {
 /* Core runtime lifecycle & plugin manager hooks */
 void          s5_photo_init(void);
 void          s5_photo_shutdown(void);
+void          s5_photo_shutdown_poweroff(void);
 void          s5_photo_poll_heal(void);
 void          s5_photo_set_loading_owner(int32_t owner_slot);
 void          s5_photo_release_owner(int32_t owner_slot);

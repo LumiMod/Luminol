@@ -1,6 +1,6 @@
 # 测试工作流与双层 QEMU 仿真指南（L0 ～ L3）
 
-> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 19 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
+> **定位（唯一权威来源）**：`Luminol` 全链路自动化验证（L0 `doctor` / `check_docs`、L1 Host 单测、L2 快速 HLE 20 套件、L3 `pvc03v` 全启动链与 `deploy`）及失败自动取证手册。  
 > **文档路由**：总览见 [`README.md`](../../README.md)，AI Agent 速查见 [`AGENTS.md`](../../AGENTS.md)，`pvc03v` 硬件模型构建与 VNC 交互见 [`qemu/README.md`](../../qemu/README.md)。
 
 ---
@@ -13,8 +13,8 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>19 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(12) + lut17(15) + hdrgm(3) + sfx(6) + flash(4) + shutoff(6) + burst(7) + sdfix(6) + menubg(5) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(1) + netssh(6) + lumixlab(7)"]
-    L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0"]
+    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>20 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(16) + lut17(17) + hdrgm(3) + sfx(6) + flash(5) + shutoff(6) + burst(7) + sdfix(6) + menubg(5) + cnlang(4) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(18) + netssh(6) + lumixlab(7)"]
+    L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0 & ERASE=0"]
     L0 --> L1 --> L2 --> L3
 ```
 
@@ -28,7 +28,7 @@ flowchart TB
 | **查看全部套件与当前 QEMU 层级支持** | `python3 tools/run_qemu_suite.py --list` | `< 1s` |
 | **日常迭代单个 `.s5p` 插件** | `python3 tools/build_devkit.py --mod-only` | `~25s` |
 | **只复跑某 1～2 个 QEMU 套件** | `python3 tools/run_qemu_suite.py --only lut17,vpatch` | `~20s` |
-| **只跑 L2 快速 HLE 全套（19 套件 / 148 项）** | `python3 tools/run_qemu_suite.py --tier l2` | `~2 min` |
+| **只跑 L2 快速 HLE 全套（20 套件）** | `python3 tools/run_qemu_suite.py --tier l2` | `~2 min` |
 | **只跑 L3 `pvc03v` 全启动链 + 部署 SVC 冒烟** | `python3 tools/run_qemu_suite.py --tier l3 --require-pvc03v` | `~30s`（命中缓存） |
 | **单独演练新机部署（离线 SD + 活体 `pvc03v` SVC）** | `python3 tools/run_qemu_suite.py --only deploy --require-pvc03v` | `~16s` |
 | **构建 + 顺带跑全部 L2 插件套件** | `python3 tools/build_devkit.py --mod-only --with-plugin-tests` | `~50s` |
@@ -48,11 +48,11 @@ flowchart TB
 | **QEMU 机型** | `-M none -cpu cortex-a7`（上游原版 QEMU 即可运行） | `-M pvc03v -smp 4`（由 `./qemu/build_qemu.sh` 编译，同时兼容 `-M none`） |
 | **固件加载方式** | 直接加载解密出的 `03_program`/`05_postboot1`/`07_postboot3` + Python HLE 桩 | 零私有 dump 合成 132 MiB 物理 NAND 镜像，真实运行 `loader1 → loader2 → loader3 → 03_program` |
 | **任务与外设模型** | 单核片段执行；Python 精确模拟 FAT32 8.3 (`0xA402`)、OpenVG 2D 画布 + FDL 矢量字库、CDU YCbCr、Safe-Gate v2.1、3 段 `1,012 KiB` 可合并插件压测与官方 `16 MiB` DRAM 分配器桩 | 4 核 SMP + GICv2 + SP804 + 真实 287 μITRON 任务 + 软件 DMP SMAPH-H GPU 光栅化 + ADC/GPIO 物理按键矩阵 + NAND 控制器 |
-| **最擅长抓出的 Bug** | Hook 链顺序/摘除/还原、KV A/B 断电回滚、休眠 EGL 句柄崩溃、17³ LUT RMSE、6K/sanitizer 回归、NEON 15/15 | 底座 `S5___V29_DEVKIT_BASE.bin` 冷启动崩溃、`scatter-load`/`postboot` 覆写 Stage-1/门禁 DRAM、原厂 GUI 与物理按键管线异常、意外 NAND `PROGRAM` 写盘 |
+| **最擅长抓出的 Bug** | Hook 链顺序/摘除/还原、KV A/B 断电回滚、休眠 EGL 句柄崩溃、17³ LUT RMSE、6K/sanitizer 回归、NEON 15/15 | 统一底座 `S5___V29_DEVKIT_NET.bin`（及内部 `--no-net` 中间底座）冷启动崩溃、`scatter-load`/`postboot` 覆写 Stage-1/门禁 DRAM、原厂 GUI 与物理按键管线异常、意外 NAND `PROGRAM` 写盘 |
 | **未装 `pvc03v` 时的行为** | 强制运行 | 自动输出 `[SKIP]` 并返回 `0`（不阻塞上游标准 QEMU 用户；传 `--require-pvc03v` 可设为强检） |
 
 > [!TIP]
-> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 21 个套件。
+> 只要编译一次 `./qemu/build_qemu.sh`，生成的 `qemu/build/qemu-system-arm` 会被 `tools/qemu_common.py` **自动发现**，一套二进制即可同时驱动 L2 与 L3 全部 22 个套件。
 
 ---
 
@@ -93,11 +93,11 @@ flowchart TB
 
 - **L3 启动与审计环境变量**：
   - 必需启动桩：`PVC03V_BOOT=loader1`、`PVC03V_FLASH`、`PVC03V_TICKLE_11C=1`、`PVC03V_SKIP_MEDIA_INIT=1`、`PVC03V_SKIP_RES_SVC=1`、`PVC03V_SKIP_PARK=1`、`PVC03V_SKIP_CONSOLE=1`、`PVC03V_SKIP_SVC_WAIT=1`（默认开启 `PVC03V_LINUX_HS_STUB`；**铁律**：绝不可绕过 `TCB#253` 直接预置 `*0x06F498B8`，须由其按 `*0x06F498B4=0x1F` 依次加载完 Bank 0..4）；
-  - **零写盘审计**：设置 `PVC03V_NAND_LOG_PROGRAM=1`（及 `PVC03V_NAND_LOG_ERASE=1` / `PVC03V_NAND_TRACE=1`），`test_pvc03v_fullchain.py` / `test_deploy_e2e.py` 通过检查 stderr 中 `"PROGRAM page="` 零命中完成审计；
+  - **零写盘审计**：设置 `PVC03V_NAND_LOG_PROGRAM=1` 与 `PVC03V_NAND_LOG_ERASE=1`（及 `PVC03V_NAND_TRACE=1`），`test_pvc03v_fullchain.py` 强制断言 stderr 中 `"PROGRAM page="` 与 `"ERASE"` 均为 0 命中；
   - **带外 USB 服务模式 SVC 桥接**：启用 `PVC03V_SVC=1` 并附加 `-chardev socket,id=pvc03v-svc,path=/tmp/s5.svc,server=on,wait=off`（可配 `PVC03V_SVC_TRACE=1`），即可直接用 `python3 tools/s5_usb_deploy.py --qemu-svc /tmp/s5.svc ...`（或环境变量 `S5_QEMU_SVC`）完整演练 `0x5C/0x9B/0x9C` 协议；
   - **`mk_flash_from_upd.py` 合成布局**：在零私有 dump 基础上自动施加 3 处启动垫片（`0x5C20`/`0x6CA0`/`0x13F6C`），于页 `128/192` 写入合成 BBT（`0xBB`），并将资源块 `L=0..566` 线性映射至物理块 `146 + L`（OOB `0xDD`）；`patches/0003-hw-timer-sp804-virtual-counter.patch` 为 SP804 补齐 `ENABLE=0` 虚拟递减计数与 `load-rearms-oneshot` 语义。
 - **已内置的扩展硬件仿真与诊断能力**：
-  - **AVIO DMA 音频抓录（M3b）**：`PVC03V_AUDIO_CAPTURE=/tmp/out.wav`（+ `PVC03V_AUDIO_TRACE=1`）透明监听 `0x7C140600..0x7C1408FF` DMA 通道 1 并导出 16-bit mono WAV（最多 `.01..32`、16 MiB 上限）；
+  - **AVIO DMA 音频抓录（M3b）**：`PVC03V_AUDIO_CAPTURE=/tmp/out.wav`（+ `PVC03V_AUDIO_TRACE=1`）透明监听 `0x7C140600..0x7C1408FF` DMA 通道 1 并导出 **`48,000 Hz`** 16-bit mono WAV（最多 `.01..32`、16 MiB 上限，`test_pvc03v_fullchain.py` 强制校验采样率 `== 48000`）；
   - **Live View SMPTE 测试图（M5a）**：`PVC03V_LIVEVIEW_TEST_PATTERN=1` 将透明背景填充为 8 彩条 SMPTE + 灰阶，保留上层原厂/插件 HUD；
   - **虚拟控制面板 MMIO `0x7F03E000`（M3a/M3c）**：`+0x00` 驱动拨盘（`PVC03V_DRIVE_DIAL`）、`+0x04` 模式拨盘（`PVC03V_MODE_DIAL`）、`+0x08` 主电池 ADC（`PVC03V_BATTERY_ADC`，`<0x255` 触发低电关机）、`+0x0C` 辅助 ADC（`PVC03V_AUX_ADC`）、`+0x10` 开关标志（`bit1` 触发固件关机，亦可用 `PVC03V_POWER_OFF=1` 或经 SVC `0x9C` 运行期写入）；
   - **无 Host Loader NAND 冷启（M4a）**：`PVC03V_NAND_BOOT=1`（+ `PVC03V_NAND_BOOT_PAGE`/`SIZE`）从 NAND 页 256 直接解包 `program`；

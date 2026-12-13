@@ -103,10 +103,14 @@
 /* DDR PHY register block touched by the loader2 body. */
 #define PVC03V_DDR_PHY_BASE    0x7C3C0000ULL
 #define PVC03V_DDR_PHY_SIZE    0x10000
-/* loader2 body is linked at 0x7B100000, DDR offset 0x0B000000. */
-#define PVC03V_DRAM_LOW_BASE   0x7B100000ULL
-#define PVC03V_DRAM_LOW_SIZE   (2 * MiB)
-#define PVC03V_DRAM_LOW_OFFSET 0x0B000000ULL
+/* On-chip CEVA-XM4 DMEM (256 KiB @ 0x7B100000) + PMEM (64 KiB @ 0x7B140000)
+ * SRAM, borrowed by loader2 at cold boot before DDR init — NOT a Bank-0 DDR
+ * alias! 0x7B190000..0x7B19FFFF (64 KiB) is the Sony IMX410 sensor/SLVS-EC
+ * serial bus hub (0x7B193400..4B). */
+#define PVC03V_XM4_SRAM_BASE   0x7B100000ULL
+#define PVC03V_XM4_SRAM_SIZE   (320 * KiB)
+#define PVC03V_IMX410_BASE     0x7B190000ULL
+#define PVC03V_IMX410_SIZE     (64 * KiB)
 /* Media/DSP microcode window: the stage-job builder copies blobs from
  * program data to 0x7B000000..0x7B030000.  This 1 MiB is the gap just
  * below the loader2 DDR alias; without it the first copy store takes a
@@ -456,7 +460,8 @@ typedef struct PVC03VState {
     PVC03VGicCpuWin gic_cpu_win_ctx[PVC03V_NUM_CPUS];
     MemoryRegion sysctl_ddr;
     MemoryRegion bootwin;
-    MemoryRegion dram_low;
+    MemoryRegion xm4_sram;
+    MemoryRegion imx410_bus;
     MemoryRegion media_ram;
     MemoryRegion periph;
     MemoryRegion nand;
@@ -2704,14 +2709,17 @@ static const MemoryRegionOps pvc03v_pwr_gpio_ops = {
  * battery voltage, and switches.
  *
  *   Block 0 (0x7F030000, ch 0..11, regs +0x14..+0x40):
- *     ch 5 (+0x28): D-pad ladder (0x065454d8, thresholds 0/184/387/602/802)
- *                   LEFT=0, UP=387, DOWN=602, RIGHT=802, idle=0x3FF
+ *     ch 1 (+0x18): Left Drive Mode Dial (Single=670, Burst I=490, ...)
+ *     ch 5 (+0x28): AF joystick ladder (0x065454d8, thresholds 0/184/387/602/802)
+ *                   LEFT=0, UP=184, RIGHT=387, DOWN=602, idle=0x3FF
+ *     ch 11 (+0x40): Main battery 10-bit SAR ADC (0..1023)
  *   Block 1 (0x7F031000, ch 20..26, regs +0x14..+0x2C):
- *     ch 1 (+0x18): Q_MENU / EXPOSE (0x06544a84): Q_MENU=300, idle=0x3FF
- *     ch 6 (+0x2C): 3-position switch (0x0654492c): neutral=0x200
+ *     ch 1 (+0x18): AF_AE_LOCK / Fn2 ladder (0x06544a84): AF_AE_LOCK=300, idle=0x3FF
+ *     ch 4 (+0x24): Right Mode Dial (PASM/iA/C1/C2/C3/S&Q/Video)
+ *     ch 6 (+0x2C): DISP / DELETE(BACK) 3-pos ladder (0x0654492c): neutral=0x200
  *   Block 2 (0x7F032000, ch 27..30, regs +0x14..+0x20):
- *     ch 0 (+0x14): CENTER (MENU/SET) ladder (0x06545554): CENTER=0, idle=0x3FF
- *     ch 3 (+0x20): battery/temp monitor: 0x3FF (full)
+ *     ch 0 (+0x14): Rear D-pad / MENU-SET ladder (0x06545554): idle=0x3FF
+ *     ch 3 (+0x20): Aux battery/temp monitor: 0x3FF
  *
  * Also mirrors sub-MCU SPI key bits (PLAY = bit 12, SHUTTER_HALF = bit 13,
  * active-low) into the RAM cache 0x08AA0974+2 populated by 0x06549df8 right
@@ -3051,7 +3059,8 @@ static const MemoryRegionOps pvc03v_media_dsp1_hs_ops = {
  * registers at 0x7C140618 (source PA) and 0x7C14061c (byte length) are
  * written for every PCM burst; the overlay below mirrors all accesses back
  * into the original sysctl RAM and, when PVC03V_AUDIO_CAPTURE is set, copies
- * the source buffer out as a 44.1 kHz mono s16le WAV. */
+ * the source buffer out as a 48 kHz mono s16le WAV (matching SP804 Timer #3
+ * 0x064C034A 0x44AA2 @ 27 MHz = 10.4167 ms / 500 samples). */
 static void pvc03v_audio_put16(uint8_t *p, uint16_t v)
 {
     p[0] = v & 0xff;
@@ -3111,8 +3120,8 @@ static void pvc03v_audio_capture(PVC03VState *s)
     pvc03v_audio_put32(hdr + 16, 16);
     pvc03v_audio_put16(hdr + 20, 1);       /* PCM */
     pvc03v_audio_put16(hdr + 22, 1);       /* mono */
-    pvc03v_audio_put32(hdr + 24, 44100);
-    pvc03v_audio_put32(hdr + 28, 44100 * 2);
+    pvc03v_audio_put32(hdr + 24, 48000);
+    pvc03v_audio_put32(hdr + 28, 48000 * 2);
     pvc03v_audio_put16(hdr + 32, 2);
     pvc03v_audio_put16(hdr + 34, 16);
     memcpy(hdr + 36, "data", 4);
@@ -4915,7 +4924,7 @@ static void pvc03v_init(MachineState *machine)
     /* Media/DSP microcode window (see PVC03V_MEDIA_RAM_BASE).  The
      * stage-job builder copies two blobs from program data into
      * 0x7B000000..0x7B030000; this RAM sits immediately below the
-     * loader2 DDR alias at 0x7B100000. */
+     * CEVA-XM4 / loader2 SRAM at 0x7B100000. */
     memory_region_init_ram(&s->media_ram, NULL, "pvc03v.media_ram",
                            PVC03V_MEDIA_RAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, PVC03V_MEDIA_RAM_BASE,
@@ -4934,11 +4943,16 @@ static void pvc03v_init(MachineState *machine)
                                             &s->media_dsp1_hs, 1);
     }
 
-    /* loader2 body executes at 0x7b100000, which is DDR+0x0b000000. */
-    memory_region_init_alias(&s->dram_low, NULL, "pvc03v.dram_low",
-                             machine->ram, PVC03V_DRAM_LOW_OFFSET,
-                             PVC03V_DRAM_LOW_SIZE);
-    memory_region_add_subregion(sysmem, PVC03V_DRAM_LOW_BASE, &s->dram_low);
+    /* On-chip CEVA-XM4 DMEM/PMEM SRAM (320 KiB @ 0x7B100000, used by loader2
+     * at cold boot) and Sony IMX410 CMOS sensor bus window (64 KiB @ 0x7B190000).
+     * Strictly isolated from Bank-0 DDR (+0x0B000000) so sensor register writes
+     * never corrupt 05_postboot1 .data! */
+    memory_region_init_ram(&s->xm4_sram, NULL, "pvc03v.xm4_sram",
+                           PVC03V_XM4_SRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, PVC03V_XM4_SRAM_BASE, &s->xm4_sram);
+    memory_region_init_ram(&s->imx410_bus, NULL, "pvc03v.imx410_bus",
+                           PVC03V_IMX410_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, PVC03V_IMX410_BASE, &s->imx410_bus);
 
     memory_region_init_io(&s->sysctl_ddr, NULL, &pvc03v_ddr_ops, s,
                           "pvc03v.ddr_handshake", 4);
@@ -5371,7 +5385,8 @@ static void pvc03v_init(MachineState *machine)
     qemu_input_handler_activate(s->key_handler);
 
     /* ---- SP804 timers (13 dual-timer blocks = 26 channels at 0x7f020000)
-     * Firmware board table 0x06FF2A50 + IRQ map 0x06FF1240:
+     * Firmware board table 0x06FF2A50 + SP804 IRQ map 0x06FF2B20 (0x06FF1240 is
+     * SGI + 24x GPIO EXTI 400..423):
      *   ch = 0..25 -> base 0x7F020000 + (ch/2)*0x1000 + (ch%2)*0x20
      *   GIC INTID  = 36 + ch (SPI 4..29), one independent IRQ per sub-timer.
      * Instantiate one TYPE_SP804 per channel and alias its timer-0 window

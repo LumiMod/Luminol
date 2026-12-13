@@ -647,9 +647,10 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
             return b->bt_cb_id;
         }
     }
+    int was_active = (b->bt_active != 0u);
     b->bt_active   = 1u;
     b->adv_pairing = pairing_mode ? 1u : 0u;
-    if (b->api->bt_set_enabled) {
+    if (!was_active && b->api->bt_set_enabled) {
         int brc = b->api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
         if (brc != S5_NET_OK) {
             b->bt_active = 0u;

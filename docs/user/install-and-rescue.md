@@ -6,7 +6,7 @@
 > - **NAND 底座只刷一次（3.0 外壳 → 2.0 实装机身）**：
 >   - **刷入外壳版本 `0x0300` (Ver 3.0)**，SD 卡刷机名 **`S5___V30.BIN`**：原厂 V2.90 机身看到 `3.0 > 2.9` **原生通过版本递增检查**允许升级；
 >   - **刷完实际机身版本 `0x0200` (Ver 2.0)**（`03_program.bin @ 0x063B0000/02 = 0x0200`）：刷完重启后相机版本显示为 **`Ver.2.0`**，救急时直接放官方原厂 **`S5___V29.bin`** 到 SD 卡即可凭 `2.9 > 2.0` **原生过版本验证一键刷回官方 V2.90**！
->   - 其余 `47/48` 分区与官方 V2.90 **0 字节差异**（`20_osdover.bin` 0 改动），完整通过 PC + 机内双端 **Safe-Updater v2.1**（48 保护区 + `0x063B0000/02` 合法性校验）硬门禁。
+>   - 统一底座 **`S5___V29_DEVKIT_NET.bin`** 仅改动 `[03] program` 与 `[30] rootfs1`（增补 4 个零开销跨核网络桥接文件，未启用网络时 0% CPU/零功耗），其余 **`46/48`** 分区与官方 V2.90 **0 字节差异**（`20_osdover.bin` 0 改动），完整通过 PC + 机内双端 **Safe-Updater v2.1**（48 保护区 + `0x063B0000/02` 合法性 + `rootfs1` 逐节点无损审计）硬门禁。
 > - **零机器码注入**：首次破冰不向运行中相机注入外置 ARM 代码，仅经 USB 服务模式 (`04DA:2370`) 修改易失性 RAM 标志位，再由相机原厂菜单进度条安全刷写。
 > - **拔卡即回原厂**：所有业务功能均运行在 SD 卡的 `A:\S5_DK.BIN` 与 `A:\MODS\*.s5p` 中。
 
@@ -37,7 +37,8 @@
 > ```bash
 > python3 tools/build_devkit.py --official <path/to/S5___V29.bin>
 > # 默认产出：外壳 Ver 3.0 (0x0300 -> S5___V30.BIN) + 实装机身 Ver 2.0 (0x0200)
-> # 产物：out/S5___V29_DEVKIT_BASE.bin + out/S5_DK.BIN + out/mods/*.s5p
+> # 产物：out/S5___V29_DEVKIT_NET.bin + out/S5_DK.BIN + out/mods/*.s5p
+> # （注：内部纯 [03]program 中间产物位于 build/S5___V29_DEVKIT_BASE.bin；无 squashfs-tools 时可加 --no-net 仅做 RTOS 仿真）
 > ```
 
 ---
@@ -73,12 +74,8 @@
 > **为什么读回 SHA-256 极其重要？** 首次破冰在易失性 RAM 中设置 `0x8631801A=1` 会同时跳过原厂刷机器的逐组件 SHA-256 校验，因此必须在 PC 端把 90 MB `S5___V30.BIN` 写入 SD 卡后**重新从 SD 卡全量读回核对 SHA-256**，防止读卡器/劣质卡写坏字节。
 
 ```bash
-# 一键完成 Safe-Updater v2.1 --strict 核验 + 8.3 命名 S5___V30.BIN + 90 MB 读回 SHA-256 + S5_DK.BIN + MODS/
+# 一键完成统一底座 out/S5___V29_DEVKIT_NET.bin 的 Safe-Updater v2.1 --strict 核验 + 8.3 命名 S5___V30.BIN + 90 MB 读回 SHA-256 + S5_DK.BIN + MODS/
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card
-
-# 如需刷入含 CPU3 网络/蓝牙桥接的 S5___V29_DEVKIT_NET.bin（自动附加 --allow-partition rootfs1）：
-python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card \
-  --firmware out/S5___V29_DEVKIT_NET.bin --net-firmware
 
 # 如需默认同时启用自定义提示音插件 sfx.s5p（3 插件共占 ~73 KB / 1,012 KiB 3 段式竞技场，大缓冲走 16 MiB 动态 DRAM 堆）：
 python3 tools/deploy_sd.py stage-first-flash --target /path/to/sd_card --enable-sfx

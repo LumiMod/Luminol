@@ -456,9 +456,10 @@ uint32_t s5_key_get_screen_state(S5ScreenState *out_state) {
     uint32_t scope;
     if (is_live) {
         scope = S5_KEY_SCOPE_LIVEVIEW;
-    } else if (disp_mode == 2u || rec == 2u || (screen_id & 0xF000u) == 0x3000u) {
+    } else if (disp_mode == 2u || rec == 2u || (screen_id & 0xF000u) == 0x3000u || screen_id == 0x5004u) {
         scope = S5_KEY_SCOPE_PLAYBACK;
-    } else if ((screen_id & 0xF000u) == 0x5000u || (screen_id & 0xF000u) == 0x7000u || busy != 0u) {
+    } else if ((screen_id & 0xF000u) == 0x7000u || busy != 0u) {
+        /* 0x7000..0x7FFF = Setup/Main Menu; 0x5000..0x5FFF = USB/HDMI/Tether (OTHER unless busy!=0) */
         scope = S5_KEY_SCOPE_MENU;
     } else {
         scope = S5_KEY_SCOPE_OTHER;

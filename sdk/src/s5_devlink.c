@@ -699,8 +699,10 @@ void s5_devlink_poll_heal(void) {
     if (s_custom_tr) return;
     /* 09_postboot5.bin (0x07F07000) is loaded asynchronously by TID 254.
      * Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
-     * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE. */
-    uint32_t w = *(const volatile uint32_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
+     * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE.
+     * Use two aligned uint16_t reads (0x07F6943E is 4n+2 halfword-aligned). */
+    const volatile uint16_t *pw = (const volatile uint16_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
+    uint32_t w = (uint32_t)pw[0] | ((uint32_t)pw[1] << 16);
     if (w == S5_PTP_MSG_CALLSITE_STOCK ||
         (s_hk_ptp == S5_HOOK_INVALID_ID && (w & 0xD000F800u) == 0xD000F000u)) {
         int was_hooked = (s_hk_ptp != S5_HOOK_INVALID_ID);
@@ -738,12 +740,28 @@ void s5_devlink_init(void) {
     s5_devlink_poll_heal();
 }
 
+void s5_devlink_flush_pre_poweroff(void) {
+    /* Called BEFORE SD unmount (pre-EEPROM flush): safely close active FILE_WRITE stream */
+    dl_close_wr_stream();
+}
+
 void s5_devlink_shutdown(void) {
     dl_close_wr_stream();
     if (s_hk_ptp != S5_HOOK_INVALID_ID) {
         (void)s5_hook_remove(s_hk_ptp);
         s_hk_ptp = S5_HOOK_INVALID_ID;
     }
+    s_next_ptp_msg = 0;
+    s_active_op    = 0u;
+    s_phase        = DL_PHASE_IDLE;
+}
+
+void s5_devlink_shutdown_poweroff(void) {
+    /* dram_sleep runs AFTER SD unmount: NEVER call s5_fw_fs_close() here!
+     * Core's s5_hook_remove_all_poweroff() restores s_hk_ptp cleanly. */
+    s_wr_open      = 0u;
+    s_wr_fd        = 0u;
+    s_hk_ptp       = S5_HOOK_INVALID_ID;
     s_next_ptp_msg = 0;
     s_active_op    = 0u;
     s_phase        = DL_PHASE_IDLE;

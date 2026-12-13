@@ -129,10 +129,11 @@ static inline uint16_t pack_rgb565(uint32_t r, uint32_t g, uint32_t b) {
 }
 
 static inline void dcache_inv_row(uint32_t addr, uint32_t bytes) {
+    /* Use DCCIMVAC (clean+invalidate) defensively so partial edge lines are never lost */
     uint32_t p = addr & ~63u;
     uint32_t end = (addr + bytes + 63u) & ~63u;
     for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 }
 
 static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
@@ -153,12 +154,20 @@ static int bg_ensure_buf(void) {
     return (s_bg_buf != 0) ? 1 : 0;
 }
 
+static volatile uint32_t s_draw_in_flight = 0u;
+
 static void bg_release_buf(void) {
     s_bg_ready = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_bg_buf && s_heap && s_heap->free) {
-        s_heap->free(s_bg_buf);
+    for (uint32_t w = 0u; __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) != 0u && w < 200u; ++w) {
+        if (s_sys && s_sys->yield_ms) s_sys->yield_ms(1u);
+    }
+    if (s_bg_buf && __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) == 0u &&
+        s_heap && s_heap->free) {
+        uint16_t *p = s_bg_buf;
         s_bg_buf = 0;
+        __asm__ volatile("dmb sy" ::: "memory");
+        s_heap->free(p);
     }
 }
 
@@ -423,17 +432,27 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     if (!eligible)
         return;
 
+    (void)__sync_add_and_fetch(&s_draw_in_flight, 1u);
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (!s_bg_ready || !s_bg_buf) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
+        return;
+    }
+
     uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     vg_finish_fn f_finish = (vg_finish_fn)(uintptr_t)(VA_VG_FINISH | 1u);
     f_finish();
     uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
     uint32_t fb_nc = 0x80000000u | fb_low;
-    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc))
+    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc)) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
         return; /* Transparent frame (e.g. LiveView), never blend */
+    }
 
     blend_official_menu_fb(fb_low);
     uint32_t t2 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
 
     s_last_finish_ms = t1 - t0;
     s_last_blend_ms  = t2 - t1;
@@ -449,9 +468,12 @@ static void hook_page_compose_1(uint32_t page, uint32_t a1, uint32_t a2, uint32_
 
 static void ensure_pb1_hooks(void) {
     if (!s_hook) return;
-    /* Self-heal if 05_postboot1 was reloaded by firmware and overwrote our BL hooks */
-    uint32_t cur0 = *(const volatile uint32_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_0;
-    uint32_t cur1 = *(const volatile uint32_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_1;
+    /* Self-heal if 05_postboot1 was reloaded by firmware and overwrote our BL hooks
+     * (use aligned halfword reads: VA_PB1_PAGE_COMPOSE_1 = 0x0728962E is 4n+2 aligned!) */
+    const volatile uint16_t *p0 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_0;
+    const volatile uint16_t *p1 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_1;
+    uint32_t cur0 = (uint32_t)p0[0] | ((uint32_t)p0[1] << 16);
+    uint32_t cur1 = (uint32_t)p1[0] | ((uint32_t)p1[1] << 16);
     if (s_hk_comp0 != S5_HOOK_INVALID_ID && s_stock_comp0_insn != 0u && cur0 == s_stock_comp0_insn) {
         (void)s_hook->hook_remove(s_hk_comp0);
         s_hk_comp0   = S5_HOOK_INVALID_ID;
@@ -511,26 +533,19 @@ static void menubg_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
     s_bg_ready   = 0u;
     s_bg_pending = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    int removed = 0;
-    if (s_sched && s_sched->del_timer && s_heal_timer != S5_SCHED_INVALID_HANDLE) {
-        (void)s_sched->del_timer(s_heal_timer);
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM state reset only —
+     * NEVER call hook_remove, del_timer, yield_ms, or s_heap->free()! */
+    if (reason == S5_DEINIT_POWER_OFF) {
         s_heal_timer = S5_SCHED_INVALID_HANDLE;
+        s_hk_comp0   = S5_HOOK_INVALID_ID;
+        s_hk_comp1   = S5_HOOK_INVALID_ID;
+        s_bg_buf     = 0;
+        return;
     }
-    if (s_hook) {
-        if (s_hk_comp0 != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_comp0);
-            s_hk_comp0 = S5_HOOK_INVALID_ID;
-            removed = 1;
-        }
-        if (s_hk_comp1 != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_comp1);
-            s_hk_comp1 = S5_HOOK_INVALID_ID;
-            removed = 1;
-        }
-    }
-    /* Fast power-off path: skip 40 ms sleep during dram_sleep teardown! */
-    if (removed && reason == S5_DEINIT_UNLOAD && s_sys && s_sys->yield_ms)
-        s_sys->yield_ms(40u);
+    /* On S5_DEINIT_UNLOAD, Core already removed timers & hooks owned by menu_bg! */
+    s_heal_timer = S5_SCHED_INVALID_HANDLE;
+    s_hk_comp0   = S5_HOOK_INVALID_ID;
+    s_hk_comp1   = S5_HOOK_INVALID_ID;
     bg_release_buf();
 }
 
@@ -630,11 +645,7 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
     if (!s_sys || !s_hook || !s_heap || !s_fs || !s_ui)
         return -1;
 
-    ensure_pb1_hooks();
-    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
-    if (s_sched && s_sched->add_timer)
-        s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
-
+    /* Register UI BEFORE installing hooks/timers so UI failure never leaks live hooks! */
     S5UiHandle l1 = s_ui->add_l1_tab("菜单美化", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
@@ -670,6 +681,11 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
         if (s_ui->register_item(l1, &items[i]) < 0)
             return -11;
     }
+
+    ensure_pb1_hooks();
+    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
+    if (s_sched && s_sched->add_timer)
+        s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
 
     s_sys->trace_push('B');
     s_sys->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");

@@ -99,8 +99,22 @@ def qemu_capabilities(qemu_bin: Path) -> dict[str, Any]:
     }
 
 
+def default_firmware_path() -> Path:
+    """Resolve the default firmware image (preferring unified out/S5___V29_DEVKIT_NET.bin,
+    falling back to internal build/S5___V29_DEVKIT_BASE.bin or legacy out/S5___V29_DEVKIT_BASE.bin)."""
+    candidates = (
+        DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin",
+        DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin",
+        DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin",
+    )
+    for p in candidates:
+        if p.is_file():
+            return p
+    return candidates[0]
+
+
 def add_common_qemu_args(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    ap.add_argument("--firmware", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
+    ap.add_argument("--firmware", type=Path, default=default_firmware_path())
     ap.add_argument("--mod-bin", type=Path, default=DEVKIT_ROOT / "out" / "S5_DK.BIN")
     ap.add_argument("--mods-dir", type=Path, default=DEVKIT_ROOT / "out" / "mods")
     ap.add_argument("--mod-manifest", type=Path, default=DEVKIT_ROOT / "build" / "mod_manifest.json")

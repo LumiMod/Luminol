@@ -404,6 +404,23 @@ void s5_heap_shutdown(void) {
     heap_lock_release();
 }
 
+void s5_heap_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_heap_lock, 1024u);
+    uint32_t h = s_stats.official_handle;
+    uint32_t backend = s_stats.backend;
+    s_stats.backend         = S5_HEAP_BACKEND_NONE;
+    s_stats.official_handle = 0u;
+    heap_reset_tables_unlocked(0u, 0u);
+    if (backend == S5_HEAP_BACKEND_OFFICIAL && heap_is_valid_handle(h)) {
+#ifndef S5_HOST_TEST
+        heap_persist_clear();
+        (void)s5_fw_dram_free(h);
+#endif
+    }
+    if (got_lock)
+        heap_lock_release();
+}
+
 void s5_heap_set_loading_owner(int32_t owner_slot) {
     heap_lock_acquire();
     s_heap_loading_owner = owner_slot;
@@ -422,8 +439,15 @@ void *s5_heap_alloc(uint32_t size, uint32_t align) {
 #ifndef S5_HOST_TEST
     uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     owner = s5_plugin_find_owner_by_pc(caller_pc);
-    if (owner < 0)
-        owner = s_heap_loading_owner;
+    /* Core runtime code (MOD_CODE) ALWAYS owns its own allocations (-1), so concurrent
+     * DevLink hot-load on the USB PTP task can never hijack Core heap ownership!
+     * External/synthetic callers (e.g. QEMU harness) fall back to s_heap_loading_owner. */
+    if (owner < 0) {
+        if (caller_pc >= S5_MOD_LOAD_ADDR && caller_pc < S5_MOD_LOAD_ADDR + S5_MOD_MAX_SIZE)
+            owner = -1;
+        else
+            owner = s_heap_loading_owner;
+    }
 #else
     owner = s_heap_loading_owner;
 #endif

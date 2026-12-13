@@ -200,30 +200,24 @@ static void net_mt6630_hw_power_off(void) {
 #endif
 }
 
-static int net_tx_push2(uint16_t type, int32_t handle,
-                        const void *p1, uint16_t l1,
-                        const void *p2, uint16_t l2) {
-    volatile uint8_t *shm = net_shm_base();
-    if (!s_net.enabled || !shm) return S5_NET_ERR_DISABLED;
-    uint32_t len = (uint32_t)l1 + (uint32_t)l2;
-    if (len > S5_NET_MAX_FRAME_PAYLOAD) return S5_NET_ERR_INVAL;
-
+static int net_tx_push2_locked(volatile uint8_t *shm, uint16_t type, int32_t handle,
+                               const void *p1, uint16_t l1, const void *p2, uint16_t l2,
+                               int *out_need_kick) {
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
     volatile uint8_t *tx_buf = shm + S5_NET_TX_RING_OFF;
     uint32_t cap = hdr->tx_cap;
-    if (cap == 0u || cap > S5_NET_TX_RING_CAP) return S5_NET_ERR_IO;
+    uint32_t len = (uint32_t)l1 + (uint32_t)l2;
+    if (cap == 0u || cap > S5_NET_TX_RING_CAP || len > S5_NET_MAX_FRAME_PAYLOAD)
+        return S5_NET_ERR_INVAL;
 
     uint32_t pad_len = (len + 3u) & ~3u;
     uint32_t total = (uint32_t)sizeof(S5NetFrameHdr) + pad_len;
-
-    s5_mutex_lock(&s_net.tx_lock);
 
     uint32_t head = hdr->tx_head;
     uint32_t tail = hdr->tx_tail;
     net_dmb();
     if (head >= cap || tail >= cap || net_ring_free(head, tail, cap) < total) {
         hdr->rtos_drops++;
-        s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_FULL;
     }
     int was_empty = (head == tail);
@@ -254,16 +248,24 @@ static int net_tx_push2(uint16_t type, int32_t handle,
     hdr->tx_frames++;
     hdr->tx_bytes += len;
     net_dmb();
-    /* Coalesce ICC doorbells AND close the missed-wakeup TOCTOU window:
-     * only kick CPU3 when linux_ready != 0 (never fill global icc_localbuf[8]
-     * if s5netd is absent/stopped!), and kick if ring was empty OR s5netd
-     * finished draining right up to `head` while we were writing this frame. */
     uint32_t tail_after = hdr->tx_tail;
     uint32_t lready     = hdr->linux_ready;
-    s5_mutex_unlock(&s_net.tx_lock);
-    if (lready != 0u && (was_empty || tail_after == head))
-        net_icc_kick(S5_NET_ICC_KICK);
+    if (out_need_kick && lready != 0u && (was_empty || tail_after == head))
+        *out_need_kick = 1;
     return S5_NET_OK;
+}
+
+static int net_tx_push2(uint16_t type, int32_t handle, const void *p1, uint16_t l1,
+                        const void *p2, uint16_t l2) {
+    volatile uint8_t *shm = net_shm_base();
+    if (!s_net.enabled || !shm) return S5_NET_ERR_DISABLED;
+    int need_kick = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    int rc = net_tx_push2_locked(shm, type, handle, p1, l1, p2, l2, &need_kick);
+    s5_mutex_unlock(&s_net.tx_lock);
+    if (rc == S5_NET_OK && need_kick)
+        net_icc_kick(S5_NET_ICC_KICK);
+    return rc;
 }
 
 static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint16_t len) {
@@ -542,6 +544,51 @@ void s5_net_shutdown(void) {
     s_net.fast_shutdown = 0u;
 }
 
+/* Strictly pure-RAM non-blocking teardown for dram_sleep (0x0644F9BE):
+ * ZERO dly_tsk(), ZERO ICC kick, ZERO PMIC SPI IPC (CPU3 & PMIC teardown already ran in
+ * core_pre_power_off_flush() while RTOS/Linux were live). */
+void s5_net_shutdown_poweroff(void) {
+    s_net.enable_refcnt = 0u;
+    s_net.enabled       = 0u;
+    s_net.fast_shutdown = 0u;
+    net_dmb();
+    for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
+        s_net.listeners[i].used      = 0u;
+        s_net.listeners[i].on_accept = 0;
+        s_net.listeners[i].on_event  = 0;
+        s_net.listeners[i].ctx       = 0;
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        s_net.conns[i].used     = 0u;
+        s_net.conns[i].on_event = 0;
+        s_net.conns[i].ctx      = 0;
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        s_net.udps[i].used     = 0u;
+        s_net.udps[i].on_event = 0;
+        s_net.udps[i].ctx      = 0;
+    }
+    for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+        s_net.bt_listeners[i].used       = 0u;
+        s_net.bt_listeners[i].owner_slot = -1;
+        s_net.bt_listeners[i].on_event   = 0;
+        s_net.bt_listeners[i].ctx        = 0;
+    }
+    s_net.zc_rx_retained_mask = 0u;
+    s_net.last_linux_ready    = 0u;
+    s_net.bt_refcnt           = 0u;
+    uint8_t *bp = (uint8_t *)&s_net.bt_status;
+    for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
+    volatile uint8_t *shm = net_shm_base();
+    if (shm) {
+        S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+        if (hdr->magic == S5_NET_SHM_MAGIC) {
+            hdr->rtos_enabled = 0u;
+            net_dmb();
+        }
+    }
+}
+
 int s5_net_is_enabled(void) {
     return (int)s_net.enabled;
 }
@@ -654,7 +701,8 @@ int s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len) {
         return S5_NET_ERR_NOT_FOUND;
     if (!data && len > 0u) return S5_NET_ERR_INVAL;
 
-    /* Pre-check total TX ring headroom so encrypted SSH records never split partially */
+    /* Hold tx_lock across headroom check + whole chunk sequence so concurrent
+     * callers can never interleave or split encrypted TLS/SSH records! */
     volatile uint8_t *shm = net_shm_base();
     if (!shm) return S5_NET_ERR_IO;
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
@@ -667,22 +715,33 @@ int s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len) {
         needed += (uint32_t)sizeof(S5NetFrameHdr) + ((c + 3u) & ~3u);
         rem -= c;
     }
+    int need_kick = 0;
+    s5_mutex_lock(&s_net.tx_lock);
     uint32_t head = hdr->tx_head;
     uint32_t tail = hdr->tx_tail;
     net_dmb();
-    if (net_ring_free(head, tail, cap) < needed)
+    if (head >= cap || tail >= cap || net_ring_free(head, tail, cap) < needed) {
+        s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_FULL;
+    }
 
     const uint8_t *p = (const uint8_t *)data;
     uint32_t sent = 0u;
     while (sent < len) {
         uint32_t chunk = len - sent;
         if (chunk > S5_NET_MAX_FRAME_PAYLOAD) chunk = S5_NET_MAX_FRAME_PAYLOAD;
-        int rc = net_tx_push(S5_NET_MSG_SEND_DATA, conn_id, p + sent, (uint16_t)chunk);
-        if (rc != S5_NET_OK)
+        int rc = net_tx_push2_locked(shm, S5_NET_MSG_SEND_DATA, conn_id,
+                                     p + sent, (uint16_t)chunk, 0, 0u, &need_kick);
+        if (rc != S5_NET_OK) {
+            s5_mutex_unlock(&s_net.tx_lock);
+            if (need_kick) net_icc_kick(S5_NET_ICC_KICK);
             return (sent > 0u) ? (int)sent : rc;
+        }
         sent += chunk;
     }
+    s5_mutex_unlock(&s_net.tx_lock);
+    if (need_kick)
+        net_icc_kick(S5_NET_ICC_KICK);
     return (int)sent;
 }
 
@@ -794,8 +853,9 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
         return S5_NET_ERR_INVAL;
     }
 
-    /* Normalize RTOS Low-VA Bank-0 (0x07A6../0x08A6..0x3FFF) & Bank-1 (0x4000..0x6FFF)
-     * to MN2WS0310 physical bus DRAM address (0x80000000..0xFFFE0000) for CPU3 /dev/mem.
+    /* Normalize RTOS Low-VA Bank-0 (0x07A6../0x08A6..0x3FFF) and Bank-1 DRAM offsets
+     * (0x4000..0x6FFF -> bus PA 0xC000..0xEFFF) to MN2WS0310 physical bus DRAM address
+     * (0x80000000..0xFFFE0000) for CPU3 /dev/mem.
      * Hard-reject 0x70000000..0x7FFFFFFF (on-chip SRAM / GIC / MMIO). */
     uint32_t raw_addr = desc->phys_addr;
     if (raw_addr >= 0x70000000u && raw_addr < 0x80000000u) return S5_NET_ERR_INVAL;
@@ -805,9 +865,10 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
     if (!net_phys_range_allowed(bus_pa, desc->len)) return S5_NET_ERR_INVAL;
 
 #ifndef S5_HOST_TEST
-    /* Flush RTOS L1/L2 D-Cache for ALL cached Low-VA buffers (both Bank-0 0x07A6..0x3FFF
-     * and Bank-1 0x4000..0x6FFF) before CPU3 reads physical DRAM via /proc/s5_dma or /dev/mem! */
-    if (raw_addr < 0x70000000u)
+    /* Flush RTOS L1/L2 D-Cache ONLY for cached Low-VA Bank-0 DRAM (raw_addr < 0x40000000)!
+     * Per L1 MMU table, VA 0x40000000..0x6FFFFFFF is Non-shareable Device MMIO (NEVER DCCMVAC!),
+     * and Bank-1 DRAM (0xC0000000..0xFFFFFFFF) is mapped Normal Non-Cacheable (no flush needed). */
+    if (raw_addr < 0x40000000u)
         s5_dcache_clean(raw_addr, desc->len);
 #endif
     S5NetSendPhysDesc out = *desc;
@@ -847,6 +908,8 @@ void *s5_net_zc_tx_alloc(int32_t *out_slot) {
     for (uint32_t n = 0u; n < S5_NET_ZC_TX_SLOTS; ++n) {
         uint32_t s = ((uint32_t)s_net.zc_tx_cursor + n) & (S5_NET_ZC_TX_SLOTS - 1u);
         if (hdr->zc_tx_owner[s] == S5_NET_ZC_FREE) {
+            /* Acquire barrier after observing CPU3's FREE release before RTOS writes slot */
+            net_dmb();
             hdr->zc_tx_owner[s] = S5_NET_ZC_PRODUCER;
             s_net.zc_tx_cursor = (uint8_t)((s + 1u) & (S5_NET_ZC_TX_SLOTS - 1u));
             s5_mutex_unlock(&s_net.tx_lock);
@@ -863,10 +926,12 @@ void s5_net_zc_tx_free(int32_t slot_id) {
     volatile uint8_t *shm = net_shm_base();
     if (!shm) return;
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
-    if (hdr->zc_tx_owner[slot_id] == S5_NET_ZC_PRODUCER) {
+    s5_mutex_lock(&s_net.tx_lock);
+    net_dmb();
+    if (hdr->zc_tx_owner[slot_id] == S5_NET_ZC_PRODUCER)
         hdr->zc_tx_owner[slot_id] = S5_NET_ZC_FREE;
-        net_dmb();
-    }
+    net_dmb();
+    s5_mutex_unlock(&s_net.tx_lock);
 }
 
 static int net_zc_tx_submit(int32_t slot_id, uint8_t proto, int32_t handle,

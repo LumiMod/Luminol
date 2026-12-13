@@ -232,6 +232,7 @@ typedef struct {
 /* Core-internal Service Registry API */
 void        s5_service_init(void);
 void        s5_service_shutdown(void);
+void        s5_service_shutdown_poweroff(void);
 void        s5_service_set_loading_owner(int32_t owner_slot);
 int         s5_service_try_release_owner(int32_t owner_slot);
 uint32_t    s5_service_release_owner(int32_t owner_slot);

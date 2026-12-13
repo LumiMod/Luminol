@@ -2415,8 +2415,11 @@ static int ui_try_install_postboot1_hooks(void) {
      * Wait until exact stock prologue 70b5 0446 (0x4604B570) appears in RAM — AND automatically
      * re-install if postboot1 DMA overwrites it later! */
     const uint32_t STOCK_PROLOGUE = 0x4604B570u; /* push {r4,r5,r6,lr}; mov r4, r0 */
-    uint32_t w_str = *(const volatile uint32_t *)(uintptr_t)VA_OSD_GET_STR;
-    uint32_t w_chr = *(const volatile uint32_t *)(uintptr_t)VA_OSD_GET_CHAR;
+    /* Aligned halfword reads (VA_OSD_GET_STR = 0x073636F2 is 4n+2 aligned) */
+    const volatile uint16_t *p_str = (const volatile uint16_t *)(uintptr_t)VA_OSD_GET_STR;
+    const volatile uint16_t *p_chr = (const volatile uint16_t *)(uintptr_t)VA_OSD_GET_CHAR;
+    uint32_t w_str = (uint32_t)p_str[0] | ((uint32_t)p_str[1] << 16);
+    uint32_t w_chr = (uint32_t)p_chr[0] | ((uint32_t)p_chr[1] << 16);
     int installed = 0;
 
     if (w_str == STOCK_PROLOGUE) {
@@ -2524,7 +2527,12 @@ static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(uint32_t *
     s5_ui_on_poll_tick(S5_UI_POLL_TICK_MS);
 
     if (s5_key_learn_is_active() && pkt) {
-        if (s5_key_learn_try_capture(pkt)) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_dmb_sy();
+        int cap_ok = s5_key_learn_try_capture(pkt);
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        if (cap_ok) {
             s_last_consumed_seq = s_poll_seq;
             s_hud_blocked_seq   = s_poll_seq;
             g_ui_state.blocked_phys_events++;
@@ -2624,9 +2632,16 @@ __attribute__((naked)) static void ui_hook_phys_poll_gate(void) {
 /* Shared 4-way Pure-C Anti-Penetration handler for 0x0663EB5A / E87E / FE34 / E3A6 */
 static int ui_intercept_phys_pkt(uint32_t *pkt) {
     if (s5_key_learn_is_active()) {
-        if (pkt && s5_key_learn_try_capture(pkt)) {
-            s_last_consumed_seq = s_poll_seq;
-            s_hud_blocked_seq   = s_poll_seq;
+        if (pkt) {
+            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+            s5_dmb_sy();
+            int cap_ok = s5_key_learn_try_capture(pkt);
+            s5_dmb_sy();
+            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+            if (cap_ok) {
+                s_last_consumed_seq = s_poll_seq;
+                s_hud_blocked_seq   = s_poll_seq;
+            }
         }
         g_ui_state.blocked_phys_events++;
         return 1;
@@ -2829,12 +2844,23 @@ void s5_ui_init(void) {
 #endif
 }
 
+void s5_ui_install_phys_gate_hook(void) {
+#ifndef S5_HOST_TEST
+    /* Must install BEFORE s5_plugin_mgr_load_list() so ui_hook_phys_poll_gate's
+     * naked `add r0, sp, #0x48` is ALWAYS HEAD of the 0x06642F5C hook chain! */
+    if (s_hk_phys_gate == S5_HOOK_INVALID_ID) {
+        (void)s5_hook_bl(VA_PHYS_KEY_GATE_CALL, (void *)ui_hook_phys_poll_gate,
+                         &s_hk_phys_gate, (void **)&s_next_phys_gate);
+    }
+#endif
+}
+
 void s5_ui_install_hooks(void) {
 #ifndef S5_HOST_TEST
+    s5_ui_install_phys_gate_hook();
     (void)s5_hook_bl(VA_ONLINE_MANUAL_CALL, (void *)ui_hook_online_manual, &s_hk_online_manual, (void **)&s_next_online_manual);
     (void)s5_hook_bl(VA_SOFT_KEY_CALL,      (void *)ui_hook_soft_key,      &s_hk_soft_key,      (void **)&s_next_soft_key);
     (void)s5_hook_bl(VA_UI_HEARTBEAT_CALL,  (void *)ui_hook_heartbeat,     &s_hk_ui_heartbeat,  (void **)&s_next_ui_heartbeat);
-    (void)s5_hook_bl(VA_PHYS_KEY_GATE_CALL, (void *)ui_hook_phys_poll_gate,&s_hk_phys_gate,     (void **)&s_next_phys_gate);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_MAIN, (void *)ui_hook_phys_main, &s_hk_phys_main,     (void **)&s_next_phys_main);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_REP,  (void *)ui_hook_phys_rep,  &s_hk_phys_rep,      (void **)&s_next_phys_rep);
     (void)s5_hook_inline(VA_PHYS_DISPATCH_ALT,  (void *)ui_hook_phys_alt,  &s_hk_phys_alt,      (void **)&s_next_phys_alt);
@@ -2857,6 +2883,25 @@ void s5_ui_shutdown(void) {
     s_dialog_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     ui_release_heap_tables();
+}
+
+void s5_ui_shutdown_poweroff(void) {
+    /* dram_sleep fast RAM-only path: skip yield_ms(2) & s5_heap_free() (Core frees the
+     * entire heap slab in s5_heap_shutdown_poweroff() immediately afterwards). */
+    g_ui_state.visible = 0u;
+    g_ui_state.dialog_open = 0u;
+    s_dialog.active = 0u;
+    s_dialog_ctx = 0;
+    s_dialog_cb = 0;
+    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
+    s_page_cap      = S5_UI_INLINE_PAGES;
+    s_item_cap      = S5_UI_INLINE_ITEMS;
+    s5_dmb_sy();
+    s_pages         = s_pages_inline;
+    s_items         = s_items_inline;
+    s_pages_on_heap = 0u;
+    s_items_on_heap = 0u;
+    s5_dmb_sy();
 }
 
 const char *s5_ui_get_page_title(S5UiHandle page) {

@@ -17,7 +17,7 @@
 - **插件驱动的功能增强**
   - **实时 3D LUT 直出与监看（`lut17` / `spktr`）**：SD 卡直读 `.S5L` / `.VLT` / `.CUB`，支持 17³ / 33³ 机内直出 JPEG、取景实时预览、EXIF 写入与复古日期水印；另提供 Beta 级全光谱物理胶片引擎 `spktr`。
   - **视频规格与时长解锁（`v_patch`）**：解除 30 分钟录制上限，解锁 MOV 6K Open Gate 23.98p（200M）、5.9K（200M / 可选 250M / 265M）、4K / C4K / 4:3 变形 400M ALL-I 与 1080p 200M ALL-I 等 10-bit 规格。
-  - **LUMIX Lab 兼容与无线调试（`lumixlab`）**：搭配 `DEVKIT_NET` 底座，连接原版官方 LUMIX Lab App（BLE 配对、USB-C 有线与独立 Wi-Fi 热点传图/传 LUT）。
+  - **LUMIX Lab 兼容与无线调试（`lumixlab` / `netssh`）**：内置零开销 CPU3 跨核桥接，直接连接原版官方 LUMIX Lab App（BLE 配对、USB-C 有线与独立 Wi-Fi 热点传图/传 LUT）与无线调试。
   - **更多实用插件**：涵括闪光灯四合一优化（`flash`，缩短 TTL 时滞、解除 60fps 锁频、修复 M 档连拍锁速）、28 槽提示音静音/自定义（`sfx`）、硬件波形图/矢量示波器（`wfm`）、录制红框与温度 HUD（`cinhud`）、双原生 ISO 手动锁定（`dualiso`）、菜单壁纸（`menu_bg`）、关机快门帘保护（`shutoff`）与纯内存 27 国语言解锁（`cn_lang`）等
 - **SD 卡与插件热插拔**：可以按 `LIST.TXT` 自由开关与排序插件，连续异常重启自动熔断退回原厂。
 - **多层防变砖安全体系**：内置安全更新器，仅改动极少数非关键分区并保留全部官方校准保活与离线救砖链路。
@@ -31,8 +31,7 @@
 
 | 发行产物 | 适用场景 | 说明 |
 | :--- | :--- | :--- |
-| **标准底座**（`S5___V29_DEVKIT_BASE.bin`） | 绝大多数摄影与视频用户 | 仅改动 `[03] program`，支持除无线插件外的全部功能。 |
-| **网络底座**（`S5___V29_DEVKIT_NET.bin`） | 需要 `lumixlab` / `netssh` 的用户 | 在标准底座基础上增补 `[30] rootfs1` 4 个跨核桥接文件（46/48 分区 0 字节差异），未开启网络开关时严格零开销。 |
+| **统一底座固件**（`S5___V29_DEVKIT_NET.bin`） | 所有用户（唯一底座） | 仅改动 `[03] program` 与 `[30] rootfs1`（46/48 分区与官方 0 字节差异）；涵盖全部摄影/视频及 `lumixlab`/`netssh` 无线能力，未开启网络开关时严格零开销。 |
 | **SD 卡运行时包**（`S5_DK.BIN` + `MODS/`） | 已刷过底座后的日常更新 | 直接同步至 SD 卡即可升级核心与全部 `.s5p` 插件，**无需再刷机身固件**。 |
 
 **首次刷入（仅需一次）**
@@ -63,12 +62,12 @@ python3 tools/deploy_sd.py sync-mods --target /path/to/sd_card
 
 ## 从源码构建
 
-需要 `arm-none-eabi-gcc`、`gcc`、Python 3（`capstone` / `pyelftools` / `pillow` / `numpy`）、Node.js，以及用于本地仿真的 QEMU（可选，构建脚本见 [`qemu/README.md`](qemu/README.md)）。
+需要 `arm-none-eabi-gcc`、`gcc`、Python 3（`capstone` / `pyelftools` / `pillow` / `numpy`）、Node.js、`squashfs-tools`（Linux / Windows WSL2，用于打包统一 NET 底座 `[30] rootfs1`；纯 RTOS 仿真可加 `--no-net` 跳过），以及用于本地仿真的 QEMU（可选，构建脚本见 [`qemu/README.md`](qemu/README.md)）。
 
 ```bash
 python3 tools/doctor.py                                    # 自检
 python3 tools/build_devkit.py --mod-only --all-tests       # 构建 S5_DK.BIN + 全部 .s5p + 测试
-python3 tools/build_devkit.py --official <S5___V29.bin>    # 基于官方 V2.90 构建安全底座固件
+python3 tools/build_devkit.py --official <S5___V29.bin>    # 基于官方 V2.90 构建统一安全底座 S5___V29_DEVKIT_NET.bin
 ```
 
 构建前与提 PR 前，请先阅读 [`AGENTS.md`](AGENTS.md) 和 [`CONTRIBUTING.md`](CONTRIBUTING.md)。**所有代码提交与新增模块在合入或上实机前，均须按 [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) 完成 AI Code Review，并解决审阅报出的全部非「设计如此」问题**（确属设计如此的条目须在 PR 描述或代码注释中给出明确依据）。

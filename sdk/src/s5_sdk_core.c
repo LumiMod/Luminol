@@ -710,7 +710,7 @@ uint32_t s5_sys_tick_ms(void) {
 void s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
     if (!buf || !pos || cap == 0u) return;
     if (s) {
-        while (*s && *pos + 1u < cap) buf[(*pos)++] = *s++;
+        while (*s && *pos < cap - 1u) buf[(*pos)++] = *s++;
     }
     if (*pos < cap) buf[*pos] = '\0';
 }
@@ -723,7 +723,7 @@ void s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     } while (v != 0u && n < sizeof(tmp));
-    while (n > 0u && *pos + 1u < cap)
+    while (n > 0u && *pos < cap - 1u)
         buf[(*pos)++] = tmp[--n];
     if (*pos < cap) buf[*pos] = '\0';
 }

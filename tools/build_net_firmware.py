@@ -4,7 +4,7 @@
 Zero-bloat, zero-overhead-when-disabled CPU3 Linux bridge packaging pipeline:
   1. Compiles `linux/s5netd.c` (zero-glibc static ARMv7 ELF, e_flags=0x5000200) and
      `linux/s5_sae.c` (Linux 3.18.18 WPA3-SAE + 5 GHz VHT80 + /proc/s5_dma LKM).
-  2. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from `out/S5___V29_DEVKIT_BASE.bin`.
+  2. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from internal `build/S5___V29_DEVKIT_BASE.bin`.
   3. Uses root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
      100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding ONLY:
        - /usr/pvc/bin/s5netd      (0755 root:root)
@@ -302,7 +302,7 @@ cp "$WORK/after.txt" {q_aft}
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build Safe-Updater-verified S5___V29_DEVKIT_NET.bin with s5netd + WPA3-SAE")
-    ap.add_argument("--base", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin")
+    ap.add_argument("--base", type=Path, default=None, help="Internal [3]program base UPD (default: build/S5___V29_DEVKIT_BASE.bin)")
     ap.add_argument("--out", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin")
     ap.add_argument("--arm-bin", type=Path, default=find_default_arm_bin())
     ap.add_argument("--wsl-distro", default="Ubuntu-24.04")
@@ -312,6 +312,12 @@ def main() -> None:
     ap.add_argument("--hostapd-sae-sha256", default=None, help="Optional expected SHA-256 for downloaded hostapd_sae")
     ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files, WPA2-PSK stock fallback)")
     args = ap.parse_args()
+
+    if args.base is None:
+        internal_base = DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin"
+        legacy_base = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+        args.base = internal_base if internal_base.is_file() else (legacy_base if legacy_base.is_file() else internal_base)
+    _require(args.base.is_file(), f"Internal base firmware not found: {args.base} (run build_devkit.py --official <S5___V29.bin> first)")
 
     build_dir = DEVKIT_ROOT / "build"
     build_dir.mkdir(parents=True, exist_ok=True)

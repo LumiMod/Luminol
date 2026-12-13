@@ -276,18 +276,29 @@ static uint32_t hook_shot_end(uint32_t arg0, uint32_t arg1) {
  * S5_DEINIT_POWER_OFF); calling hook_remove() on stale IDs could remove another plugin's
  * newly allocated hook slot! */
 static void burst_rollback_init_hooks(void) {
-    if (!s_hook || !s_hook->hook_remove) return;
-    if (s_id_wait_vd != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_id_wait_vd);
-        s_id_wait_vd = S5_HOOK_INVALID_ID;
+    __atomic_store_n(&s_deinited, 1u, __ATOMIC_RELEASE);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (s_hook && s_hook->hook_remove) {
+        if (s_id_wait_vd != S5_HOOK_INVALID_ID) {
+            (void)s_hook->hook_remove(s_id_wait_vd);
+            s_id_wait_vd = S5_HOOK_INVALID_ID;
+        }
+        if (s_id_shot_start != S5_HOOK_INVALID_ID) {
+            (void)s_hook->hook_remove(s_id_shot_start);
+            s_id_shot_start = S5_HOOK_INVALID_ID;
+        }
+        if (s_id_shot_end != S5_HOOK_INVALID_ID) {
+            (void)s_hook->hook_remove(s_id_shot_end);
+            s_id_shot_end = S5_HOOK_INVALID_ID;
+        }
     }
-    if (s_id_shot_start != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_id_shot_start);
-        s_id_shot_start = S5_HOOK_INVALID_ID;
-    }
-    if (s_id_shot_end != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_id_shot_end);
-        s_id_shot_end = S5_HOOK_INVALID_ID;
+    if (s_sys && s_sys->yield_ms) {
+        for (uint32_t w = 0u;
+             __atomic_load_n(&s_in_hook, __ATOMIC_ACQUIRE) != 0u && w < 200u;
+             ++w) {
+            s_sys->yield_ms(1u);
+        }
+        s_sys->yield_ms(2u);
     }
 }
 
@@ -306,6 +317,7 @@ static void burst_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
              ++w) {
             s_sys->yield_ms(1u);
         }
+        s_sys->yield_ms(2u);
     }
 }
 

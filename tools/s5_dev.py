@@ -615,11 +615,44 @@ def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         pass
 
 
+def _validate_fat83_path(remote: str) -> bytes:
+    """Validate strict FAT32 8.3 SD path (e.g. A:\\MODS\\LUT17.S5P) before PTP transfer."""
+    try:
+        raw = remote.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise SystemExit(f"Remote SD path must be ASCII: {remote!r}") from exc
+    if len(raw) == 0 or len(raw) >= 64:
+        raise SystemExit(f"Remote SD path must be 1..63 ASCII chars: {remote!r}")
+    if len(remote) < 4 or remote[0].upper() not in ("A", "B") or remote[1:3] != ":\\":
+        raise SystemExit(f"Remote SD path must start with A:\\ or B:\\ : {remote!r}")
+    parts = remote[3:].split("\\")
+    for seg in parts:
+        if not seg or seg in (".", ".."):
+            raise SystemExit(f"Illegal empty or relative segment in SD path: {remote!r}")
+        if "." in seg:
+            if seg.count(".") > 1:
+                raise SystemExit(f"FAT32 8.3 violation (multiple dots) in {remote!r}")
+            stem, ext = seg.split(".", 1)
+            if not (1 <= len(stem) <= 8) or not (1 <= len(ext) <= 3):
+                raise SystemExit(f"FAT32 8.3 violation (stem<=8, ext<=3) in {remote!r}")
+        else:
+            if not (1 <= len(seg) <= 8):
+                raise SystemExit(f"FAT32 8.3 violation (segment>8) in {remote!r}")
+    return raw
+
+
 def cmd_mem(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     addr = int(args.addr, 0)
     total = int(args.length, 0)
     if total <= 0:
         raise SystemExit("Length must be > 0")
+    if addr < 0 or addr + total > 0x100000000:
+        raise SystemExit(f"Address range 0x{addr:X}+{total} overflows 32-bit address space")
+    if not getattr(args, "allow_mmio", False) and (addr < 0x80000000 and (addr + total) > 0x70000000):
+        raise SystemExit(
+            f"Refusing to read hazardous MMIO range 0x{addr:08X}..0x{addr + total - 1:08X} "
+            "(clear-on-read registers like GICC_IAR/NAND FIFO can hang camera; pass --allow-mmio to override)"
+        )
 
     t0 = time.perf_counter()
     out = bytearray()
@@ -793,10 +826,11 @@ def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     src = Path(args.local)
     if not src.is_file():
         raise SystemExit(f"Local file not found: {src}")
+    fsize = src.stat().st_size
+    if fsize >= 0x80000000:
+        raise SystemExit(f"File too large for 32-bit DevLink upload ({fsize:,} B >= 2 GiB): {src}")
+    remote_raw = _validate_fat83_path(args.remote)
     data = src.read_bytes()
-    remote_raw = args.remote.encode("ascii")
-    if len(remote_raw) == 0 or len(remote_raw) >= 64:
-        raise SystemExit(f"Remote SD path must be 1..63 ASCII chars: {args.remote!r}")
     path_hdr = remote_raw.ljust(64, b"\x00")
 
     t0 = time.perf_counter()
@@ -853,9 +887,7 @@ def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
 
 
 def cmd_get(ptp: S5PtpClient, args: argparse.Namespace) -> None:
-    remote_raw = args.remote.encode("ascii")
-    if len(remote_raw) == 0 or len(remote_raw) >= 64:
-        raise SystemExit(f"Remote SD path must be 1..63 ASCII chars: {args.remote!r}")
+    remote_raw = _validate_fat83_path(args.remote)
     rc, _, _ = ptp.transact(OP_SET_PATH, (), data_out=remote_raw.ljust(64, b"\x00"))
     if rc != PTP_RC_OK:
         raise SystemExit(f"[FAIL] SET_PATH {args.remote}: rc=0x{rc:04X}")
@@ -914,6 +946,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mem.add_argument("length", help="Byte length (hex or dec, e.g. 0x4EB000)")
     p_mem.add_argument("--out", help="Write raw bytes to file")
     p_mem.add_argument("--audit-ff", action="store_true", help="Count non-0xFF bytes across dumped range")
+    p_mem.add_argument("--allow-mmio", action="store_true", help="Allow reading hazardous 0x70000000..0x7FFFFFFF MMIO registers")
 
     p_key = sub.add_parser("key", help="Inject synthetic UI key (up/down/left/right/center/back/open/close)")
     p_key.add_argument("key", help="Key name or integer S5_UI_KEY_* code")

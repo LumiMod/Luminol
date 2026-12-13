@@ -23,7 +23,7 @@
 #define S5_WIRE_TX_BUF_CAP   (S5_WIRE_HDR_SIZE + S5_WIRE_MAX_PAYLOAD)
 #define S5_WIRE_IO_CHUNK     4088u
 #define S5_WIRE_MAX_FAILS    5u
-#define S5_WIRE_AUTH_TIMEOUT 1500u   /* ~30s @ 50Hz */
+#define S5_WIRE_AUTH_TIMEOUT 250u    /* ~5s @ 50Hz */
 #define S5_WIRE_IDLE_TIMEOUT 15000u  /* ~300s @ 50Hz */
 
 /* Frame types */
@@ -495,9 +495,10 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     SshSession *s = &srv->sess;
 
     if (type == S5_FRM_AUTH) {
-        uint32_t now_ms = ssh_now_ms();
+        uint32_t raw_ms = ssh_now_ms();
+        uint32_t now_ms = (raw_ms != 0u) ? raw_ms : 1u;
         if (srv->auth_lockout_active) {
-            if (now_ms != 0u && (int32_t)(now_ms - srv->auth_lockout_until_ms) < 0) {
+            if ((int32_t)(now_ms - srv->auth_lockout_until_ms) < 0) {
                 const char *m = "ERR auth locked out, retry later\n";
                 (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
                 ssh_abort_session(srv);
@@ -528,10 +529,8 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
             if (srv->auth_fails >= S5_WIRE_MAX_FAILS) {
                 /* Global cross-session wall-clock lockout: 30s after 5 fails, 120s after 10+ fails */
                 uint32_t dur_ms = (srv->auth_fails >= (S5_WIRE_MAX_FAILS * 2u)) ? 120000u : 30000u;
-                if (now_ms != 0u) {
-                    srv->auth_lockout_until_ms = now_ms + dur_ms;
-                    srv->auth_lockout_active = 1u;
-                }
+                srv->auth_lockout_until_ms = now_ms + dur_ms;
+                srv->auth_lockout_active = 1u;
                 ssh_abort_session(srv);
             }
         }

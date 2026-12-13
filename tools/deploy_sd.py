@@ -32,7 +32,7 @@ from bake_s5l import read_verified_s5l
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
 
-DEFAULT_FIRMWARE = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+DEFAULT_FIRMWARE = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin"
 DEFAULT_MOD_BIN = DEVKIT_ROOT / "out" / "S5_DK.BIN"
 DEFAULT_MODS_DIR = DEVKIT_ROOT / "out" / "mods"
 SAFE_UPDATER_VERIFY = DEVKIT_ROOT / "safe-updater" / "tools" / "verify_s5_v29_flash_safety.mjs"
@@ -808,11 +808,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_first = sub.add_parser("stage-first-flash", help="Stage verified base firmware (8.3) + S5_DK.BIN + MODS/ for first flash")
+    p_first = sub.add_parser("stage-first-flash", help="Stage verified Luminol base firmware (8.3) + S5_DK.BIN + MODS/ for first flash")
     p_first.add_argument("--target", required=True, help="Mounted SD card root directory")
-    p_first.add_argument("--firmware", default=str(DEFAULT_FIRMWARE), help="DevKit base UPD firmware path")
+    p_first.add_argument("--firmware", default=str(DEFAULT_FIRMWARE), help="Luminol base UPD firmware path (default: out/S5___V29_DEVKIT_NET.bin)")
     p_first.add_argument("--fw-name", default="auto", help="8.3 filename on SD root (default: auto -> S5___V30.BIN)")
-    p_first.add_argument("--net-firmware", action="store_true", help="Allow CPU3 Linux rootfs1 modification (for S5___V29_DEVKIT_NET.bin)")
+    p_first.add_argument("--net-firmware", action="store_true", help="Compatibility alias (auto-enabled for S5___V29_DEVKIT_NET.bin)")
     p_first.add_argument("--allow-partition", action="append", default=[], help="Pass --allow-partition <name> to Safe-Updater --strict (repeatable)")
     p_first.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
     p_first.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")

@@ -445,7 +445,7 @@ def main() -> None:
             g.wmem(0x08CC59EC, bytes([0]))    # 59.94Hz NTSC
             g.wmem(0x08E21132, struct.pack("<H", 670))  # Single drive dial
             g.wmem(0x08A749BE, bytes([4]))    # update menu enabled
-            g.wmem(0x062A9200, struct.pack("<H", 782))       # 7820 mV battery
+            g.wmem(0x062A9200, struct.pack("<H", 782))       # raw 10-bit battery SAR ADC (0..1023)
             g.wmem(0x062BF004, struct.pack("<I", 12345))     # shutter count
             g.wmem(0x08AA96F4, bytes([1]))                   # lens_ff
             g.wmem(0x08AB18AB, bytes([1]))                   # high_cap
@@ -461,7 +461,7 @@ def main() -> None:
                 and b"2026-11-30 12:30:45" in o_ci
                 and b"V-Log" in o_ci
                 and b"Single" in o_ci
-                and b"battery_mv  : 7820" in o_ci
+                and b"battery_adc : 782" in o_ci
                 and b"shutter_cnt : 12345" in o_ci
                 and b"lens_ff=1 high_cap=1" in o_ci
                 and b"sectors=124903424 speed_mode=0x00000003" in o_ci

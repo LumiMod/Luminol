@@ -156,7 +156,9 @@ typedef struct {
 } S5DevLinkTransport;
 
 void s5_devlink_init(void);
+void s5_devlink_flush_pre_poweroff(void);
 void s5_devlink_shutdown(void);
+void s5_devlink_shutdown_poweroff(void);
 void s5_devlink_poll_heal(void);
 void s5_devlink_set_transport(const S5DevLinkTransport *tr);
 void s5_devlink_handle_msg(S5PtpMsg *msg);

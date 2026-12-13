@@ -38,6 +38,7 @@ typedef struct {
 
 void          s5_sched_init(void);
 void          s5_sched_shutdown(void);
+void          s5_sched_shutdown_poweroff(void);
 void          s5_sched_set_loading_owner(int32_t owner_slot);
 uint32_t      s5_sched_release_owner(int32_t owner_slot);
 

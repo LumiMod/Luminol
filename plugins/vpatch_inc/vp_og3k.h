@@ -957,8 +957,13 @@ static void vp_og3k_write_insn4(uint32_t va, uint16_t hw1, uint16_t hw2) {
         volatile uint16_t *h = (volatile uint16_t *)(uintptr_t)va;
         if (h[0] == hw1 && h[1] == hw2)
             return;
+        uint32_t cpsr = 0u;
+        __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
         h[0] = hw1;
         h[1] = hw2;
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+        if ((cpsr & 0x80u) == 0u)
+            __asm__ volatile("cpsie i" ::: "memory");
     }
     s5_dmb_sy();
     if (s_api && s_api->dcache_clean_inv)
@@ -1213,9 +1218,14 @@ static void vp_og3k_apply_fps_admit_code(int apply) {
     volatile uint16_t *p16 = (volatile uint16_t *)(uintptr_t)0x066B78A0u;
     if (p32[0] == w0 && p32[1] == w1 && *p16 == h4)
         return;
+    uint32_t cpsr = 0u;
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
     p32[0] = w0;
     p32[1] = w1;
     *p16   = h4;
+    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+    if ((cpsr & 0x80u) == 0u)
+        __asm__ volatile("cpsie i" ::: "memory");
     s5_dmb_sy();
     if (s_api && s_api->dcache_clean_inv)
         s_api->dcache_clean_inv(0x066B7898u, 12u);
@@ -1490,15 +1500,20 @@ static void vp_og3k_sync_state(int force_stock) {
 }
 
 /* Teardown Phase A (called BEFORE quiescence drain): disarm stubs, stop timer, unhook LV,
- * and restore all 20 mid-function B.W detours back to stock instructions + icache_sync_smp. */
-static void vp_og3k_teardown_detours(void) {
+ * and restore all 20 mid-function B.W detours back to stock instructions + icache_sync_smp.
+ * NOTE: On S5_DEINIT_UNLOAD, Core already detached s_hk_lv via s5_hook_remove_owner()! */
+static void vp_og3k_teardown_detours(int remove_hooks) {
     s_og3k_mask = 0u;
     s5_dmb_sy();
-    vp_og3k_update_heal_timer(0u);
-    if (s_api && s_hk_lv != S5_HOOK_INVALID_ID) {
-        (void)s_api->hook_remove(s_hk_lv);
-        s_hk_lv = S5_HOOK_INVALID_ID;
+    if (remove_hooks) {
+        vp_og3k_update_heal_timer(0u);
+        if (s_api && s_hk_lv != S5_HOOK_INVALID_ID) {
+            (void)s_api->hook_remove(s_hk_lv);
+        }
+    } else {
+        s_og3k_heal_tmr = S5_SCHED_INVALID_HANDLE;
     }
+    s_hk_lv = S5_HOOK_INVALID_ID;
     if (!s_og3k_ever_touched || !s_og3k_p3_anchors)
         return;
 

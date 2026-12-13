@@ -601,6 +601,13 @@ int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
     return -1;
 }
 
+const char *s5_plugin_find_name_by_pc(uintptr_t pc) {
+    int32_t slot = s5_plugin_find_owner_by_pc(pc);
+    if (slot < 0 || (uint32_t)slot >= S5_PLUGIN_MAX_COUNT)
+        return 0;
+    return g_plugin_ledger.records[slot].name[0] ? g_plugin_ledger.records[slot].name : 0;
+}
+
 void s5_plugin_notify_config_ready(void) {
     for (uint32_t i = 0u; i < g_plugin_ledger.listed_count && i < S5_PLUGIN_MAX_COUNT; ++i) {
         S5PluginSlotMeta *m = &s_slot_meta[i];

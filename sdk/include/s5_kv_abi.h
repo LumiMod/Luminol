@@ -77,6 +77,7 @@ extern S5KvRuntimeState g_kv_state;
 /* Internal Core lifecycle API (linked into S5_DK.BIN) */
 void       s5_kv_init(uint8_t preferred_drive);
 void       s5_kv_shutdown(void);
+void       s5_kv_shutdown_poweroff(void);
 void       s5_kv_set_loading_owner(const char *raw_plugin_name);
 void       s5_kv_normalize_mod_name(const char *raw, char *out, uint32_t cap);
 S5KvHandle s5_kv_open_internal(const char *raw_or_norm_name, uint8_t is_system);

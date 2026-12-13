@@ -37,7 +37,7 @@ VA_CDU_CALL_A = 0x0677A6E6
 VA_CDU_TARGET = 0x068243C0
 
 FRAME_Y_VA = 0x0A400000
-FRAME_C_VA = 0x0A440000
+FRAME_C_VA = 0x0A600000
 CDU_PARAM_VA = 0x0A004000
 
 
@@ -54,16 +54,22 @@ def _elf_syms(elf_path: Path) -> dict[str, int]:
 
 
 def _make_cdu_param(y_va: int, c_va: int, w: int, h: int, stride: int, is_est: int) -> bytes:
-    """Build a minimal 0x80-byte Panasonic CDU encode parameter struct for 0x0677A6E6."""
-    buf = bytearray(0x80)
-    struct.pack_into("<I", buf, 0x04, w)
-    struct.pack_into("<I", buf, 0x08, h)
-    struct.pack_into("<I", buf, 0x0C, stride)
-    struct.pack_into("<I", buf, 0x10, stride)
-    struct.pack_into("<I", buf, 0x18, y_va)
-    struct.pack_into("<I", buf, 0x1C, c_va)
-    struct.pack_into("<I", buf, 0x20, 0)  # NV16 (4:2:2)
-    struct.pack_into("<I", buf, 0x28, 1 if is_est else 0)
+    """Build verified 0xD0-byte Panasonic CDU encode parameter struct for 0x068243C0."""
+    buf = bytearray(0xD0)
+    struct.pack_into("<I", buf, 0x00, 0)       # CDU channel 0
+    struct.pack_into("<I", buf, 0x04, y_va)    # y_addr
+    struct.pack_into("<I", buf, 0x08, c_va)    # c_addr
+    struct.pack_into("<I", buf, 0x20, w)       # width
+    struct.pack_into("<I", buf, 0x24, h)       # height
+    struct.pack_into("<I", buf, 0x28, stride)  # y_stride
+    struct.pack_into("<I", buf, 0x2C, stride)  # c_stride
+    struct.pack_into("<I", buf, 0x3C, 0)       # semi-planar Y+CbCr
+    struct.pack_into("<I", buf, 0x44, 1)       # fmt_44 = NV16
+    struct.pack_into("<I", buf, 0x48, 1)       # fmt_48 = NV16 (4:2:2)
+    struct.pack_into("<I", buf, 0x4C, 0)       # dual_flag = 0
+    if is_est:
+        struct.pack_into("<I", buf, 0x58, 1)           # estimate pass
+        struct.pack_into("<I", buf, 0x74, 0xFFFFFFFF)  # unlimited dummy bitstream
     return bytes(buf)
 
 
@@ -122,7 +128,7 @@ def main() -> None:
                 gdb.wreg(15, gdb.rreg(14) & ~1)
 
             h[VA_CDU_TARGET] = hle_cdu_noop
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E, VA_CDU_CALL_A + 4]:
                 g.bp(a)
 
             # 1. Boot Core + hdrgm.s5p (ABI v3 on_register + on_config_ready)
@@ -140,24 +146,24 @@ def main() -> None:
             # 2. Enable hdrgm via ui_set_enabled(NULL, 1) and run a V-Log 2-pass JPEG capture
             if "ui_set_enabled" in plg_syms and "s_shots_done" in plg_syms and "s_slab" in plg_syms:
                 set_en_va = (load_base + plg_syms["ui_set_enabled"]) | 1
-                vq.run_thumb(g, set_en_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=1)
+                vq.run_thumb(g, set_en_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=1, lr=RET_TRAP)
 
                 slab_va = struct.unpack("<I", g.rmem(load_base + plg_syms["s_slab"], 4))[0]
                 assert slab_va != 0, "hdrgm_ensure_slab() failed to allocate heap slab"
 
-                # Set Photo Style = V-Log (0x0A) and populate a bright 2048x64 NV16 frame (Y=220)
+                # Set Photo Style = V-Log (0x0A) and populate a bright 2048x512 NV16 frame (Y=220, neutral CbCr=0x80)
                 g.wmem(VA_PHOTO_STYLE, bytes([0x0A]))
-                w, h_full, stride = 2048, 64, 2048
+                w, h_full, stride = 2048, 512, 2048
                 g.wmem(FRAME_Y_VA, bytes([220]) * (stride * h_full))
-                g.wmem(FRAME_C_VA, bytes([0]) * (stride * h_full))
+                g.wmem(FRAME_C_VA, bytes([128]) * (stride * h_full))
 
-                # Pass 1 (decimated est_k=3 -> h=22 rows)
-                g.wmem(CDU_PARAM_VA, _make_cdu_param(FRAME_Y_VA, FRAME_C_VA, w, 22, stride * 3, is_est=1))
-                vq.run_thumb(g, VA_CDU_CALL_A | 1, RET_TRAP, {RET_TRAP}, h, r0=0, r1=CDU_PARAM_VA)
+                # Pass 1 (decimated est_k=3 -> h=171 rows, stride*3)
+                g.wmem(CDU_PARAM_VA, _make_cdu_param(FRAME_Y_VA, FRAME_C_VA, w, (h_full + 2) // 3, stride * 3, is_est=1))
+                vq.run_thumb(g, VA_CDU_CALL_A | 1, RET_TRAP, {VA_CDU_CALL_A + 4}, h, r0=CDU_PARAM_VA, lr=RET_TRAP)
 
                 # Pass 2 (full frame -> commits slot & increments s_shots_done)
                 g.wmem(CDU_PARAM_VA, _make_cdu_param(FRAME_Y_VA, FRAME_C_VA, w, h_full, stride, is_est=0))
-                vq.run_thumb(g, VA_CDU_CALL_A | 1, RET_TRAP, {RET_TRAP}, h, r0=0, r1=CDU_PARAM_VA)
+                vq.run_thumb(g, VA_CDU_CALL_A | 1, RET_TRAP, {VA_CDU_CALL_A + 4}, h, r0=CDU_PARAM_VA, lr=RET_TRAP)
 
                 shots = struct.unpack("<I", g.rmem(load_base + plg_syms["s_shots_done"], 4))[0]
                 assert shots >= 1, f"Expected s_shots_done >= 1 after V-Log pass, got {shots}"
@@ -171,9 +177,9 @@ def main() -> None:
             # 3. DevLink Hot-Unload (S5_DEINIT_UNLOAD) + Power-Off (S5_DEINIT_POWER_OFF via core_shutdown)
             name_va = 0x0A004200
             g.wmem(name_va, b"hdrgm.s5p\x00")
-            rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h, r0=name_va)
+            _, rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('hdrgm.s5p') failed: rc={rc_un}"
-            vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h)
+            vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h, lr=RET_TRAP)
             print("[PASS] 3. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown!")
 
     print("ALL 3 HDRGM QEMU TESTS PASSED!")
