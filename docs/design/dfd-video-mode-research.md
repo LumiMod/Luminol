@@ -25,7 +25,7 @@
 运行时    Luminol v15（SD：S5_DK.BIN + MODS）
 连接      USB PC (Tether)，设备 04DA:2382
 模式      视频（创意视频 M），实时取景开启
-镜头      24-70mm（样本焦距 35–70 mm）
+镜头      森阳 35–150mm（the only lens used; samples taken at 35 mm and 70 mm）
 ```
 
 只读工具：WPD 通道 `0x9D04`，配合项目内的采样脚本读取指定地址；不调用任何固件函数。
