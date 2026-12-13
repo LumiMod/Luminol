@@ -14,6 +14,8 @@
  *   - SoftFP-ABI, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
+#include "s5_ui_hit.h"
+#include "s5_ui_touch.h"
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sdk.h"
@@ -377,15 +379,15 @@ static void ui_draw_double_slash(int32_t surf_h, int32_t x, int32_t y_top, int32
     }
 }
 
-static void ui_draw_chevron(int32_t surf_h, int32_t cx, int32_t cy_top, const uint32_t *col) {
+static void ui_draw_chevron(int32_t surf_h, int32_t cx, int32_t cy_top, int dir, const uint32_t *col) {
     ui_set_solid(g_ui_state.paint_stroke, col);
     s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_2_0);
     int16_t y = (int16_t)(surf_h - cy_top);
     static const uint8_t segs[3] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO };
     int16_t coords[6] = {
-        (int16_t)(cx - 6), (int16_t)(y + 10),
-        (int16_t)(cx + 5), y,
-        (int16_t)(cx - 6), (int16_t)(y - 10),
+        (int16_t)(cx - 6 * dir), (int16_t)(y + 10),
+        (int16_t)(cx + 5 * dir), y,
+        (int16_t)(cx - 6 * dir), (int16_t)(y - 10),
     };
     s5_fw_vg_draw_path_dmp(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 3, segs, coords, VG_STROKE_PATH);
 }
@@ -1371,7 +1373,7 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
 
     /* 2. Centered borderless square charcoal dialog over pure black 74% scrim (scaled for 3.0" LCD legibility) */
     int32_t dw = (vp_w >= 760) ? 720 : (vp_w - 48);
-    int32_t dh = 344;
+    int32_t dh = S5_UI_DIALOG_H;
     int32_t dx = (vp_w - dw) / 2;
     int32_t dy = (vp_h - dh) / 2;
     int32_t hdr_h = 80;
@@ -1411,20 +1413,13 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     }
 
     /* 5. Action Buttons — focused = cut-tr 12px Lumix Amber, unfocused = borderless muted charcoal */
-    int32_t by = dy + dh - 82;
-    int32_t bh = 58;
-    int32_t bw = 236;
+    int32_t by = s5_ui_btn_top(vp_h);
+    int32_t bh = S5_UI_BTN_H;
+    int32_t bw = S5_UI_BTN_W;
     uint32_t cnt = (dlg->btn_count == 2u) ? 2u : 1u;
 
     for (uint32_t b = 0u; b < cnt; ++b) {
-        int32_t bx;
-        if (cnt == 1u) {
-            bx = dx + (dw - bw) / 2;
-        } else {
-            int32_t gap = 32;
-            int32_t total_w = bw * 2 + gap;
-            bx = dx + (dw - total_w) / 2 + (int32_t)b * (bw + gap);
-        }
+        int32_t bx = s5_ui_btn_left(vp_w, cnt, b);
 
         int focused = (b == dlg->focus_btn);
         if (focused) {
@@ -1446,24 +1441,16 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     }
 }
 
-/* Unified 4-sided LIST container padding (12px separating every list from dividers/header/footer/scrollbar)
- * with seamless stacked 70px rows, symmetric 10px|4px|10px left accent bar spacing, and matching 4px scrollbar. */
-#define S5_UI_HDR_H            80
-#define S5_UI_L1_W             252 /* expanded L1 plugin rail (collapses to 40px when 3 columns exist & L3 focused) */
-#define S5_UI_L2_W             230 /* always-expanded L2 secondary menu width */
-#define S5_UI_LIST_PAD         12  /* uniform 4-sided list outer padding & symmetric L/R padding around scrollbar */
-#define S5_UI_ROW_H            70
-#define S5_UI_ROW_STEP         70  /* seamless rows inside each list container */
-#define S5_UI_ROW_BAR_INSET    10  /* equal 10px left & 10px right spacing around the 4px vertical accent bar */
-#define S5_UI_ROW_BAR_W        4
-#define S5_UI_ROW_TEXT_PAD     (S5_UI_ROW_BAR_INSET + S5_UI_ROW_BAR_W + S5_UI_ROW_BAR_INSET) /* 24px */
-#define S5_UI_SB_W             S5_UI_ROW_BAR_W /* 4px scrollbar matching selected-row vertical accent bar */
-#define S5_UI_L1_COLLAPSED_PAD 18              /* generous symmetric L/R padding around collapsed L1 vertical bars */
-#define S5_UI_L1_COLLAPSED_W   (S5_UI_L1_COLLAPSED_PAD + S5_UI_ROW_BAR_W + S5_UI_L1_COLLAPSED_PAD) /* 40px */
 #define S5_UI_DOT_RIGHT_OFFSET 32              /* comfortable 21px margin from outer LED ring (r=11) to right screen edge */
 
+/* Match the step buttons (2), chevron (1) or plain text (0) in both paths. */
+static int32_t ui_row_right_pad(int control) {
+    if (control == 2) return 2 * S5_UI_STEP_W + S5_UI_LIST_PAD;
+    return S5_UI_ROW_TEXT_PAD + (control ? 22 : 0);
+}
+
 /* Exact layout-matched ellipsis truncation detector used by DISP full-text viewer in s5_ui_mgr.c */
-int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
+int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int control,
                                  const char *label, const char *value,
                                  int *out_lbl_trunc, int *out_val_trunc) {
     int lbl_t = 0, val_t = 0;
@@ -1482,7 +1469,7 @@ int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevro
         int32_t div_x = has_l2 ? (S5_UI_L1_COLLAPSED_W + 1 + S5_UI_L2_W) : S5_UI_L1_W;
         int32_t rx = div_x + 1 + S5_UI_LIST_PAD;
         int32_t rw = (sb_x - S5_UI_LIST_PAD) - rx;
-        int32_t val_right_pad = show_chevron ? (S5_UI_ROW_TEXT_PAD + 22) : S5_UI_ROW_TEXT_PAD;
+        int32_t val_right_pad = ui_row_right_pad(control == 2 && !s5_ui_touch_ready() ? 1 : control);
         int32_t content_w = rw - S5_UI_ROW_TEXT_PAD - val_right_pad;
         if (content_w < 0) content_w = 0;
         int32_t lw = (label && label[0]) ? s5_ui_gfx_measure_text(0u, label) : 0;
@@ -1628,7 +1615,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     /* Dynamic L1 collapse: when all 3 columns (L1 + L2 + L3) exist and focus enters rightmost L3 list,
      * collapse leftmost L1 plugin rail to a 40px vertical bar-only rail while keeping L2 expanded! */
     int l1_collapsed = (s_render_rail.has_l2 && list_focused) ? 1 : 0;
-    int32_t l1_w     = l1_collapsed ? S5_UI_L1_COLLAPSED_W : S5_UI_L1_W;
+    int32_t l1_w     = s5_ui_l1_width(s_render_rail.has_l2, s_render_rail.focus_zone);
     int32_t l2_x     = l1_w + 1;
     int32_t l2_w     = S5_UI_L2_W;
 
@@ -1638,18 +1625,22 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         const char *st = s5_ui_get_page_title(cur_page);
         if (st && st[0]) hdr_title = st;
     }
-    /* Optical centering over fixed S5_UI_L1_W [0..252] so "// Luminol" stays rock-steady when L1 collapses/expands */
+    /* Keep Back and title fixed when the primary rail collapses. */
+    int touch = s5_ui_touch_ready();
+    if (touch)
+        ui_draw_chevron(surf_h, S5_UI_BACK_W / 2, (hdr_h - 1) / 2, -1, C_HIGHLIGHT);
     int32_t slash_w = 20;
     int32_t gap_w   = 13;
     int32_t raw_tw  = s5_ui_gfx_measure_text(0u, hdr_title);
-    int32_t l1_txt_cap = S5_UI_L1_W - slash_w - gap_w - 24;
+    int32_t title_left = touch ? S5_UI_BACK_W : S5_UI_LIST_PAD;
+    int32_t l1_txt_cap = S5_UI_L1_W - title_left - slash_w - gap_w - S5_UI_LIST_PAD;
     int32_t hdr_max_w = (raw_tw <= l1_txt_cap || has_toast) ? l1_txt_cap : (vp_w - 190);
     if (hdr_max_w < 80) hdr_max_w = 80;
     int32_t drawn_tw = (raw_tw <= hdr_max_w) ? raw_tw : hdr_max_w;
-    int32_t block_x = (S5_UI_L1_W - (gap_w + drawn_tw)) / 2;
+    int32_t block_x = (S5_UI_L1_W - gap_w - drawn_tw + (touch ? S5_UI_BACK_W + slash_w : 0)) / 2;
     int32_t slash_x = block_x - slash_w;
-    if (slash_x < 12) {
-        slash_x = 12;
+    if (slash_x < title_left) {
+        slash_x = title_left;
         block_x = slash_x + slash_w;
     }
     ui_draw_double_slash(surf_h, slash_x, (hdr_h - 1 - 24) / 2, 24, C_HIGHLIGHT);
@@ -1740,12 +1731,13 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         s5_ui_format_item_value(item_id, vbuf, sizeof(vbuf), &is_active);
 
         int show_chevron = (sp->kind != S5_UI_INFO);
+        int show_steps = touch && sel && s5_ui_hit_has_steps(sp);
         uint32_t val_col = sel ? S5_UI_COL_DARK
                                : (preview_sel ? S5_UI_COL_AMBER
                                               : (is_active ? S5_UI_COL_WHITE : S5_UI_COL_MUTED));
 
         int32_t pad_l = S5_UI_ROW_TEXT_PAD;
-        int32_t val_right_pad = show_chevron ? (S5_UI_ROW_TEXT_PAD + 22) : S5_UI_ROW_TEXT_PAD;
+        int32_t val_right_pad = ui_row_right_pad(show_steps ? 2 : show_chevron);
         int32_t lbl_x = rx + pad_l;
         int32_t val_right_x = rx + rw - val_right_pad;
         int32_t content_w = val_right_x - lbl_x;
@@ -1794,9 +1786,21 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             ui_draw_text_fit(surf_h, val_col, 0u, val_right_x - val_w, text_y, val_w, 1, vbuf);
         }
 
-        if (show_chevron) {
+        if (show_steps) {
+            int32_t right_x = rx + rw - S5_UI_STEP_W / 2;
+            int32_t left_x = right_x - S5_UI_STEP_W;
+            int32_t cy = ry + rh / 2;
+            if (s5_ui_step_is_choice(sp)) {
+                ui_draw_chevron(surf_h, left_x, cy, -1, C_DARK_ICON);
+                ui_draw_chevron(surf_h, right_x, cy, 1, C_DARK_ICON);
+            } else {
+                ui_fill_solid_rect(surf_h, left_x - 10, cy - 2, 20, 4, C_DARK_ICON);
+                ui_fill_solid_rect(surf_h, right_x - 10, cy - 2, 20, 4, C_DARK_ICON);
+                ui_fill_solid_rect(surf_h, right_x - 2, cy - 10, 4, 20, C_DARK_ICON);
+            }
+        } else if (show_chevron) {
             const uint32_t *chev_col = sel ? C_DARK_ICON : (preview_sel ? C_HIGHLIGHT : C_MUTED_ICON);
-            ui_draw_chevron(surf_h, rx + rw - (S5_UI_ROW_TEXT_PAD + 5), ry + rh / 2, chev_col);
+            ui_draw_chevron(surf_h, rx + rw - (S5_UI_ROW_TEXT_PAD + 5), ry + rh / 2, 1, chev_col);
         }
     }
 

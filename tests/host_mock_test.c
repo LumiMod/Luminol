@@ -480,6 +480,8 @@ static int t_hud_on_key(void *ctx, uint32_t key) {
     return 0; /* Half-shutter S1/S2 etc. collapse AND pass straight through! */
 }
 
+#include "test_ui_touch.h"
+
 static void test_ui_framework(void) {
     vsd_reset();
     v_commit_calls = 0u;
@@ -4171,6 +4173,7 @@ static void test_burst_logic(void) {
 int main(void) {
     test_hook_engine();
     test_ui_framework();
+    test_ui_touch();
     test_kv_service();
     test_net_and_stream_fs();
     test_fs_v2_ops();

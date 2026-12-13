@@ -16,6 +16,7 @@
  *      - 0x06642F5C (Physical key poll ticker)
  *      - 0x0663EB5A / 0x0663E87E / 0x0663FE34 / 0x0663E3A6 (4-way anti-penetration)
  *      - 0x064759C6 (Soft key dispatch for QEMU / serial test injection)
+ *      - 0x06475BCC / 0x0686710E (uiTSK touch and deferred touch replay)
  *      - 0x064C3CDA (eglSwapBuffers OpenVG overlay)
  *   5. Unified Key-Value Config Persistence via s5_kv (A:\S5_UD_A.BIN / S5_UD_B.BIN)
  */
@@ -27,6 +28,8 @@
 #include "s5_sched_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
+#include "s5_ui_hit.h"
+#include "s5_ui_touch.h"
 
 #define VA_ONLINE_MANUAL_CALL   0x0685942Au
 #define VA_SOFT_KEY_CALL        0x064759C6u
@@ -44,8 +47,6 @@
 #define VA_OSD_GET_STR          0x073636F2u
 
 #define S5_OSD_STR_ID_ONLINE_MANUAL 0x084Au /* 2,122: 在线使用手册 / 線上手冊 / Online Manual */
-
-#define S5_UI_FOURCC_SYS        0x53595335u /* "5SYS" */
 
 #define S5_UI_PAGE_LEVEL_SUBPAGE  0u /* Standalone subpage pushed from S5_UI_SUBPAGE */
 #define S5_UI_PAGE_LEVEL_L1       1u /* Left primary vertical rail tab (一级菜单) */
@@ -158,6 +159,11 @@ static uint8_t        s_l1_sel     = 0u;
 static uint8_t        s_l1_scroll  = 0u;
 static uint8_t        s_l2_sel     = 0u;
 static uint8_t        s_l2_scroll  = 0u;
+/* Invalidate a pending tap if a key, a new view or an unload changes its target. */
+static volatile uint32_t s_touch_epoch;
+static void ui_cancel_touch(void) {
+    (void)s5_atomic_fetch_add_u32(&s_touch_epoch, 1u);
+}
 
 #ifndef S5_HOST_TEST
 /* Dynamic hook next pointers & IDs */
@@ -655,6 +661,7 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
+    ui_cancel_touch();
     if (g_ui_state.dialog_open)
         s5_ui_close_dialog();
     for (uint32_t i = 0u; i < s_item_cap; ++i) {
@@ -714,6 +721,7 @@ static S5UiHandle ui_alloc_page_slot(const char *title, uint32_t plugin_fourcc, 
                 s_pages[p].level = level;
                 s_pages[p].plugin_fourcc = plugin_fourcc;
                 s_pages[p].title = title;
+                ui_cancel_touch();
                 g_ui_state.page_count++;
                 return (S5UiHandle)p;
             }
@@ -770,6 +778,7 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
                 s_items[i].last_hash = 0u;
                 s_items[i].has_hash = 0u;
                 s_items[i].spec = *spec;
+                ui_cancel_touch();
                 ui_set_total_items(g_ui_state.total_item_count + 1u);
                 return (S5UiHandle)i;
             }
@@ -783,6 +792,7 @@ S5UiHandle s5_ui_register_item(S5UiHandle page, const S5UiItemSpec *spec) {
 int s5_ui_unregister_item(S5UiHandle item) {
     if (item < 0 || (uint32_t)item >= s_item_cap || !s_items[item].used)
         return -1;
+    ui_cancel_touch();
     s_items[item].used = 0u;
     if (g_ui_state.total_item_count > 0u)
         ui_set_total_items(g_ui_state.total_item_count - 1u);
@@ -885,6 +895,7 @@ void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
 
 int s5_ui_show_dialog(const S5UiDialogSpec *spec) {
     if (!spec) return -1;
+    ui_cancel_touch();
     /* Cancel any prior Key Learn if a new dialog overwrites an existing learn dialog */
     if (s_dialog.active && s5_key_learn_is_active() && spec->on_result != s_dialog_cb)
         s5_key_learn_cancel();
@@ -926,6 +937,7 @@ int s5_ui_show_dialog(const S5UiDialogSpec *spec) {
 
 void s5_ui_close_dialog(void) {
     if (!s_dialog.active && !g_ui_state.dialog_open) return;
+    ui_cancel_touch();
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
@@ -948,6 +960,7 @@ int s5_ui_is_open(void) {
 }
 
 void s5_ui_open(S5UiHandle page) {
+    ui_cancel_touch();
     uint32_t l1_cnt = ui_collect_l1_tabs(s_mgr_l1_ids, S5_UI_MAX_PAGES);
 
     s_l1_sel = 0u; s_l1_scroll = 0u;
@@ -1001,6 +1014,7 @@ void s5_ui_open(S5UiHandle page) {
 }
 
 void s5_ui_close(int save_cfg) {
+    ui_cancel_touch();
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
@@ -1145,7 +1159,7 @@ static void ui_on_disp_full_text(uint32_t l1_cnt, uint32_t l2_cnt) {
         s5_ui_format_item_value(cur_id, vbuf, sizeof(vbuf), &is_act);
         int lbl_t = 0, val_t = 0;
         if (!s5_ui_render_check_truncated(S5_UI_FOCUS_LIST, l2_cnt > 0u ? 1 : 0,
-                                          sp->kind != S5_UI_INFO ? 1 : 0,
+                                          s5_ui_hit_has_steps(sp) ? 2 : (sp->kind != S5_UI_INFO ? 1 : 0),
                                           sp->label, vbuf, &lbl_t, &val_t)) {
             s5_ui_toast("当前文本已完整显示", 1200u);
             return;
@@ -1210,6 +1224,7 @@ static int ui_is_shutter_key(uint32_t key) {
 }
 
 int s5_ui_handle_key(uint32_t key) {
+    ui_cancel_touch();
     /* 0. Active Modal Dialog captures ALL keys exclusively until dismissed! */
     if (s_dialog.active) {
         g_ui_state.key_events++;
@@ -1431,6 +1446,9 @@ int s5_ui_handle_key(uint32_t key) {
     ui_commit_now(1);
     return 1;
 }
+
+/* Touch uses the same navigation stack, item callbacks and modal capture as keys. */
+#include "s5_ui_touch.inc"
 
 /* ========================= L3 PERIODIC LIVE TICKER ========================= */
 
@@ -2196,7 +2214,7 @@ void s5_ui_refresh_system_pages(void) {
                 uint8_t *ap = (uint8_t *)&act_row;
                 for (uint32_t k = 0u; k < sizeof(act_row); ++k) ap[k] = 0u;
                 act_row.plugin_fourcc = S5_UI_FOURCC_SYS;
-                act_row.item_id       = (uint16_t)(0xF201u + i);
+                act_row.item_id       = (uint16_t)(S5_UI_BINDING_FIRST_ID + i);
                 act_row.kind          = S5_UI_INT;
                 act_row.flags         = S5_UI_FLAG_HIGHLIGHT_ON;
                 act_row.label         = s_act_labels[ah];
@@ -2784,6 +2802,7 @@ static uint16_t ui_hook_osd_get_char(uint32_t str_id, uint32_t char_idx) {
 
 void s5_ui_init(void) {
     ui_release_heap_tables();
+    ui_touch_reset();
 
     uint8_t *p;
     p = (uint8_t *)&g_ui_state;      for (uint32_t i = 0u; i < sizeof(g_ui_state); ++i)      p[i] = 0u;
@@ -2858,6 +2877,7 @@ void s5_ui_install_phys_gate_hook(void) {
 void s5_ui_install_hooks(void) {
 #ifndef S5_HOST_TEST
     s5_ui_install_phys_gate_hook();
+    ui_touch_install();
     (void)s5_hook_bl(VA_ONLINE_MANUAL_CALL, (void *)ui_hook_online_manual, &s_hk_online_manual, (void **)&s_next_online_manual);
     (void)s5_hook_bl(VA_SOFT_KEY_CALL,      (void *)ui_hook_soft_key,      &s_hk_soft_key,      (void **)&s_next_soft_key);
     (void)s5_hook_bl(VA_UI_HEARTBEAT_CALL,  (void *)ui_hook_heartbeat,     &s_hk_ui_heartbeat,  (void **)&s_next_ui_heartbeat);
@@ -2873,6 +2893,7 @@ void s5_ui_install_hooks(void) {
 }
 
 void s5_ui_shutdown(void) {
+    ui_touch_reset();
 #ifndef S5_HOST_TEST
     s5_ui_render_shutdown();
 #endif
@@ -2886,6 +2907,7 @@ void s5_ui_shutdown(void) {
 }
 
 void s5_ui_shutdown_poweroff(void) {
+    ui_touch_reset();
     /* dram_sleep fast RAM-only path: skip yield_ms(2) & s5_heap_free() (Core frees the
      * entire heap slab in s5_heap_shutdown_poweroff() immediately afterwards). */
     g_ui_state.visible = 0u;
