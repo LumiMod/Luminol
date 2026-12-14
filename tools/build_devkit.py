@@ -418,7 +418,7 @@ def main() -> None:
     plugin_test_suites = [
         "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud", "dfdlog",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud",
         "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -686,8 +686,6 @@ def main() -> None:
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
-            "# Debug tools (DO NOT enable for normal use):\n"
-            "# dfdlog.s5p  # DEBUG ONLY: DFD field logger; ordinary users must not enable\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
 
@@ -851,7 +849,7 @@ def main() -> None:
         extra_suites.extend([
             "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud", "dfdlog",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud",
             "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
