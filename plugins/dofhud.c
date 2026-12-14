@@ -59,6 +59,24 @@
 #define DOF_FMAP_MAX_RECTS          260        /* fall back to 3 bands above this */
 #define DOF_FMAP_HARD_RECTS         900        /* worst case: skip map this frame */
 #define DOF_PIPE_INTERVAL_MS        100u       /* HUD draws every frame, pipeline runs at 10 Hz */
+/* Experimental "stable mode": reject a frame whose global median code jumps
+ * by more than DOF_GATE_THRESHOLD_Q3 away from the shift predicted by the
+ * focus telemetry (4.5*log2(f_prev/f_now) codes per doubling). A second
+ * consistent frame confirms the new state (debounce). */
+#define DOF_GATE_THRESHOLD_Q3       6          /* 0.75 code (v4) */
+#define DOF_GATE_CONFIRM_Q3         8          /* 1.0 code: allow 1-code median jitter between candidate frames */
+#define DOF_GATE_FOCAL_TOL_01MM     5u         /* 0.5 mm */
+/* Snapshot dedup (stable mode v4): DFD only recomputes on scene-change events,
+ * so an unchanged snapshot is one measurement held over many ticks. Skip
+ * identical snapshots instead of feeding duplicates into the temporal median;
+ * after DOF_DEDUP_FRAMES identical ticks accept once as a new stable state. */
+#define DOF_DEDUP_FRAMES            3u
+/* Per-cell gate (stable mode v2): a cell whose code differs from its
+ * focus-shifted reference by more than 2 codes is held for one frame and
+ * only accepted when the next frame agrees (1 code). */
+#define DOF_CELL_THR_Q3             16         /* 2.0 codes */
+#define DOF_CELL_CONFIRM_Q3         8          /* 1.0 code */
+#define DOF_CELL_INVALID            0xFFFFu
 
 /* Lens telemetry, read-only, used only to derive the physically correct
  * in-focus band. Values are written by the lens/body, so the cache lines are
@@ -78,6 +96,7 @@ static int32_t         s_fmap_anchor = DOF_FMAP_ANCHOR;
 static int32_t         s_fmap_tol    = 1;
 static int32_t         s_fmap_fine   = 1; /* 2x bilinear grid */
 static int32_t         s_fmap_dof    = 1; /* 1=physical in-focus band, 0=manual tol */
+static int32_t         s_stable_mode = 0; /* 1=reject unexplained global jumps */
 static volatile uint8_t s_deinited  = 0u; /* read by HUD render, set by unload */
 static uint8_t         s_cfg_ready;       /* on_config_ready has applied KV */
 /* Focus-map filters: raw snapshot, smoothed 23x15, two temporal history
@@ -87,6 +106,8 @@ static uint8_t         s_fmap_raw[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_smooth[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_prev[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_h1[DOF_FMAP_W * DOF_FMAP_H];
+static uint8_t         s_fmap_h2[DOF_FMAP_W * DOF_FMAP_H]; /* stable mode 5-frame median */
+static uint8_t         s_fmap_h3[DOF_FMAP_W * DOF_FMAP_H];
 static uint8_t         s_fmap_out[DOF_FMAP_OW * DOF_FMAP_OH];
 static uint8_t         s_fmap_band[DOF_FMAP_OW * DOF_FMAP_OH];
 static uint8_t         s_fmap_done[DOF_FMAP_OW * DOF_FMAP_OH];
@@ -95,10 +116,34 @@ static uint8_t         s_fmap_hold[DOF_FMAP_W * DOF_FMAP_H]; /* last valid code 
 static uint8_t         s_fmap_age[DOF_FMAP_W * DOF_FMAP_H];  /* frames held */
 static uint8_t         s_band_prev[DOF_FMAP_OW * DOF_FMAP_OH]; /* hysteresis */
 static uint8_t         s_fmap_init;
+static uint8_t         s_fmap_params_dirty; /* menu/band params changed: bypass dedup once */
 static uint8_t         s_band_valid;      /* s_fmap_band holds a drawable frame */
 static uint8_t         s_lv_active;       /* clean live view last frame */
 static uint32_t        s_last_pipe_ms;    /* last full pipeline run */
 static uint8_t         s_pipe_bands __attribute__((used)); /* 5 or 3, QEMU telemetry */
+/* Stable-mode gate state: last accepted sample and one pending candidate. */
+static uint8_t         s_gate_valid;
+static uint8_t         s_gate_pend;
+static int16_t         s_gate_prev_med;
+static int16_t         s_gate_pend_med;
+static uint32_t        s_gate_prev_focus;
+static uint32_t        s_gate_pend_focus;
+static uint16_t        s_gate_prev_focal;
+static uint16_t        s_gate_pend_focal;
+static uint32_t        s_gate_rejected __attribute__((used)); /* QEMU telemetry */
+/* Per-cell gate state (Q3 references shifted by the focus prediction). */
+static uint16_t        s_cell_ref[DOF_FMAP_W * DOF_FMAP_H];
+static uint16_t        s_cell_pend[DOF_FMAP_W * DOF_FMAP_H];
+static uint32_t        s_cell_prev_focus;
+static uint16_t        s_cell_prev_focal;
+static uint8_t         s_cell_prev_valid;
+static uint32_t        s_cell_rejected __attribute__((used)); /* QEMU telemetry */
+/* Stable-mode v4 snapshot dedup state. */
+static uint8_t         s_fmap_last_raw[DOF_FMAP_W * DOF_FMAP_H];
+static uint8_t         s_last_raw_valid;
+static uint8_t         s_same_run;
+static uint8_t         s_forced_done;
+static uint32_t        s_dedup_skips __attribute__((used)); /* QEMU telemetry */
 
 static int32_t dof_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     if (v < lo) return lo;
@@ -150,6 +195,240 @@ static uint16_t dof_rd16(uint32_t va) {
 
 static uint32_t dof_rd32(uint32_t va) {
     return *(const volatile uint32_t *)(uintptr_t)va;
+}
+
+/* Median code of a raw 23x15 snapshot (valid codes 0..30). Returns -1 when
+ * there are no valid cells; *valid_out gets the valid-cell count. */
+static int32_t dof_raw_median_code(const uint8_t *raw, int32_t *valid_out) {
+    uint16_t hist[31];
+    for (int32_t i = 0; i < 31; ++i) hist[i] = 0u;
+
+    int32_t n = 0;
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
+        uint8_t v = raw[i];
+        if (v > 0x1Eu) continue;
+        ++hist[v];
+        ++n;
+    }
+    if (valid_out) *valid_out = n;
+    if (n == 0) return -1;
+
+    int32_t half = (n + 1) / 2;
+    int32_t acc = 0;
+    for (int32_t i = 0; i <= 30; ++i) {
+        acc += hist[i];
+        if (acc >= half) return i;
+    }
+    return 30;
+}
+
+/* log2(a/b) for a, b > 0, built on dof_log2_1p (no libm). */
+static float dof_log2_ratio(float a, float b) {
+    if (a >= b) return dof_log2_1p((a - b) / b);
+    return -dof_log2_1p((b - a) / a);
+}
+
+/* Read the focus distance and focal length used by the stable-mode gate.
+ * Returns 0 when the lens reports nothing usable (MF lens / adapter). */
+static int dof_lens_focus_focal(uint32_t *focus_mm, uint16_t *focal_01) {
+    if (s_sys && s_sys->dcache_clean_inv) {
+        s_sys->dcache_clean_inv(VA_LENS_FOCUS_DIST, 4u);
+        s_sys->dcache_clean_inv(VA_LENS_FOCAL_01MM, 2u);
+    }
+    uint32_t d = dof_rd32(VA_LENS_FOCUS_DIST);
+    uint16_t f = dof_rd16(VA_LENS_FOCAL_01MM);
+    *focus_mm = d;
+    *focal_01 = f;
+    return (d >= 40u && d <= 200000u && f >= 40u && f <= 6000u) ? 1 : 0;
+}
+
+static void dof_cell_gate_reset(void) {
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
+        s_cell_ref[i]  = DOF_CELL_INVALID;
+        s_cell_pend[i] = DOF_CELL_INVALID;
+    }
+    s_cell_prev_focus = 0u;
+    s_cell_prev_focal = 0u;
+    s_cell_prev_valid = 0u;
+}
+
+static void dof_gate_reset(void) {
+    s_gate_valid = 0u;
+    s_gate_pend = 0u;
+    s_gate_prev_med = 0;
+    s_gate_pend_med = 0;
+    s_gate_prev_focus = 0u;
+    s_gate_pend_focus = 0u;
+    s_gate_prev_focal = 0u;
+    s_gate_pend_focal = 0u;
+    dof_cell_gate_reset();
+}
+
+static void dof_dedup_reset(void) {
+    s_last_raw_valid = 0u;
+    s_same_run = 0u;
+    s_forced_done = 0u;
+    s_dedup_skips = 0u;
+}
+
+static void dof_store_last_raw(const uint8_t *src) {
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i)
+        s_fmap_last_raw[i] = src[i];
+    s_last_raw_valid = 1u;
+}
+
+static void dof_gate_store(int32_t med, uint32_t focus_mm, uint16_t focal_01) {
+    s_gate_prev_med = (int16_t)med;
+    s_gate_prev_focus = focus_mm;
+    s_gate_prev_focal = focal_01;
+    s_gate_valid = 1u;
+    s_gate_pend = 0u;
+}
+
+/* Returns 1 to accept the frame, 0 to reject it (hold the previous bands).
+ *
+ * A static scene obeys code = 8 + 4.5*log2(D / focus), so when only the lens
+ * focus distance changes the whole map shifts by 4.5*log2(f_prev/f_now) codes.
+ * If the observed median shift disagrees with that prediction, the DFD frame
+ * is treated as a measurement glitch and dropped; two consecutive frames that
+ * agree with each other are accepted instead (so a real scene change is only
+ * delayed by one frame). */
+static int dof_gate_accept(int32_t med, uint32_t focus_mm, uint16_t focal_01) {
+    if (!s_gate_valid) {
+        dof_gate_store(med, focus_mm, focal_01);
+        return 1;
+    }
+    if (focal_01 + DOF_GATE_FOCAL_TOL_01MM < s_gate_prev_focal ||
+        focal_01 > s_gate_prev_focal + DOF_GATE_FOCAL_TOL_01MM) {
+        dof_gate_store(med, focus_mm, focal_01);
+        return 1;
+    }
+
+    float exp_q3 = 36.0f * dof_log2_ratio((float)s_gate_prev_focus, (float)focus_mm);
+    float obs_q3 = (float)(med - s_gate_prev_med) * 8.0f;
+    float res = obs_q3 - exp_q3;
+    if (res < 0.0f) res = -res;
+    if (res <= (float)DOF_GATE_THRESHOLD_Q3) {
+        dof_gate_store(med, focus_mm, focal_01);
+        return 1;
+    }
+
+    if (s_gate_pend) {
+        float dmed = (float)(med - s_gate_pend_med) * 8.0f;
+        if (dmed < 0.0f) dmed = -dmed;
+        float dfoc = 36.0f * dof_log2_ratio((float)s_gate_pend_focus, (float)focus_mm);
+        if (dfoc < 0.0f) dfoc = -dfoc;
+        if (dmed <= (float)DOF_GATE_CONFIRM_Q3 && dfoc <= (float)DOF_GATE_CONFIRM_Q3) {
+            dof_gate_store(med, focus_mm, focal_01);
+            /* The new global state is already confirmed; rebuild the
+             * per-cell references from this frame instead of asking the
+             * cells to confirm the same change again. */
+            dof_cell_gate_reset();
+            return 1;
+        }
+    }
+
+    s_gate_pend = 1u;
+    s_gate_pend_med = (int16_t)med;
+    s_gate_pend_focus = focus_mm;
+    s_gate_pend_focal = focal_01;
+    ++s_gate_rejected;
+    return 0;
+}
+
+/* Per-cell focus-predicted gate (stable mode v2).
+ *
+ * Each cell keeps its last accepted code in Q3. Every accepted frame shifts
+ * all references by the focus-predicted global shift 4.5*log2(f_prev/f_now)
+ * (36 Q3 per doubling). A cell whose code deviates from its shifted reference
+ * by more than DOF_CELL_THR_Q3 (2 codes) is treated as a suspect measurement:
+ * it is held at the predicted code for this frame and only accepted when the
+ * next frame shows the same new value (within DOF_CELL_CONFIRM_Q3).
+ * This catches local block flips, single-cell spikes and partial row updates
+ * that the global median gate cannot see. The raw cells are overwritten in
+ * place, so the existing spatial/temporal filters see the gated values. */
+static void dof_cell_gate_apply(uint8_t *raw, uint32_t focus_mm, uint16_t focal_01) {
+    const uint32_t n = (uint32_t)DOF_FMAP_W * DOF_FMAP_H;
+
+    if (!s_cell_prev_valid ||
+        focal_01 + DOF_GATE_FOCAL_TOL_01MM < s_cell_prev_focal ||
+        focal_01 > s_cell_prev_focal + DOF_GATE_FOCAL_TOL_01MM) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint8_t v = raw[i];
+            s_cell_ref[i]  = (v <= 0x1Eu) ? (uint16_t)((uint16_t)v * 8u) : DOF_CELL_INVALID;
+            s_cell_pend[i] = DOF_CELL_INVALID;
+        }
+        s_cell_prev_focus = focus_mm;
+        s_cell_prev_focal = focal_01;
+        s_cell_prev_valid = 1u;
+        return;
+    }
+
+    float dq = 36.0f * dof_log2_ratio((float)s_cell_prev_focus, (float)focus_mm);
+    int32_t dq3 = (int32_t)(dq + (dq >= 0.0f ? 0.5f : -0.5f));
+
+    /* Held codes from the invalid-cell hold belong to the previous focus
+     * plane; shift them with the focus telemetry so a held patch does not
+     * keep its old-focus colour after a focus change. */
+    int32_t shift = (dq3 >= 0) ? ((dq3 + 4) / 8) : -((-dq3 + 4) / 8);
+    if (shift != 0) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint8_t h = s_fmap_hold[i];
+            if (h <= 0x1Eu) {
+                int32_t nh = (int32_t)h + shift;
+                if (nh < 0) nh = 0;
+                if (nh > 30) nh = 30;
+                s_fmap_hold[i] = (uint8_t)nh;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint8_t v = raw[i];
+        if (v > 0x1Eu) {
+            if (s_cell_ref[i] != DOF_CELL_INVALID) {
+                int32_t pred = (int32_t)s_cell_ref[i] + dq3;
+                if (pred < 0) pred = 0;
+                if (pred > 240) pred = 240;
+                s_cell_ref[i] = (uint16_t)pred;
+            }
+            s_cell_pend[i] = DOF_CELL_INVALID;
+            continue;
+        }
+        int32_t cur = (int32_t)v * 8;
+        if (s_cell_ref[i] == DOF_CELL_INVALID) {
+            s_cell_ref[i] = (uint16_t)cur;
+            s_cell_pend[i] = DOF_CELL_INVALID;
+            continue;
+        }
+        int32_t pred = (int32_t)s_cell_ref[i] + dq3;
+        if (pred < 0) pred = 0;
+        if (pred > 240) pred = 240;
+        s_cell_ref[i] = (uint16_t)pred;
+
+        int32_t diff = cur - pred;
+        if (diff < 0) diff = -diff;
+        if (diff <= DOF_CELL_THR_Q3) {
+            s_cell_ref[i] = (uint16_t)cur;
+            s_cell_pend[i] = DOF_CELL_INVALID;
+            continue;
+        }
+        if (s_cell_pend[i] != DOF_CELL_INVALID) {
+            int32_t pd = cur - (int32_t)s_cell_pend[i];
+            if (pd < 0) pd = -pd;
+            if (pd <= DOF_CELL_CONFIRM_Q3) {
+                s_cell_ref[i] = (uint16_t)cur;
+                s_cell_pend[i] = DOF_CELL_INVALID;
+                continue;
+            }
+        }
+        /* Suspect: hold the predicted code and remember the candidate. */
+        s_cell_pend[i] = (uint16_t)cur;
+        raw[i] = (uint8_t)((pred + 4) / 8);
+        ++s_cell_rejected;
+    }
+    s_cell_prev_focus = focus_mm;
+    s_cell_prev_focal = focal_01;
 }
 
 
@@ -424,10 +703,12 @@ static void dof_band_range(uint8_t band, int32_t lo_q3, int32_t hi_q3,
 }
 
 /* Band hysteresis: a cell only leaves its previous band once its code is more
- * than half a code (4 Q3) past the boundary. Without it, a cell sitting on a
- * boundary flips a whole patch between green and blue on consecutive frames. */
+ * than half a code (4 Q3) past the boundary; stable mode widens the margin to
+ * one full code (8 Q3). Without it, a cell sitting on a boundary flips a whole
+ * patch between green and blue on consecutive frames. */
 static void dof_fmap_hysteresis(int32_t lo_q3, int32_t hi_q3, int32_t bands) {
     uint32_t n = (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH;
+    int32_t margin = s_stable_mode ? 8 : 4;
 
     /* 3-band fallback must not be pulled back into the 5-band edge classes
      * (2/4). Keep the fallback classification and only refresh the history. */
@@ -446,7 +727,7 @@ static void dof_fmap_hysteresis(int32_t lo_q3, int32_t hi_q3, int32_t bands) {
                 int32_t lo, hi;
                 dof_band_range(pb, lo_q3, hi_q3, &lo, &hi);
                 int32_t q = (int32_t)v;
-                if (q >= lo - 4 && q <= hi + 4)
+                if (q >= lo - margin && q <= hi + margin)
                     nb = pb;
             }
         }
@@ -572,12 +853,17 @@ static int32_t dof_fmap_mesh(int32_t vp_w, int32_t vp_h, uint32_t alpha, int32_t
 
 static void dof_reset_temporal(void) {
     s_fmap_init   = 0u;
+    s_fmap_params_dirty = 0u;
     s_band_valid  = 0u;
     s_last_pipe_ms = 0u;
+    dof_gate_reset();
+    dof_dedup_reset();
     for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
         s_fmap_smooth[i] = DOF_FMAP_INVALID;
         s_fmap_prev[i]   = DOF_FMAP_INVALID;
         s_fmap_h1[i]     = DOF_FMAP_INVALID;
+        s_fmap_h2[i]     = DOF_FMAP_INVALID;
+        s_fmap_h3[i]     = DOF_FMAP_INVALID;
         s_fmap_hold[i]   = DOF_FMAP_INVALID;
         s_fmap_age[i]    = 3u;
     }
@@ -671,15 +957,14 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
      * down aperture / featureless scene), not a transient hole: drop the hold
      * immediately so the overlay disappears instead of lingering. */
     int32_t raw_valid = 0;
-    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
-        uint8_t v = s_fmap_raw[i];
-        if (v != DOF_FMAP_INVALID && v <= 0x1Eu) ++raw_valid;
-    }
+    int32_t raw_med = dof_raw_median_code(s_fmap_raw, &raw_valid);
     if (raw_valid == 0) {
         for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
             s_fmap_smooth[i] = DOF_FMAP_INVALID;
             s_fmap_prev[i]   = DOF_FMAP_INVALID;
             s_fmap_h1[i]     = DOF_FMAP_INVALID;
+            s_fmap_h2[i]     = DOF_FMAP_INVALID;
+            s_fmap_h3[i]     = DOF_FMAP_INVALID;
             s_fmap_hold[i]   = DOF_FMAP_INVALID;
             s_fmap_age[i]    = 3u;
         }
@@ -691,8 +976,62 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
         }
         s_band_valid = 0u;
         s_pipe_bands = 0u;
+        s_fmap_params_dirty = 0u;
+        dof_gate_reset();
+        dof_dedup_reset();
         return;
     }
+
+    /* Stable mode v4: skip unchanged DFD snapshots (event-triggered DFD holds
+     * the same measurement for many ticks), then apply the tight global gate.
+     * A menu/band parameter change (s_fmap_params_dirty) must bypass the skip
+     * once so the cached band map is rebuilt with the new parameters even while
+     * the DFD snapshot is unchanged. */
+    uint8_t force_temporal = 0u;
+    if (s_stable_mode) {
+        if (s_fmap_params_dirty) {
+            s_same_run = 1u;
+            s_forced_done = 0u;
+        } else if (s_last_raw_valid &&
+            !dof_map_differs(s_fmap_raw, s_fmap_last_raw)) {
+            if (s_same_run < 255u)
+                ++s_same_run;
+            if (s_same_run < DOF_DEDUP_FRAMES || s_forced_done) {
+                ++s_dedup_skips;
+                if (s_band_valid)
+                    dof_draw_band_rects(vp_w, vp_h, alpha);
+                return;
+            }
+            s_same_run = (uint8_t)DOF_DEDUP_FRAMES;
+            s_forced_done = 1u;
+            dof_gate_reset();
+            /* Forced acceptance starts a fresh state: drop stale holds too so
+             * an invalid cell cannot resurface with an old-focus code. */
+            for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
+                s_fmap_hold[i] = DOF_FMAP_INVALID;
+                s_fmap_age[i]  = 3u;
+            }
+            force_temporal = 1u;
+        } else {
+            s_same_run = 1u;
+            s_forced_done = 0u;
+        }
+        uint32_t gate_focus = 0u;
+        uint16_t gate_focal = 0u;
+        if (dof_lens_focus_focal(&gate_focus, &gate_focal)) {
+            if (!dof_gate_accept(raw_med, gate_focus, gate_focal)) {
+                if (s_band_valid)
+                    dof_draw_band_rects(vp_w, vp_h, alpha);
+                return;
+            }
+            dof_store_last_raw(s_fmap_raw);
+            dof_cell_gate_apply(s_fmap_raw, gate_focus, gate_focal);
+        } else {
+            dof_gate_reset();
+            dof_store_last_raw(s_fmap_raw);
+        }
+    }
+    s_fmap_params_dirty = 0u;
 
     int32_t valid_cells = 0;
     for (int32_t r = 0; r < DOF_FMAP_H; ++r) {
@@ -716,6 +1055,8 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
                 s_fmap_smooth[i] = DOF_FMAP_INVALID;
                 s_fmap_prev[i]   = DOF_FMAP_INVALID;
                 s_fmap_h1[i]     = DOF_FMAP_INVALID;
+                s_fmap_h2[i]     = DOF_FMAP_INVALID;
+                s_fmap_h3[i]     = DOF_FMAP_INVALID;
                 s_fmap_age[i]    = 3u;
                 continue;
             }
@@ -725,7 +1066,44 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
                 s_fmap_age[i]  = 0u;
             }
 
-            if (!s_fmap_init ||
+            if (s_stable_mode) {
+                /* Stable mode: 5-frame trailing median. Two consecutive bad
+                 * samples (a 2-frame intrusion) can no longer outvote three
+                 * good ones; a real step is delayed one extra frame. */
+                if (force_temporal ||
+                    !s_fmap_init ||
+                    s_fmap_prev[i] == DOF_FMAP_INVALID ||
+                    s_fmap_h1[i] == DOF_FMAP_INVALID ||
+                    s_fmap_h2[i] == DOF_FMAP_INVALID ||
+                    s_fmap_h3[i] == DOF_FMAP_INVALID) {
+                    s_fmap_prev[i]   = m;
+                    s_fmap_h1[i]     = m;
+                    s_fmap_h2[i]     = m;
+                    s_fmap_h3[i]     = m;
+                    s_fmap_smooth[i] = m;
+                } else {
+                    uint8_t w[5];
+                    w[0] = m;
+                    w[1] = s_fmap_prev[i];
+                    w[2] = s_fmap_h1[i];
+                    w[3] = s_fmap_h2[i];
+                    w[4] = s_fmap_h3[i];
+                    for (uint32_t a = 1u; a < 5u; ++a) {
+                        uint8_t key = w[a];
+                        uint32_t b = a;
+                        while (b > 0u && w[b - 1u] > key) {
+                            w[b] = w[b - 1u];
+                            --b;
+                        }
+                        w[b] = key;
+                    }
+                    s_fmap_smooth[i] = w[2];
+                    s_fmap_prev[i]   = s_fmap_h1[i];
+                    s_fmap_h1[i]     = s_fmap_h2[i];
+                    s_fmap_h2[i]     = s_fmap_h3[i];
+                    s_fmap_h3[i]     = m;
+                }
+            } else if (!s_fmap_init ||
                 s_fmap_prev[i] == DOF_FMAP_INVALID ||
                 s_fmap_h1[i] == DOF_FMAP_INVALID) {
                 s_fmap_prev[i]   = m;
@@ -812,6 +1190,7 @@ static void dof_set_enabled(void *ctx, int32_t v) {
 static void dof_set_fmap_mode(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 0, 1);
     s_fmap_init = 0u;
+    s_fmap_params_dirty = 1u;
     s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
@@ -823,12 +1202,14 @@ static void dof_set_fmap_alpha(void *ctx, int32_t v) {
 
 static void dof_set_fmap_anchor(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 3, 15);
+    s_fmap_params_dirty = 1u;
     s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_set_fmap_tol(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 0, 4);
+    s_fmap_params_dirty = 1u;
     s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
@@ -836,13 +1217,21 @@ static void dof_set_fmap_tol(void *ctx, int32_t v) {
 static void dof_set_fmap_fine(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     s_fmap_init = 0u;
+    s_fmap_params_dirty = 1u;
     s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_set_fmap_dof(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
+    s_fmap_params_dirty = 1u;
     s_last_pipe_ms = 0u;
+    dof_refresh_panel();
+}
+
+static void dof_set_stable_mode(void *ctx, int32_t v) {
+    *(int32_t *)ctx = v ? 1 : 0;
+    dof_reset_temporal();
     dof_refresh_panel();
 }
 
@@ -881,7 +1270,11 @@ static int dof_on_register(const S5PluginCtx *ctx) {
     s_fmap_tol    = 1;
     s_fmap_fine   = 1;
     s_fmap_dof    = 1;
+    s_stable_mode = 0;
     s_fmap_init   = 0u;
+    s_fmap_params_dirty = 0u;
+    dof_gate_reset();
+    dof_dedup_reset();
     s_band_valid  = 0u;
     s_lv_active   = 0u;
     s_last_pipe_ms = 0u;
@@ -914,7 +1307,7 @@ static int dof_on_register(const S5PluginCtx *ctx) {
         return -10;
     }
 
-    static const S5UiItemSpec items[7] = {
+    static const S5UiItemSpec items[8] = {
         {
             .plugin_fourcc = FOURCC_DOFH, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
@@ -966,8 +1359,14 @@ static int dof_on_register(const S5PluginCtx *ctx) {
             .enum_labels = DOF_FMAP_DOF_LABELS, .enum_count = 2u,
             .ctx = &s_fmap_dof, .get_val = dof_get_i32, .set_val = dof_set_fmap_dof,
         },
+        {
+            .plugin_fourcc = FOURCC_DOFH, .item_id = 27u, .kind = S5_UI_TOGGLE,
+            .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+            .label = "稳定模式",
+            .ctx = &s_stable_mode, .get_val = dof_get_i32, .set_val = dof_set_stable_mode,
+        },
     };
-    for (uint32_t i = 0u; i < 7u; ++i) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0) {
             dof_on_deinit();
             return -11;

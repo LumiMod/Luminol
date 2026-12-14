@@ -288,6 +288,128 @@ def main() -> None:
             settle(2)
             print("[PASS] Test 12 (3-band fallback keeps bands 1/3/5): PASS!")
 
+            # 13. Stable mode (experimental): reject an unexplained global jump,
+            # accept after a second consistent frame, and accept a shift that
+            # matches the focus-distance telemetry immediately.
+            def uniform_map(code: int) -> bytes:
+                u = bytearray([0x1F]) * DFD_MAP_BYTES
+                for rr4 in range(30):
+                    for c4 in range(DFD_COLS):
+                        u[rr4 * 48 + DFD_CELL_OFF + c4 * 2] = code
+                        u[rr4 * 48 + DFD_CELL_OFF + c4 * 2 + 1] = code
+                return bytes(u)
+
+            VA_LENS_FOCUS = 0x08B46B54
+            VA_LENS_FOCAL = 0x08B46BD4
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
+            g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))  # 50.0 mm
+            set_stable_va = (base + elf_sym_offset(elf, "dof_set_stable_mode")) | 1
+            stable_va = base + elf_sym_offset(elf, "s_stable_mode")
+            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=stable_va, r1=1, lr=RET_TRAP)
+
+            write_dfd_map(uniform_map(8))
+            render()
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03 and g13 > b13 + 0.03, f"stable: green seed failed {(r13, g13, b13)}"
+            dedup_va = base + elf_sym_offset(elf, "s_dedup_skips")
+            dedup_after = struct.unpack("<I", g.rmem(dedup_va, 4))[0]
+            assert dedup_after == 1, f"stable: identical snapshot was not deduped ({dedup_after})"
+
+            # Unexplained global jump 8 -> 4 codes with focus unchanged: reject.
+            write_dfd_map(uniform_map(4))
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03, f"stable: unexplained jump was not held {(r13, g13, b13)}"
+            # Second consistent frame is accepted by the gate; the 5-frame
+            # temporal median needs two more frames to converge to the new code.
+            render()
+            render()
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert r13 > g13 + 0.03 and r13 > b13 + 0.03, f"stable: debounce did not accept {(r13, g13, b13)}"
+
+            # Focus halves (2000 -> 1000 mm): a +4.5 code shift is expected, so a
+            # +4 code map change (4 -> 8) is accepted by the gate on the first
+            # frame (the temporal median still needs one more frame to follow).
+            rej_va = base + elf_sym_offset(elf, "s_gate_rejected")
+            rej_before = struct.unpack("<I", g.rmem(rej_va, 4))[0]
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 1000))
+            write_dfd_map(uniform_map(8))
+            render()
+            rej_after = struct.unpack("<I", g.rmem(rej_va, 4))[0]
+            assert rej_after == rej_before, \
+                f"stable: focus-explained shift was rejected ({rej_before}->{rej_after})"
+            render()
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03, f"stable: focus-explained shift did not render {(r13, g13, b13)}"
+
+            # A menu/band parameter change must bypass snapshot dedup even when
+            # the DFD snapshot is unchanged (v4 cache-refresh fix).
+            set_anchor_va = (base + elf_sym_offset(elf, "dof_set_fmap_anchor")) | 1
+            anchor_va = base + elf_sym_offset(elf, "s_fmap_anchor")
+            vq.run_thumb(g, set_anchor_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=anchor_va, r1=12, lr=RET_TRAP)
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert r13 > g13 + 0.03 and r13 > b13 + 0.03, \
+                f"stable: anchor change did not refresh cached map {(r13, g13, b13)}"
+            vq.run_thumb(g, set_anchor_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=anchor_va, r1=8, lr=RET_TRAP)
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03 and g13 > b13 + 0.03, \
+                f"stable: anchor restore did not refresh cached map {(r13, g13, b13)}"
+
+            # Off again: the same kind of unexplained jump renders immediately.
+            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=stable_va, r1=0, lr=RET_TRAP)
+            write_dfd_map(uniform_map(1))
+            render()
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert r13 > g13 + 0.03, f"stable: off-state did not follow the map {(r13, g13, b13)}"
+            print("[PASS] Test 13 (stable mode gate + debounce + focus-predicted shift): PASS!")
+
+            # 14. Per-cell gate (stable mode v2): a local 5x5 block jump that the
+            # global median does not see is held for one frame, then confirmed.
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
+            g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))
+            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=stable_va, r1=1, lr=RET_TRAP)
+            write_dfd_map(uniform_map(8))
+            render()
+            render()
+            r14, g14, b14 = rgb_at(480, 300)
+            assert g14 > r14 + 0.03 and g14 > b14 + 0.03, f"per-cell: seed failed {(r14, g14, b14)}"
+            cell_rej_va = base + elf_sym_offset(elf, "s_cell_rejected")
+            cell_before = struct.unpack("<I", g.rmem(cell_rej_va, 4))[0]
+            mb2 = bytearray(uniform_map(8))
+            for rr5 in range(10, 20):          # source rows 5..9 (both raw rows)
+                for c5 in range(9, 14):        # source cols 9..13
+                    mb2[rr5 * 48 + DFD_CELL_OFF + c5 * 2] = 4
+                    mb2[rr5 * 48 + DFD_CELL_OFF + c5 * 2 + 1] = 4
+            write_dfd_map(bytes(mb2))
+            render()
+            r14, g14, b14 = rgb_at(480, 300)
+            assert g14 > r14 + 0.03, f"per-cell: block jump was not held {(r14, g14, b14)}"
+            cell_mid = struct.unpack("<I", g.rmem(cell_rej_va, 4))[0]
+            assert cell_mid > cell_before, "per-cell: no cell was rejected"
+            render()
+            render()
+            render()
+            r14, g14, b14 = rgb_at(480, 300)
+            assert r14 > g14 + 0.03 and r14 > b14 + 0.03, \
+                f"per-cell: block was not confirmed {(r14, g14, b14)}"
+            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=stable_va, r1=0, lr=RET_TRAP)
+            write_dfd_map(uniform_map(8))
+            render()
+            render()
+            print("[PASS] Test 14 (per-cell gate: local block held + confirmed): PASS!")
+
             # 9. Playback / dirty OSD gate -> zero draw.
             g.wmem(VA_VA_MODE, bytes([2]))
             pd_play, fd_play, _ = render()
