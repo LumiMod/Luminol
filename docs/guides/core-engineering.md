@@ -23,7 +23,7 @@
 ### 1.3 编译参数与强制 5 门禁流水线（`tools/build_devkit.py`）
 
 - **默认编译模式（VFPv4-D32 + NEONv2 `softfp`）** `[实机][反汇编]`：
-  - 实机验证（`neontst.c` 15/15 PASS）与原厂 RTOS 内核反汇编（`0x068E49E8..0x068E4A24` / `0x068F8E94..0x068F8EA4` / `0x068F9A10..0x068F9B80`）及官方固件本身（`03_program` 约 3.5 万条、`05_postboot1` 约 9.5 千条 VFP 指令）均证实：DC-S5 Cortex-A7 全程启用 **VFPv4-D32 + NEONv2 (`d0..d31` / `q0..q15`)**，**IRQ 抢占（`0x068F9A14`）**完整保存/恢复全部 `d0..d31 + FPSCR`，**主动任务切换（`0x068F8E98` / `0x068E4A0C`）**按 AAPCS 完整保存/恢复被调用者保存寄存器 **`d8..d31 + FPSCR`**（调用约定统一为 **`softfp`**，原厂 OpenVG `vgTranslate`/`vgScale`/`vgSetf` 均经 `r0..r3` 传浮点参数）。
+  - 历史实机 NEON/VFPv4-D32 15 项自测（15/15 PASS）与原厂 RTOS 内核反汇编（`0x068E49E8..0x068E4A24` / `0x068F8E94..0x068F8EA4` / `0x068F9A10..0x068F9B80`）及官方固件本身（`03_program` 约 3.5 万条、`05_postboot1` 约 9.5 千条 VFP 指令）均证实：DC-S5 Cortex-A7 全程启用 **VFPv4-D32 + NEONv2 (`d0..d31` / `q0..q15`)**，**IRQ 抢占（`0x068F9A14`）**完整保存/恢复全部 `d0..d31 + FPSCR`，**主动任务切换（`0x068F8E98` / `0x068E4A0C`）**按 AAPCS 完整保存/恢复被调用者保存寄存器 **`d8..d31 + FPSCR`**（调用约定统一为 **`softfp`**，原厂 OpenVG `vgTranslate`/`vgScale`/`vgSetf` 均经 `r0..r3` 传浮点参数）。
   - Core (`S5_DK.BIN`) 与全部 `.s5p` 插件默认直接启用硬件 FPU/NEON（无需 `/* S5_ALLOW_NEON */` 注释标记）：
     ```text
     arm-none-eabi-gcc -mcpu=cortex-a7 -mfpu=neon-vfpv4 -mthumb -mfloat-abi=softfp -mno-unaligned-access \
@@ -132,7 +132,7 @@
   - `s_kv = api->kv_open_self();` 自动按 `LIST.TXT` 规范化插件名（去 `.s5p` 转小写）分配隔离命名空间，跨插件零越权。
   - 支持 `i32 / u32 / i64 / str / blob`（单值上限 `1024 B`，单插件配额 `4 KB`，全局静态池 `16 KB`），同时自动托管勾选 `S5_UI_FLAG_PERSIST` 的 UI 控件（键名 `_ui.<item_id>`）。
   - 写入为**纯同步 `api->kv_flush()`**（切忌后台异步落盘），交替写入旧槽防断电损坏。
-  - **策略 A 自动清理**：从 `LIST.TXT` 移除/注释的插件，下次开机 `s5_kv_prune_disabled()` 自动同步双刷 A/B 两槽实现磁盘 **0 字节残留**；列表内但临时 CRC 损坏的插件数据会被安全保留。
+  - **停用配置持久化保留**：关闭插件或从 `LIST.TXT` 注释/移除时，开机不再自动清零其 KV 命名空间（`S5_KV_MAX_MODS = 33`），以便用户后续在「全局设置 → 插件管理」重新启用时无损恢复配置。
 
 ### 3.5 Core 托管动态 DRAM 堆（`s5_heap`：官方 1.75 GiB 批发 + PB3 兜底） `[反汇编][QEMU][实机]`
 
@@ -211,10 +211,14 @@
 
 ### 5.2 无串口实机排障与 QEMU 反“循环自证”方法论
 
-- **实机三层诊断日志**：
-  1. **`A:\S5_DK.LOG`**：Stage-2 启动自检、驱动槽位、已加载插件数、Hook 数、UI/`postboot1` 状态、热启次数 `bt=` 与关机清理标记 `po=1`。
-  2. **`A:\S5_UI.LOG`**（非渲染上下文节流导出）：EGL Surface/视口 (`0x0B352DE8`)、矩阵、按键包及 24 条时间戳事件环（`ETRM/EDST/GINI/GCTX/GERR/VGER/SKIP/COVF/PB1H`）。
-  3. **持久 RAM 环形黑匣子 `0x07202040`**（4 KB, `"S5LG"`）：崩溃/重启后不断电保留，配合 `S5BootGuard`（连续异常重启 2 次自动进入 `safe_mode` 退回原厂）。
+- **实机统一调试日志体系（全局开关默认关闭）**：
+  - **唯一开关入口**：**「全局设置 → 配置管理 → 调试日志」**（`item_id = 0xF005`，KV `__core__/_ui.61445` 持久化，默认 **关闭 `0`**；「恢复默认设置」始终强制复位为 `0`）。Core 在 `s5_kv_init()` 之后、插件加载之前即调用 `s5_log_load_cfg()` 预加载该开关，确保启动期日志同样严格受控。
+  - **Core/SDK 日志宏（`sdk/include/s5_sdk.h`）**：统一使用 `S5_LOG_ENABLED()`、`S5_LOG(msg)`、`S5_LOG_BLOCK({ ... })`、`S5_LOG_FLUSH()`；`s5_log_str()` 与 `s5_log_flush_sd()` 内部亦内置二次门禁，关闭时零格式化开销、零 RAM/SD 写入。
+  - **两级统一落点（严禁散落多文件）**：
+    1. **持久 RAM 环形黑匣子 `0x07202040`**（4 KiB, `"S5LG"`，单次上限 `256 B`）：仅在开关开启时记录 Core / SDK / 全插件日志，热重启不丢失，配合 `S5BootGuard` 熔断排障。
+    2. **单一统一 SD 日志文件 `A:\S5_DK.LOG`**（回退 `B:\S5_DK.LOG`，由 `s5_log_flush_sd()` 8 KiB 临时堆缓冲一次性写出）：整合 **Core 启动遥测头**（`S5_CORE_V3_UI_OK` / `bt=` / `po=` / `plg=` / `hk=` / `ui=` / `rst=` / `fpc=`）、**UI 诊断段**（`=== S5_UI_DIAG ===`，合并原 `S5_UI.LOG` 的 EGL/FDL/按键/24 事件环）与 **全量环形日志段**（`=== S5_RING_LOG ===`，合并原 `VPAT.LOG` / `LUT17.LOG` / `BURST.LOG` / `NEON.LOG` / `NEONPB3.LOG` 等全部插件日志）。
+  - **USB 与网络日志同步受控**：关闭调试日志时，USB DevLink `OP_LOG_READ (0x9D03)` 直接返回 `0x200F` (`ACCESS_DENIED`) 且 `PING.ring_log_seq=0`；`netssh` 的 `log` / `log_file` / `log_clear` 命令拒绝执行并提示开启全局调试开关；`s5_net` / `lumixlab` / `netssh` 全部内部日志静默。
+  - **TODO（待后续重刷底座时处理）**：CPU3 Linux 内核模块 `linux/s5_sae.c` 中的 28 处 `printk` 仅输出至 CPU3 Linux 内存 `dmesg`（不写 SD 卡、不写 RTOS 环形缓冲）；由于修改 `s5_sae.ko` 需重新打包并刷写 `DEVKIT_NET` 底座 `[30] rootfs1` 分区，暂未改动。后续重构底座时可在 `0x87A00000` SHM 头中新增 `debug_log_en` 标志位，由 `s5_net` 同步给 `s5netd` / `s5_sae.ko` 实现跨核联控。
 - **QEMU 防“循环自证”原则** `[实机][QEMU]`：
   - 绝不可由测试脚本自编 Mock 规则去验证自己写的代码（历史上曾因此掩盖 `0x0401 -> 0xA403`、FAT32 8.3 `0xA402`、按键掩码错位、LCD `960×640` 裁切四大实机 Bug）。
   - 凡涉及硬件/固件契约的桩（`fs_open`、按键包、显示视口、DMP 128B 对齐、Safe-To-Flash 门禁），必须严格按官方固件反汇编逻辑建模，并尽可能直接实跑从发布镜像解密出的原厂机器码。

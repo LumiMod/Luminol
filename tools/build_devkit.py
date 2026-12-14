@@ -416,7 +416,8 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
+        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "hrexp", "sfx", "flash", "timelapse",
+        "shutoff", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -533,6 +534,34 @@ def main() -> None:
         "-lm", "-o", str(hdrgm_exe),
     ], check=True)
     subprocess.run([str(hdrgm_exe)], check=True)
+    plgmgr_srcs = [
+        *host_test_srcs[:-1],
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c"),
+        str(DEVKIT_ROOT / "tests" / "test_plugin_mgr.c"),
+    ]
+    plgmgr_exe = build_dir / _exe("test_plugin_mgr")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        *host_includes,
+        *plgmgr_srcs,
+        "-o", str(plgmgr_exe),
+    ], check=True)
+    subprocess.run([str(plgmgr_exe)], check=True)
+    timelapse_test_src = str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c")
+    timelapse_exe = build_dir / _exe("test_timelapse_ae")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        timelapse_test_src, "-o", str(timelapse_exe),
+    ], check=True)
+    subprocess.run([str(timelapse_exe)], check=True)
+    nroff_test_src = str(DEVKIT_ROOT / "tests" / "test_nroff_core.c")
+    nroff_exe = build_dir / _exe("test_nroff_core")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        "-I", str(DEVKIT_ROOT / "plugins"),
+        nroff_test_src, "-o", str(nroff_exe),
+    ], check=True)
+    subprocess.run([str(nroff_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -544,6 +573,15 @@ def main() -> None:
             "-o", str(host_san_exe),
         ], check=True)
         subprocess.run([str(host_san_exe)], check=True)
+        plgmgr_san_exe = build_dir / _exe("test_plugin_mgr_san")
+        subprocess.run([
+            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            *host_includes,
+            *plgmgr_srcs,
+            "-o", str(plgmgr_san_exe),
+        ], check=True)
+        subprocess.run([str(plgmgr_san_exe)], check=True)
         hdrgm_san_exe = build_dir / _exe("test_hdrgm_san")
         subprocess.run([
             "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
@@ -553,6 +591,21 @@ def main() -> None:
             "-lm", "-o", str(hdrgm_san_exe),
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
+        timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            timelapse_test_src, "-o", str(timelapse_san_exe),
+        ], check=True)
+        subprocess.run([str(timelapse_san_exe)], check=True)
+        nroff_san_exe = build_dir / _exe("test_nroff_core_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            "-I", str(DEVKIT_ROOT / "plugins"),
+            nroff_test_src, "-o", str(nroff_san_exe),
+        ], check=True)
+        subprocess.run([str(nroff_san_exe)], check=True)
 
     internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
     legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
@@ -642,6 +695,7 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
+            "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
@@ -652,7 +706,7 @@ def main() -> None:
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# hrexp.s5p\n"
             "# lidareye.s5p\n"
-            "# neontst.s5p\n"
+            "# Video NR/sharpening (0%) is a built-in v_patch.s5p menu switch; restart to apply.\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
 
@@ -676,6 +730,7 @@ def main() -> None:
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
                     "s5_net_set_enabled", "s5_net_poll",
+                    "s5_log_is_enabled", "s5_log_set_enabled", "s5_log_flush_sd",
                 )
                 if k in mod_syms
             },
@@ -814,7 +869,8 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix",
+            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "hrexp", "sfx", "flash", "timelapse",
+            "shutoff", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:

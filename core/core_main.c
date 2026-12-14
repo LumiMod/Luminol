@@ -44,7 +44,7 @@ static void core_cold_reboot(void);
  * ============================================================================ */
 
 static const S5SysSvc g_svc_sys = {
-    .version          = 1u,
+    .version          = 2u,
     .struct_size      = (uint32_t)sizeof(S5SysSvc),
     .dcache_clean     = s5_dcache_clean,
     .dcache_clean_inv = s5_dcache_clean_inv,
@@ -55,6 +55,8 @@ static const S5SysSvc g_svc_sys = {
     .trace_push       = s5_plugin_trace_push,
     .fw_sha256        = s5_fw_sha256,
     .hw_cold_reboot   = core_cold_reboot,
+    .log_is_enabled   = s5_log_is_enabled,
+    .log_flush        = s5_log_flush_sd,
 };
 
 static const S5SchedSvc g_svc_sched = {
@@ -222,7 +224,7 @@ static const S5BtSvc g_svc_bt = {
 
 static void core_register_services(void) {
     s5_service_init();
-    (void)s5_service_register(S5_SVC_SYS,   1u, &g_svc_sys);
+    (void)s5_service_register(S5_SVC_SYS,   g_svc_sys.version, &g_svc_sys);
     (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
     (void)s5_service_register(S5_SVC_HOOK,  1u, &g_svc_hook);
     (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
@@ -254,6 +256,7 @@ static void core_pre_power_off_flush(void) {
     if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
         return;
     s5_devlink_flush_pre_poweroff();
+    s5_ui_flush_pre_poweroff();
     if (g_kv_state.initialized && g_kv_state.dirty)
         (void)s5_kv_flush();
     s5_net_prepare_shutdown();
@@ -277,7 +280,9 @@ static void core_hook_power_off(void) {
     void (*orig_tramp)(void) = s_next_power_off;
     if (__sync_lock_test_and_set(&s_powering_off, 1u) == 0u) {
         uint32_t t0 = s5_sys_tick_ms();
-        s5_log_str("[core] pwr_off -> unload for warm-boot reload\n");
+        S5_LOG("[core] pwr_off -> unload for warm-boot reload\n");
+        /* Block SD log flushes BEFORE heap/UI teardown (pure-RAM ring log remains active for [prof] pwr_off=) */
+        s5_log_disable_sd();
         s5_net_prepare_shutdown();
         s5_sched_shutdown_poweroff();
         s5_devlink_shutdown_poweroff();
@@ -297,12 +302,15 @@ static void core_hook_power_off(void) {
         s_next_pre_poff_a = 0;
         s_next_pre_poff_b = 0;
 
-        char pline[48];
-        uint32_t ppos = 0u;
-        s5_fmt_str(pline, &ppos, sizeof(pline), "[prof] pwr_off=");
-        s5_fmt_u32(pline, &ppos, sizeof(pline), s5_sys_tick_ms() - t0);
-        s5_fmt_str(pline, &ppos, sizeof(pline), "ms\n");
-        s5_log_str(pline);
+        S5_LOG_BLOCK({
+            char pline[48];
+            uint32_t ppos = 0u;
+            s5_fmt_str(pline, &ppos, sizeof(pline), "[prof] pwr_off=");
+            s5_fmt_u32(pline, &ppos, sizeof(pline), s5_sys_tick_ms() - t0);
+            s5_fmt_str(pline, &ppos, sizeof(pline), "ms\n");
+            s5_log_str(pline);
+        });
+        s5_log_shutdown_poweroff();
 
         volatile S5BootstrapEnv *env = s_boot_env
             ? s_boot_env
@@ -332,6 +340,7 @@ int core_shutdown(void) {
     s5_photo_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
+    s5_log_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -344,8 +353,9 @@ int core_shutdown(void) {
 
 static void core_cold_reboot(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
-    s5_log_str("[core] cold_reboot requested\n");
+    S5_LOG("[core] cold_reboot requested\n");
     (void)s5_ui_cfg_save();
+    s5_ui_flush_pre_poweroff();
     (void)s5_kv_flush();
     s5_devlink_flush_pre_poweroff();
     s5_net_prepare_shutdown();
@@ -359,6 +369,7 @@ static void core_cold_reboot(void) {
     s5_photo_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
+    s5_log_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -405,49 +416,54 @@ static int core_va_readable(uint32_t va) {
 }
 #endif
 
-static void core_write_diag_log(volatile S5BootstrapEnv *env) {
-    char log[224];
-    uint32_t pos = 0u;
+static uint32_t core_rd32_half(uint32_t va) {
+    const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)va;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+}
+
+static void core_format_diag_header(char *log, uint32_t *pos, uint32_t cap) {
+    if (!log || !pos || cap == 0u) return;
+    volatile S5BootstrapEnv *env = s_boot_env
+        ? s_boot_env
+        : (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     uint32_t boots = (bg->magic == S5_BOOT_GUARD_MAGIC) ? bg->total_boots : 0u;
-    core_append_str(log, &pos, sizeof(log), "S5_CORE_V3_UI_OK\n");
-    core_append_str(log, &pos, sizeof(log), "drv=");
-    log[pos++] = (env->drive_idx == 0u) ? 'A' : 'B';
-    core_append_str(log, &pos, sizeof(log), " bt=");
-    core_append_hex8(log, &pos, sizeof(log), boots);
-    core_append_str(log, &pos, sizeof(log), " po=");
-    log[pos++] = (s_hk_power_off != S5_HOOK_INVALID_ID) ? '1' : '0';
-    core_append_str(log, &pos, sizeof(log), " plg=");
-    core_append_hex8(log, &pos, sizeof(log), (uint32_t)g_core_state.plugins_loaded);
-    core_append_str(log, &pos, sizeof(log), " hk=");
-    core_append_hex8(log, &pos, sizeof(log), s5_hook_active_count());
-    core_append_str(log, &pos, sizeof(log), " ui=");
-    core_append_hex8(log, &pos, sizeof(log), g_ui_state.total_item_count);
-    core_append_str(log, &pos, sizeof(log), " pb1=");
-    core_append_hex8(log, &pos, sizeof(log), *(const volatile uint32_t *)(uintptr_t)0x073636F2u);
-    core_append_str(log, &pos, sizeof(log), " om=");
-    core_append_hex8(log, &pos, sizeof(log), *(const volatile uint32_t *)(uintptr_t)0x0685942Au);
+    uint32_t drv   = (env && env->magic == S5_DK_ENV_MAGIC) ? env->drive_idx : 0u;
+    core_append_str(log, pos, cap, "S5_CORE_V3_UI_OK\n");
+    core_append_str(log, pos, cap, "drv=");
+    core_append_str(log, pos, cap, (drv == 0u) ? "A" : "B");
+    core_append_str(log, pos, cap, " bt=");
+    core_append_hex8(log, pos, cap, boots);
+    core_append_str(log, pos, cap, " po=");
+    core_append_str(log, pos, cap, (s_hk_power_off != S5_HOOK_INVALID_ID) ? "1" : "0");
+    core_append_str(log, pos, cap, " plg=");
+    core_append_hex8(log, pos, cap, (uint32_t)g_core_state.plugins_loaded);
+    core_append_str(log, pos, cap, " hk=");
+    core_append_hex8(log, pos, cap, s5_hook_active_count());
+    core_append_str(log, pos, cap, " ui=");
+    core_append_hex8(log, pos, cap, g_ui_state.total_item_count);
+    core_append_str(log, pos, cap, " pb1=");
+    core_append_hex8(log, pos, cap, core_rd32_half(0x073636F2u));
+    core_append_str(log, pos, cap, " om=");
+    core_append_hex8(log, pos, cap, core_rd32_half(0x0685942Au));
 #ifndef S5_HOST_TEST
     /* Read-only boot-chain crash/AON telemetry (0x7C0151F4 flags/DFSR, 0x7C015200 Fault PC),
      * guarded by ARMv7 ATS1CPR so minimal L2 QEMU page tables without 0x7Cxxxxxx never abort. */
     if (core_va_readable(0x7C0151F4u) && core_va_readable(0x7C015200u)) {
         uint32_t rst_fl = *(const volatile uint32_t *)(uintptr_t)0x7C0151F4u;
         uint32_t flt_pc = *(const volatile uint32_t *)(uintptr_t)0x7C015200u;
-        core_append_str(log, &pos, sizeof(log), " rst=");
-        core_append_hex8(log, &pos, sizeof(log), rst_fl);
-        core_append_str(log, &pos, sizeof(log), " fpc=");
-        core_append_hex8(log, &pos, sizeof(log), flt_pc);
+        core_append_str(log, pos, cap, " rst=");
+        core_append_hex8(log, pos, cap, rst_fl);
+        core_append_str(log, pos, cap, " fpc=");
+        core_append_hex8(log, pos, cap, flt_pc);
     }
 #endif
-    core_append_str(log, &pos, sizeof(log), "\n");
-    const char *lp = (env->drive_idx == 0u) ? "A:\\S5_DK.LOG" : "B:\\S5_DK.LOG";
-    (void)s5_file_write_all(lp, log, pos);
+    core_append_str(log, pos, cap, "\n");
 }
 
 static void core_deferred_diag_log(void *ctx) {
-    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)ctx;
-    if (env)
-        core_write_diag_log(env);
+    (void)ctx;
+    S5_LOG_FLUSH();
 }
 
 __attribute__((section(".text.s5_devkit_main")))
@@ -466,7 +482,22 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s_next_pre_poff_a = 0;
     s_next_pre_poff_b = 0;
 
-    {
+    s5_log_set_enabled(0);
+    s5_log_set_boot_drive(env->drive_idx);
+    s5_log_register_header_cb(core_format_diag_header);
+
+    s5_hook_init();
+    s5_heap_init();
+    s5_ui_init();
+    uint32_t t_kv0 = s5_sys_tick_ms();
+    s5_kv_init(env->drive_idx);
+    uint32_t ms_kv = s5_sys_tick_ms() - t_kv0;
+
+    /* Preload persisted Global Settings -> Debug Log switch BEFORE early Core/plugin logs */
+    s5_log_load_cfg();
+    s5_heap_log_init_status();
+
+    S5_LOG_BLOCK({
         volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
         uint32_t boots = (bg->magic == S5_BOOT_GUARD_MAGIC) ? bg->total_boots : 0u;
         char hdr[80];
@@ -484,14 +515,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
         s5_fmt_str(hdr, &p, sizeof(hdr), " drv=");
         s5_fmt_str(hdr, &p, sizeof(hdr), (env->drive_idx == 0u) ? "A\n" : "B\n");
         s5_log_str(hdr);
-    }
-
-    s5_hook_init();
-    s5_heap_init();
-    s5_ui_init();
-    uint32_t t_kv0 = s5_sys_tick_ms();
-    s5_kv_init(env->drive_idx);
-    uint32_t ms_kv = s5_sys_tick_ms() - t_kv0;
+    });
 
     uint32_t t_sub0 = s5_sys_tick_ms();
     s5_photo_init();
@@ -544,14 +568,16 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     g_core_state.ui_page_count = g_ui_state.page_count;
     g_core_state.ui_hud_count  = g_ui_state.hud_count;
 
-    /* Defer A:\S5_DK.LOG SD write off the boot critical path onto s5_sched (PRIO_LOW) */
+    /* Defer unified A:\S5_DK.LOG SD write off the boot critical path onto s5_sched (PRIO_LOW) */
     uint32_t t_log0 = s5_sys_tick_ms();
-    if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, core_deferred_diag_log, (void *)(uintptr_t)env) != S5_OK)
-        core_write_diag_log(env);
+    if (S5_LOG_ENABLED()) {
+        if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, core_deferred_diag_log, 0) != S5_OK)
+            S5_LOG_FLUSH();
+    }
     uint32_t ms_log = s5_sys_tick_ms() - t_log0;
     uint32_t ms_tot = s5_sys_tick_ms() - t_entry;
 
-    {
+    S5_LOG_BLOCK({
         char line[112];
         uint32_t p = 0u;
         s5_fmt_str(line, &p, sizeof(line), "[prof] core kv=");
@@ -570,8 +596,8 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
         s5_fmt_u32(line, &p, sizeof(line), ms_tot);
         s5_fmt_str(line, &p, sizeof(line), "ms\n");
         s5_log_str(line);
-    }
+    });
 
-    s5_log_str("[core_v3+ui] ready\n");
+    S5_LOG("[core_v3+ui] ready\n");
     return 0;
 }

@@ -155,14 +155,14 @@ static int be_file_close(void *ctx, uint32_t fd) {
 
 static void be_on_reboot(void *ctx) {
     (void)ctx;
-    s_api->log_str("[netssh] executing safe cold reboot\n");
+    S5_API_LOG(s_api, "[netssh] executing safe cold reboot\n");
     s_api->yield_ms(200u);
     s_api->hw_cold_reboot();
 }
 
 static void be_log_str(void *ctx, const char *msg) {
     (void)ctx;
-    s_api->log_str(msg);
+    S5_API_LOG(s_api, msg);
 }
 
 static int be_exec_ext(void *ctx, SshServer *srv, const char *verb, const char *arg, int from_shell) {
@@ -507,7 +507,7 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     if (s_net_enable) netssh_apply_state();
 
     api->trace_push('N');
-    api->log_str("[netssh] init ok\n");
+    S5_API_LOG(api, "[netssh] init ok\n");
     return 0;
 }
 

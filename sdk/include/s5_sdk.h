@@ -64,8 +64,34 @@ s5_key_t s5_decode_phys_key(const uint32_t *pkt);
 uint32_t s5_sys_tick_ms(void);
 void     s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s);
 void     s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v);
+#define S5_UI_ITEM_DEBUG_LOG  0xF005u
+#define S5_KV_KEY_DEBUG_LOG   "_ui.61445"
+
+typedef void (*s5_log_section_fn)(char *buf, uint32_t *pos, uint32_t cap);
+
+int      s5_log_is_enabled(void);
+void     s5_log_set_enabled(int enabled);
+void     s5_log_load_cfg(void);
+void     s5_log_set_boot_drive(uint32_t drive_idx);
+uint32_t s5_log_get_boot_drive(void);
+void     s5_log_register_header_cb(s5_log_section_fn fn);
+void     s5_log_register_ui_cb(s5_log_section_fn fn);
 void     s5_log_str(const char *msg);
+/* Flush unified A:\S5_DK.LOG (fallback B:\S5_DK.LOG).
+ * Task-context ONLY: acquires heap/FS locks & performs SD I/O; NEVER call from ISR or dram_sleep/POWER_OFF! */
+int      s5_log_flush_sd(void);
+void     s5_log_disable_sd(void);
+void     s5_log_drain_flushes(void);
+void     s5_log_shutdown(void);
+void     s5_log_shutdown_poweroff(void);
 uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
+void     s5_heap_log_init_status(void);
+
+/* Unified Core/SDK debug log macros (zero-overhead short-circuit when Global Settings -> Debug Log is OFF) */
+#define S5_LOG_ENABLED()       (s5_log_is_enabled() != 0)
+#define S5_LOG(msg)            do { if (S5_LOG_ENABLED()) s5_log_str((msg)); } while (0)
+#define S5_LOG_BLOCK(...)      do { if (S5_LOG_ENABLED()) { __VA_ARGS__ } } while (0)
+#define S5_LOG_FLUSH()         do { if (S5_LOG_ENABLED()) (void)s5_log_flush_sd(); } while (0)
 uint32_t s5_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len);
 uint32_t s5_crc32_fast(const uint8_t *buf, uint32_t len);
 

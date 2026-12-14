@@ -219,7 +219,7 @@ def main() -> None:
     binary = (args.mods_dir / NAME).read_bytes()
     plugin_files = [path.name for path in args.mods_dir.glob("*.s5p")]
     assert NAME not in parse_list_txt((args.mods_dir / "LIST.TXT").read_text(encoding="utf-8"))
-    assert NAME not in parse_list_txt(build_list_txt(plugin_files, enable_sfx=False, enable_neon=False))
+    assert NAME not in parse_list_txt(build_list_txt(plugin_files, enable_sfx=False))
     manifest = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     addresses = {name: int(address, 16) for name, address in manifest["exported_symbols"].items()}
     sd = {

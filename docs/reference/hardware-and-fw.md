@@ -37,7 +37,7 @@ flowchart TB
 ### 1.1 主应用处理器（SoC：`panasonic,pvc03v`）
 - **CPU 核心** `[反汇编][实机]`：4 核 **ARMv7-A Cortex-A7 r0p2**（`MPIDR = 0x80000000..0x80000003`，SVC 模式启动；Linux 预设 BogoMIPS `1242.72`，`lpj=6213632`）。
 - **SIMD / 浮点实测硬件能力** `[实机][反汇编]`：
-  - 实机 `neontst.c` 15/15 全通过，读出协处理器寄存器：`CPACR = 0x00F00000`、`FPEXC = 0x40000000`、`FPSID = 0x41023072`、`MVFR0 = 0x10110222`、`MVFR1 = 0x11111111`。
+  - 历史实机 NEON/VFPv4-D32 15 项自测全通过，读出协处理器寄存器：`CPACR = 0x00F00000`、`FPEXC = 0x40000000`、`FPSID = 0x41023072`、`MVFR0 = 0x10110222`、`MVFR1 = 0x11111111`。
   - 确认具备完整 **VFPv4-D32（`d0..d31` / `q0..q15`）+ NEONv2 + `VFMA.F32`**；RTOS 内核（`0x068E4684..0x068F9CFC`）在 **IRQ 抢占（`0x068F9A14`）** 时完整保存/恢复全部 `d0..d31 + FPSCR`，而在 **主动任务切换（`0x068F8E98` / `0x068E4A0C`）** 时按 AAPCS 仅保存/恢复被调用者保存寄存器 **`d8..d31 + FPSCR`**（`d0..d7` 属 caller-saved，不可假定跨越阻塞 OSAL 调用保持不变）。
 - **非对称 3+1 多核分工** `[反汇编][QEMU]`：
   - **CPU0 / CPU1 / CPU2**：运行松下原生 **μITRON 兼容 RTOS**（`03_program.bin` + `postboot1~5`），独占传感器/ISP、SDIO、NAND、USB、音频、OpenVG UI 与快门控制。

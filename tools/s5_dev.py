@@ -40,6 +40,7 @@ PTP_TYPE_RESP = 3
 
 PTP_OP_OPEN_SESSION = 0x1002
 PTP_RC_OK = 0x2001
+PTP_RC_ACCESS_DENIED = 0x200F
 PTP_RC_DEVICE_BUSY = 0x2019
 PTP_RC_INVALID_PARAM = 0x201D
 PTP_RC_SESSION_ALREADY_OPEN = 0x201E
@@ -130,8 +131,6 @@ UI_KEY_MAP = {
 LOG_SRC_MAP = {
     "ring": 0,
     "dk": 1,
-    "ui": 2,
-    "cave": 3,
 }
 
 
@@ -589,7 +588,14 @@ def cmd_unload(ptp: S5PtpClient, args: argparse.Namespace) -> None:
 def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     src_id = LOG_SRC_MAP[args.src]
     if not args.follow:
-        _, _, data = ptp.transact(OP_LOG_READ, (src_id,), expect_data_in=True)
+        try:
+            _, _, data = ptp.transact(OP_LOG_READ, (src_id,), expect_data_in=True)
+        except PtpError as exc:
+            if exc.rc == PTP_RC_ACCESS_DENIED:
+                raise SystemExit(
+                    "[BLOCKED] Camera debug log is OFF. Enable '全局设置 -> 配置管理 -> 调试日志' first."
+                ) from exc
+            raise
         sys.stdout.write(data.decode("utf-8", "replace"))
         if data and not data.endswith(b"\n"):
             sys.stdout.write("\n")
@@ -601,7 +607,14 @@ def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     print("[devlink] Following live camera ring log (Ctrl-C to stop)...", file=sys.stderr)
     try:
         while True:
-            _, _, data = ptp.transact(OP_LOG_READ, (0,), expect_data_in=True)
+            try:
+                _, _, data = ptp.transact(OP_LOG_READ, (0,), expect_data_in=True)
+            except PtpError as exc:
+                if exc.rc == PTP_RC_ACCESS_DENIED:
+                    raise SystemExit(
+                        "[BLOCKED] Camera debug log is OFF. Enable '全局设置 -> 配置管理 -> 调试日志' first."
+                    ) from exc
+                raise
             text = data.decode("utf-8", "replace")
             if text != last_text:
                 if last_text and text.startswith(last_text):

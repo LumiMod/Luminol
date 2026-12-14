@@ -299,6 +299,7 @@ def main() -> None:
         # ======================================================================
         sd: dict[str, bytes] = {
             "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
+            "A:\\S5_UD_A.BIN":      vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT":   b"netssh.s5p\n",
             "A:\\MODS\\netssh.s5p": netssh_bin.read_bytes(),
             "A:\\TESTDL.BIN":       dl_fixture,
@@ -508,11 +509,19 @@ def main() -> None:
             r_un, o_un, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["patch_undo all"], ssh_env, cid=3)
             assert r_un == 0 and b"restored 2" in o_un and g.rmem(0x08D10000, 2048) == mem_fix, f"patch_undo: {r_un} {o_un!r}"
 
-            # 4) Persistent ring log (`log`), SD log (`log_file dk`), streaming `sha256`, `toast`, `ui`, `status`
+            # 4) Persistent ring log (`log`), unified SD log (`log_file dk`), legacy per-plugin reject, Debug-OFF gate, `crc32`, `toast`, `status`
             r_lg, o_lg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log"], ssh_env, cid=0)
             assert r_lg == 0 and b"[netssh] init ok" in o_lg, f"log: {r_lg} {o_lg!r}"
             r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
             assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
+            r_lfb, _, e_lfb = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file ui"], ssh_env, cid=1)
+            assert r_lfb != 0 and b"unified in S5_DK.LOG" in e_lfb, f"expected legacy log_file ui reject: {r_lfb} {e_lfb!r}"
+            assert "s5_log_set_enabled" in exp, "Missing s5_log_set_enabled export in mod_manifest.json!"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+            for cmd_off in ("log", "log_file dk", "log_clear"):
+                r_off, _, e_off = run_ssh_with_qemu_bridge(g, pump_tick, [cmd_off], ssh_env, cid=0)
+                assert r_off != 0 and b"debug log disabled" in e_off, f"{cmd_off} should fail when OFF: {r_off} {e_off!r}"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             exp_dl_crc = f"0x{zlib.crc32(dl_fixture) & 0xFFFFFFFF:08X}".encode()
             r_sh, o_sh, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"crc32 A:\TESTDL.BIN"], ssh_env, cid=2)
             assert r_sh == 0 and exp_dl_crc in o_sh and b"size=4096" in o_sh, f"crc32: {r_sh} {o_sh!r}"

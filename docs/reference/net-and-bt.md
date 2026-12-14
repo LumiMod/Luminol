@@ -111,7 +111,8 @@ flowchart LR
   - **相机参数与控制**：`cam_info`（固件 BCD、RTOS 运行时间、RTC 时钟、照片格调 28 项真表、实时 LUT 槽位/LCD/HDMI 辅助、系统频率、驱动拨盘 ADC、语言、更新菜单门控、电池/手柄/AC 10-bit 原始 SAR ADC、快门计数、镜头强刷/高容标志与 SD 卡容量/速度模式）、`cam_set`（实时调整 `photo_style / lut_slot / va_lcd / va_hdmi / sys_freq`）、`toast`（在相机 LCD 弹出提示条）、`ui`（查询/打开/关闭 Luminol 控制中心）、`beep`（触发原生 0..27 提示音）、`kv_flush`（立刻落盘 A/B KV 存储）。
   - **内存读取与红线保护热补丁**：`mem_read`（别名 `hexdump`，1..4096 B 十六进制+ASCII 转储，地址上限安全封顶至 `0xFFFE0000`）、`peek`（8/16/32 位对齐单值读取）、`mem_dump`（1 B..1 MiB 原始二进制流式导出）、`patch` / `poke`（支持 1..64 B 写入，强制经由 **55 区间 Safe-Updater/Ch4 硬件红线防火墙**，同时规范化 High-VA `0x80..0xBF` 别名防绕过，并硬拦截 Luminol 核心/插件竞技场 / BootEnv / BootGuard / 活体 `s5_net` SHM / `20_osdover`；写入前自动备份原字节至 32 槽回滚表，写后自动维护原子代码写入 + `dcache_clean` + High-VA 低别名 `dcache_clean_inv` + 代码区含 `09_postboot5` `icache_sync_smp`）、`patch_list`、`patch_undo <id|all>`（逆序原子恢复并同步缓存）。
   - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 Arena 2（`0x070DD000..0x07267000`）/ BootEnv / DevKit / SHM / 堆 / 红线地址；探针计数与序号均采用原子递增。
-  - **日志诊断**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk|ui|lut|neon]`（快捷读取 SD 卡诊断日志，自动 `A:\ -> B:\` 回退）。
+  - **日志诊断（受全局「调试日志」开关管控）**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk]`（读取单一统一 SD 诊断日志 `A:\S5_DK.LOG`，自动 `A:\ -> B:\` 回退；全局调试日志关闭时 `log`/`log_file`/`log_clear` 统一拒绝并提示开启）。
+  - **TODO（CPU3 Linux `s5_sae.ko` `printk`）**：`linux/s5_sae.c` 内 28 处 `printk` 仅输出至 CPU3 Linux 内存 `dmesg`（不写 SD 卡），由于修改需重刷 `DEVKIT_NET` 底座 `[30] rootfs1` 分区暂未接入全局开关，计划在后续底座升级时通过 `0x87A00000` SHM 标志位联控。
 - **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络调试」，提供「网络层总开关」「调试服务(明文)」「服务端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
 
 ### 2.4 其他插件如何复用 `s5_net` 通用网络层（TCP + UDP / KCP 就绪）

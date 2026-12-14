@@ -547,12 +547,12 @@ static int diso_on_register(const S5PluginCtx *ctx) {
             if (s_hk_poff_s6   != S5_HOOK_INVALID_ID) { (void)s_hook->hook_remove(s_hk_poff_s6);   s_hk_poff_s6   = S5_HOOK_INVALID_ID; }
             if (s_hk_poff_s4   != S5_HOOK_INVALID_ID) { (void)s_hook->hook_remove(s_hk_poff_s4);   s_hk_poff_s4   = S5_HOOK_INVALID_ID; }
             s_eep_guard_ok = 0u;
-            s_sys->log_str("[dualiso] WARN: eep_fix NAND guard hook failed -> fail-closed AUTO only\n");
+            S5_SYS_LOG(s_sys, "[dualiso] WARN: eep_fix NAND guard hook failed -> fail-closed AUTO only\n");
         }
     }
 
     s_sys->trace_push('D');
-    s_sys->log_str("[dualiso] Manual Dual Native ISO ready (4-site pre-EEPROM flush guarded)\n");
+    S5_SYS_LOG(s_sys, "[dualiso] Manual Dual Native ISO ready (4-site pre-EEPROM flush guarded)\n");
     return 0;
 }
 

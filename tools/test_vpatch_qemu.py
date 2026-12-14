@@ -7,7 +7,7 @@ Proves against real decrypted stock MC801 V2.90 03_program.bin + 05_postboot1.bi
      11/11 core anchors, 13/13 0x067E6DD8 format-table direct writes (Low-VA & High-VA, 0 hook on
      0x067E6DA4!), 6/6 clean chained hooks, table pointers untouched, 0x08A68654 next table untouched,
      100% stock 8-bit & 10-bit modes preserved, ALL 6 VBV2 slots stay stock 182400, rcp_prof/rc12
-     pass through 100% stock ROM pointers, and A:\\VPAT.LOG readback verified.
+     pass through 100% stock ROM pointers, and unified A:\\S5_DK.LOG readback verified.
   2. Full Native Stock Execution for ALL 17 NTSC Unlocked Modes under default 200M + unlimited time
      (including real stock 30-min 0x707 -> 0x57E3F branch of 0x06826102).
   3. [CRITICAL #2] ALL 6 Pre-Whitelist Stock Hardware/Mode Safety Guards (0x06462892..0x06462960)
@@ -31,7 +31,7 @@ Proves against real decrypted stock MC801 V2.90 03_program.bin + 05_postboot1.bi
   8. MP4 / Non-MOV Boot Safety: skips live 0x08A6836C safely without corrupting MP4.
   9. Core Firmware Anchor Mismatch Guard: aborts with 0 hooks, 0 RAM writes, err=ANCHOR.
  10. [HIGH #1] Partial Hook Install Failure Rollback: hook #6 failure rolls back hooks #1..#5 cleanly
-     with s_core_valid cleared BEFORE deinit (0 RAM writes), A:\\VPAT.LOG reports anc=11/11 hk=0/6
+     with s_core_valid cleared BEFORE deinit (0 RAM writes), unified A:\\S5_DK.LOG reports anc=11/11 hk=0/6
      err=HOOK, and UI status reports "Hook挂接失败(已回滚)" (never "锚点异常 11/11").
  11. [CODEX HIGH #3] Persistent Write-Once Tables @ 0x07201000 (Core S5_APP_STATE_ADDR upper 4 KiB):
      Boosted rcp_prof()/rcp_rc12() pointers live outside plugin arena; real s5_plugin_unload()
@@ -335,6 +335,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_a = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -427,13 +428,14 @@ def main() -> None:
                 if has_crop:
                     assert (q | 0x8000) in live_vis, f"Crop pair missing for {label}"
 
-            # Normal-boot VPAT.LOG is deferred off s5_devkit_main() onto s5_sched -> pump 1 heartbeat!
-            assert "A:\\VPAT.LOG" not in vsd_a, "Normal-boot VPAT.LOG must be deferred off s5_devkit_main()!"
+            # Normal-boot unified S5_DK.LOG is deferred off s5_devkit_main() onto s5_sched -> pump 1 heartbeat!
+            assert "A:\\VPAT.LOG" not in vsd_a and "A:\\S5_DK.LOG" not in vsd_a, "Normal-boot log must be deferred off s5_devkit_main()!"
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
-            log_a = vsd_a.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
-            assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_a, f"Bad VPAT.LOG: {log_a!r}"
-            assert "live=NTSC(63) br=200M vbv2=182400 fmtA9=03FC og=1 ai=1" in log_a, f"Bad VPAT.LOG body: {log_a!r}"
-            print("[PASS] QEMU Test 1 (Default 200M Stock Passthrough + Instant Sync 34->63 + 13/13 Fmt + 6/6 Hooks + VPAT.LOG): PASS!")
+            assert "A:\\VPAT.LOG" not in vsd_a, "VPAT.LOG must be unified into A:\\S5_DK.LOG!"
+            log_a = vsd_a.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
+            assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_a, f"Bad unified S5_DK.LOG: {log_a!r}"
+            assert "live=NTSC(63) br=200M vbv2=182400 fmtA9=03FC og=1 ai=1" in log_a, f"Bad unified S5_DK.LOG body: {log_a!r}"
+            print("[PASS] QEMU Test 1 (Default 200M Stock Passthrough + Instant Sync 34->63 + 13/13 Fmt + 6/6 Hooks + unified S5_DK.LOG): PASS!")
 
             # Test 2: Full Native Stock Execution for ALL 16 NTSC Unlocked Modes under Default 200M + Unlimited Time
             vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
@@ -709,15 +711,15 @@ def main() -> None:
             # Row 7: Refresh Action
             for _ in range(4):
                 key(K_DOWN); key(0x00)
-            vsd_a.pop("A:\\VPAT.LOG", None)
+            vsd_a.pop("A:\\S5_DK.LOG", None)
             key(K_CENTER); key(0x00)
-            assert "A:\\VPAT.LOG" in vsd_a
-            log_ref = vsd_a["A:\\VPAT.LOG"].decode("ascii", errors="replace")
-            assert "br=265M vbv2=258905" in log_ref, f"Bad refreshed VPAT.LOG: {log_ref!r}"
+            assert "A:\\VPAT.LOG" not in vsd_a and "A:\\S5_DK.LOG" in vsd_a
+            log_ref = vsd_a["A:\\S5_DK.LOG"].decode("ascii", errors="replace")
+            assert "br=265M vbv2=258905" in log_ref, f"Bad refreshed unified S5_DK.LOG: {log_ref!r}"
 
-            # Close & persist KV under "v_patch" namespace!
+            # Close & persist KV under "v_patch" namespace (A/B ping-pong from pre-seeded Slot A -> Slot B)!
             key(0x2000)
-            assert "A:\\S5_UD_A.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_B.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_B.BIN"]
 
             # Full PAL Support + Strict NTSC/PAL Isolation (at 265M -> PAL clamped to 210M!)
             g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")
@@ -762,6 +764,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_b = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -772,7 +775,7 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
-            log_b = vsd_b.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_b = vsd_b.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_b and "live=SKIP(0)" in log_b, f"Bad MP4 log: {log_b!r}"
             assert ru16(g, 0x08A6845C) == 0x00FC and ru16(g, 0x08A6846C) == 0x00FD
 
@@ -788,6 +791,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_c = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -797,7 +801,7 @@ def main() -> None:
             g.wmem(0x066B493A, struct.pack("<H", 0xDEAD))
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            log_c = vsd_c.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_c = vsd_c.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=10/11 hk=0/6 fmt=0/13 err=ANCHOR" in log_c, f"Bad mismatch log: {log_c!r}"
             for va, exp_b in hook_sites.items():
                 assert g.rmem(va, 4) == exp_b
@@ -810,6 +814,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_d = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -827,7 +832,7 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
-            log_d = vsd_d.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_d = vsd_d.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=0/6 fmt=0/13 err=HOOK" in log_d, f"Bad hook-rollback log: {log_d!r}"
 
             # Verify hooks #1..#5 were ALL cleanly rolled back to exact stock bytes!

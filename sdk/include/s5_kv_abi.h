@@ -13,8 +13,9 @@
  *   - Namespaced by canonical normalized mod_name (LIST.TXT stem, lowercase, no .s5p)
  *   - Isolated per-mod handles (S5KvHandle) obtained via api->kv_open_self()
  *   - Synchronous A/B ping-pong persistence with monotonic generation + IEEE CRC32
- *   - Strategy A prune at boot: any non-system mod NOT listed in LIST.TXT has its
- *     entire namespace removed from RAM and scrubbed across BOTH A/B disk slots
+ *   - Disabled plugin namespaces are preserved persistently across reboots (never
+ *     auto-wiped at boot) so toggling a plugin off/on restores its full configuration;
+ *     s5_kv_prune_disabled() remains available for explicit manual cleanup.
  *   - Zero malloc, zero unaligned access, static .bss pool
  * ============================================================================ */
 
@@ -27,7 +28,7 @@
 
 #define S5_KV_NAME_MAX         32u          /* max 31 chars + NUL */
 #define S5_KV_KEY_MAX          32u          /* max 31 chars + NUL */
-#define S5_KV_MAX_MODS         25u          /* 24 plugins + 1 __core__ */
+#define S5_KV_MAX_MODS         33u          /* 32 plugins + 1 __core__ */
 #define S5_KV_MAX_ENTRIES      384u         /* total KV entries across all mods (lazily heap-backed) */
 #define S5_KV_POOL_BYTES       32768u       /* 32 KiB lazy heap value arena */
 #define S5_KV_MOD_QUOTA        4096u        /* 4 KB per-mod value quota */

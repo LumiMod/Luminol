@@ -1698,9 +1698,13 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     uint32_t rows_to_draw = (total_items > scroll_top) ? (total_items - scroll_top) : 0u;
     if (rows_to_draw > S5_UI_ROWS_PER_PAGE) rows_to_draw = S5_UI_ROWS_PER_PAGE;
 
-    g_ui_diag.rx = rx;
-    g_ui_diag.rw = rw;
-    g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
+    if (S5_LOG_ENABLED()) {
+        g_ui_diag.rx = rx;
+        g_ui_diag.rw = rw;
+        g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
+    } else {
+        g_ui_diag.row_count = 0u;
+    }
 
     if (rows_to_draw == 0u) {
         const char *empty_msg = "当前分类暂无项目";
@@ -1712,8 +1716,9 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     for (uint32_t r = 0u; r < rows_to_draw; ++r) {
         uint32_t idx = scroll_top + r;
         S5UiHandle item_id = s_render_vis_ids[idx];
-        const S5UiItemSpec *sp = s5_ui_get_item_spec(item_id);
-        if (!sp) continue;
+        S5UiItemSpec sp_copy;
+        if (!s5_ui_get_item_spec_copy(item_id, &sp_copy) || !sp_copy.label) continue;
+        const S5UiItemSpec *sp = &sp_copy;
 
         int32_t ry = ry0 + (int32_t)r * rstep;
         int32_t rbar_h = rh / 2;
@@ -1753,7 +1758,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
 
         if (vbuf[0] == '\0') {
             ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, content_w, 0, sp->label);
-            if (r < S5_UI_DIAG_MAX_ROWS) {
+            if (S5_LOG_ENABLED() && r < S5_UI_DIAG_MAX_ROWS) {
                 g_ui_diag.rows[r].lw = s5_ui_gfx_measure_text(0u, sp->label);
                 g_ui_diag.rows[r].vw = 0;
                 g_ui_diag.rows[r].lbl_w = content_w;
@@ -1783,7 +1788,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
                     val_w = avail - half;
                 }
             }
-            if (r < S5_UI_DIAG_MAX_ROWS) {
+            if (S5_LOG_ENABLED() && r < S5_UI_DIAG_MAX_ROWS) {
                 g_ui_diag.rows[r].lw = lw;
                 g_ui_diag.rows[r].vw = vw;
                 g_ui_diag.rows[r].lbl_w = lbl_w;
@@ -1944,7 +1949,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_render_busy = 1u;
 #endif
     s5_dmb_sy();
-    if (s_render_closed)
+    if (s_render_closed || s5_ui_is_mutating())
         goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();
@@ -2027,7 +2032,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     g_ui_diag.mat_img_sy   = mat_img[4];
     g_ui_diag.mat_img_tx   = mat_img[6];
     g_ui_diag.mat_img_ty   = mat_img[7];
-    if (!g_ui_diag.captured) {
+    if (S5_LOG_ENABLED() && !g_ui_diag.captured) {
         g_ui_diag.captured = 1u;
         g_ui_diag.need_flush = 1u;
     }

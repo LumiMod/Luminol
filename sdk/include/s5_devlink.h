@@ -21,7 +21,7 @@
 #define S5_PTP_OP_DEVLINK_MIN         0x9D01u
 #define S5_PTP_OP_PING                0x9D01u /* Data-IN:  S5DevLinkInfo (64 B) */
 #define S5_PTP_OP_LEDGER              0x9D02u /* Data-IN:  S5PluginLedger */
-#define S5_PTP_OP_LOG_READ            0x9D03u /* Data-IN:  p0=src (0=ring, 1=S5_DK.LOG, 2=S5_UI.LOG, 3=CAVE.LOG) */
+#define S5_PTP_OP_LOG_READ            0x9D03u /* Data-IN:  p0=src (0=ring, 1=unified S5_DK.LOG); gated by Global Debug Log */
 #define S5_PTP_OP_MEM_READ            0x9D04u /* Data-IN:  p0=addr, p1=len (<=256 KiB, read-only DRAM) */
 #define S5_PTP_OP_PUSH_PLUGIN         0x9D05u /* Data-OUT: p0=flags (bit0=persist SD), [name[32]|.s5p] */
 #define S5_PTP_OP_UNLOAD_PLUGIN       0x9D06u /* Data-OUT: [name[32]] */
@@ -39,6 +39,7 @@
 #define S5_PTP_RC_OP_NOT_SUPPORTED    0x2005u
 #define S5_PTP_RC_OBJ_NOT_FOUND       0x2009u
 #define S5_PTP_RC_STORE_FULL          0x200Cu
+#define S5_PTP_RC_ACCESS_DENIED       0x200Fu
 #define S5_PTP_RC_DEVICE_BUSY         0x2019u
 #define S5_PTP_RC_INVALID_PARAM       0x201Du
 

@@ -235,7 +235,7 @@ static void eye_ensure_pb5_ready(void) {
         if (s_hook->hook_bl(VA_PB5_LIDAR_CALLSITE, (void *)eye_hook_lidar_ptp,
                             &s_hk_lidar, (void **)&s_next_lidar) == S5_HOOK_OK) {
             s_pb5_hooked = 1u;
-            if (s_sys) s_sys->log_str("[lidareye] 09_postboot5 LiDAR PTP hook active @ 0x07F6163E\n");
+            S5_SYS_LOG(s_sys, "[lidareye] 09_postboot5 LiDAR PTP hook active @ 0x07F6163E\n");
         }
     }
 
@@ -492,7 +492,7 @@ static int eye_on_register(const S5PluginCtx *ctx) {
         s_pb5_timer = s_sched->add_timer(500u, eye_timer_cb, 0);
 
     s_sys->trace_push('E');
-    s_sys->log_str("[lidareye] LidarEye [UNSTABLE/TEST] ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
+    S5_SYS_LOG(s_sys, "[lidareye] LidarEye [UNSTABLE/TEST] ready (0x03010031/32 + EEPROM-safe DC-S5D spoof)\n");
     return 0;
 }
 

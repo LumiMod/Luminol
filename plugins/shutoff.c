@@ -597,7 +597,7 @@ static uint8_t mshut_sample_switches(uint32_t *out_is_open, int *out_valid) {
 }
 
 static void shto_log_diag(void) {
-    if (!s_sys || !s_sys->log_str) return;
+    if (!S5_SYS_LOG_ENABLED(s_sys) || !s_sys->log_str) return;
     char buf[96];
     uint32_t pos = 0u;
     buf[0] = '\0';
@@ -1289,7 +1289,7 @@ static int shto_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('C');
-    s_sys->log_str("[shutoff] Power-off shutter curtain close plugin ready (Off/Once/Always)\n");
+    S5_SYS_LOG(s_sys, "[shutoff] Power-off shutter curtain close plugin ready (Off/Once/Always)\n");
     return 0;
 }
 

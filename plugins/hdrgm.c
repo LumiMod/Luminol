@@ -1249,8 +1249,7 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(tab, &it_inj)  < 0) { err = -7; goto fail; }
     if (api->ui_register_item(tab, &it_st)   < 0) { err = -8; goto fail; }
 
-    if (api->log_str)
-        api->log_str("[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
+    S5_API_LOG(api, "[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
     return 0;
 
 fail:
