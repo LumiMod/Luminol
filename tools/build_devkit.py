@@ -535,6 +535,13 @@ def main() -> None:
         "-lm", "-o", str(hdrgm_exe),
     ], check=True)
     subprocess.run([str(hdrgm_exe)], check=True)
+    dofhud_math_exe = build_dir / _exe("test_dofhud_math")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        str(DEVKIT_ROOT / "tests" / "test_dofhud_math.c"),
+        "-lm", "-o", str(dofhud_math_exe),
+    ], check=True)
+    subprocess.run([str(dofhud_math_exe)], check=True)
     timelapse_test_src = str(DEVKIT_ROOT / "tests" / "test_timelapse_ae.c")
     timelapse_exe = build_dir / _exe("test_timelapse_ae")
     subprocess.run([
@@ -562,6 +569,15 @@ def main() -> None:
             "-lm", "-o", str(hdrgm_san_exe),
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
+        dofhud_math_san_exe = build_dir / _exe("test_dofhud_math_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            str(DEVKIT_ROOT / "tests" / "test_dofhud_math.c"),
+            "-lm", "-o", str(dofhud_math_san_exe),
+        ], check=True)
+        subprocess.run([str(dofhud_math_san_exe)], check=True)
         timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
         subprocess.run([
             "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
@@ -659,6 +675,7 @@ def main() -> None:
             "# flash.s5p\n"
             "# shutoff.s5p\n"
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
+            "# dofhud.s5p  # DFD focus-map HUD (opt-in; photo/video live view)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
@@ -669,6 +686,8 @@ def main() -> None:
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# neontst.s5p\n"
+            "# Debug tools (DO NOT enable for normal use):\n"
+            "# dfdlog.s5p  # DEBUG ONLY: DFD field logger; ordinary users must not enable\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
 

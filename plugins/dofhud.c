@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include "s5_plugin_abi.h"
 #include "common/s5_common.h"
+#include "dofhud_inc/dof_math.h"
 
 #define FOURCC_DOFH                 0x48464F44u /* "DOFH" */
 
@@ -57,6 +58,7 @@
 #define DOF_FMAP_OH                 (DOF_FMAP_H * DOF_FMAP_UP) /* 30 */
 #define DOF_FMAP_MAX_RECTS          260        /* fall back to 3 bands above this */
 #define DOF_FMAP_HARD_RECTS         900        /* worst case: skip map this frame */
+#define DOF_PIPE_INTERVAL_MS        100u       /* HUD draws every frame, pipeline runs at 10 Hz */
 
 /* Lens telemetry, read-only, used only to derive the physically correct
  * in-focus band. Values are written by the lens/body, so the cache lines are
@@ -77,6 +79,7 @@ static int32_t         s_fmap_tol    = 1;
 static int32_t         s_fmap_fine   = 1; /* 2x bilinear grid */
 static int32_t         s_fmap_dof    = 1; /* 1=physical in-focus band, 0=manual tol */
 static volatile uint8_t s_deinited  = 0u; /* read by HUD render, set by unload */
+static uint8_t         s_cfg_ready;       /* on_config_ready has applied KV */
 /* Focus-map filters: raw snapshot, smoothed 23x15, two temporal history
  * frames, 46x30 Q3 render grid, band ids and the merge scratch mask.
  * 360*4 + 1440*3 = 5,760 B, well inside the 64 KiB .bss budget. */
@@ -92,6 +95,10 @@ static uint8_t         s_fmap_hold[DOF_FMAP_W * DOF_FMAP_H]; /* last valid code 
 static uint8_t         s_fmap_age[DOF_FMAP_W * DOF_FMAP_H];  /* frames held */
 static uint8_t         s_band_prev[DOF_FMAP_OW * DOF_FMAP_OH]; /* hysteresis */
 static uint8_t         s_fmap_init;
+static uint8_t         s_band_valid;      /* s_fmap_band holds a drawable frame */
+static uint8_t         s_lv_active;       /* clean live view last frame */
+static uint32_t        s_last_pipe_ms;    /* last full pipeline run */
+static uint8_t         s_pipe_bands __attribute__((used)); /* 5 or 3, QEMU telemetry */
 
 static int32_t dof_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     if (v < lo) return lo;
@@ -145,23 +152,6 @@ static uint32_t dof_rd32(uint32_t va) {
     return *(const volatile uint32_t *)(uintptr_t)va;
 }
 
-/* 2^x for x in [0,16]; cubic on the fractional part, exact integer shifts. */
-static float dof_pow2(float x) {
-    if (x <= 0.0f) return 1.0f;
-    if (x > 16.0f) x = 16.0f;
-    int32_t i = (int32_t)x;
-    float t = x - (float)i;
-    float p = 1.0f + t * (0.6931472f + t * (0.2402265f + t * 0.0555041f));
-    while (i-- > 0) p *= 2.0f;
-    return p;
-}
-
-/* log2(1+u) for u >= 0 via the atanh series in z = u/(2+u) (|z| < 1/3). */
-static float dof_log2_1p(float u) {
-    float z  = u / (2.0f + u);
-    float z2 = z * z;
-    return 2.8853901f * z * (1.0f + z2 * (0.3333333f + z2 * 0.2f));
-}
 
 /* Physical in-focus band from lens telemetry.
  *
@@ -189,7 +179,7 @@ static int32_t dof_phys_band(int32_t anchor, int32_t *lo_q3, int32_t *hi_q3) {
 
     if (d_mm < 40u || d_mm > 200000u) return 0;
     if (av < 0 || av > 4096) return 0;           /* f/1.0 .. f/256 */
-    if (f10 < 40u || f10 > 3000u) return 0;      /* 4 mm .. 300 mm */
+    if (f10 < 40u || f10 > 6000u) return 0;      /* 4 mm .. 600 mm */
 
     float f = (float)f10 * 0.1f;
     float n = dof_pow2((float)av / 512.0f);      /* Av Q8 -> f-number */
@@ -197,11 +187,7 @@ static int32_t dof_phys_band(int32_t anchor, int32_t *lo_q3, int32_t *hi_q3) {
     if (u < 0.0005f) u = 0.0005f;
 
     float dn = 4.5f * dof_log2_1p(u);
-    float df;
-    if (u >= 0.95f)
-        df = 12.0f;                              /* far limit at/beyond infinity */
-    else
-        df = 4.5f * dof_log2_1p(u / (1.0f - u));
+    float df = dof_df_from_u(u);                 /* u>=0.95 -> hyperfocal 30.0 */
 
     int32_t lo = anchor * 8 - (int32_t)(dn * 8.0f + 0.5f);
     int32_t hi = anchor * 8 + (int32_t)(df * 8.0f + 0.5f);
@@ -440,8 +426,17 @@ static void dof_band_range(uint8_t band, int32_t lo_q3, int32_t hi_q3,
 /* Band hysteresis: a cell only leaves its previous band once its code is more
  * than half a code (4 Q3) past the boundary. Without it, a cell sitting on a
  * boundary flips a whole patch between green and blue on consecutive frames. */
-static void dof_fmap_hysteresis(int32_t lo_q3, int32_t hi_q3) {
+static void dof_fmap_hysteresis(int32_t lo_q3, int32_t hi_q3, int32_t bands) {
     uint32_t n = (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH;
+
+    /* 3-band fallback must not be pulled back into the 5-band edge classes
+     * (2/4). Keep the fallback classification and only refresh the history. */
+    if (bands != 5) {
+        for (uint32_t i = 0u; i < n; ++i)
+            s_band_prev[i] = s_fmap_band[i];
+        return;
+    }
+
     for (uint32_t i = 0u; i < n; ++i) {
         uint8_t nb = s_fmap_band[i];
         uint8_t pb = s_band_prev[i];
@@ -575,17 +570,69 @@ static int32_t dof_fmap_mesh(int32_t vp_w, int32_t vp_h, uint32_t alpha, int32_t
     return rects;
 }
 
+static void dof_reset_temporal(void) {
+    s_fmap_init   = 0u;
+    s_band_valid  = 0u;
+    s_last_pipe_ms = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i) {
+        s_fmap_smooth[i] = DOF_FMAP_INVALID;
+        s_fmap_prev[i]   = DOF_FMAP_INVALID;
+        s_fmap_h1[i]     = DOF_FMAP_INVALID;
+        s_fmap_hold[i]   = DOF_FMAP_INVALID;
+        s_fmap_age[i]    = 3u;
+    }
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH; ++i) {
+        s_fmap_band[i] = 0u;
+        s_band_prev[i] = 0u;
+    }
+}
+
+/* Draw the existing band map without re-running the pipeline. Used on every
+ * frame inside the 100 ms window and when a torn snapshot is rejected. */
+static void dof_draw_band_rects(int32_t vp_w, int32_t vp_h, uint32_t alpha) {
+    int32_t rects = dof_fmap_mesh(vp_w, vp_h, alpha, 0);
+    if (rects <= DOF_FMAP_MAX_RECTS) {
+        (void)dof_fmap_mesh(vp_w, vp_h, alpha, 1);
+        return;
+    }
+    rects = dof_fmap_rows(vp_w, vp_h, alpha, 0);
+    if (rects <= DOF_FMAP_HARD_RECTS)
+        (void)dof_fmap_rows(vp_w, vp_h, alpha, 1);
+}
+
 static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
     if (!s_ui || !s_ui->gfx_fill_rrect)
         return;
     if (vp_w / DOF_FMAP_OW < 2 || vp_h / DOF_FMAP_OH < 2)
         return;
 
+    /* Entering clean Live View starts a fresh temporal history; leaving it
+     * stops the pipeline so a later return does not blend stale frames. */
+    if (!dof_is_clean_live_view()) {
+        s_lv_active = 0u;
+        return;
+    }
+    if (!s_lv_active) {
+        s_lv_active = 1u;
+        dof_reset_temporal();
+    }
+
     int32_t anchor = dof_clamp_i32(s_fmap_anchor, 3, 15);
     int32_t tol    = dof_clamp_i32(s_fmap_tol, 0, 4);
-    uint32_t alpha = (uint32_t)dof_clamp_i32(s_fmap_alpha, 20, 90);
+    /* Menu value is an opacity percentage (20..90), not a raw 0..255 alpha. */
+    uint32_t alpha = dof_alpha_from_pct(s_fmap_alpha);
     int32_t lo_q3  = (anchor - tol) * 8;
     int32_t hi_q3  = (anchor + tol) * 8;
+
+    /* HUD draws every eglSwapBuffers; the pipeline is limited to 10 Hz. */
+    uint32_t now_ms = (s_sys && s_sys->tick_ms) ? s_sys->tick_ms() : 0u;
+    if (s_last_pipe_ms != 0u &&
+        (uint32_t)(now_ms - s_last_pipe_ms) < DOF_PIPE_INTERVAL_MS) {
+        if (s_band_valid)
+            dof_draw_band_rects(vp_w, vp_h, alpha);
+        return;
+    }
+    s_last_pipe_ms = now_ms;
 
     /* Prefer the physically derived band; it adapts to focal length, aperture
      * and focus distance, and falls back to the manual tolerance when the lens
@@ -599,17 +646,23 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
         }
     }
 
-    /* 1. Snapshot the raw 23x15 codes (invalidate the DMA-written lines first).
-     * The AF engine may rewrite the block while we read it; a half-old /
-     * half-new snapshot produces a seam that looks like a large jump. Read the
-     * map twice and only accept a snapshot two consecutive reads agree on. */
+    /* 1. Snapshot the raw 23x15 codes. The AF engine may rewrite the block
+     * while we read it; drop the cached lines before EACH read, otherwise the
+     * second read would reuse the first snapshot and the tear check is a
+     * no-op. */
     dof_map_sync();
     dof_read_map_cells(s_fmap_raw);
+    dof_map_sync();
     dof_read_map_cells(s_fmap_tmp);
     if (dof_map_differs(s_fmap_raw, s_fmap_tmp)) {
+        dof_map_sync();
         dof_read_map_cells(s_fmap_raw);
-        if (dof_map_differs(s_fmap_raw, s_fmap_tmp))
-            return; /* still moving: keep the previous frame */
+        if (dof_map_differs(s_fmap_raw, s_fmap_tmp)) {
+            /* Still moving: keep drawing the previous band, never blank. */
+            if (s_band_valid)
+                dof_draw_band_rects(vp_w, vp_h, alpha);
+            return;
+        }
     }
 
     /* 2. 3x3 spatial median + 3-frame temporal median over the last three
@@ -630,11 +683,14 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             s_fmap_hold[i]   = DOF_FMAP_INVALID;
             s_fmap_age[i]    = 3u;
         }
-        /* Also drop the hysteresis history: a stale 46x30 band map would
-         * otherwise hold a returning cell in its pre-blackout band for a
-         * frame. */
-        for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH; ++i)
+        /* Also drop the hysteresis/band history: a stale 46x30 band map would
+         * otherwise hold a returning cell in its pre-blackout band. */
+        for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH; ++i) {
+            s_fmap_band[i] = 0u;
             s_band_prev[i] = 0u;
+        }
+        s_band_valid = 0u;
+        s_pipe_bands = 0u;
         return;
     }
 
@@ -696,24 +752,32 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
     /* 3. Upsample, classify, and bound the draw cost. */
     dof_fmap_build();
     dof_fmap_classify(5, lo_q3, hi_q3);
+    int32_t bands = 5;
 
     int32_t rects = dof_fmap_mesh(vp_w, vp_h, alpha, 0);
-    if (rects > DOF_FMAP_MAX_RECTS)
+    if (rects > DOF_FMAP_MAX_RECTS) {
         dof_fmap_classify(3, lo_q3, hi_q3);
+        bands = 3;
+    }
+    s_pipe_bands = (uint8_t)bands;
 
     /* Stabilise band boundaries, then recount (hysteresis can only reduce the
-     * number of transitions, never increase it). */
-    dof_fmap_hysteresis(lo_q3, hi_q3);
+     * number of transitions, never increase it). In 3-band fallback it must
+     * not restore the old 2/4 edge classes. */
+    dof_fmap_hysteresis(lo_q3, hi_q3, bands);
     rects = dof_fmap_mesh(vp_w, vp_h, alpha, 0);
 
     if (rects <= DOF_FMAP_MAX_RECTS) {
         (void)dof_fmap_mesh(vp_w, vp_h, alpha, 1);
+        s_band_valid = 1u;
         return;
     }
 
     rects = dof_fmap_rows(vp_w, vp_h, alpha, 0);
-    if (rects <= DOF_FMAP_HARD_RECTS)
+    if (rects <= DOF_FMAP_HARD_RECTS) {
         (void)dof_fmap_rows(vp_w, vp_h, alpha, 1);
+        s_band_valid = 1u;
+    }
 }
 
 static void dof_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
@@ -721,8 +785,6 @@ static void dof_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (s_deinited || !s_enabled || !s_ui || !s_ui->gfx_fill_rrect)
         return;
     if (vp_w < 200 || vp_h < 160)
-        return;
-    if (!dof_is_clean_live_view())
         return;
 
     dof_draw_focus_map(vp_w, vp_h);
@@ -736,7 +798,13 @@ static void dof_refresh_panel(void) {
 static void dof_set_enabled(void *ctx, int32_t v) {
     int32_t en = v ? 1 : 0;
     *(int32_t *)ctx = en;
-    if (s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
+    if (!en) {
+        /* Drop temporal/band history so re-enabling later starts clean. */
+        s_lv_active    = 0u;
+        s_band_valid   = 0u;
+        s_last_pipe_ms = 0u;
+    }
+    if (s_cfg_ready && s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
         (void)s_ui->set_hud_visible(s_hud_handle, en);
     dof_refresh_panel();
 }
@@ -744,6 +812,7 @@ static void dof_set_enabled(void *ctx, int32_t v) {
 static void dof_set_fmap_mode(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 0, 1);
     s_fmap_init = 0u;
+    s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
@@ -754,27 +823,32 @@ static void dof_set_fmap_alpha(void *ctx, int32_t v) {
 
 static void dof_set_fmap_anchor(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 3, 15);
+    s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_set_fmap_tol(void *ctx, int32_t v) {
     *(int32_t *)ctx = dof_clamp_i32(v, 0, 4);
+    s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_set_fmap_fine(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
     s_fmap_init = 0u;
+    s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_set_fmap_dof(void *ctx, int32_t v) {
     *(int32_t *)ctx = v ? 1 : 0;
+    s_last_pipe_ms = 0u;
     dof_refresh_panel();
 }
 
 static void dof_on_deinit(void) {
-    s_deinited = 1u;
+    s_deinited  = 1u;
+    s_cfg_ready = 0u;
     s5_dmb_sy(); /* publish the stop flag before returning to Core */
     /* The HUD is already gone before on_deinit on both paths: hot-unload runs
      * s5_ui_rollback_owner() first, and core_shutdown()/power-off run
@@ -808,6 +882,10 @@ static int dof_on_register(const S5PluginCtx *ctx) {
     s_fmap_fine   = 1;
     s_fmap_dof    = 1;
     s_fmap_init   = 0u;
+    s_band_valid  = 0u;
+    s_lv_active   = 0u;
+    s_last_pipe_ms = 0u;
+    s_cfg_ready   = 0u;
     s_deinited    = 0u;
     s_hud_handle  = S5_UI_INVALID_HANDLE;
 
@@ -828,7 +906,7 @@ static int dof_on_register(const S5PluginCtx *ctx) {
     };
     s_hud_handle = s_ui->register_hud(&hud_spec);
     if (s_hud_handle >= 0 && s_ui->set_hud_visible)
-        (void)s_ui->set_hud_visible(s_hud_handle, 1);
+        (void)s_ui->set_hud_visible(s_hud_handle, 0);
 
     S5UiHandle l1 = s_ui->add_l1_tab("焦点图", FOURCC_DOFH);
     if (l1 < 0) {
@@ -859,7 +937,7 @@ static int dof_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_DOFH, .item_id = 22u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "焦点图透明度",
+            .label = "焦点图不透明度",
             .int_min = 20, .int_max = 90, .int_step = 5, .int_fast_step = 20, .int_unit = "%",
             .ctx = &s_fmap_alpha, .get_val = dof_get_i32, .set_val = dof_set_fmap_alpha,
         },
@@ -908,13 +986,22 @@ static void dof_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     dof_on_deinit();
 }
 
+/* KV batch replay has finished: apply the persisted on/off state now instead
+ * of showing the HUD for the whole boot path. */
+static void dof_on_config_ready(const S5PluginCtx *ctx) {
+    (void)ctx;
+    s_cfg_ready = 1u;
+    if (s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
+        (void)s_ui->set_hud_visible(s_hud_handle, s_enabled ? 1 : 0);
+}
+
 static const S5PluginDesc g_dof_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
     .name            = "dofhud",
     .flags           = S5_PLG_FLAG_NONE,
     .on_register     = dof_on_register,
-    .on_config_ready = 0,
+    .on_config_ready = dof_on_config_ready,
     .on_deinit       = dof_deinit_v3,
 };
 

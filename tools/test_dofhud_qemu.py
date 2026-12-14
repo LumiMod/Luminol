@@ -18,6 +18,7 @@ MC801 V2.90 firmware:
  10. Hot-unload leaves no HUD/GPU state behind.
  11. POWER_OFF (real `0x0644F9BE` dram_sleep hook) tears down without drawing
      or touching SD, and clears env->loaded.
+ 12. A checkerboard forces the 3-band fallback and must not keep band 2/4.
 
 No SD write, no NAND/EEPROM write, no encoder/record path is touched.
 """
@@ -264,6 +265,28 @@ def main() -> None:
             write_dfd_map(bytes(m))
             settle(2)
             print("[PASS] Test 8 (all-invalid map: 0 draws): PASS!")
+
+            # 12. Checkerboard forces >260 rectangles: 3-band fallback must not
+            # let the 5-band hysteresis restore the old 2/4 edge classes.
+            mc = bytearray([0x1F]) * DFD_MAP_BYTES
+            for rr3 in range(30):
+                for c3 in range(DFD_COLS):
+                    v3 = 4 if (((rr3 // 2) + c3) & 1) == 0 else 12
+                    mc[rr3 * 48 + DFD_CELL_OFF + c3 * 2] = v3
+                    mc[rr3 * 48 + DFD_CELL_OFF + c3 * 2 + 1] = v3
+            write_dfd_map(bytes(mc))
+            settle(2)
+            render()
+            bands_va = base + elf_sym_offset(elf, "s_pipe_bands")
+            band_va = base + elf_sym_offset(elf, "s_fmap_band")
+            used_bands = g.rmem(bands_va, 1)[0]
+            assert used_bands == 3, f"Checkerboard did not trigger 3-band fallback: {used_bands}"
+            band_map = g.rmem(band_va, 46 * 30)
+            assert 2 not in band_map and 4 not in band_map, \
+                "3-band fallback still contains edge band 2/4"
+            write_dfd_map(bytes(m))
+            settle(2)
+            print("[PASS] Test 12 (3-band fallback keeps bands 1/3/5): PASS!")
 
             # 9. Playback / dirty OSD gate -> zero draw.
             g.wmem(VA_VA_MODE, bytes([2]))
