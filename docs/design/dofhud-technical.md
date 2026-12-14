@@ -1,6 +1,6 @@
 # dofhud 技术路线、参数分析与文件说明
 
-状态：**纯焦点图版**（插件 `dofhud.s5p`，当前 5,644 B）。景深刻度功能已完全移除，插件只负责全画面 DFD 焦点图。\
+状态：**纯焦点图版**（插件 `dofhud.s5p`，当前 5,648 B）。景深刻度功能已完全移除，插件只负责全画面 DFD 焦点图。\
 适用：Panasonic LUMIX DC-S5 / DC-S5D（MC801，固件 V2.90，Luminol ABI v3）。  
 配套阅读：[`dfd-focus-map.md`](dfd-focus-map.md)（发现与标定过程）。
 
@@ -202,7 +202,7 @@ dofhud.s5p（ABI v3，纯显示层）
 
 > 这三个镜头参数**只用于计算合焦带边界**，不再显示距离、光圈或做景深刻度。读取前同样对 cache 行做 clean+invalidate。
 >
-> 物理合焦带推导：`H = f²/(N·c)`，`u = d/H`，近界比 `1/(1+u)`、远界比 `1/(1-u)`，代入 `code = 8 + 4.5·log2(比值)` 得到不对称的 Q3 边界；下限保底 ±1 码。c 取全画幅 0.029 mm。
+> 物理合焦带推导：`H = f²/(N·c)`，`u = d/H`，近界比 `1/(1+u)`、远界比 `1/(1-u)`，代入 `code = 8 + 4.5·log2(比值)` 得到不对称的 Q3 边界；下限保底 ±1 码。c 取全画幅 0.029 mm。远界先按公式计算，只有超过 DFD 的 30 码显示上限时才钳到 30（约 `u=0.9903`），避免在 `u=0.95` 提前跳变。
 
 ### 2.2 DFD 码值
 
@@ -274,11 +274,11 @@ dofhud.s5p（ABI v3，纯显示层）
 ### 2.6 资源与性能
 
 ```text
-payload      5,044 B
+payload      5,048 B
 .bss         7,960 B（工作缓冲 + 撕裂检测/保持/滞回状态）
 relocs       142（R_ARM_ABS32 / PC-relative）
 max_stack    128 B（限制 1,024 B）
-总 .s5p      5,644 B
+总 .s5p      5,648 B
 ```
 
 CPU 估算：中值 360×9 读、双线性 1,440×4 读、分类 1,440、合并 2 遍 1,440，合计约 3–4 万次整数操作，Cortex-A7 上远低于 0.5 ms/帧（10 Hz）。
@@ -293,9 +293,9 @@ CPU 估算：中值 360×9 读、双线性 1,440×4 读、分类 1,440、合并 
 
 | 路径 | 大小 | 说明 |
 |---|---:|---|
-| `plugins/dofhud.c` | 39,660 B | 插件源码（纯焦点图），无外部依赖 |
-| `plugins/dofhud_inc/dof_math.h` | 1,352 B | log2/2^x/Alpha/df 纯函数（Host 单测） |
-| `tests/test_dofhud_math.c` | 1,723 B | Host ASan/UBSan 数学与映射测试 |
+| `plugins/dofhud.c` | 39,667 B | 插件源码（纯焦点图），无外部依赖 |
+| `plugins/dofhud_inc/dof_math.h` | 1,581 B | log2/2^x/Alpha/df 纯函数（Host 单测） |
+| `tests/test_dofhud_math.c` | 2,006 B | Host ASan/UBSan 数学与映射测试 |
 | `plugins/dfdlog.c` | 23,950 B | 外场采集插件源码（调试工具，普通用户请勿开启） |
 | `tools/test_dofhud_qemu.py` | 16,414 B | QEMU 专项测试（12 项） |
 | `tools/test_dfdlog_qemu.py` | 12,191 B | 采集插件 QEMU 测试（5 项） |
@@ -339,7 +339,7 @@ uint8_t cell(int r, int c) {          /* r=0..14, c=0..22；记录体内是紧�
 
 | 位置 | 内容 |
 |---|---|
-| `out/mods/dofhud.s5p` | 最终构建产物 5,644 B |
+| `out/mods/dofhud.s5p` | 最终构建产物 5,648 B |
 | `07_Archive/DOFHUD_20261212/` | 版本表、历史构建、探测数据、日志、截图 |
 | `06_Tools/pr_packages/dofhud_20261212/` | PR 包（说明、补丁、构建、完整数据） |
 

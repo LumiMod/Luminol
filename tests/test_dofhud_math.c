@@ -35,12 +35,16 @@ int main(void) {
     check(dof_alpha_from_pct(0) == 51u, "alpha clamp low");
     check(dof_alpha_from_pct(100) == 230u, "alpha clamp high");
 
-    float df94  = dof_df_from_u(0.94f);
-    float df949 = dof_df_from_u(0.949f);
-    float df95  = dof_df_from_u(0.95f);
+    float df94   = dof_df_from_u(0.94f);
+    float df949  = dof_df_from_u(0.949f);
+    float df95   = dof_df_from_u(0.95f);
+    float df99   = dof_df_from_u(0.99f);
+    float df9903 = dof_df_from_u(0.9903f);
     check(df94 > 0.0f && df94 < df949, "df monotonic below hyperfocal");
-    check(df949 < df95, "df jumps up at hyperfocal");
-    check(df95 == 30.0f, "df hyperfocal is 30");
+    check(df949 < df95 && df95 < df99, "df stays continuous through 0.95");
+    check(df99 < 30.0f, "df is below the DFD ceiling before 0.9903");
+    check(df9903 == 30.0f, "df reaches the 30-code ceiling at 0.9903");
+    check(dof_df_from_u(1.0f) == 30.0f, "df beyond hyperfocal is capped at 30");
 
     if (fails) {
         fprintf(stderr, "%d dofhud math check(s) failed\n", fails);

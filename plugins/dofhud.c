@@ -187,7 +187,7 @@ static int32_t dof_phys_band(int32_t anchor, int32_t *lo_q3, int32_t *hi_q3) {
     if (u < 0.0005f) u = 0.0005f;
 
     float dn = 4.5f * dof_log2_1p(u);
-    float df = dof_df_from_u(u);                 /* u>=0.95 -> hyperfocal 30.0 */
+    float df = dof_df_from_u(u);                 /* real far limit, capped at code 30 */
 
     int32_t lo = anchor * 8 - (int32_t)(dn * 8.0f + 0.5f);
     int32_t hi = anchor * 8 + (int32_t)(df * 8.0f + 0.5f);

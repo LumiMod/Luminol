@@ -37,10 +37,14 @@ static inline uint32_t dof_alpha_from_pct(int32_t pct) {
     return ((uint32_t)pct * 255u + 50u) / 100u;
 }
 
-/* Physical far-limit helper used by the focus-band code and the host test. */
+/* Physical far-limit helper used by the focus-band code and the host test.
+ * The DFD code grid tops out at 30. Compute the real far limit until it
+ * reaches that ceiling (u ~= 0.99025); clamping earlier at 0.95 would make
+ * the band jump from ~19 to 30 codes. */
 static inline float dof_df_from_u(float u) {
-    if (u >= 0.95f) return 30.0f;
-    return 4.5f * dof_log2_1p(u / (1.0f - u));
+    if (u >= 1.0f) return 30.0f;
+    float df = 4.5f * dof_log2_1p(u / (1.0f - u));
+    return (df > 30.0f) ? 30.0f : df;
 }
 
 #endif /* DOF_MATH_H */
