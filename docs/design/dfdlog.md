@@ -1,5 +1,8 @@
 # DFD 外场数据采集插件（dfdlog.s5p）
 
+> **调试工具警告**：`dfdlog.s5p` 是外场标定/采集工具，不是日常插件。普通用户请勿开启。
+> 开启后会按采样间隔持续写 SD 卡；关机或拔卡时最多丢失最后几条记录，并可能留下未完成的采集文件。
+
 状态：已实现并通过 QEMU 验证；适用于 Panasonic LUMIX DC-S5 / DC-S5D（MC801，V2.90，Luminol v15）。  
 性质：只读采集 + 写 SD；不写 EEPROM/NAND、不刷固件、无固件 Hook。
 
@@ -48,18 +51,20 @@ DFD 深度图的标定此前依赖 USB 连接电脑、由 PC 通过 WPD 只读�
 sched timer (100/200/500/1000 ms)
   └─ 干净取景检查（回放/菜单/面板 → 跳过）
   └─ 读深度图 + 镜头参数 → 384 B 记录 → RAM 环形缓冲（16 条）
-  └─ post_deferred(LOW) → 批量写 SD（≥4 条，单次 ≤8 条）
+  └─ post_deferred(LOW) → 批量写 SD（≥8 条触发，单次最多 4 条 / 1,536 B）
 ```
 
 - 采样回调只做内存操作，不碰 SD；
 - 写卡发生在调度器的低优先级延迟任务；菜单「立即写入」由用户动作触发；
 - 缓冲满则丢帧并计数，不阻塞采样；
-- `S5_DEINIT_POWER_OFF` 时按核心约定不做任何 SD I/O，最多丢最后几条记录；
+- `S5_DEINIT_POWER_OFF` 时按核心约定不做任何 SD I/O，也不调用 `s5_sched_del_timer()`（Core 已先执行 `s5_sched_shutdown_poweroff()`，再取调度锁可能死锁）；最多丢最后几条记录；
 - 热卸载时先落盘再关闭文件。
 
 ---
 
 ## 4. 菜单
+
+菜单标题：**DFD采集(调试)**。
 
 | 菜单项 | 默认 | 说明 |
 |---|---|---|
@@ -69,6 +74,7 @@ sched timer (100/200/500/1000 ms)
 | 场景编号 | 0 | 0–999，便于分组 |
 | 立即写入 | — | 把缓冲全部落盘 |
 | 采集状态 | — | 帧 / 丢 / 跳 / 错 / 当前文件 |
+| 使用警告 | — | 固定提示「调试工具，普通用户请勿开启」 |
 
 录制时右上角显示一个红点；回放、菜单、Luminol 面板打开时隐藏。
 
@@ -79,7 +85,7 @@ sched timer (100/200/500/1000 ms)
 ```bash
 python tools/dfdlog_decode.py D0001.BIN                 # 摘要 + CSV
 python tools/dfdlog_decode.py D0001.BIN --grid          # 另出 23x15 网格 CSV
-python tools/dfdlog_decode.py D0001.BIN --strict        # CRC 不符即失败
+python tools/dfdlog_decode.py D0001.BIN --strict        # CRC/头部不符或尾部截断即失败
 ```
 
 CSV 列：`seq, t_s, focus_mm, f_number, focal_mm, mode, video, movie_rec, label_cm, scene, valid, mean_code, min_code, max_code`。
@@ -89,7 +95,7 @@ CSV 列：`seq, t_s, focus_mm, f_number, focal_mm, mode, video, movie_rec, label
 ## 6. 资源与验证
 
 ```text
-payload 3,900 B   .bss 6,228 B   relocs 140   max_stack 72 B   总 4,492 B
+payload 4,056 B   .bss 6,228 B   relocs 144   max_stack 72 B   总 4,664 B
 ```
 
 QEMU 专项（`tools/test_dfdlog_qemu.py`，5 项）：
@@ -100,7 +106,7 @@ QEMU 专项（`tools/test_dfdlog_qemu.py`，5 项）：
 4. 热卸载干净；
 5. 真机 `0x0644F9BE` POWER_OFF 路径不写 SD、`env->loaded` 清零。
 
-全插件共载 20 个，arena 531,456 / 1,036,288 B。
+全插件共载 21 个，QEMU `arena_used` 542,592 / 1,036,288 B（插件文件合计 536,704 B）。
 
 ---
 
@@ -137,13 +143,13 @@ c2 - c1 = -b * log2(df2 / df1)
 
 `tools/dfdlog_fit.py` 的做法：
 
-1. 按对焦距离把帧聚成稳定段（默认至少 3 帧，容差 3%）；
+1. 先按 `场景编号 + 焦距 + 光圈` 分组，再在组内按对焦距离聚成稳定段（默认至少 3 帧，容差 3%）；
 2. 只比较焦距、光圈相同且对焦距离比 ≥ 1.15 的段对；
-3. 取两段共同有效格的中位码差 `dc`，计算 `b = -dc / log2(df2/df1)`；
-4. 用 MAD 判断一致性；MAD > 0.5 视为场景/构图移动，整对丢弃。
+3. 每一对帧先取共同有效格的中位码差，再对所有帧对的中位数取中位数，避免“一对帧的若干格”被当成大量独立样本；
+4. 要求至少 `--min-pairs` 个独立帧对（两侧各至少 3 帧）；用 MAD 判断一致性，MAD > 0.5 视为场景/构图移动，整对丢弃。
 
 ```bash
-python tools/dfdlog_fit.py D0001.BIN D0002.BIN --min-cells 30
+python tools/dfdlog_fit.py D0001.BIN D0002.BIN --min-cells 30 --min-pairs 3
 ```
 
 输出一致的段对数量、`b` 的中位数与范围。预期 `b ≈ 4.5`（1 码 ≈ 0.22 挡）；
