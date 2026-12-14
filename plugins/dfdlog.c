@@ -481,6 +481,14 @@ static void dfdl_status_text(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
+static void dfdl_fmt_warning(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t p = 0u;
+    if (!buf || cap < 8u) return;
+    buf[0] = '\0';
+    dfdl_append(buf, cap, &p, "调试工具，普通用户请勿开启");
+}
+
 static const char *const DFDL_INTERVAL_LABELS[4] = {
     "100 ms", "200 ms", "500 ms", "1000 ms",
 };
@@ -533,10 +541,10 @@ static int dfdl_on_register(const S5PluginCtx *ctx) {
     if (s_hud >= 0 && s_ui->set_hud_visible)
         (void)s_ui->set_hud_visible(s_hud, 1);
 
-    S5UiHandle l1 = s_ui->add_l1_tab("DFD采集", FOURCC_DFDL);
+    S5UiHandle l1 = s_ui->add_l1_tab("DFD采集(调试)", FOURCC_DFDL);
     if (l1 < 0) return -10;
 
-    static const S5UiItemSpec items[6] = {
+    static const S5UiItemSpec items[7] = {
         {
             .plugin_fourcc = FOURCC_DFDL, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
@@ -577,8 +585,14 @@ static int dfdl_on_register(const S5PluginCtx *ctx) {
             .label = "采集状态",
             .ctx = 0, .format_val = dfdl_status_text,
         },
+        {
+            .plugin_fourcc = FOURCC_DFDL, .item_id = 7u, .kind = S5_UI_INFO,
+            .flags = S5_UI_FLAG_NONE,
+            .label = "使用警告",
+            .ctx = 0, .format_val = dfdl_fmt_warning,
+        },
     };
-    for (uint32_t i = 0u; i < 6u; ++i) {
+    for (uint32_t i = 0u; i < 7u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0) return -11;
     }
 
@@ -603,9 +617,14 @@ static void dfdl_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     } else {
         /* POWER_OFF: no SD I/O by contract (see file header). The open fd is
          * simply abandoned with the unmounted FS; at most the last buffered
-         * records are lost. */
+         * records are lost.
+         *
+         * Core has already run s5_sched_shutdown_poweroff() before invoking
+         * plugin deinit, so never call s5_sched_del_timer() here: it takes the
+         * unbounded s_sched_lock and can deadlock the power-off path. Clear the
+         * local handle only. */
         s_recording = 0;
-        dfdl_disarm_timer();
+        s_timer = S5_SCHED_INVALID_HANDLE;
     }
 }
 

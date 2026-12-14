@@ -51,11 +51,12 @@ def crc32_ieee(data: bytes) -> int:
     return c ^ 0xFFFFFFFF
 
 
-def parse(path: Path) -> tuple[list[dict], int, int]:
+def parse(path: Path) -> tuple[list[dict], int, int, int]:
     raw = path.read_bytes()
     recs: list[dict] = []
     bad_crc = 0
     bad_hdr = 0
+    trailing = len(raw) % REC_BYTES
     for off in range(0, len(raw) - REC_BYTES + 1, REC_BYTES):
         rec = raw[off:off + REC_BYTES]
         magic, ver, rbytes = struct.unpack_from("<IHH", rec, 0)
@@ -71,7 +72,7 @@ def parse(path: Path) -> tuple[list[dict], int, int]:
         mode, video, mrec, label10 = rec[24], rec[25], rec[26], rec[27]
         scene, valid = struct.unpack_from("<HH", rec, 28)
         grid = [[rec[MAP_OFF + r * MAP_W + c] for c in range(MAP_W)] for r in range(MAP_H)]
-        cells = [v for row in grid for v in row if v != INVALID]
+        cells = [v for row in grid for v in row if v != INVALID and v <= 30]
         recs.append({
             "seq": seq, "tick_ms": tick, "focus_mm": focus_mm,
             "av_q8": av_q8, "f_number": 2.0 ** (av_q8 / 512.0),
@@ -83,7 +84,7 @@ def parse(path: Path) -> tuple[list[dict], int, int]:
             "max_code": max(cells) if cells else 0,
             "grid": grid,
         })
-    return recs, bad_crc, bad_hdr
+    return recs, bad_crc, bad_hdr, trailing
 
 
 def main() -> int:
@@ -98,12 +99,13 @@ def main() -> int:
         print(f"not found: {args.bin}", file=sys.stderr)
         return 2
 
-    recs, bad_crc, bad_hdr = parse(args.bin)
+    recs, bad_crc, bad_hdr, trailing = parse(args.bin)
     if not recs:
         print("no valid records", file=sys.stderr)
         return 3
-    if args.strict and (bad_crc or bad_hdr):
-        print(f"strict: bad_crc={bad_crc} bad_hdr={bad_hdr}", file=sys.stderr)
+    if args.strict and (bad_crc or bad_hdr or trailing):
+        print(f"strict: bad_crc={bad_crc} bad_hdr={bad_hdr} trailing={trailing}",
+              file=sys.stderr)
         return 4
 
     csv_path = args.csv or args.bin.with_suffix(".csv")
@@ -135,7 +137,8 @@ def main() -> int:
     # sentinel. Neither is a measurable distance, so keep them out of the
     # range summary (the raw value still stays in the CSV).
     focus = [r["focus_mm"] for r in recs if 0 < r["focus_mm"] < 100000]
-    print(f"records      : {len(recs)}  (bad crc {bad_crc}, bad header {bad_hdr})")
+    print(f"records      : {len(recs)}  (bad crc {bad_crc}, bad header {bad_hdr}, "
+          f"trailing {trailing} B)")
     print(f"span         : {span:.1f} s")
     if focus:
         print(f"focus range  : {min(focus)} .. {max(focus)} mm")
