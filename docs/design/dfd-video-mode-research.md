@@ -235,9 +235,9 @@ DFD 的模糊半径近似：
 
 - [`dfd-focus-map.md`](dfd-focus-map.md)：深度码图的发现与标定；
 - [`dofhud-technical.md`](dofhud-technical.md)：插件技术路线与全部参数；
-- [`dfdlog.md`](dfdlog.md)：外场数据采集与解码。
+- [`dfdlog.md`](dfdlog.md)：外场数据采集与解码（**调试工具，普通用户请勿开启**）。
 
-> 本研究的原始连续采样数据未随仓库发布（体积与隐私考虑）；需要复现时可用 [`dfdlog.s5p`](dfdlog.md) 在相机内采集同样字段的数据。
+> 本研究的原始连续采样数据未随仓库发布（体积与隐私考虑）；需要复现时可用 [`dfdlog.s5p`](dfdlog.md) 在相机内采集同样字段的数据。**`dfdlog.s5p` 是调试工具，普通用户请勿开启。**
 
 ---
 

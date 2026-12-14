@@ -296,7 +296,7 @@ CPU 估算：中值 360×9 读、双线性 1,440×4 读、分类 1,440、合并 
 | `plugins/dofhud.c` | 39,660 B | 插件源码（纯焦点图），无外部依赖 |
 | `plugins/dofhud_inc/dof_math.h` | 1,352 B | log2/2^x/Alpha/df 纯函数（Host 单测） |
 | `tests/test_dofhud_math.c` | 1,723 B | Host ASan/UBSan 数学与映射测试 |
-| `plugins/dfdlog.c` | 23,950 B | 外场采集插件源码（调试工具） |
+| `plugins/dfdlog.c` | 23,950 B | 外场采集插件源码（调试工具，普通用户请勿开启） |
 | `tools/test_dofhud_qemu.py` | 16,414 B | QEMU 专项测试（12 项） |
 | `tools/test_dfdlog_qemu.py` | 12,191 B | 采集插件 QEMU 测试（5 项） |
 | `tools/dfdlog_decode.py` | 6,078 B | PC 端 `.BIN` → CSV 解码 |
@@ -304,12 +304,12 @@ CPU 估算：中值 360×9 读、双线性 1,440×4 读、分类 1,440、合并 
 | `tools/run_qemu_suite.py` | — | 注册 `dofhud` / `dfdlog` L2 套件 |
 | `docs/design/dfd-focus-map.md` | — | DFD 发现与标定记录 |
 | `docs/design/dofhud-technical.md` | — | 本文件：技术路线、参数、文件说明 |
-| `docs/design/dfdlog.md` | — | 采集插件记录格式与使用时序 |
+| `docs/design/dfdlog.md` | — | 采集插件记录格式与使用时序（调试工具，普通用户请勿开启） |
 | `docs/user/plugins.md` | — | 用户手册第 18、19 节（19 为调试工具） |
 
 ### 3.2 实机样本（已移除）
 
-原先保存在 `docs/design/dfd-samples/` 的 32 份实机样本已从仓库移除。深度数据改由 [`dfdlog.s5p`](dfdlog.md) 在相机内部采集，文件为 `A:\DFD\Dnnnn.BIN`（384 B/条，含 23×15 深度码、镜头参数与 CRC32），可在户外按场景与实测距离标注，不受 USB 线缆与室内环境限制。
+原先保存在 `docs/design/dfd-samples/` 的 32 份实机样本已从仓库移除。深度数据改由 [`dfdlog.s5p`](dfdlog.md) 在相机内部采集，文件为 `A:\DFD\Dnnnn.BIN`（384 B/条，含 23×15 深度码、镜头参数与 CRC32），可在户外按场景与实测距离标注，不受 USB 线缆与室内环境限制。**`dfdlog.s5p` 是调试工具，普通用户请勿开启。**
 
 解析（记录体内偏移 32 起）：
 
