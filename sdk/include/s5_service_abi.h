@@ -35,7 +35,7 @@
 #define S5_SVC_NET         0x3354454Eu /* "NET3" */
 #define S5_SVC_BT          0x20335442u /* "BT3 " */
 
-/* --- 1. System / Cache / Clock / Logging / Crypto --- */
+/* --- 1. System / Cache / Clock / Logging / Crypto (v2 adds unified debug-log control) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -48,6 +48,10 @@ typedef struct {
     void     (*trace_push)(char tag);
     void     (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
     void     (*hw_cold_reboot)(void);
+    /* v2 extensions (backward-compatible via struct_size) */
+    int      (*log_is_enabled)(void);
+    /* Task-context ONLY (performs heap alloc & SD I/O): NEVER call from ISR or S5_DEINIT_POWER_OFF! */
+    int      (*log_flush)(void);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */

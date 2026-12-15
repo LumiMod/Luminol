@@ -44,15 +44,15 @@ flowchart LR
 
 控制面板（机身入口：**「设置 → 其他 → Luminol」**）运行在全屏纯黑模式（`#000000`，可见区 `960×640`）：左侧为类官方一/二级纵向条，右侧主列表每页 `7` 行。插件在 `on_register(ctx)` 中完全自主选择形态：
 
-| 插件 UI 形态 | 注册方式 | 左侧纵向条表现 | 「全局设置 → 插件列表」可见？ |
+| 插件 UI 形态 | 注册方式 | 左侧纵向条表现 | 「全局设置 → 插件管理」可见？ |
 | :--- | :--- | :--- | :---: |
-| **无菜单（纯后台）** | 不调用 `ui_add_l1_tab` / `ui_register_item` | 不占任何槽位 | 是（按 `SET` 查基址与占用） |
+| **无菜单（纯后台）** | 不调用 `ui_add_l1_tab` / `ui_register_item` | 不占任何槽位 | 是（`SET` 开关 / `DISP` 查基址与占用） |
 | **仅一级菜单** | `l1 = ui_add_l1_tab("名称", FOURCC)` → 直接 `ui_register_item(l1, &item)` | 选中时自动隐藏二级条、展宽右侧区 | 是 |
 | **一级 + 二级菜单** | `l1 = ui_add_l1_tab(...)` → `l2 = ui_add_l2_tab(l1, "子分类")` → `ui_register_item(l2, &item)` | 选中时自动展开二级纵向条 | 是 |
 | **直挂根页（兼容）** | `ui_register_item(S5_UI_PAGE_ROOT, &item)` | 有条目时自动生成「插件功能」一级条 | 是 |
 | **HUD / 模态弹窗** | `ui_register_hud()` / `ui_show_dialog()` | 弹窗带 72% 压暗遮罩居中浮层 | 是 |
 
-框架会在左侧一级条末尾自动追加内置 **`全局设置`**，含 **`插件列表`**（按 `LIST.TXT` 顺序展示 `已启用` / `失败:<原因>`，按 `SET` 看代码/BSS/基址）与 **`配置管理`**（立即保存 / 恢复默认二次确认 / 已启用数）。
+框架会在左侧一级条末尾自动追加内置 **`全局设置`**，含 **`插件管理`**（进入时自动扫描 `MODS\*.s5p`；已启用插件按当前加载顺序排在前面，未启用插件按字母序排在后面；`SET` 一键开关、前后拨轮调整已启用插件顺序并写入 `LIST.TXT`，重启相机后生效，`DISP` 看代码/BSS/基址）与 **`配置管理`**（立即保存 / 恢复默认二次确认 / 已启用数与剩余内存）。
 
 ### 2. 核查目标地址与三层内存资源预算
 
@@ -221,7 +221,7 @@ static int my_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l2_adv, &item_live) < 0) return -7;
     if (api->ui_register_item(l2_adv, &item_rst) < 0)  return -8;
 
-    api->log_str("[my_mod] initialized\n");
+    S5_API_LOG(api, "[my_mod] initialized\n");
     return 0;
 }
 
@@ -253,7 +253,14 @@ const S5PluginDesc *s5_plugin_entry(void) {
 - **3 级刷新**：L1（按键事件驱动，空闲 0 开销）、L2（后台改态后调 `api->ui_invalidate()`，内置 50ms 防抖）、L3（`S5_UI_FLAG_LIVE` + `refresh_ms` 默认 100ms / 最快 50ms，FNV-1a 文本哈希未变不重绘）。
 - **物理按键语义**：上/下/拨轮移光标，左/右在 `一级条 ↔ 二级条 ↔ 右侧列表` 间切列（存在三列菜单且进入最右侧列表时，最左侧一级主菜单自动折叠为竖线指示栏），前后拨盘在列表内 `-1/+1`，`SET`/`AF-ON`/摇杆中键确认，`Q.MENU`/`PLAY`/`BACK` 关弹窗或保存退出，`DISP.` 查看被省略为 `...` 的条目全文（恢复默认位于 **「全局设置 → 配置管理」**）。
 - **原生官方 FDL 矢量字库（无需补字、零 TTF 依赖）**：`S5_DK.BIN` 直接调用相机 `05_postboot1` 原生 FDL 矢量字库引擎，复用 `2,411` 基础/ASCII/全角标点字形 + `20_osdover` 内置 `21,107` 简中字形（含 **`20,902/20,902` 全部 Unicode 基本汉字 `U+4E00..U+9FA5`**，100% 覆盖 GB2312 一二级汉字）。插件文案可任意使用中英文与标点，**永远不需要重新生成字库或重编 `S5_DK.BIN`**。
-- **统一 A/B 乒乓 KV 存储（`A:\S5_UD_A.BIN` / `B.BIN`）**：`api->kv_open_self()` 按规范化插件名自动隔离；支持 `i32/u32/i64/str/blob`（单值 `<= 1024 B`）及 `S5_UI_FLAG_PERSIST` 控件托管；`api->kv_flush()` 同步交替写旧槽防断电；从 `LIST.TXT` 移除的插件会在下次开机按 **策略 A** 自动清零磁盘残留（临时加载失败/CRC 错的插件数据会被保留）。
+- **统一 A/B 乒乓 KV 存储（`A:\S5_UD_A.BIN` / `B.BIN`）**：`api->kv_open_self()` 按规范化插件名自动隔离；支持 `i32/u32/i64/str/blob`（单值 `<= 1024 B`）及 `S5_UI_FLAG_PERSIST` 控件托管；`api->kv_flush()` 同步交替写旧槽防断电；停用插件（或注释 `LIST.TXT`）时其 KV 命名空间会持久化保留（不自动清零），重新启用后自动恢复原有配置。
+- **统一调试日志规范（严禁散落 `*.LOG` 文件与手动导出按钮）**：
+  - 全部日志统一受 **「全局设置 → 配置管理 → 调试日志」**（默认 **关**，KV `__core__/_ui.61445` 持久化）控制，统一写入 4 KiB 持久 RAM 环形日志与单一 SD 文件 **`A:\S5_DK.LOG`**（回退 `B:\S5_DK.LOG`）。
+  - **严禁**任何插件直接调用 `file_write_all()` / `file_open()` 在 SD 卡创建独立的 `*.LOG` 文件，**严禁**在插件菜单内添加「导出日志」按钮。
+  - 统一使用 `sdk/include/s5_plugin_abi.h` 提供的日志宏（开关关闭时零格式化开销、零 RAM/SD 写入）：
+    - 直用 `S5SysSvc` 的插件：`S5_SYS_LOG_ENABLED(s_sys)`、`S5_SYS_LOG(s_sys, "[mod] msg\n")`、`S5_SYS_LOG_BLOCK(s_sys, { /* 格式化与 log_str */ })`、`S5_SYS_LOG_FLUSH(s_sys)`
+    - 使用 `S5CoreApi` 的插件：`S5_API_LOG_ENABLED(s_api)`、`S5_API_LOG(s_api, "[mod] msg\n")`、`S5_API_LOG_BLOCK(s_api, { /* 格式化与 log_str */ })`、`S5_API_LOG_FLUSH(s_api)`
+  - 单条 `log_str()` 消息上限 `256 B`（保障 IRQ 自旋锁 `< 20 us`），多行遥测请拆分为多条短行并用 `[<plugin>] ` 前缀标识来源；仅在需要即时落盘（如崩溃安全逐项测试）时才调 `*_LOG_FLUSH`，切勿在高频拍摄/渲染回调中触发 SD 落盘。
 
 ---
 
@@ -306,6 +313,6 @@ python3 tools/deploy_sd.py sync-mods --target /path/to/sd_card
 ### 2. 实机激活、机内诊断与演进规则
 
 1. **开机激活**：开机按任意实体键触发 Stage-1 加载 `S5_DK.BIN` 与 `LIST.TXT` 插件；进入机身 **「设置 → 其他 → Luminol」** 打开控制面板。
-2. **机内诊断与熔断**：在「全局设置 → 插件列表」查看各插件状态与加载基址；插回电脑读 `A:\S5_DK.LOG` 查启动字段。若新插件导致连续异常重启达 `2` 次，Stage-1 自动进入 `safe_mode` 退回原厂（拔卡或注释 `LIST.TXT` 即可恢复）。
-3. **停用 / 调序 / 兼容**：在 `LIST.TXT` 加 `#` 注释即停用且下次开机按策略 A 自动清 KV；调整行序即改 Hook/UI 优先级（免重编）；修改持久化配置语义时请换新 `item_id` 或 KV key。
+2. **机内诊断与熔断**：在「全局设置 → 插件管理」查看各插件状态、`SET` 一键开关、拨轮调序、`DISP` 查加载基址；排障时在 **「全局设置 → 配置管理 → 调试日志」** 开启开关，全部启动/UI/插件日志将统一落盘至 `A:\S5_DK.LOG`（回退 `B:\S5_DK.LOG`，默认关闭以保持 SD 卡零日志文件、零额外 I/O）。若新插件导致连续异常重启达 `2` 次，Stage-1 自动进入 `safe_mode` 退回原厂（拔卡或注释 `LIST.TXT` 即可恢复）。
+3. **停用 / 调序 / 兼容**：机内关闭插件或在 `LIST.TXT` 加 `#` 注释均会持久化保留该插件的 KV 配置；机内拨轮或调整 `LIST.TXT` 行序即可修改 UI 与 Hook 优先级（写入 `LIST.TXT` 后重启相机生效，免重编）；修改持久化配置语义时请换新 `item_id` 或 KV key。
 4. **首刷底座与通道 4 应急救砖**：完整步骤见 [`install-and-rescue.md`](../user/install-and-rescue.md)。

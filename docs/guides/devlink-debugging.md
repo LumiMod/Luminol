@@ -135,10 +135,10 @@ python3 tools/s5_dev.py press fdial_r fdial_r fdial_l --no-wait --wait-idle
 python3 tools/s5_dev.py press --pending        # 查询队列待处理数
 python3 tools/s5_dev.py press --flush          # 安全中止并释放当前按住的实体键
 
-# 读取 4 KiB 持久环形日志或 SD 诊断日志（--src ring|dk|ui|cave）
+# 读取 4 KiB 持久环形日志或统一 SD 诊断日志（--src ring|dk；需先在机身「全局设置 → 配置管理 → 调试日志」开启，否则返回 0x200F）
 python3 tools/s5_dev.py log --src ring
 python3 tools/s5_dev.py log --follow        # 持续实时追踪环形日志
-python3 tools/s5_dev.py log --src ui
+python3 tools/s5_dev.py log --src dk        # 读取单一统一 A:\S5_DK.LOG（含 Core + UI + 全部插件日志）
 
 # 只读安全 DRAM 审计（支持 0xFF 尾洞空置率审计或导出原始二进制）
 python3 tools/s5_dev.py mem 0x079FC000 0x4EB000 --audit-ff
@@ -156,7 +156,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | :--- | :--- | :--- | :--- | :--- |
 | `0x9D01` | `PING` | Data-IN | 无 | 64 B `S5DevLinkInfo`（魔数 `"DLNK"`、ABI、插件/Hook/竞技场统计、FB0 信息） |
 | `0x9D02` | `LEDGER` | Data-IN | 无 | 完整 `S5PluginLedger` 台账结构体 |
-| `0x9D03` | `LOG_READ` | Data-IN | `p0`: `0`=Ring, `1`=`S5_DK.LOG`, `2`=`S5_UI.LOG`, `3`=`CAVE.LOG` | 日志字节；响应 `p0=len`, (`p1=seq` 仅 Ring) |
+| `0x9D03` | `LOG_READ` | Data-IN | `p0`: `0`=Ring, `1`=统一 `S5_DK.LOG`（`2` 兼容别名） | 受全局「调试日志」开关门控：关闭时返回 `0x200F` (`AccessDenied`)；开启时返回日志字节与 `p0=len` (`p1=seq` 仅 Ring) |
 | `0x9D04` | `MEM_READ` | Data-IN | `p0=addr`, `p1=len` (`<= 256 KiB`) | 原始 DRAM 字节；仅放行 `0x06280000..0x0FFFFFFF` 与 `0x86280000..0x8FFFFFFF` |
 | `0x9D05` | `PUSH_PLUGIN` | Data-OUT | `p0=flags` (bit0=persist), `p1=total_len` | `[name[32] \| s5p_bytes]`；响应 `p0=status, p1=load_base, p2=slot, p3=init_rc, p4=persisted` |
 | `0x9D06` | `UNLOAD_PLUGIN` | Data-OUT | 无 | `[name[32]]`；响应 `p0=0(OK)/1(ERR)` |
@@ -167,7 +167,9 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | `0x9D0B` | `FILE_READ` | Data-IN | `p0=offset`, `p1=len` (`<= 256 KiB`) | 基于 `FS_SEEK(fd, offset, 0)` 分块读取；响应 `p0=got_bytes, p1=eof(0/1)` |
 | `0x9D0C` | `PHYS_KEY` | 无数据 | `p0=bank(0..2)`, `p1=mask`, `p2=hold_ms`（或控制帧 `p0=0xFF, p1=0, p2=0/1` 查询/安全中止） | 写入 16 项无锁 SPSC 队列，由 `uiTSK` 心跳按实机 1 ms `SYSTIM` 精确计时（20 ms 最小步进、60 ms 按键间隔），基于锁存包 `0x08CA967C` 调用原厂 `0x06642D22(0, pkt)`（拨轮位附带硬件有符号 `int8_t` 步数 `+1/-1`）；响应 `p0=待处理数`；队列满返回 `0x2019` (`DeviceBusy`)，参数非法返回 `0x201D` |
 
-常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
+常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x200F` (`AccessDenied`，调试日志关闭时拦截 `LOG_READ`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
+
+> **TODO（CPU3 Linux `s5_sae.ko`）**：`linux/s5_sae.c` 的内核 `printk`（仅入 CPU3 Linux `dmesg`，不落 SD 卡）因改动需重刷 `DEVKIT_NET` 底座暂未接入全局开关，计划在下次底座升级时通过 `0x87A00000` SHM 标志位联控。
 
 ---
 

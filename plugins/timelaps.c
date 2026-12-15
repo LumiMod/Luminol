@@ -702,7 +702,7 @@ static int timelapse_on_register(const S5PluginCtx *ctx)
     if (!stock_bl(TL_STATE_CALL, 0xF5B1u, 0xFDE3u) ||
         !stock_bl(TL_RELEASE_CALL, 0xF012u, 0xF899u) ||
         !stock_bl(TL_RECORD_AE_CALL, 0xF7FFu, 0xF95Bu)) {
-        sys->log_str("[timelaps] stock exposure sites differ\n");
+        S5_SYS_LOG(sys, "[timelaps] stock exposure sites differ\n");
         return -2;
     }
 

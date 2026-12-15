@@ -1,16 +1,19 @@
-/* Strictly Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P3")
+/* Explicit LIST.TXT Multi-Plugin Relocatable Loader ("S5P3") & Runtime Catalog
  *
  * Rules enforced:
- *   1. Reads ONLY A:\MODS\LIST.TXT (fallback B:\MODS\LIST.TXT).
- *   2. NEVER auto-scans directories: a .s5p file NOT listed in LIST.TXT is NEVER loaded!
+ *   1. Boot reads ONLY A:\MODS\LIST.TXT (fallback B:\MODS\LIST.TXT) — ZERO boot directory scan!
+ *   2. Unlisted or `#`-commented .s5p files are NEVER loaded automatically at boot.
  *   3. Loads, relocates (R_ARM_ABS32), CRC32-verifies, I-Cache-syncs, and calls
  *      s5_plugin_entry() -> on_register(ctx) in the EXACT line order of LIST.TXT.
- *   4. A corrupted/missing entry is recorded as failed and skipped without blocking valid mods.
- *   5. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks
- *      on DevLink hot-unload / hot-reload). Reuses Core's 16 KiB 64B-aligned DMA buffer.
+ *   4. Disabled plugin KV namespaces are preserved persistently across reboots.
+ *   5. In-camera Plugin Manager lazily scans A:\MODS\*.s5p, edits canonical LIST.TXT
+ *      (enabled plugins first in load order, disabled tail sorted A -> Z), and applies
+ *      changes cleanly on reboot.
+ *   6. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks).
  */
 #include "s5_plugin_abi.h"
 #include "s5_sched_abi.h"
+#include "s5_ui_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
 
@@ -37,10 +40,47 @@ typedef struct {
     S5PluginCtx         ctx;
 } S5PluginSlotMeta;
 
-static S5FreeSpan       s_free_spans[S5_ARENA_MAX_SPANS];
-static S5PluginSlotMeta s_slot_meta[S5_PLUGIN_MAX_COUNT];
-static S5TaskMutex      s_plg_lock     = S5_TASK_MUTEX_INIT;
-static int32_t          s_loading_slot = -1;
+static S5FreeSpan           s_free_spans[S5_ARENA_MAX_SPANS];
+static S5PluginSlotMeta     s_slot_meta[S5_PLUGIN_MAX_COUNT];
+static S5PluginCatalogEntry s_catalog[S5_PLUGIN_CATALOG_MAX];
+static volatile uint32_t    s_catalog_count    = 0u;
+static volatile uint32_t    s_cat_seq          = 0u; /* Seqlock for lock-free UI/EGL catalog reads */
+static volatile uint8_t     s_cat_needs_reboot = 0u;
+static S5TaskMutex          s_plg_lock         = S5_TASK_MUTEX_INIT;
+static S5TaskMutex          s_list_io_lock     = S5_TASK_MUTEX_INIT;
+static char                 s_list_io_buf[1536];
+static int32_t              s_loading_slot     = -1;
+
+static inline void plg_cat_write_begin(void) {
+    s_cat_seq++;
+    s5_dmb_sy();
+}
+
+static inline void plg_cat_write_end(void) {
+    s5_dmb_sy();
+    s_cat_seq++;
+}
+
+#ifdef S5_HOST_TEST
+#define S5_HOST_ARENA_BYTES 65536u
+static uint8_t s_host_arena_buf[S5_HOST_ARENA_BYTES] __attribute__((aligned(128)));
+static s5_host_plugin_resolver_fn s_host_resolver = 0;
+
+void s5_plugin_host_set_resolver(s5_host_plugin_resolver_fn fn) {
+    s_host_resolver = fn;
+}
+
+static uint8_t *plg_mem_ptr(uint32_t load_base) {
+    if (load_base < S5_PLUGIN_ARENA_ADDR ||
+        load_base >= S5_PLUGIN_ARENA_ADDR + S5_HOST_ARENA_BYTES)
+        return 0;
+    return &s_host_arena_buf[load_base - S5_PLUGIN_ARENA_ADDR];
+}
+#else
+static inline uint8_t *plg_mem_ptr(uint32_t load_base) {
+    return (uint8_t *)(uintptr_t)load_base;
+}
+#endif
 
 /* ============================================================================
  * 3-Segment Best-Fit Coalescing RWX Arena Allocator (1,012 KiB Total)
@@ -57,6 +97,12 @@ static void plg_reset_arenas(void) {
         s_free_spans[i].used    = 0u;
     }
 
+#ifdef S5_HOST_TEST
+    s_free_spans[0].base    = S5_PLUGIN_ARENA_ADDR;
+    s_free_spans[0].size    = S5_HOST_ARENA_BYTES;
+    s_free_spans[0].seg_idx = 0u;
+    s_free_spans[0].used    = 1u;
+#else
     s_free_spans[0].base    = S5_PLUGIN_ARENA_ADDR;
     s_free_spans[0].size    = S5_PLUGIN_ARENA_SIZE;
     s_free_spans[0].seg_idx = 0u;
@@ -71,6 +117,7 @@ static void plg_reset_arenas(void) {
     s_free_spans[2].size    = S5_PLUGIN_ARENA2_SIZE;
     s_free_spans[2].seg_idx = 2u;
     s_free_spans[2].used    = 1u;
+#endif
 }
 
 static int plg_arena_alloc(uint32_t req_bytes, uint32_t *out_base,
@@ -211,6 +258,13 @@ static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
 
 static int plg_validate_desc(const S5PluginDesc *desc, uint32_t load_base, uint32_t payload_size) {
     if (!desc) return 0;
+#ifdef S5_HOST_TEST
+    (void)load_base;
+    (void)payload_size;
+    if (desc->magic != S5_PLUGIN_DESC_MAGIC || desc->abi_major != S5_PLUGIN_ABI_MAJOR || !desc->on_register)
+        return 0;
+    return 1;
+#else
     uintptr_t base = (uintptr_t)load_base;
     uintptr_t end  = (uintptr_t)(load_base + payload_size);
     uintptr_t p    = (uintptr_t)desc;
@@ -236,6 +290,7 @@ static int plg_validate_desc(const S5PluginDesc *desc, uint32_t load_base, uint3
             return 0;
     }
     return 1;
+#endif
 }
 
 static uint32_t plg_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len) {
@@ -248,14 +303,18 @@ static uint32_t plg_strlen(const char *s) {
     return n;
 }
 
-static int plg_streq_ci(const char *a, const char *b) {
+static int plg_strcmp_ci(const char *a, const char *b) {
     while (*a && *b) {
-        char ca = (*a >= 'a' && *a <= 'z') ? (char)(*a - 32) : *a;
-        char cb = (*b >= 'a' && *b <= 'z') ? (char)(*b - 32) : *b;
-        if (ca != cb) return 0;
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
         a++; b++;
     }
-    return (*a == '\0' && *b == '\0');
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int plg_streq_ci(const char *a, const char *b) {
+    return plg_strcmp_ci(a, b) == 0;
 }
 
 static void plg_strcpy_lim(char *dst, const char *src, uint32_t max_len) {
@@ -265,6 +324,179 @@ static void plg_strcpy_lim(char *dst, const char *src, uint32_t max_len) {
         i++;
     }
     dst[i] = '\0';
+}
+
+static int plg_is_valid_s5p_83(const char *name) {
+    if (!name || !name[0]) return 0;
+    uint32_t stem = 0u;
+    uint32_t i = 0u;
+    while (name[i] && name[i] != '.') {
+        char c = name[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return 0;
+        stem++;
+        if (stem > 8u) return 0;
+        i++;
+    }
+    if (stem == 0u || name[i] != '.') return 0;
+    i++;
+    char e0 = name[i];
+    char e1 = (e0 != '\0') ? name[i + 1u] : '\0';
+    char e2 = (e1 != '\0') ? name[i + 2u] : '\0';
+    char e3 = (e2 != '\0') ? name[i + 3u] : '\0';
+    if (!((e0 == 's' || e0 == 'S') && e1 == '5' && (e2 == 'p' || e2 == 'P') && e3 == '\0'))
+        return 0;
+    return 1;
+}
+
+static void plg_build_mod_path(uint8_t drive_idx, const char *name, char *out, uint32_t cap) {
+    if (!out || cap < 10u) return;
+    out[0] = (drive_idx == 1u) ? 'B' : 'A';
+    out[1] = ':'; out[2] = '\\';
+    out[3] = 'M'; out[4] = 'O'; out[5] = 'D'; out[6] = 'S'; out[7] = '\\';
+    plg_strcpy_lim(out + 8u, name ? name : "", cap - 8u);
+}
+
+static int plg_catalog_find_locked(const char *name) {
+    if (!name || !name[0]) return -1;
+    for (uint32_t i = 0u; i < s_catalog_count; ++i) {
+        if (plg_streq_ci(s_catalog[i].name, name))
+            return (int)i;
+    }
+    return -1;
+}
+
+/* Enforce canonical catalog order inside an active seqlock write transaction:
+ *   1. Enabled plugins first, strictly preserving their current load/relative order.
+ *   2. Disabled plugins after enabled plugins, sorted alphabetically (A -> Z, case-insensitive).
+ * Caller MUST hold s_plg_lock AND have called plg_cat_write_begin(). */
+static void plg_catalog_normalize_in_seq_locked(void) {
+    uint32_t cnt = s_catalog_count;
+    if (cnt <= 1u) return;
+
+    /* Stable partition: pack all enabled entries to [0..en_cnt-1] preserving load order */
+    uint32_t en_cnt = 0u;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (s_catalog[i].enabled) {
+            if (i != en_cnt) {
+                S5PluginCatalogEntry tmp = s_catalog[i];
+                for (uint32_t j = i; j > en_cnt; --j)
+                    s_catalog[j] = s_catalog[j - 1u];
+                s_catalog[en_cnt] = tmp;
+            }
+            en_cnt++;
+        }
+    }
+    /* Alphabetical insertion sort on disabled tail [en_cnt..cnt-1] */
+    for (uint32_t i = en_cnt + 1u; i < cnt; ++i) {
+        S5PluginCatalogEntry key = s_catalog[i];
+        uint32_t j = i;
+        while (j > en_cnt && plg_strcmp_ci(s_catalog[j - 1u].name, key.name) > 0) {
+            s_catalog[j] = s_catalog[j - 1u];
+            j--;
+        }
+        s_catalog[j] = key;
+    }
+}
+
+static void plg_catalog_normalize_locked(void) {
+    if (s_catalog_count <= 1u) return;
+    plg_cat_write_begin();
+    plg_catalog_normalize_in_seq_locked();
+    plg_cat_write_end();
+}
+
+static int plg_catalog_upsert_ex_locked(const char *name, int enabled, int in_list_txt,
+                                        int32_t ledger_slot, int normalize) {
+    if (!name || !name[0]) return -1;
+    int idx = plg_catalog_find_locked(name);
+    if (idx >= 0) {
+        plg_cat_write_begin();
+        int was_en = s_catalog[idx].enabled ? 1 : 0;
+        if (enabled >= 0) s_catalog[idx].enabled = enabled ? 1u : 0u;
+        if (in_list_txt > 0) s_catalog[idx].in_list_txt = 1u;
+        if (ledger_slot >= 0) s_catalog[idx].ledger_slot = (int8_t)ledger_slot;
+        else if (ledger_slot == -2) s_catalog[idx].ledger_slot = -1;
+        /* If promoted from disabled -> enabled, append to end so load order is preserved */
+        if (!was_en && enabled > 0 && (uint32_t)idx + 1u < s_catalog_count) {
+            S5PluginCatalogEntry moved = s_catalog[idx];
+            for (uint32_t j = (uint32_t)idx; j + 1u < s_catalog_count; ++j)
+                s_catalog[j] = s_catalog[j + 1u];
+            idx = (int)(s_catalog_count - 1u);
+            s_catalog[idx] = moved;
+        }
+        if (normalize) {
+            plg_catalog_normalize_in_seq_locked();
+            idx = plg_catalog_find_locked(name);
+        }
+        plg_cat_write_end();
+        return idx;
+    }
+    if (s_catalog_count >= S5_PLUGIN_CATALOG_MAX) {
+        /* Active/enabled plugins (max 24 <= 32) MUST NEVER be dropped by disabled entries!
+         * Evict a disabled slot (prefer SD-scan-only, then tail disabled entry) to make room. */
+        if (enabled <= 0)
+            return -1;
+        int victim = -1;
+        for (int pass = 0; pass < 3 && victim < 0; ++pass) {
+            for (int32_t j = (int32_t)s_catalog_count - 1; j >= 0; --j) {
+                if (s_catalog[j].enabled != 0u) continue;
+                if (pass == 0 && (s_catalog[j].in_list_txt != 0u || s_catalog[j].ledger_slot >= 0)) continue;
+                if (pass == 1 && s_catalog[j].ledger_slot >= 0) continue;
+                victim = (int)j;
+                break;
+            }
+        }
+        if (victim < 0)
+            return -1;
+        plg_cat_write_begin();
+        for (uint32_t j = (uint32_t)victim; j + 1u < s_catalog_count; ++j)
+            s_catalog[j] = s_catalog[j + 1u];
+        uint32_t ni = s_catalog_count - 1u;
+        plg_strcpy_lim(s_catalog[ni].name, name, S5_PLUGIN_NAME_MAX);
+        s_catalog[ni].enabled     = 1u;
+        s_catalog[ni].in_list_txt = (in_list_txt > 0) ? 1u : 0u;
+        s_catalog[ni].ledger_slot = (ledger_slot >= 0) ? (int8_t)ledger_slot : (int8_t)-1;
+        s_catalog[ni].reserved    = 0u;
+        int ret_idx = (int)ni;
+        if (normalize) {
+            plg_catalog_normalize_in_seq_locked();
+            ret_idx = plg_catalog_find_locked(name);
+        }
+        plg_cat_write_end();
+        return ret_idx;
+    }
+    plg_cat_write_begin();
+    uint32_t ni = s_catalog_count;
+    plg_strcpy_lim(s_catalog[ni].name, name, S5_PLUGIN_NAME_MAX);
+    s_catalog[ni].enabled     = (enabled > 0) ? 1u : 0u;
+    s_catalog[ni].in_list_txt = (in_list_txt > 0) ? 1u : 0u;
+    s_catalog[ni].ledger_slot = (ledger_slot >= 0) ? (int8_t)ledger_slot : (int8_t)-1;
+    s_catalog[ni].reserved    = 0u;
+    s_catalog_count = ni + 1u;
+    int ret_idx = (int)ni;
+    if (normalize) {
+        plg_catalog_normalize_in_seq_locked();
+        ret_idx = plg_catalog_find_locked(name);
+    }
+    plg_cat_write_end();
+    return ret_idx;
+}
+
+static int plg_catalog_upsert_locked(const char *name, int enabled, int in_list_txt,
+                                     int32_t ledger_slot) {
+    return plg_catalog_upsert_ex_locked(name, enabled, in_list_txt, ledger_slot, 0);
+}
+
+static void plg_catalog_detach_slot_locked(int32_t slot) {
+    if (slot < 0) return;
+    plg_cat_write_begin();
+    for (uint32_t i = 0u; i < s_catalog_count; ++i) {
+        if ((int32_t)s_catalog[i].ledger_slot == slot)
+            s_catalog[i].ledger_slot = -1;
+    }
+    plg_cat_write_end();
 }
 
 void s5_plugin_trace_clear(void) {
@@ -282,17 +514,34 @@ void s5_plugin_trace_push(char tag) {
 
 void s5_plugin_mgr_init(void) {
     s5_mutex_init(&s_plg_lock);
-    s_loading_slot = -1;
+    s5_mutex_init(&s_list_io_lock);
+    s_loading_slot     = -1;
+    s_catalog_count    = 0u;
+    s_cat_seq          = 0u;
+    s_cat_needs_reboot = 0u;
     uint8_t *p = (uint8_t *)&g_plugin_ledger;
     for (uint32_t i = 0u; i < sizeof(g_plugin_ledger); ++i) p[i] = 0u;
     uint8_t *m = (uint8_t *)s_slot_meta;
     for (uint32_t i = 0u; i < sizeof(s_slot_meta); ++i) m[i] = 0u;
+    uint8_t *c = (uint8_t *)s_catalog;
+    for (uint32_t i = 0u; i < sizeof(s_catalog); ++i) c[i] = 0u;
     plg_reset_arenas();
     g_plugin_ledger.magic = S5_LEDGER_MAGIC;
 }
 
 static uint32_t plg_fs_read_exact(uint32_t fd, uint8_t *dst, uint32_t len) {
     return s5_file_stream_read(fd, dst, len);
+}
+
+static const S5PluginDesc *plg_invoke_entry(const char *name, uint32_t load_base, uint32_t entry_off) {
+#ifdef S5_HOST_TEST
+    (void)entry_off;
+    return s_host_resolver ? s_host_resolver(name, load_base) : 0;
+#else
+    (void)name;
+    s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + entry_off);
+    return entry_fn();
+#endif
 }
 
 static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
@@ -303,21 +552,16 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 
     /* Build path "A:\MODS\<name>" or "B:\MODS\<name>" */
     char path[64];
-    path[0] = (drive_idx == 0u) ? 'A' : 'B';
-    path[1] = ':'; path[2] = '\\'; path[3] = 'M'; path[4] = 'O'; path[5] = 'D'; path[6] = 'S'; path[7] = '\\';
-    plg_strcpy_lim(path + 8, name, sizeof(path) - 8u);
+    plg_build_mod_path(drive_idx, name, path, (uint32_t)sizeof(path));
 
-    uint32_t drv = 0u, fd = 0u;
-    const char *rel = 0;
-    uint16_t flag = 0u;
-    if (s5_fw_fs_parse_path(path, &drv, &rel, &flag) != 0u ||
-        s5_fw_fs_open(drv, &fd, rel, S5_FS_MODE_READ) != 0u) {
+    uint32_t fd = 0u;
+    if (s5_file_open(path, S5_FOPEN_READ, &fd) != S5_OK) {
         return -1;
     }
 
     S5PluginHeader hdr;
     if (plg_fs_read_exact(fd, (uint8_t *)&hdr, (uint32_t)sizeof(hdr)) != sizeof(hdr)) {
-        s5_fw_fs_close(fd, 0u);
+        s5_file_stream_close(fd);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
     }
@@ -329,14 +573,14 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
         hdr.reloc_count > 4096u) {
-        s5_fw_fs_close(fd, 0u);
+        s5_file_stream_close(fd);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
     }
 
     if (hdr.payload_size > S5_PLUGIN_ARENA_TOTAL_SIZE ||
         hdr.bss_size > S5_PLUGIN_ARENA_TOTAL_SIZE - hdr.payload_size) {
-        s5_fw_fs_close(fd, 0u);
+        s5_file_stream_close(fd);
         rec->status = S5_PLG_ERR_OOM;
         return -1;
     }
@@ -350,23 +594,28 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     uint32_t alloc_size = 0u;
     uint8_t  seg_idx    = 0u;
     if (plg_arena_alloc(peak_bytes, &load_base, &seg_idx, &alloc_size) < 0) {
-        s5_fw_fs_close(fd, 0u);
+        s5_file_stream_close(fd);
         rec->status = S5_PLG_ERR_OOM;
         return -1;
     }
 
-    uint8_t *dst = (uint8_t *)(uintptr_t)load_base;
+    uint8_t *dst = plg_mem_ptr(load_base);
+    if (!dst) {
+        s5_file_stream_close(fd);
+        plg_arena_free(load_base, alloc_size, seg_idx);
+        rec->status = S5_PLG_ERR_OOM;
+        return -1;
+    }
     /* Coalesce [payload || relocs] into a single sequential direct-DMA read into 128B-aligned arena */
     uint32_t body_bytes = hdr.payload_size + reloc_bytes;
     if (plg_fs_read_exact(fd, dst, body_bytes) != body_bytes) {
-        s5_fw_fs_close(fd, 0u);
+        s5_file_stream_close(fd);
         plg_arena_free(load_base, alloc_size, seg_idx);
         rec->status = S5_PLG_ERR_HDR;
         return -1;
     }
-    s5_fw_fs_close(fd, 0u);
+    s5_file_stream_close(fd);
 
-    uint32_t *relocs = (uint32_t *)(uintptr_t)(load_base + hdr.payload_size);
     /* Verify IEEE CRC32 over [payload || relocs] BEFORE mutating words! */
     uint32_t crc = ~plg_crc32_update(0xFFFFFFFFu, dst, body_bytes);
     if (crc != hdr.crc32) {
@@ -377,19 +626,23 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 
     /* Validate & apply R_ARM_ABS32 relocations (all offsets must be 4B-aligned within payload) */
     for (uint32_t i = 0u; i < hdr.reloc_count; ++i) {
-        uint32_t r_off = relocs[i];
+        uint32_t r_off = 0u;
+        __builtin_memcpy(&r_off, dst + hdr.payload_size + i * 4u, 4u);
         if ((r_off & 3u) != 0u || r_off + 4u > hdr.payload_size) {
             plg_arena_free(load_base, alloc_size, seg_idx);
             rec->status = S5_PLG_ERR_RELOC;
             return -1;
         }
-        uint32_t *word = (uint32_t *)(uintptr_t)(load_base + r_off);
-        *word += load_base;
+        uint32_t w = 0u;
+        __builtin_memcpy(&w, dst + r_off, 4u);
+        w += load_base;
+        __builtin_memcpy(dst + r_off, &w, 4u);
     }
 
     /* Zero .bss (also wipes the temporary reloc table!) */
     uint32_t clear_tail = (hdr.bss_size > reloc_bytes) ? hdr.bss_size : reloc_bytes;
-    __builtin_memset(dst + hdr.payload_size, 0, clear_tail);
+    if (clear_tail > 0u)
+        __builtin_memset(dst + hdr.payload_size, 0, clear_tail);
 
     s5_icache_sync_smp(load_base, image_bytes);
     uint32_t ms_io = s5_sys_tick_ms() - t0;
@@ -408,8 +661,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s5_dmb_sy();
     plg_init_ctx(&s_slot_meta[slot_idx].ctx, (int32_t)slot_idx, rec->name);
 
-    s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + hdr.entry_off);
-    const S5PluginDesc *desc = entry_fn();
+    const S5PluginDesc *desc = plg_invoke_entry(rec->name, load_base, hdr.entry_off);
     int rc = -1;
     uint32_t ms_init = 0u;
     if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
@@ -421,7 +673,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         plg_set_all_owners(-1, 0);
     }
     rec->init_rc = rc;
-    {
+    S5_LOG_BLOCK({
         char pl[88];
         uint32_t p = 0u;
         s5_fmt_str(pl, &p, sizeof(pl), "[prof] ");
@@ -432,7 +684,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         s5_fmt_u32(pl, &p, sizeof(pl), ms_init);
         s5_fmt_str(pl, &p, sizeof(pl), (rc == 0) ? " ok\n" : " err\n");
         s5_log_str(pl);
-    }
+    });
     if (rc != 0) {
         uint32_t removed_hooks = 0u;
         plg_release_all_owners((int32_t)slot_idx, &removed_hooks);
@@ -442,7 +694,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         s_slot_meta[slot_idx].active     = 0u;
         s_slot_meta[slot_idx].desc       = 0;
         s5_dmb_sy();
-        __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
+        __builtin_memset(dst, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot_idx].load_base  = 0u;
@@ -454,12 +706,70 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     return 0;
 }
 
+static void plg_parse_list_line_locked(const char *line, uint32_t line_len) {
+    uint32_t ls = 0u, le = line_len;
+    while (ls < le && (line[ls] == ' ' || line[ls] == '\t')) ls++;
+    if (ls >= le) return;
+
+    if (line[ls] == '#') {
+        /* Disabled plugin line? e.g. "# wfm.s5p" or "# netssh.s5p  # comment" */
+        uint32_t p = ls + 1u;
+        while (p < le && (line[p] == ' ' || line[p] == '\t')) p++;
+        uint32_t ts = p;
+        while (p < le && line[p] != ' ' && line[p] != '\t' && line[p] != '#') p++;
+        uint32_t tlen = p - ts;
+        if (tlen > 0u && tlen < S5_PLUGIN_NAME_MAX) {
+            char tok[S5_PLUGIN_NAME_MAX];
+            for (uint32_t k = 0u; k < tlen; ++k) tok[k] = line[ts + k];
+            tok[tlen] = '\0';
+            if (plg_is_valid_s5p_83(tok) && plg_catalog_find_locked(tok) < 0) {
+                (void)plg_catalog_upsert_locked(tok, 0, 1, -1);
+            }
+        }
+        return;
+    }
+
+    /* Strip optional inline "# ..." comment and trailing whitespace */
+    for (uint32_t p = ls; p < le; ++p) {
+        if (line[p] == '#') {
+            le = p;
+            break;
+        }
+    }
+    while (le > ls && (line[le - 1u] == ' ' || line[le - 1u] == '\t')) le--;
+    uint32_t nlen = le - ls;
+    if (nlen == 0u || nlen >= S5_PLUGIN_NAME_MAX) return;
+    if (g_plugin_ledger.listed_count >= S5_PLUGIN_MAX_COUNT) return;
+
+    char fname[S5_PLUGIN_NAME_MAX];
+    int bad = 0;
+    for (uint32_t k = 0u; k < nlen; ++k) {
+        char c = line[ls + k];
+        if (c == '/' || c == '\\' || c == ':') bad = 1;
+        if (c == '.' && k + 1u < nlen && line[ls + k + 1u] == '.') bad = 1;
+        fname[k] = c;
+    }
+    fname[nlen] = '\0';
+    if (bad || plg_strlen(fname) == 0u) return;
+
+    for (uint32_t k = 0u; k < g_plugin_ledger.listed_count; ++k) {
+        if (plg_streq_ci(g_plugin_ledger.records[k].name, fname))
+            return;
+    }
+    uint8_t idx = g_plugin_ledger.listed_count++;
+    plg_strcpy_lim(g_plugin_ledger.records[idx].name, fname, S5_PLUGIN_NAME_MAX);
+    (void)plg_catalog_upsert_locked(fname, 1, 1, (int32_t)idx);
+}
+
 int s5_plugin_mgr_load_list(void) {
     s5_mutex_lock(&s_plg_lock);
 
     static const char *const LIST_PATHS[2] = { "A:\\MODS\\LIST.TXT", "B:\\MODS\\LIST.TXT" };
     uint32_t list_fd = 0u;
     int found_drv = -1;
+
+    s_catalog_count    = 0u;
+    s_cat_needs_reboot = 0u;
 
     uint32_t t_list0 = s5_sys_tick_ms();
     for (int d = 0; d < 2; ++d) {
@@ -469,11 +779,9 @@ int s5_plugin_mgr_load_list(void) {
         }
     }
 
-    /* STRICT EXPLICIT-ONLY: No LIST.TXT -> load 0 plugins & prune all non-system mod data!
-     * (Also preserves lazy s5_heap NONE state when no LIST.TXT is present.) */
+    /* STRICT EXPLICIT-ONLY: No LIST.TXT -> load 0 plugins; disabled KV namespaces are preserved! */
     if (found_drv < 0) {
         g_plugin_ledger.list_found = 0u;
-        (void)s5_kv_prune_disabled(0, 0u);
         s5_mutex_unlock(&s_plg_lock);
         return 0;
     }
@@ -482,10 +790,8 @@ int s5_plugin_mgr_load_list(void) {
     g_plugin_ledger.list_found = 1u;
     g_plugin_ledger.list_drive = (uint8_t)found_drv;
 
-    const char *enabled_ptrs[S5_PLUGIN_MAX_COUNT];
-    char line[S5_PLUGIN_NAME_MAX + 4u];
+    char line[128];
     uint32_t line_len = 0u;
-    int line_overflow = 0;
     int first_chunk = 1;
     uint8_t chunk[256];
 
@@ -501,42 +807,12 @@ int s5_plugin_mgr_load_list(void) {
         for (; i <= got; ++i) {
             int is_eol = (i == got) ? (got == 0u) : (chunk[i] == '\n' || chunk[i] == '\r');
             if (is_eol) {
-                if (!line_overflow && line_len > 0u &&
-                    g_plugin_ledger.listed_count < S5_PLUGIN_MAX_COUNT) {
-                    uint32_t ls = 0u, le = line_len;
-                    while (ls < le && (line[ls] == ' ' || line[ls] == '\t')) ls++;
-                    while (le > ls && (line[le - 1u] == ' ' || line[le - 1u] == '\t')) le--;
-                    uint32_t nlen = le - ls;
-                    if (nlen > 0u && nlen < S5_PLUGIN_NAME_MAX && line[ls] != '#') {
-                        char fname[S5_PLUGIN_NAME_MAX];
-                        int bad = 0;
-                        for (uint32_t k = 0u; k < nlen; ++k) {
-                            char c = line[ls + k];
-                            if (c == '/' || c == '\\' || c == ':') bad = 1;
-                            if (c == '.' && k + 1u < nlen && line[ls + k + 1u] == '.') bad = 1;
-                            fname[k] = c;
-                        }
-                        fname[nlen] = '\0';
-                        if (!bad && plg_strlen(fname) > 0u) {
-                            int dup = 0;
-                            for (uint32_t k = 0u; k < g_plugin_ledger.listed_count; ++k) {
-                                if (plg_streq_ci(g_plugin_ledger.records[k].name, fname)) { dup = 1; break; }
-                            }
-                            if (!dup) {
-                                uint8_t idx = g_plugin_ledger.listed_count++;
-                                plg_strcpy_lim(g_plugin_ledger.records[idx].name, fname, S5_PLUGIN_NAME_MAX);
-                                enabled_ptrs[idx] = g_plugin_ledger.records[idx].name;
-                            }
-                        }
-                    }
-                }
+                if (line_len > 0u)
+                    plg_parse_list_line_locked(line, line_len);
                 line_len = 0u;
-                line_overflow = 0;
             } else if (i < got) {
                 if (line_len < sizeof(line) - 1u)
                     line[line_len++] = (char)chunk[i];
-                else
-                    line_overflow = 1;
             }
         }
         if (got == 0u)
@@ -545,30 +821,32 @@ int s5_plugin_mgr_load_list(void) {
     s5_file_stream_close(list_fd);
     uint32_t ms_list_rd = s5_sys_tick_ms() - t_list0;
 
-    /* Strategy A: Immediately delete all saved user data for mods NOT listed in LIST.TXT
-     * (and atomically scrub both A/B slots on SD) BEFORE plugins run on_register()! */
-    uint32_t t_pr0 = s5_sys_tick_ms();
-    (void)s5_kv_prune_disabled(enabled_ptrs, g_plugin_ledger.listed_count);
-    uint32_t ms_prune = s5_sys_tick_ms() - t_pr0;
-    {
+    S5_LOG_BLOCK({
         char ll[72];
         uint32_t p = 0u;
         s5_fmt_str(ll, &p, sizeof(ll), "[prof] list rd=");
         s5_fmt_u32(ll, &p, sizeof(ll), ms_list_rd);
-        s5_fmt_str(ll, &p, sizeof(ll), " prune=");
-        s5_fmt_u32(ll, &p, sizeof(ll), ms_prune);
+        s5_fmt_str(ll, &p, sizeof(ll), " cat=");
+        s5_fmt_u32(ll, &p, sizeof(ll), s_catalog_count);
         s5_fmt_str(ll, &p, sizeof(ll), " n=");
         s5_fmt_u32(ll, &p, sizeof(ll), g_plugin_ledger.listed_count);
         s5_fmt_str(ll, &p, sizeof(ll), "\n");
         s5_log_str(ll);
-    }
+    });
 
     /* Pass 2: Load, relocate, verify, and initialize each listed plugin in exact LIST.TXT order */
     plg_reset_arenas();
     for (uint8_t idx = 0u; idx < g_plugin_ledger.listed_count; ++idx) {
         (void)plg_load_one((uint8_t)found_drv, idx, g_plugin_ledger.records[idx].name,
                            &g_plugin_ledger.records[idx]);
+        int ci = plg_catalog_find_locked(g_plugin_ledger.records[idx].name);
+        if (ci >= 0) {
+            plg_cat_write_begin();
+            s_catalog[ci].ledger_slot = (int8_t)idx;
+            plg_cat_write_end();
+        }
     }
+    plg_catalog_normalize_locked();
 
     plg_recalc_ledger_counts();
     int loaded = (int)g_plugin_ledger.loaded_count;
@@ -631,7 +909,8 @@ void s5_plugin_deinit_all(s5_deinit_reason_t reason) {
     }
 }
 
-static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
+static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
+                                    int mark_catalog_disabled) {
     if (slot >= S5_PLUGIN_MAX_COUNT) return S5_ERR_INVAL;
     S5PluginSlotMeta *m = &s_slot_meta[slot];
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
@@ -698,7 +977,8 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
         m->active = 0u;
         s5_dmb_sy();
         if (m->load_base != 0u && m->alloc_size > 0u) {
-            __builtin_memset((void *)(uintptr_t)m->load_base, 0, m->alloc_size);
+            uint8_t *zptr = plg_mem_ptr(m->load_base);
+            if (zptr) __builtin_memset(zptr, 0, m->alloc_size);
             s5_icache_sync_smp(m->load_base, m->alloc_size);
         }
     }
@@ -711,17 +991,28 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation) {
     }
 
     rec->status = S5_PLG_UNLOADED;
+    if (mark_catalog_disabled) {
+        int ci = plg_catalog_find_locked(rec->name);
+        if (ci >= 0) {
+            plg_cat_write_begin();
+            s_catalog[ci].enabled = 0u;
+            plg_catalog_normalize_in_seq_locked();
+            plg_cat_write_end();
+        }
+    }
     plg_recalc_ledger_counts();
-    s5_ui_refresh_system_pages();
-    s5_ui_invalidate();
     return S5_OK;
 }
 
 int s5_plugin_unload(const char *name) {
     s5_mutex_lock(&s_plg_lock);
     int slot = plg_find_slot_by_name(name);
-    int rc = (slot < 0) ? S5_ERR_INVAL : plg_unload_slot_internal((uint32_t)slot, 0);
+    int rc = (slot < 0) ? S5_ERR_INVAL : plg_unload_slot_internal((uint32_t)slot, 0, 1);
     s5_mutex_unlock(&s_plg_lock);
+    if (rc == S5_OK || rc == S5_ERR_BUSY) {
+        s5_ui_request_system_refresh();
+        s5_ui_invalidate();
+    }
     return rc;
 }
 
@@ -804,6 +1095,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         }
         if (free_slot < 0)
             return (int)S5_PLG_ERR_OOM;
+        plg_catalog_detach_slot_locked(free_slot);
         slot = (uint32_t)free_slot;
     }
 
@@ -813,7 +1105,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
                      s_slot_meta[slot].alloc_size >= need_bytes &&
                      (s_slot_meta[slot].active || g_plugin_ledger.records[slot].status == S5_PLG_UNLOADED));
     if (s_slot_meta[slot].active || existing_slot >= 0) {
-        int urc = plg_unload_slot_internal(slot, can_reuse);
+        int urc = plg_unload_slot_internal(slot, can_reuse, 0);
         if (urc != S5_OK)
             return urc;
     }
@@ -833,19 +1125,31 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         if (plg_arena_alloc(need_bytes, &load_base, &seg_idx, &alloc_size) < 0) {
             plg_strcpy_lim(g_plugin_ledger.records[slot].name, name, S5_PLUGIN_NAME_MAX);
             g_plugin_ledger.records[slot].status = S5_PLG_ERR_OOM;
+            int ci = plg_catalog_find_locked(name);
+            if (ci >= 0) {
+                plg_cat_write_begin();
+                s_catalog[ci].ledger_slot = (int8_t)slot;
+                plg_cat_write_end();
+            }
             plg_recalc_ledger_counts();
             return (int)S5_PLG_ERR_OOM;
         }
     }
 
     /* Step 4: Copy payload, apply R_ARM_ABS32 relocs, zero .bss, sync 4-core I-Cache */
-    uint8_t *dst = (uint8_t *)(uintptr_t)load_base;
+    uint8_t *dst = plg_mem_ptr(load_base);
+    if (!dst) {
+        if (!can_reuse) plg_arena_free(load_base, alloc_size, seg_idx);
+        return (int)S5_PLG_ERR_OOM;
+    }
     __builtin_memcpy(dst, src_payload, hdr.payload_size);
     for (uint32_t i = 0u; i < hdr.reloc_count; ++i) {
         uint32_t r_off = 0u;
         __builtin_memcpy(&r_off, src_relocs + i * 4u, 4u);
-        uint32_t *word = (uint32_t *)(uintptr_t)(load_base + r_off);
-        *word += load_base;
+        uint32_t w = 0u;
+        __builtin_memcpy(&w, dst + r_off, 4u);
+        w += load_base;
+        __builtin_memcpy(dst + r_off, &w, 4u);
     }
     if (hdr.bss_size > 0u)
         __builtin_memset(dst + hdr.payload_size, 0, hdr.bss_size);
@@ -868,8 +1172,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     plg_init_ctx(&s_slot_meta[slot].ctx, (int32_t)slot, rec->name);
 
     /* Step 5: Execute ABI v3 s5_plugin_entry() -> on_register() with full owner tracking */
-    s5_plugin_entry_fn entry_fn = (s5_plugin_entry_fn)(uintptr_t)(load_base + hdr.entry_off);
-    const S5PluginDesc *desc = entry_fn();
+    const S5PluginDesc *desc = plg_invoke_entry(rec->name, load_base, hdr.entry_off);
     int rc = -1;
     if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
         s_slot_meta[slot].desc = desc;
@@ -892,18 +1195,24 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         s_slot_meta[slot].active     = 0u;
         s_slot_meta[slot].desc       = 0;
         s5_dmb_sy();
-        __builtin_memset((void *)(uintptr_t)load_base, 0, alloc_size);
+        __builtin_memset(dst, 0, alloc_size);
         s5_icache_sync_smp(load_base, alloc_size);
         plg_arena_free(load_base, alloc_size, seg_idx);
         s_slot_meta[slot].load_base  = 0u;
         s_slot_meta[slot].alloc_size = 0u;
         rec->status = S5_PLG_ERR_INIT;
+        int ci = plg_catalog_find_locked(name);
+        if (ci >= 0) {
+            plg_cat_write_begin();
+            s_catalog[ci].ledger_slot = (int8_t)slot;
+            plg_cat_write_end();
+        }
         plg_recalc_ledger_counts();
-        s5_ui_refresh_system_pages();
         return (int)S5_PLG_ERR_INIT;
     }
 
     rec->status = S5_PLG_OK;
+    (void)plg_catalog_upsert_ex_locked(rec->name, 1, 0, (int32_t)slot, 1);
     plg_recalc_ledger_counts();
     /* Replay persisted KV UI settings & key bindings, then fire on_config_ready() */
     (void)s5_ui_cfg_load_owner((int32_t)slot);
@@ -912,8 +1221,6 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         s_slot_meta[slot].desc->on_config_ready(&s_slot_meta[slot].ctx);
         plg_set_all_owners(-1, 0);
     }
-    s5_ui_refresh_system_pages();
-    s5_ui_invalidate();
     return (int)S5_PLG_OK;
 }
 
@@ -922,5 +1229,276 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s5_mutex_lock(&s_plg_lock);
     int rc = plg_hot_load_locked(name, s5p_buf, s5p_len, out_slot, out_load_base, out_init_rc);
     s5_mutex_unlock(&s_plg_lock);
+    s5_ui_request_system_refresh();
+    s5_ui_invalidate();
     return rc;
+}
+
+/* ============================================================================
+ * Runtime Catalog, Lazy SD Scan & Reboot-to-Apply LIST.TXT Persistence
+ *
+ * Lock-free Seqlock readers guarantee ZERO self-deadlock with s_plg_lock and
+ * ZERO AB-BA deadlock with the EGL render thread (s_render_busy).
+ * Non-render callers use s5_plugin_catalog_snapshot() for atomic full snapshots.
+ * ============================================================================ */
+
+uint32_t s5_plugin_catalog_count(void) {
+    s5_dmb_sy();
+    uint32_t cnt = s_catalog_count;
+    return (cnt <= S5_PLUGIN_CATALOG_MAX) ? cnt : S5_PLUGIN_CATALOG_MAX;
+}
+
+uint32_t s5_plugin_catalog_snapshot(S5PluginCatalogEntry *out_buf, uint32_t max_entries) {
+    if (!out_buf || max_entries == 0u) return 0u;
+    s5_mutex_lock(&s_plg_lock);
+    uint32_t cnt = s_catalog_count;
+    if (cnt > S5_PLUGIN_CATALOG_MAX) cnt = S5_PLUGIN_CATALOG_MAX;
+    if (cnt > max_entries) cnt = max_entries;
+    for (uint32_t i = 0u; i < cnt; ++i)
+        out_buf[i] = s_catalog[i];
+    s5_mutex_unlock(&s_plg_lock);
+    return cnt;
+}
+
+int s5_plugin_catalog_get(uint32_t idx, S5PluginCatalogEntry *out_entry) {
+    if (!out_entry || idx >= S5_PLUGIN_CATALOG_MAX) return S5_ERR_INVAL;
+    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+        uint32_t seq0 = s_cat_seq;
+        s5_dmb_sy();
+        if (seq0 & 1u) {
+#ifndef S5_HOST_TEST
+            __asm__ volatile("yield" ::: "memory");
+#endif
+            continue;
+        }
+        uint32_t cnt = s_catalog_count;
+        if (idx >= cnt || cnt > S5_PLUGIN_CATALOG_MAX) {
+            s5_dmb_sy();
+            if (s_cat_seq == seq0)
+                return S5_ERR_INVAL;
+            continue;
+        }
+        S5PluginCatalogEntry snap = s_catalog[idx];
+        s5_dmb_sy();
+        if (s_cat_seq == seq0) {
+            *out_entry = snap;
+            return S5_OK;
+        }
+    }
+    return S5_ERR_BUSY;
+}
+
+int s5_plugin_catalog_find(const char *name) {
+    if (!name || !name[0]) return -1;
+    uint32_t cnt = s5_plugin_catalog_count();
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        S5PluginCatalogEntry ent;
+        if (s5_plugin_catalog_get(i, &ent) == S5_OK && plg_streq_ci(ent.name, name))
+            return (int)i;
+    }
+    return -1;
+}
+
+typedef struct {
+    int added;
+} PlgScanCtx;
+
+static int plg_scan_sd_cb(const S5DirEntry *ent, void *ctx) {
+    PlgScanCtx *sc = (PlgScanCtx *)ctx;
+    if (!ent || !sc || (ent->attr & S5_DIR_ATTR_DIR) != 0u) return 1;
+    if (!plg_is_valid_s5p_83(ent->name)) return 1;
+
+    s5_mutex_lock(&s_plg_lock);
+    if (plg_catalog_find_locked(ent->name) < 0 && s_catalog_count < S5_PLUGIN_CATALOG_MAX) {
+        int slot = plg_find_slot_by_name(ent->name);
+        int is_en = (slot >= 0 && s_slot_meta[slot].active &&
+                     g_plugin_ledger.records[slot].status == S5_PLG_OK) ? 1 : 0;
+        if (plg_catalog_upsert_locked(ent->name, is_en, 0, slot) >= 0)
+            sc->added++;
+    }
+    s5_mutex_unlock(&s_plg_lock);
+    return 1;
+}
+
+int s5_plugin_catalog_scan_sd(void) {
+    PlgScanCtx sc = { 0 };
+    s5_mutex_lock(&s_plg_lock);
+    uint8_t drv = (g_plugin_ledger.list_drive == 1u) ? 1u : 0u;
+    int had_list = g_plugin_ledger.list_found ? 1 : 0;
+    s5_mutex_unlock(&s_plg_lock);
+
+    const char *dir0 = (drv == 1u) ? "B:\\MODS" : "A:\\MODS";
+    int rc = s5_dir_list(dir0, plg_scan_sd_cb, &sc);
+    if (!had_list && (rc < 0 || (sc.added == 0 && s5_plugin_catalog_count() == 0u))) {
+        uint8_t alt = (drv == 0u) ? 1u : 0u;
+        const char *dir1 = (alt == 1u) ? "B:\\MODS" : "A:\\MODS";
+        int rc1 = s5_dir_list(dir1, plg_scan_sd_cb, &sc);
+        if (rc1 >= 0 && (rc < 0 || sc.added > 0)) {
+            s5_mutex_lock(&s_plg_lock);
+            g_plugin_ledger.list_drive = alt;
+            s5_mutex_unlock(&s_plg_lock);
+            rc = rc1;
+        }
+    }
+    if (rc < 0)
+        return rc;
+    if (sc.added > 0) {
+        s5_mutex_lock(&s_plg_lock);
+        plg_catalog_normalize_locked();
+        s5_mutex_unlock(&s_plg_lock);
+    }
+    return sc.added;
+}
+
+void s5_plugin_list_wait_idle(void) {
+    s5_mutex_lock(&s_list_io_lock);
+    s5_mutex_unlock(&s_list_io_lock);
+}
+
+int s5_plugin_list_save(void) {
+    s5_mutex_lock(&s_list_io_lock);
+
+    /* Snapshot & format the ENTIRE LIST.TXT atomically under s_plg_lock (zero mid-write tearing!) */
+    s5_mutex_lock(&s_plg_lock);
+    plg_catalog_normalize_locked();
+    uint8_t drv = (g_plugin_ledger.list_drive == 1u) ? 1u : 0u;
+    int had_list = g_plugin_ledger.list_found ? 1 : 0;
+    uint32_t cnt = s_catalog_count;
+    if (cnt > S5_PLUGIN_CATALOG_MAX) cnt = S5_PLUGIN_CATALOG_MAX;
+
+    static const char HEADER[] =
+        "# Lumix DC-S5 Explicit Mod Startup & Chained Hook Order (FAT32 8.3)\n"
+        "# Managed by Luminol Plugin Manager (top -> bottom = 1st -> last)\n";
+    uint32_t pos = 0u;
+    uint32_t hlen = (uint32_t)(sizeof(HEADER) - 1u);
+    if (hlen < sizeof(s_list_io_buf)) {
+        __builtin_memcpy(s_list_io_buf, HEADER, hlen);
+        pos = hlen;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        const S5PluginCatalogEntry *ent = &s_catalog[i];
+        uint32_t need = (ent->enabled ? 0u : 2u) + plg_strlen(ent->name) + 1u;
+        if (pos + need > (uint32_t)sizeof(s_list_io_buf))
+            break;
+        if (!ent->enabled) {
+            s_list_io_buf[pos++] = '#';
+            s_list_io_buf[pos++] = ' ';
+        }
+        for (uint32_t k = 0u; ent->name[k]; ++k)
+            s_list_io_buf[pos++] = ent->name[k];
+        s_list_io_buf[pos++] = '\n';
+    }
+    s5_mutex_unlock(&s_plg_lock);
+
+    const char *path = (drv == 1u) ? "B:\\MODS\\LIST.TXT" : "A:\\MODS\\LIST.TXT";
+    uint32_t fd = 0u;
+    int rc = s5_file_open(path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd);
+    if (rc != S5_OK && !had_list) {
+        uint8_t alt = (drv == 0u) ? 1u : 0u;
+        const char *alt_path = (alt == 1u) ? "B:\\MODS\\LIST.TXT" : "A:\\MODS\\LIST.TXT";
+        rc = s5_file_open(alt_path, S5_FOPEN_WRITE | S5_FOPEN_MKDIR, &fd);
+        if (rc == S5_OK)
+            drv = alt;
+    }
+    if (rc != S5_OK) {
+        s5_mutex_unlock(&s_list_io_lock);
+        return rc;
+    }
+
+    rc = s5_file_stream_write(fd, s_list_io_buf, pos);
+    s5_file_stream_close(fd);
+    if (rc != S5_OK) {
+        s5_mutex_unlock(&s_list_io_lock);
+        return rc;
+    }
+
+    s5_mutex_lock(&s_plg_lock);
+    g_plugin_ledger.list_found = 1u;
+    g_plugin_ledger.list_drive = drv;
+    plg_cat_write_begin();
+    for (uint32_t i = 0u; i < s_catalog_count && i < cnt; ++i)
+        s_catalog[i].in_list_txt = 1u;
+    plg_cat_write_end();
+    s5_mutex_unlock(&s_plg_lock);
+
+    s5_mutex_unlock(&s_list_io_lock);
+    return S5_OK;
+}
+
+int s5_plugin_catalog_set_enabled(const char *name, int enable) {
+    if (!name || !name[0]) return S5_ERR_INVAL;
+
+    s5_mutex_lock(&s_plg_lock);
+    int ci = plg_catalog_find_locked(name);
+    if (ci < 0) {
+        s5_mutex_unlock(&s_plg_lock);
+        return S5_ERR_INVAL;
+    }
+
+    uint8_t want = enable ? 1u : 0u;
+    if (s_catalog[ci].enabled == want) {
+        s5_mutex_unlock(&s_plg_lock);
+        return ci;
+    }
+
+    if (want) {
+        uint32_t en_cnt = 0u;
+        for (uint32_t i = 0u; i < s_catalog_count; ++i) {
+            if (s_catalog[i].enabled) en_cnt++;
+        }
+        if (en_cnt >= S5_PLUGIN_MAX_COUNT) {
+            s5_mutex_unlock(&s_plg_lock);
+            return S5_ERR_BUSY;
+        }
+    }
+
+    /* Mutate enabled flag AND re-normalize inside ONE seqlock transaction (zero intermediate state!) */
+    plg_cat_write_begin();
+    s_catalog[ci].enabled = want;
+    plg_catalog_normalize_in_seq_locked();
+    plg_cat_write_end();
+
+    s_cat_needs_reboot = 1u;
+    int new_idx = plg_catalog_find_locked(name);
+    s5_mutex_unlock(&s_plg_lock);
+    return new_idx;
+}
+
+int s5_plugin_catalog_move(const char *name, int delta) {
+    if (!name || !name[0] || (delta != -1 && delta != 1))
+        return S5_ERR_INVAL;
+
+    s5_mutex_lock(&s_plg_lock);
+    int ci = plg_catalog_find_locked(name);
+    if (ci < 0 || (uint32_t)ci >= s_catalog_count) {
+        s5_mutex_unlock(&s_plg_lock);
+        return S5_ERR_INVAL;
+    }
+    uint32_t idx = (uint32_t)ci;
+    if ((delta < 0 && idx == 0u) || (delta > 0 && idx + 1u >= s_catalog_count)) {
+        s5_mutex_unlock(&s_plg_lock);
+        return S5_ERR_INVAL;
+    }
+    uint32_t dst = (delta < 0) ? (idx - 1u) : (idx + 1u);
+
+    /* Only enabled plugins may be reordered (disabled tail stays sorted alphabetically A -> Z) */
+    if (!s_catalog[idx].enabled || !s_catalog[dst].enabled) {
+        s5_mutex_unlock(&s_plg_lock);
+        return S5_ERR_INVAL;
+    }
+
+    plg_cat_write_begin();
+    S5PluginCatalogEntry tmp = s_catalog[idx];
+    s_catalog[idx] = s_catalog[dst];
+    s_catalog[dst] = tmp;
+    plg_cat_write_end();
+
+    s_cat_needs_reboot = 1u;
+    s5_mutex_unlock(&s_plg_lock);
+    return (int)dst;
+}
+
+int s5_plugin_catalog_needs_reboot(void) {
+    s5_dmb_sy();
+    return s_cat_needs_reboot ? 1 : 0;
 }

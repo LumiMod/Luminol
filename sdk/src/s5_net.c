@@ -185,7 +185,7 @@ static void net_mt6630_hw_power_on(void) {
     *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
     *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B44   = 0x00130700u;
     s_net.mt6630_hw_on = 1u;
-    s5_log_str("[net] MT6630 HW power ON\n");
+    S5_LOG("[net] MT6630 HW power ON\n");
 #endif
 }
 
@@ -195,7 +195,7 @@ static void net_mt6630_hw_power_off(void) {
 #ifndef S5_HOST_TEST
     if (*(volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
         (void)s5_fw_wlan_pwr_rail(0u);
-        s5_log_str("[net] MT6630 HW power OFF\n");
+        S5_LOG("[net] MT6630 HW power OFF\n");
     }
 #endif
 }
@@ -384,12 +384,12 @@ int s5_net_set_enabled(int enable) {
                 if (hdr->rtos_enabled == 0u && hdr->linux_ticks == ticks0 &&
                     s_net.mt6630_hw_on == 0u &&
                     *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
-                    s5_log_str("[net] recovering stale linux_ready after sleep\n");
+                    S5_LOG("[net] recovering stale linux_ready after sleep\n");
                     hdr->linux_ready = 0u;
                     net_dmb();
                 } else {
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
-                    s5_log_str("[net] enable busy: CPU3 still tearing down\n");
+                    S5_LOG("[net] enable busy: CPU3 still tearing down\n");
                     return S5_NET_ERR_BUSY;
                 }
             }
@@ -453,13 +453,13 @@ int s5_net_set_enabled(int enable) {
                     s_net.enabled = 0u;
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                     s_net.no_daemon = 1u;
-                    s5_log_str("[net] REFUSED: CPU3 s5netd absent (requires DEVKIT_NET base)\n");
+                    S5_LOG("[net] REFUSED: CPU3 s5netd absent (requires DEVKIT_NET base)\n");
                     return S5_NET_ERR_NO_DAEMON;
                 }
             }
         }
 #endif
-        s5_log_str("[net] enabled\n");
+        S5_LOG("[net] enabled\n");
     } else {
         /* Set disabled BEFORE sending ICC_DISABLE / waiting so ui_hook_heartbeat
          * cannot re-enter s5_net_poll() or re-send ICC_ENABLE mid-teardown! */
@@ -522,13 +522,13 @@ int s5_net_set_enabled(int enable) {
             net_mt6630_hw_power_off();
         } else {
             /* Keep mt6630_hw_on intact so a subsequent re-enable knows rail is still powered */
-            s5_log_str("[net] skip MT6630 power-off (CPU3 busy)\n");
+            S5_LOG("[net] skip MT6630 power-off (CPU3 busy)\n");
         }
 #else
         net_mt6630_hw_power_off();
 #endif
         s_net.fast_shutdown = 0u;
-        s5_log_str("[net] disabled (0-overhead)\n");
+        S5_LOG("[net] disabled (0-overhead)\n");
     }
     return S5_NET_OK;
 }
@@ -1293,7 +1293,7 @@ int s5_net_poll(void) {
                     s_net.bt_status.advertising = 0u;
                     s_net.bt_status.scanning = 0u;
                     s_net.bt_status.last_err = S5_BT_ERR_NO_DAEMON;
-                    s5_log_str("[net] auto-disabled: CPU3 s5netd absent (requires DEVKIT_NET)\n");
+                    S5_LOG("[net] auto-disabled: CPU3 s5netd absent (requires DEVKIT_NET)\n");
                     /* Notify active listeners/conns & BT callbacks before clearing slots */
                     for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
                         if (s_net.listeners[i].used) {

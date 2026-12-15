@@ -357,7 +357,7 @@ static void lab_close_tx_stream(void) {
 
 /* Compact hex logger for live USB-C PTP diagnostics (skips DevLink & Open/CloseSession) */
 static void lab_log_ptp_op(uint16_t op, uint32_t p1, int handled) {
-    if (!s_api || !s_api->log_str) return;
+    if (!S5_API_LOG_ENABLED(s_api) || !s_api->log_str) return;
     if ((op & 0xFF00u) == 0x9D00u || op == 0x1002u || op == 0x1003u) return;
     static const char hx[] = "0123456789ABCDEF";
     char msg[36];
@@ -393,8 +393,8 @@ static void lab_send_intr_event(uint16_t ev_code, uint32_t j10, uint32_t j11, ui
         s_ev_j10  = j10;
         s_ev_j11  = j11;
         s_ev_j12  = j12;
-        if (!s_ev_deferred && s_api && s_api->log_str)
-            s_api->log_str((ev_code == LAB_PTP_EV_CAM_MODE) ? "[lab] C222 defer\n" : "[lab] C221 defer\n");
+        if (!s_ev_deferred)
+            S5_API_LOG(s_api, (ev_code == LAB_PTP_EV_CAM_MODE) ? "[lab] C222 defer\n" : "[lab] C221 defer\n");
         s_ev_deferred = 1u;
         return;
     }
@@ -420,12 +420,12 @@ static void lab_send_intr_event(uint16_t ev_code, uint32_t j10, uint32_t j11, ui
     s_ev_deferred = 0u;
 
     ((ptp_send_intr_fn)(uintptr_t)(VA_PB5_SEND_INTR_IN | 1u))(1u, 24u, s_intr_evt_buf);
-    if (s_api && s_api->log_str) {
+    S5_API_LOG_BLOCK(s_api, {
         if (ev_code == LAB_PTP_EV_CAM_MODE)
             s_api->log_str((j10 == 1u) ? "[lab] C222 j10=1\n" : "[lab] C222 j10=2\n");
         else
             s_api->log_str((j10 == 1u) ? "[lab] C221 j10=1\n" : "[lab] C221 j10=2\n");
-    }
+    });
 }
 
 static void lab_send_event_c221(uint32_t j10) {
@@ -1359,7 +1359,7 @@ static void lab_persist_pair_if_dirty(void) {
             lab_copy_str(s_saved_phone, sizeof(s_saved_phone), s_ble.paired_phone, 35u);
         }
         if (s_api->kv_flush) (void)s_api->kv_flush();
-        if (s_api->log_str) s_api->log_str("[lab] KV pair saved!\n");
+        S5_API_LOG(s_api, "[lab] KV pair saved!\n");
         if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
             s_api->ui_invalidate();
     }
@@ -2183,7 +2183,7 @@ static int lab_on_register(const S5PluginCtx *ctx) {
      * BLE opens on demand when the user toggles it ON or when Android sends
      * 0x9415(0x53000032 PairingOperation). */
     if (api->trace_push) api->trace_push('X');
-    if (api->log_str) api->log_str("[lumixlab] init ok (USB-C + BLE + 5GHz AP)\n");
+    S5_API_LOG(api, "[lumixlab] init ok (USB-C + BLE + 5GHz AP)\n");
     return 0;
 }
 

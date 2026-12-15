@@ -917,7 +917,7 @@ static int ch_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('H');
-    s_sys->log_str("[cinhud] recording HUD + telemetry status bar plugin ready\n");
+    S5_SYS_LOG(s_sys, "[cinhud] recording HUD + telemetry status bar plugin ready\n");
     return 0;
 }
 

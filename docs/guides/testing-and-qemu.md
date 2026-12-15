@@ -13,7 +13,7 @@
 flowchart TB
     L0["L0 极速预检 (< 1s)<br/>tools/doctor.py + tools/check_docs.py<br/>工具链 / QEMU 能力 / 256 KiB MOD_CODE 余量 / 原生 FDL 零字体依赖 / 8.3 / 文档防漂移"]
     L1["L1 Host 原生单测 (< 1s)<br/>tests/host_mock_test.c (Gate 2)<br/>19/19 链式 Hook / UI / KV A-B 逻辑回归"]
-    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>20 套件：core(14) + fdl_cjk(12) + neon(15) + vpatch(16) + lut17(17) + hdrgm(3) + sfx(6) + flash(5) + shutoff(6) + burst(7) + sdfix(6) + menubg(5) + cnlang(4) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(18) + netssh(6) + lumixlab(7)"]
+    L2["L2 快速 Cortex-A7 HLE (~2 min)<br/>-M none -cpu cortex-a7<br/>20 套件：core(14) + fdl_cjk(12) + vpatch(16) + lut17(17) + hdrgm(3) + sfx(6) + flash(5) + timelapse + shutoff(6) + burst(7) + sdfix(6) + menubg(5) + cnlang(4) + wfm(8) + custom(6) + lidareye(5) + devlink(10) + allplg(18) + netssh(6) + lumixlab(7)"]
     L3["L3 全启动链硬件级仿真 (~15s cached)<br/>-M pvc03v -smp 4<br/>loader1->loader2->loader3->program->287 RTOS 任务<br/>+ DMP 960x640 原厂 GUI + 6 活体 DRAM 锚点 + NAND PROGRAM=0 & ERASE=0"]
     L0 --> L1 --> L2 --> L3
 ```

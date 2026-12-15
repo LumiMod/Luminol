@@ -258,8 +258,10 @@ static void dl_exec_ping(void) {
     (void)tr_stage_buf(&stage_cap);
 
     uint32_t log_seq = 0u;
-    char tmp_ch = 0;
-    (void)s5_log_read_linear(&tmp_ch, 1u, &log_seq);
+    if (S5_LOG_ENABLED()) {
+        char tmp_ch = 0;
+        (void)s5_log_read_linear(&tmp_ch, 1u, &log_seq);
+    }
 
     info.magic            = S5_DEVLINK_MAGIC;
     info.version          = S5_DEVLINK_VERSION;
@@ -286,6 +288,11 @@ static void dl_exec_ledger(void) {
 }
 
 static void dl_exec_log_read(uint32_t src_id) {
+    if (!S5_LOG_ENABLED()) {
+        dl_reply_now(S5_PTP_RC_ACCESS_DENIED, 0, 0u);
+        return;
+    }
+
     uint32_t cap = 0u;
     uint8_t *buf = tr_stage_buf(&cap);
     if (!buf || cap < 4096u) {
@@ -301,21 +308,17 @@ static void dl_exec_log_read(uint32_t src_id) {
         return;
     }
 
-    static const char *const LOG_NAMES[3] = {
-        "S5_DK.LOG",
-        "S5_UI.LOG",
-        "CAVE.LOG",
-    };
-    if (src_id > 3u) {
+    /* Unified SD log file: src_id 1 (and legacy alias 2) read A:\S5_DK.LOG (fallback B:\S5_DK.LOG) */
+    if (src_id != 1u && src_id != 2u) {
         dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
         return;
     }
     char log_path[24];
-    log_path[0] = (g_plugin_ledger.list_drive == 1u) ? 'B' : 'A';
+    log_path[0] = (s5_log_get_boot_drive() != 0u) ? 'B' : 'A';
     log_path[1] = ':';
     log_path[2] = '\\';
     dl_copy_zstr(log_path + 3u, (uint32_t)sizeof(log_path) - 3u,
-                 (const uint8_t *)LOG_NAMES[src_id - 1u], 16u);
+                 (const uint8_t *)"S5_DK.LOG", 16u);
     uint32_t read_len = 0u;
     uint32_t max_r = (cap > 65536u) ? 65536u : cap;
     if (s5_file_read_all(log_path, buf, max_r, &read_len) != S5_OK) {
@@ -429,10 +432,10 @@ static void dl_finish_data_out(void) {
         }
 
         if (st == (int)S5_PLG_OK) {
-            s5_log_str("[devlink] hot_load OK\n");
+            S5_LOG("[devlink] hot_load OK\n");
             s5_ui_toast("DevLink: 插件已热加载", 1500u);
         } else {
-            s5_log_str("[devlink] hot_load FAIL\n");
+            S5_LOG("[devlink] hot_load FAIL\n");
         }
 
         uint32_t pars[5] = {
@@ -451,7 +454,7 @@ static void dl_finish_data_out(void) {
         dl_copy_zstr(name, sizeof(name), buf, (s_rx_off < 32u) ? s_rx_off : 32u);
         int rc = s5_plugin_unload(name);
         if (rc == S5_OK) {
-            s5_log_str("[devlink] unload OK\n");
+            S5_LOG("[devlink] unload OK\n");
             s5_ui_toast("DevLink: 插件已卸载", 1500u);
         }
         uint32_t pars[1] = { (uint32_t)((rc == S5_OK) ? 0u : 1u) };
@@ -714,7 +717,7 @@ void s5_devlink_poll_heal(void) {
         if (s5_hook_bl(S5_VA_PTP_MSG_CALLSITE, (void *)devlink_hook_ptp_msg,
                        &s_hk_ptp, (void **)&s_next_ptp_msg) == S5_HOOK_OK) {
             s_ptp_heals++;
-            s5_log_str("[devlink] usb ptp hook active\n");
+            S5_LOG("[devlink] usb ptp hook active\n");
         }
     }
 #endif

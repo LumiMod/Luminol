@@ -1861,7 +1861,7 @@ static void maybe_ensure_exif_hook(void) {
  * ============================================================================ */
 
 static void str_append_hex8(char *dst, uint32_t *pos, uint32_t cap, uint8_t v) {
-    static const char HEX[16] = "0123456789ABCDEF";
+    static const char HEX[] = "0123456789ABCDEF";
     if (*pos + 2u < cap) {
         dst[(*pos)++] = HEX[(v >> 4) & 0xFu];
         dst[(*pos)++] = HEX[v & 0xFu];
@@ -1871,7 +1871,7 @@ static void str_append_hex8(char *dst, uint32_t *pos, uint32_t cap, uint8_t v) {
 
 static void hsp_log_probe_line(uint32_t w, uint32_t h, uint32_t comp, uint32_t msb_s,
                                uint32_t lsb_s, uint8_t csgn, uint8_t processed) {
-    if (!s_api) return;
+    if (!S5_API_LOG_ENABLED(s_api) || !s_api->log_str) return;
     char msg[128];
     uint32_t p = 0u;
     msg[0] = '\0';
@@ -2884,6 +2884,12 @@ static void fmt_hsp_info(void *ctx, char *buf, uint32_t cap) {
 
 static void cb_hsp_dump_probe(void *ctx) {
     (void)ctx;
+    if (!s_api) return;
+    if (!S5_API_LOG_ENABLED(s_api)) {
+        if (s_api->ui_toast)
+            s_api->ui_toast("Enable Debug Log in Global Settings", 1800u);
+        return;
+    }
     if (s_hsp_snap.magic != SPK_HSP_SNAP_MAGIC) {
         s_api->ui_toast("Shoot 1 HLG photo first", 1800u);
         return;
@@ -3874,7 +3880,7 @@ static int spktr_on_register(const S5PluginCtx *ctx) {
             (void)api->ui_set_hud_visible(s_vlog_hud, s_cfg.enabled ? 1 : 0);
     }
 
-    api->log_str("[spktr] SpektraFilm v2 [BETA] (CoreApi Photo Pipeline) init ok\n");
+    S5_API_LOG(api, "[spktr] SpektraFilm v2 [BETA] (CoreApi Photo Pipeline) init ok\n");
     api->trace_push('S');
     return 0;
 }

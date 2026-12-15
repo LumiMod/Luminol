@@ -19,6 +19,7 @@ Applies when creating or editing `plugins/*.c` (and `plugins/*_inc/*.h`). Read [
    - Buffers `>= 16 KiB` (LUTs, WAV PCM, wallpapers, frame buffers): allocate lazily via `S5HeapSvc::alloc(size, align)` (`64 B` default, `128 B` for DMP GPU/audio DMA) and release on disable/unload. Never hardcode `07_postboot3` cave addresses.
 5. **Default Hardware FPU/NEON (`softfp`)**: VFPv4-D32 (`float`/`double`) and NEONv2 (`<arm_neon.h>`) are enabled by default for all plugins (`-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=softfp`, no `/* S5_ALLOW_NEON */` marker needed). **Never use `-mfloat-abi=hard`** (breaks Panasonic firmware & `S5CoreApi` ABI), avoid `libm` transcendals (`sinf`/`powf` — no libc/libm), and keep every function stack `<= 1,024 B`.
 6. **UI Hygiene**: Guard deferred `ui_invalidate()` calls with `ui_is_open()` so background boot hydration does not trigger spurious `commit_ui()` frames. Keep all menus/HUDs within the `960×640` visible viewport.
+7. **Unified Debug Logging Only (Zero Scattered `*.LOG` Files)**: NEVER create per-plugin `.LOG` files on SD card and NEVER add manual "Export Log" UI buttons. Wrap every log write and log-formatting block with `S5_SYS_LOG` / `S5_SYS_LOG_BLOCK` / `S5_SYS_LOG_FLUSH` (for `S5SysSvc`) or `S5_API_LOG` / `S5_API_LOG_BLOCK` / `S5_API_LOG_FLUSH` (for `S5CoreApi`). All logs consolidate into the single unified `A:\S5_DK.LOG` & 4 KiB persistent ring buffer, gated by Global Settings -> Debug Log (default OFF).
 
 ## Mandatory Verification After Plugin Edits
 

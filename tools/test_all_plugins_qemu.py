@@ -48,7 +48,7 @@ UI_MAX_HUDS = 24
 ALL_PLUGINS = [
     "hdrgm.s5p", "lut17.s5p", "v_patch.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p", "cn_lang.s5p",
-    "burst.s5p", "sd_fix.s5p", "netssh.s5p", "lumixlab.s5p", "lidareye.s5p", "neontst.s5p",
+    "burst.s5p", "sd_fix.s5p", "netssh.s5p", "lumixlab.s5p", "lidareye.s5p",
     "dofhud.s5p", "timelaps.s5p",
 ]
 
@@ -203,7 +203,7 @@ def main() -> None:
             # Navigate L1 -> last tab "全局设置" (idx == len(plugins)) -> L2 "配置管理" (idx 1) -> L3 "恢复默认设置" (idx 1) -> SET!
             for _ in range(len(plugins) - 8):
                 press_gate(0x08)  # DOWN -> last tab ("全局设置")
-            press_gate(0x02)  # RIGHT -> L2 ("插件列表")
+            press_gate(0x02)  # RIGHT -> L2 ("插件管理")
             press_gate(0x08)  # DOWN  -> L2 ("配置管理")
             press_gate(0x02)  # RIGHT -> L3 ("保存当前配置")
             press_gate(0x08)  # DOWN  -> L3 ("恢复默认设置")

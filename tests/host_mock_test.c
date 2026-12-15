@@ -566,7 +566,7 @@ static void test_ui_framework(void) {
     assert(s5_ui_register_item(S5_UI_PAGE_ROOT, &it_p2) >= 0);
     assert(s5_ui_register_item(S5_UI_PAGE_ROOT, &it_p3) >= 0);
 
-    s5_ui_finalize_boot(); /* Slot 0 has 8 items; built-in "全局设置" is its own L1 tab with L2 "插件列表"+"配置管理" */
+    s5_ui_finalize_boot(); /* Slot 0 has 8 items; built-in "全局设置" is its own L1 tab with L2 "插件管理"+"配置管理" */
     assert(s5_ui_collect_visible_items(S5_UI_PAGE_ROOT, 0, S5_UI_MAX_ITEMS) == 8u);
 
     /* 2. Dynamic is_visible() hiding & runtime unregister */
@@ -625,7 +625,7 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_Q_MENU) == 1); /* cancel -> -1 */
     assert(s5_ui_is_dialog_open() == 0 && m_dlg_res == -1);
 
-    /* 3c. Left Vertical Rails: LIST -> LEFT (L1) -> DOWN ("全局设置") -> RIGHT (L2 "插件列表") -> RIGHT (LIST) -> SET (Detail Dialog) */
+    /* 3c. Left Vertical Rails: LIST -> LEFT (L1) -> DOWN ("全局设置") -> RIGHT (L2 "插件管理") -> RIGHT (LIST) -> DISP (Detail Dialog) + DIAL reorder */
     S5UiRailView rv;
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L1 ("插件功能", no L2) */
     s5_ui_get_rail_view(&rv);
@@ -634,20 +634,20 @@ static void test_ui_framework(void) {
     s5_ui_get_rail_view(&rv);
     assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 3u);
     assert(strcmp(s5_ui_get_page_title(rv.active_l1), "全局设置") == 0);
-    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "插件列表") == 0);
+    assert(strcmp(s5_ui_get_page_title(rv.active_l2), "插件管理") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L1 -> L2 */
     s5_ui_get_rail_view(&rv);
     assert(rv.focus_zone == S5_UI_FOCUS_L2);
     assert(s5_ui_handle_key(S5_UI_KEY_RIGHT) == 1); /* L2 -> LIST (2 plugins!) */
     assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 2u);
-    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* open lut17.s5p detail modal dialog */
+    assert(s5_ui_handle_key(S5_UI_KEY_DISP) == 1);  /* DISP opens lut17.s5p detail modal dialog */
     assert(s5_ui_is_dialog_open() == 1);
     assert(strcmp(s5_ui_get_active_dialog()->title, "lut17.s5p") == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* dismiss detail dialog */
     assert(s5_ui_is_dialog_open() == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L2 */
-    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (3 items) */
-    assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 3u);
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (4 items incl. 调试日志) */
+    assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 4u);
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "按键映射" */
     s5_ui_get_rail_view(&rv);
     assert(rv.l2_count == 3u && rv.l2_sel == 2u);
@@ -699,12 +699,12 @@ static void test_ui_framework(void) {
     assert(g_ui_state.live_diff_redraws == 1u && g_ui_state.total_commits == c_before + 1u);
 
     /* 5. Unified KV Config Save, Reset, Cold Reload, & Corrupt Slot Rejection */
-    assert(s5_ui_cfg_save() == 3); /* ToggleA, EnumA, IntSub */
+    assert(s5_ui_cfg_save() == 4); /* ToggleA, EnumA, IntSub, Global Debug Log (0xF005) */
     int slot_a = vsd_find("A:\\S5_UD_A.BIN");
     assert(g_ui_state.cfg_status == S5_UI_CFG_SAVED && slot_a >= 0 && v_files[slot_a].len > 36u);
     m_toggle = 0; m_enum = 0; m_int = 0;
     s5_kv_init(0u);
-    assert(s5_ui_cfg_load() == 3);
+    assert(s5_ui_cfg_load() == 4);
     assert(m_toggle == 1 && m_enum == 1 && m_int == 40 && g_ui_state.cfg_status == S5_UI_CFG_LOADED);
 
     /* 1-bit tamper in the ONLY valid slot -> MUST reject cleanly and load 0 records! */
@@ -726,16 +726,22 @@ static void test_ui_framework(void) {
     pkt[1] = 0x10u; assert(s5_decode_phys_key(pkt) == S5_KEY_CENTER);
     pkt[1] = 0x2000u; assert(s5_decode_phys_key(pkt) == S5_KEY_BACK);
 
-    /* Diagnostic event ring capture & wrap-around */
+    /* Diagnostic event ring capture & wrap-around (suppressed when OFF, active when ON) */
     g_ui_diag.evt_count = 0u;
     g_ui_diag.evt_head  = 0u;
     g_ui_diag.need_flush = 0u;
+    s5_log_set_enabled(0);
+    s5_ui_diag_event("VGER", 0x00041000u, 0xCAFE0001u, 0u);
+    assert(g_ui_diag.evt_count == 0u && g_ui_diag.need_flush == 0u);
+
+    s5_log_set_enabled(1);
     for (uint32_t i = 0u; i < S5_UI_DIAG_MAX_EVTS + 5u; ++i)
         s5_ui_diag_event("VGER", 0x00041000u + i, 0xCAFE0001u, i);
     assert(g_ui_diag.evt_count == S5_UI_DIAG_MAX_EVTS);
     assert(g_ui_diag.evt_head == 5u);
     assert(g_ui_diag.need_flush == 1u);
     assert(g_ui_diag.events[4].c == S5_UI_DIAG_MAX_EVTS + 4u);
+    s5_log_set_enabled(0);
 
     /* Close Control Panel via S5_UI_KEY_DELETE / DELETE_LONG / SHUTTER_HALF (and dismiss Modal Dialog on SHUTTER_HALF) */
     if (!s5_ui_is_open()) s5_ui_open(S5_UI_PAGE_ROOT);
@@ -1315,10 +1321,57 @@ int s5_plugin_unload(const char *name) {
 
 uint32_t s5_plugin_arena_free_bytes(void) { return 524288u; }
 
+uint32_t s5_plugin_catalog_count(void) {
+    return g_plugin_ledger.listed_count;
+}
+
+int s5_plugin_catalog_get(uint32_t idx, S5PluginCatalogEntry *out_entry) {
+    if (!out_entry || idx >= g_plugin_ledger.listed_count) return S5_ERR_INVAL;
+    memset(out_entry, 0, sizeof(*out_entry));
+    strncpy(out_entry->name, g_plugin_ledger.records[idx].name, S5_PLUGIN_NAME_MAX - 1u);
+    out_entry->enabled = (g_plugin_ledger.records[idx].status == S5_PLG_OK) ? 1u : 0u;
+    out_entry->in_list_txt = 1u;
+    out_entry->ledger_slot = (int8_t)idx;
+    return S5_OK;
+}
+
+int s5_plugin_catalog_find(const char *name) {
+    if (!name) return -1;
+    for (uint32_t i = 0u; i < g_plugin_ledger.listed_count; ++i) {
+        if (strcmp(g_plugin_ledger.records[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+uint32_t s5_plugin_catalog_snapshot(S5PluginCatalogEntry *out_buf, uint32_t max_entries) {
+    uint32_t cnt = g_plugin_ledger.listed_count;
+    if (cnt > max_entries) cnt = max_entries;
+    for (uint32_t i = 0u; i < cnt; ++i)
+        (void)s5_plugin_catalog_get(i, &out_buf[i]);
+    return cnt;
+}
+
+int s5_plugin_catalog_scan_sd(void) { return 0; }
+int s5_plugin_list_save(void) { return S5_OK; }
+void s5_plugin_list_wait_idle(void) {}
+int s5_plugin_catalog_set_enabled(const char *name, int enable) {
+    (void)enable;
+    return s5_plugin_catalog_find(name);
+}
+int s5_plugin_catalog_move(const char *name, int delta) {
+    int ci = s5_plugin_catalog_find(name);
+    if (ci < 0) return S5_ERR_INVAL;
+    uint32_t idx = (uint32_t)ci;
+    if ((delta < 0 && idx == 0u) || (delta > 0 && idx + 1u >= g_plugin_ledger.listed_count))
+        return S5_ERR_INVAL;
+    return (int)((delta < 0) ? (idx - 1u) : (idx + 1u));
+}
+int s5_plugin_catalog_needs_reboot(void) { return 0; }
+
 static S5PtpHdr v_ptp_cmd;
 static S5PtpHdr v_ptp_resp;
 static uint8_t  v_ptp_stage[4096];
-static uint8_t  v_ptp_tx_buf[4096];
+static uint8_t  v_ptp_tx_buf[16384]; /* >= 12 B PTP header + full 4 KiB stage/ring payload */
 static uint32_t v_ptp_tx_len = 0u;
 static uint32_t v_ptp_resp_cnt = 0u;
 static uint32_t v_ptp_arm_cnt = 0u;
@@ -1354,6 +1407,65 @@ static void dl_complete_resp(void) {
     s5_devlink_handle_msg(&m);
 }
 
+static int s_log_reent_rc = 0;
+static void test_log_hdr_reent_cb(char *buf, uint32_t *pos, uint32_t cap) {
+    s5_fmt_str(buf, pos, cap, "S5_CORE_V3_UI_OK\nhdr=1\n");
+    s_log_reent_rc = s5_log_flush_sd(); /* Re-entrant flush MUST return S5_ERR_BUSY */
+}
+
+static const S5SysSvc s_test_sys_v1 = {
+    .version          = 1u,
+    .struct_size      = (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(((S5SysSvc *)0)->hw_cold_reboot)),
+    .dcache_clean     = s5_dcache_clean,
+    .dcache_clean_inv = s5_dcache_clean_inv,
+    .icache_sync_smp  = s5_icache_sync_smp,
+    .yield_ms         = s5_yield_ms,
+    .tick_ms          = s5_sys_tick_ms,
+    .log_str          = s5_log_str,
+    .trace_push       = 0,
+    .fw_sha256        = 0,
+    .hw_cold_reboot   = 0,
+};
+
+static const S5SysSvc s_test_sys_v2 = {
+    .version          = 2u,
+    .struct_size      = (uint32_t)sizeof(S5SysSvc),
+    .dcache_clean     = s5_dcache_clean,
+    .dcache_clean_inv = s5_dcache_clean_inv,
+    .icache_sync_smp  = s5_icache_sync_smp,
+    .yield_ms         = s5_yield_ms,
+    .tick_ms          = s5_sys_tick_ms,
+    .log_str          = s5_log_str,
+    .trace_push       = 0,
+    .fw_sha256        = 0,
+    .hw_cold_reboot   = 0,
+    .log_is_enabled   = s5_log_is_enabled,
+    .log_flush        = s5_log_flush_sd,
+};
+
+static const S5HookSvc s_test_hk_v1 = {
+    .version           = 1u,
+    .struct_size       = (uint32_t)sizeof(S5HookSvc),
+    .hook_bl           = s5_hook_bl,
+    .hook_inline       = s5_hook_inline,
+    .hook_remove       = s5_hook_remove,
+    .hook_active_count = s5_hook_active_count,
+};
+
+static const void *test_query_svc_v1(uint32_t fourcc, uint32_t min_ver) {
+    (void)min_ver;
+    if (fourcc == S5_SVC_SYS)  return &s_test_sys_v1;
+    if (fourcc == S5_SVC_HOOK) return &s_test_hk_v1;
+    return 0;
+}
+
+static const void *test_query_svc_v2(uint32_t fourcc, uint32_t min_ver) {
+    (void)min_ver;
+    if (fourcc == S5_SVC_SYS)  return &s_test_sys_v2;
+    if (fourcc == S5_SVC_HOOK) return &s_test_hk_v1;
+    return 0;
+}
+
 static void test_devlink_and_ownership(void) {
     /* 1. Owner-tracked hook removal: slot 1 removed without touching core (-1) or slot 0 */
     s5_hook_init();
@@ -1373,14 +1485,151 @@ static void test_devlink_and_ownership(void) {
     assert(s5_hook_active_count() == 1u);
     s5_hook_remove_all();
 
-    /* 2. Persistent ring log linearization */
-    s5_log_str("[test] line1\n");
-    s5_log_str("[test] line2\n");
+    /* 2. Global Debug Log toggle (default OFF) + persistent ring log + unified A:\S5_DK.LOG */
+    assert(s5_log_is_enabled() == 0);
+    s5_log_str("[test] suppressed_while_off\n");
     char log_out[256];
     uint32_t seq = 0u;
     uint32_t ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
     log_out[ln] = '\0';
+    assert(strstr(log_out, "suppressed_while_off") == 0);
+
+    vsd_reset();
+    s5_heap_init();
+    s5_kv_init(0u);
+    assert(s5_log_flush_sd() == S5_OK);
+    assert(!s5_file_exists("A:\\S5_DK.LOG")); /* Default OFF must write 0 SD log files */
+
+    s5_log_set_enabled(1);
+    assert(s5_log_is_enabled() == 1);
+    S5_LOG("[test] line1\n");
+    S5_LOG("[test] line2\n");
+    ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
+    log_out[ln] = '\0';
     assert(seq >= 2u && strstr(log_out, "[test] line2") != 0);
+
+    /* Unified SD log flush: re-entrancy guard (S5_ERR_BUSY), Drive B: routing, wrapped 4K ring, & shutdown */
+    s5_ui_init();
+    s5_ui_finalize_boot();
+    s5_log_set_boot_drive(0u);
+    s5_log_register_header_cb(test_log_hdr_reent_cb);
+    s_log_reent_rc = 0;
+    assert(s5_log_flush_sd() == S5_OK);
+    assert(s_log_reent_rc == S5_ERR_BUSY);
+    assert(s5_file_exists("A:\\S5_DK.LOG"));
+    assert(!s5_file_exists("A:\\S5_UI.LOG"));
+    {
+        char dk_buf[8192];
+        uint32_t dk_got = 0u;
+        assert(s5_file_read_all("A:\\S5_DK.LOG", dk_buf, sizeof(dk_buf) - 1u, &dk_got) == S5_OK);
+        dk_buf[dk_got] = '\0';
+        assert(strstr(dk_buf, "S5_CORE_V3_UI_OK\nhdr=1\n") != 0);
+        assert(strstr(dk_buf, "=== S5_UI_DIAG ===") != 0);
+        assert(strstr(dk_buf, "=== S5_RING_LOG ===") != 0);
+        assert(strstr(dk_buf, "[test] line2") != 0);
+    }
+
+    /* Drive B: primary routing + full 4096 B wrapped ring buffer fits safely in 8192 B unified file */
+    s5_log_set_boot_drive(1u);
+    assert(s5_log_get_boot_drive() == 1u);
+    for (uint32_t wi = 0u; wi < 40u; ++wi)
+        S5_LOG("[wrap] 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEF\n");
+    S5_LOG("[wrap] TAIL_MARKER\n");
+    assert(s5_log_flush_sd() == S5_OK);
+    assert(s5_file_exists("B:\\S5_DK.LOG"));
+    {
+        char dk_b[8192];
+        uint32_t dk_got = 0u;
+        assert(s5_file_read_all("B:\\S5_DK.LOG", dk_b, sizeof(dk_b) - 1u, &dk_got) == S5_OK);
+        dk_b[dk_got] = '\0';
+        assert(dk_got < 8192u && strstr(dk_b, "TAIL_MARKER") != 0);
+    }
+    s5_log_set_boot_drive(0u);
+    s5_log_register_header_cb(0);
+
+    /* ABI v3.2 backward compatibility: v1 S5SysSvc vs v2 S5SysSvc + S5_SYS_LOG* / S5_API_LOG* helpers */
+    {
+        S5PluginCtx ctx_v1 = { S5_PLUGIN_ABI_MAJOR, 0u, 0, "v1.s5p", test_query_svc_v1, 0, 0 };
+        S5PluginCtx ctx_v2 = { S5_PLUGIN_ABI_MAJOR, 0u, 0, "v2.s5p", test_query_svc_v2, 0, 0 };
+        S5CoreApi api_v1, api_v2;
+        assert(s5_plugin_bind_api(&ctx_v1, &api_v1) == 0);
+        assert(api_v1.log_is_enabled == 0 && api_v1.log_flush == 0);
+        assert(S5_SYS_LOG_ENABLED(&s_test_sys_v1) == 0);
+        assert(s5_sys_log_flush(&s_test_sys_v1) == 0);
+        assert(S5_API_LOG_ENABLED(&api_v1) == 0);
+        assert(s5_api_log_flush(&api_v1) == 0);
+
+        assert(s5_plugin_bind_api(&ctx_v2, &api_v2) == 0);
+        assert(api_v2.log_is_enabled == s5_log_is_enabled && api_v2.log_flush == s5_log_flush_sd);
+        assert(S5_SYS_LOG_ENABLED(&s_test_sys_v2) == 1);
+        assert(S5_API_LOG_ENABLED(&api_v2) == 1);
+        S5_API_LOG(&api_v2, "[abi_v2] ok\n");
+        assert(s5_api_log_flush(&api_v2) == S5_OK);
+
+        /* Pre-v3.2 truncated S5CoreApi struct_size guard */
+        api_v2.struct_size = (uint32_t)(offsetof(S5CoreApi, file_size64) + sizeof(api_v2.file_size64));
+        assert(S5_API_LOG_ENABLED(&api_v2) == 0);
+    }
+
+    /* KV persistence + early preload + empty-KV mod_count hygiene + reset-defaults always restores OFF (0) */
+    assert(s5_ui_cfg_save() >= 0);
+    s5_log_set_enabled(0);
+    s5_kv_init(0u);
+    s5_log_load_cfg();
+    assert(s5_log_is_enabled() == 1);
+    s5_ui_init();
+    s5_ui_finalize_boot(); /* registers 0xF005 while s_log_enabled==1; default_val MUST stay 0 */
+    s5_ui_reset_defaults();
+    assert(s5_log_is_enabled() == 0);
+
+    /* s5_log_load_cfg() on empty KV must NOT create an empty __core__ mod slot */
+    vsd_reset();
+    s5_kv_init(0u);
+    assert(g_kv_state.mod_count == 0u);
+    s5_log_load_cfg();
+    assert(g_kv_state.mod_count == 0u && s5_log_is_enabled() == 0);
+
+    /* Non-empty KV without _ui.61445 (pre-v3.2 upgrade) & with _ui.61445=0 must both resolve to OFF */
+    {
+        S5KvHandle mh = s5_kv_open_internal("legacy_p", 0u);
+        assert(mh != S5_KV_INVALID_HANDLE);
+        assert(s5_kv_set_i32(mh, "foo", 42) == S5_KV_OK);
+        assert(s5_kv_flush() == S5_KV_OK);
+        s5_log_set_enabled(1);
+        s5_kv_init(0u);
+        s5_log_load_cfg();
+        assert(s5_log_is_enabled() == 0);
+
+        s5_ui_init();
+        s5_ui_finalize_boot();
+        s5_log_set_enabled(0);
+        assert(s5_ui_cfg_save() >= 0); /* saves _ui.61445 = 0 */
+        s5_log_set_enabled(1);
+        s5_kv_init(0u);
+        s5_log_load_cfg();
+        assert(s5_log_is_enabled() == 0);
+    }
+
+    /* s5_log_disable_sd() blocks SD flush while keeping pure-RAM ring log alive (dram_sleep path);
+     * s5_log_shutdown() and s5_log_shutdown_poweroff() both disable logging & clear callbacks cleanly */
+    vsd_reset();
+    s5_log_set_boot_drive(0u);
+    s5_log_set_enabled(1);
+    s5_log_disable_sd();
+    S5_LOG("[pwr_off_ram] alive\n");
+    assert(s5_log_flush_sd() == S5_OK);
+    assert(!s5_file_exists("A:\\S5_DK.LOG")); /* SD flush blocked during dram_sleep */
+    ln = s5_log_read_linear(log_out, sizeof(log_out) - 1u, &seq);
+    log_out[ln] = '\0';
+    assert(strstr(log_out, "[pwr_off_ram] alive") != 0);
+    s5_log_shutdown_poweroff();
+    assert(s5_log_is_enabled() == 0);
+
+    s5_log_set_boot_drive(0u);
+    s5_log_set_enabled(1);
+    s5_log_shutdown();
+    assert(s5_log_is_enabled() == 0);
+    s5_log_set_boot_drive(0u); /* Re-arm SD logging for DevLink tests below */
 
     /* 3. UI synthetic key injection */
     s5_ui_init();
@@ -1511,6 +1760,79 @@ static void test_devlink_and_ownership(void) {
     assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK &&
            v_ptp_resp.param[0] == 5u && v_ptp_resp.param[1] == 1u);
     dl_complete_resp();
+
+    /* LOG_READ (0x9D03) MUST be denied for src=0/1/2 when OFF (even if A:\S5_DK.LOG exists on SD) */
+    s5_log_set_boot_drive(0u);
+    s5_log_set_enabled(1);
+    S5_LOG("[devlink_test] ok\n");
+    assert(s5_log_flush_sd() == S5_OK);
+    assert(s5_file_exists("A:\\S5_DK.LOG"));
+
+    s5_log_set_enabled(0);
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_PING, 18u, 0u, 0u, 0u);
+    {
+        S5DevLinkInfo pi_off;
+        memcpy(&pi_off, v_ptp_tx_buf + 12u, sizeof(pi_off));
+        assert(pi_off.ring_log_seq == 0u);
+    }
+    dl_complete_data_in();
+    dl_complete_resp();
+
+    for (uint32_t src_off = 0u; src_off <= 2u; ++src_off) {
+        v_ptp_resp_cnt = 0u;
+        dl_send_cmd(S5_PTP_OP_LOG_READ, 19u + src_off, src_off, 0u, 0u);
+        assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_ACCESS_DENIED);
+        dl_complete_resp();
+    }
+
+    /* When ON: PING.ring_log_seq > 0, src=0 returns ring payload, src=1/2 return unified S5_DK.LOG, src=3 invalid */
+    s5_log_set_enabled(1);
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_PING, 22u, 0u, 0u, 0u);
+    {
+        S5DevLinkInfo pi_on;
+        memcpy(&pi_on, v_ptp_tx_buf + 12u, sizeof(pi_on));
+        assert(pi_on.ring_log_seq > 0u);
+    }
+    dl_complete_data_in();
+    dl_complete_resp();
+
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_LOG_READ, 23u, 0u, 0u, 0u);
+    assert(v_ptp_tx_len > 12u && v_ptp_tx_len < sizeof(v_ptp_tx_buf));
+    v_ptp_tx_buf[v_ptp_tx_len] = '\0';
+    assert(strstr((const char *)(v_ptp_tx_buf + 12u), "[devlink_test] ok") != 0);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    for (uint32_t src_i = 1u; src_i <= 2u; ++src_i) {
+        v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+        dl_send_cmd(S5_PTP_OP_LOG_READ, 23u + src_i, src_i, 0u, 0u);
+        assert(v_ptp_tx_len > 12u && v_ptp_tx_len < sizeof(v_ptp_tx_buf));
+        v_ptp_tx_buf[v_ptp_tx_len] = '\0';
+        assert(strstr((const char *)(v_ptp_tx_buf + 12u), "=== S5_UI_DIAG ===") != 0);
+        dl_complete_data_in();
+        assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+        dl_complete_resp();
+    }
+
+    /* Fallback to B:\S5_DK.LOG when A:\S5_DK.LOG is absent */
+    assert(s5_file_unlink("A:\\S5_DK.LOG") == S5_OK);
+    assert(s5_file_write_all("B:\\S5_DK.LOG", "B_SLOT_UNIFIED\n", 15u) == S5_OK);
+    v_ptp_tx_len = 0u; v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_LOG_READ, 26u, 1u, 0u, 0u);
+    assert(v_ptp_tx_len == 12u + 15u && memcmp(v_ptp_tx_buf + 12u, "B_SLOT_UNIFIED\n", 15u) == 0);
+    dl_complete_data_in();
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_OK);
+    dl_complete_resp();
+
+    v_ptp_resp_cnt = 0u;
+    dl_send_cmd(S5_PTP_OP_LOG_READ, 27u, 3u, 0u, 0u);
+    assert(v_ptp_resp_cnt == 1u && v_ptp_resp.opcode == S5_PTP_RC_INVALID_PARAM);
+    dl_complete_resp();
+    s5_log_set_enabled(0);
 
     /* Multi-chunk streaming FILE_WRITE (> 4 KiB stage cap!) + auto-mkdir + chunked FILE_READ */
     assert(S5_OSD_FB_STRIDE == 1024u && S5_OSD_FB_BYTES == 1024u * 640u * 4u);
@@ -3853,6 +4175,7 @@ static void test_sched_and_sync(void) {
 
     /* P2-11: s5_log_str caps single write length to 256 B under IRQ spinlock */
     {
+        s5_log_set_enabled(1);
         char big[400];
         memset(big, 'Z', sizeof(big) - 1u);
         big[sizeof(big) - 1u] = '\0';
@@ -3863,6 +4186,7 @@ static void test_sched_and_sync(void) {
         uint32_t n1 = s5_log_read_linear(after, sizeof(after), &seq1);
         assert(seq1 == seq0 + 1u);
         assert(n1 >= n0 && (n1 - n0) <= 256u);
+        s5_log_set_enabled(0);
     }
 
     /* 3. Verify ABI v3 Service Registry (Core protection, peer isolation, consumer borrow guard) */

@@ -1066,7 +1066,7 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     }
 
     s_api->trace_push('S');
-    s_api->log_str("[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
+    S5_API_LOG(s_api, "[sfx] 28-slot 48kHz streaming SFX ready (Core managed DRAM heap)\n");
     return 0;
 }
 

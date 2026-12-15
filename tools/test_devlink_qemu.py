@@ -406,9 +406,30 @@ def main() -> None:
             rc, rpars, rdata = drv.transact(s5_dev.OP_FILE_READ, (0, 64))
             assert rc == s5_dev.PTP_RC_OK and rpars == (16, 1) and rdata == b"DEVLINK_OK_12345"
 
+            # LOG_READ must be denied (0x200F) and PING.ring_log_seq==0 when Global Settings -> Debug Log is default OFF!
+            assert s5_dev.parse_devlink_info(ping6)["ring_log_seq"] == 0, "ring_log_seq must be 0 when Debug Log is OFF!"
+            rc, _, _ = drv.transact(s5_dev.OP_LOG_READ, (0,))
+            assert rc == s5_dev.PTP_RC_ACCESS_DENIED, f"Expected ACCESS_DENIED (0x200F) when Debug Log OFF, got 0x{rc:04X}"
+            # Enable Global Debug Log, trigger a log event + unified S5_DK.LOG flush, and verify ring + unified + invalid src!
+            assert "s5_log_set_enabled" in exp and "s5_log_flush_sd" in exp, "Missing log exports in mod_manifest.json!"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
+            # Open+close panel to emit UI diag event into ring log and flush unified A:\S5_DK.LOG
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x100,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            rc, _, _ = drv.transact(s5_dev.OP_KEY_INJECT, (0x101,))
+            assert rc == s5_dev.PTP_RC_OK
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            vq.run_thumb(g, int(exp["s5_log_flush_sd"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+
             rc, _, log_bytes = drv.transact(s5_dev.OP_LOG_READ, (0,))
-            assert rc == s5_dev.PTP_RC_OK and b"[devlink] hot_load OK" in log_bytes
-            print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + LOG_READ): PASS!")
+            assert rc == s5_dev.PTP_RC_OK and len(log_bytes) > 0, f"Expected non-empty ring log: rc=0x{rc:04X}"
+            rc, _, dk_bytes = drv.transact(s5_dev.OP_LOG_READ, (1,))
+            assert rc == s5_dev.PTP_RC_OK and dk_bytes.startswith(b"S5_CORE_V3_UI_OK\n"), f"Bad unified S5_DK.LOG: rc=0x{rc:04X}"
+            rc, _, _ = drv.transact(s5_dev.OP_LOG_READ, (3,))
+            assert rc == s5_dev.PTP_RC_INVALID_PARAM, f"Expected INVALID_PARAM for src=3, got 0x{rc:04X}"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+            print("[PASS] DevLink Test 7 (uiTSK Heartbeat KEY_INJECT + UPD Block + Legacy FILE_WRITE/READ + Debug-Gated LOG_READ): PASS!")
 
             # --- Test 7b: 0x9D0C PHYS_KEY -> uiTSK heartbeat calls REAL stock key-message handler 0x06642D22 ---
             sent: list[bytes] = []

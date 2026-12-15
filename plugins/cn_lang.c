@@ -375,7 +375,7 @@ static int cn_lang_on_register(const S5PluginCtx *ctx) {
     s_kv    = (const S5KvSvc *)ctx->query_service(S5_SVC_KV, 1u);
     s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
 
-    if (!s_sys  || s_sys->struct_size  < (uint32_t)sizeof(S5SysSvc) ||
+    if (!s_sys  || s_sys->struct_size  < (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(s_sys->hw_cold_reboot)) ||
         !s_hook || s_hook->struct_size < (uint32_t)sizeof(S5HookSvc) ||
         !s_ui   || s_ui->struct_size   < (uint32_t)sizeof(S5UiSvc))
         return -2;
@@ -428,8 +428,7 @@ static int cn_lang_on_register(const S5PluginCtx *ctx) {
 
     cn_lang_try_attach();
 
-    if (s_sys->log_str)
-        s_sys->log_str("[cn_lang] registered (zero-EEPROM pure-RAM 27-language unlock)\n");
+    S5_SYS_LOG(s_sys, "[cn_lang] registered (zero-EEPROM pure-RAM 27-language unlock)\n");
     return 0;
 }
 

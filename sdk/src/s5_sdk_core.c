@@ -1,9 +1,17 @@
 #include "s5_sdk.h"
+#include "s5_heap_abi.h"
+#include "s5_kv_abi.h"
 
 /* 64-byte aligned (Cortex-A7 L1 D-Cache line) 16 KiB DMA bounce buffer for fast FAT32/exFAT hardware DMA */
 static uint8_t       s_dma_buf[16384] __attribute__((aligned(64)));
 static S5TaskMutex   s_fs_io_lock = S5_TASK_MUTEX_INIT;
 static S5IrqSpinlock s_log_lock   = S5_IRQ_SPINLOCK_INIT;
+static S5TryLock     s_log_flush_lock = S5_TRYLOCK_INIT;
+static volatile uint32_t s_log_enabled    = 0u; /* Default OFF: 0 RAM/SD/USB/Net log writes until enabled */
+static volatile uint32_t s_log_sd_disabled = 0u; /* Set to 1 on shutdown / dram_sleep poweroff to block SD flushes */
+static volatile uint32_t s_log_boot_drive = 0u; /* 0 = A:\, 1 = B:\ */
+static s5_log_section_fn s_log_hdr_cb     = 0;
+static s5_log_section_fn s_log_ui_cb      = 0;
 
 /* Fast 16-entry nibble IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-loop) */
 static const uint32_t s_crc32_nib[16] = {
@@ -739,13 +747,52 @@ typedef struct {
 #define S5_RING_LOG_MAGIC   0x474C3553u /* "S5LG" */
 #define S5_RING_LOG_CAP     4096u
 #define S5_RING_LOG_MAX_MSG 256u        /* Bound IRQ spinlock hold time (< 20 us) */
+#define S5_LOG_SD_BUF_CAP   8192u       /* Unified A:\S5_DK.LOG scratch buffer (Core + UI + 4K Ring) */
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
 #endif
 
+int s5_log_is_enabled(void) {
+    return (__atomic_load_n(&s_log_enabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+void s5_log_set_enabled(int enabled) {
+    __atomic_store_n(&s_log_enabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void s5_log_load_cfg(void) {
+    if (g_kv_state.entry_count == 0u) {
+        s5_log_set_enabled(0);
+        return;
+    }
+    int32_t v = 0;
+    S5KvHandle h = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (h != S5_KV_INVALID_HANDLE && s5_kv_get_i32(h, S5_KV_KEY_DEBUG_LOG, &v) == S5_KV_OK)
+        s5_log_set_enabled(v ? 1 : 0);
+    else
+        s5_log_set_enabled(0);
+}
+
+void s5_log_set_boot_drive(uint32_t drive_idx) {
+    __atomic_store_n(&s_log_sd_disabled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_log_boot_drive, (drive_idx != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t s5_log_get_boot_drive(void) {
+    return __atomic_load_n(&s_log_boot_drive, __ATOMIC_ACQUIRE);
+}
+
+void s5_log_register_header_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_hdr_cb, fn, __ATOMIC_RELEASE);
+}
+
+void s5_log_register_ui_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_ui_cb, fn, __ATOMIC_RELEASE);
+}
+
 void s5_log_str(const char *msg) {
-    if (!msg) return;
+    if (!msg || !s5_log_is_enabled()) return;
     uint32_t irq_flags = log_lock_acquire();
 #ifdef S5_HOST_TEST
     volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
@@ -821,4 +868,100 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
     }
     log_lock_release(irq_flags);
     return n;
+}
+
+int s5_log_flush_sd(void) {
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u)
+        return S5_OK;
+    if (!s5_trylock_acquire(&s_log_flush_lock))
+        return S5_ERR_BUSY;
+    /* Post-lock Dekker re-check: pairs with s5_log_disable_sd()/s5_log_shutdown() + s5_sync_dmb() */
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_OK;
+    }
+
+    char *buf = (char *)s5_heap_alloc_for_owner(S5_LOG_SD_BUF_CAP, 64u, -1);
+    if (!buf) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_ERR_IO;
+    }
+
+    uint32_t pos = 0u;
+    const uint32_t cap = S5_LOG_SD_BUF_CAP;
+    buf[0] = '\0';
+
+    s5_log_section_fn hdr_cb = __atomic_load_n(&s_log_hdr_cb, __ATOMIC_ACQUIRE);
+    if (hdr_cb) {
+        hdr_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    s5_log_section_fn ui_cb = __atomic_load_n(&s_log_ui_cb, __ATOMIC_ACQUIRE);
+    if (ui_cb && pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        ui_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    if (pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        s5_fmt_str(buf, &pos, cap, "=== S5_RING_LOG ===\n");
+        uint32_t avail = (pos < cap && (cap - pos) > 2u) ? (cap - pos - 2u) : 0u;
+        if (avail > 0u) {
+            uint32_t seq = 0u;
+            uint32_t got = s5_log_read_linear(buf + pos, avail, &seq);
+            pos += got;
+            if (pos >= cap) pos = cap - 1u;
+            buf[pos] = '\0';
+            if (got > 0u && buf[pos - 1u] != '\n' && (cap - pos) > 1u) {
+                buf[pos++] = '\n';
+                buf[pos] = '\0';
+            }
+        }
+    }
+
+    uint32_t drv = s5_log_get_boot_drive();
+    const char *primary  = (drv != 0u) ? "B:\\S5_DK.LOG" : "A:\\S5_DK.LOG";
+    const char *fallback = (drv != 0u) ? "A:\\S5_DK.LOG" : "B:\\S5_DK.LOG";
+    int rc = s5_file_write_all(primary, buf, pos);
+    if (rc != S5_OK)
+        rc = s5_file_write_all(fallback, buf, pos);
+
+    s5_heap_free(buf);
+    s5_trylock_release(&s_log_flush_lock);
+    return rc;
+}
+
+void s5_log_disable_sd(void) {
+    __atomic_store_n(&s_log_sd_disabled, 1u, __ATOMIC_RELEASE);
+    s5_sync_dmb();
+}
+
+void s5_log_drain_flushes(void) {
+    /* Full StoreLoad barrier pairs with s5_trylock_acquire(&s_log_flush_lock) + post-lock re-check */
+    s5_sync_dmb();
+    for (uint32_t w = 0u; __atomic_load_n(&s_log_flush_lock.busy, __ATOMIC_ACQUIRE) != 0u && w < 250u; ++w)
+        s5_yield_ms(2u);
+}
+
+void s5_log_shutdown(void) {
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
+    /* Drain any active s5_log_flush_sd() BEFORE s5_heap_shutdown() frees the Bank-0 slab */
+    s5_log_drain_flushes();
+}
+
+void s5_log_shutdown_poweroff(void) {
+    /* Pure-RAM dram_sleep teardown: 0 sleeps, 0 locks */
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
 }

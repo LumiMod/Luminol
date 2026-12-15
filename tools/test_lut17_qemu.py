@@ -587,8 +587,10 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
-        # --- Scenario 4: Corrupt CRC32 Reject + B:\ Fallback B&W (NV12 4:2:0!) + Manual LUT17.LOG + Atomic Shutdown ---
-        qb, g, h, c, _, key = boot_lut17()
+        # --- Scenario 4: Corrupt CRC32 Reject + B:\ Fallback B&W (NV12 4:2:0!) + Unified S5_DK.LOG + Atomic Shutdown ---
+        sd_s4 = dict(sd)
+        sd_s4["A:\\S5_UD_A.BIN"] = vq.make_debug_kv_bytes(1)
+        qb, g, h, c, _, key = boot_lut17(sd_s4)
         try:
             key(b0=0)
             key(b0=K_DOWN)  # row 1 (mode)
@@ -605,17 +607,16 @@ def main() -> None:
                 max_bw_chroma = max(max_bw_chroma, abs(cb), abs(cr))
             assert max_bw_chroma <= 1, f"B:\\LUT\\005.S5L NV12 B&W failed: max chroma={max_bw_chroma}"
 
-            # Verify eglSwapBuffers/format_status does ZERO SD I/O (no auto-flush during GPU render!)
+            # Verify eglSwapBuffers/format_status does ZERO SD I/O and LUT17.LOG is never created!
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert "A:\\LUT17.LOG" not in sd, "LUT17.LOG must NOT be written inside eglSwapBuffers!"
-            # Navigate DOWN x9 (from row 1 -> row 10: 导出诊断日志) and press SET -> writes A:\LUT17.LOG cleanly!
-            for _ in range(9): key(b0=K_DOWN)
-            key(b0=K_SET)
-            assert "A:\\LUT17.LOG" in sd, f"Manual export LUT17.LOG failed! files={list(sd.keys())}"
-            log_txt = sd["A:\\LUT17.LOG"].decode("utf-8", errors="replace")
-            assert "baked=1" in log_txt and "DAG=1/0" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected LUT17.LOG:\n{log_txt}"
-            assert "pri=222" in log_txt and "mono=1" in log_txt and f"rows(m/w0/w1): {H}/0/0" in log_txt, (
-                f"Expected V2 pri=222, mono=1, and exact non-double-counted rows={H}/0/0 in LUT17.LOG:\n{log_txt}"
+            assert "A:\\LUT17.LOG" not in sd_s4, "LUT17.LOG must NEVER be written (unified into A:\\S5_DK.LOG)!"
+            # Close menu -> flushes unified A:\S5_DK.LOG containing [lut17] bake telemetry!
+            key(b0=0x2000)
+            assert "A:\\LUT17.LOG" not in sd_s4 and "A:\\S5_DK.LOG" in sd_s4, f"Unified S5_DK.LOG missing! files={list(sd_s4.keys())}"
+            log_txt = sd_s4["A:\\S5_DK.LOG"].decode("utf-8", errors="replace")
+            assert "[lut17] baked=1 DAG=1/0" in log_txt and f"{W}x{H}" in log_txt, f"Unexpected unified S5_DK.LOG:\n{log_txt}"
+            assert "pri=222" in log_txt and "mono=1" in log_txt and f"rows={H}/0/0" in log_txt, (
+                f"Expected V2 pri=222, mono=1, and exact non-double-counted rows={H}/0/0 in unified S5_DK.LOG:\n{log_txt}"
             )
 
             # Atomic core_shutdown() restores ALL 7 hooks (CDU A/B + DAG norm/alt + LV HLG/style/apply BLs) to exact stock bytes!
@@ -628,7 +629,7 @@ def main() -> None:
             assert g.rmem(VA_LV_STYLE_CALL, 4) == stock_style
             assert g.rmem(VA_LV_APPLY_CALL, 4) == stock_apply
             assert g.rmem(VA_PB3_EXIF_SW_CALL, 4) == stock_pb3_exif
-            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Manual LUT17.LOG + Atomic Restore A/B/DAG2/LV3/EXIF): 100% PASS!")
+            print(f"[PASS] QEMU Test 4 (CRC32 Reject + B:\\ NV12 B&W max_chroma={max_bw_chroma} + Unified S5_DK.LOG + Atomic Restore A/B/DAG2/LV3/EXIF): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)
 
@@ -1652,6 +1653,7 @@ def main() -> None:
 
         sd_nv12 = {
             "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
             "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
             "A:\\LUT\\001.S5L": s5l_ycb17,
@@ -1713,11 +1715,10 @@ def main() -> None:
             g.wmem(C_ADDR, orig_c[:W * (H // 2)])
             _, bw33_nv12_c = run_shot(qb, g, h, site=VA_CDU_B, fmt_48=0)
             assert max(bw33_nv12_c[:W * (H // 2)]) == 0, "33^3 NV12 mono chroma not exact 0!"
-            for _ in range(9):
-                key(b0=K_DOWN)  # row 1 -> row 10 (导出诊断日志)
-            key(b0=K_SET)
-            log13 = sd_nv12.get("A:\\LUT17.LOG", b"").decode("utf-8", errors="replace")
-            assert "grid=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
+            key(b0=0x2000)  # Close menu -> flushes unified A:\S5_DK.LOG
+            assert "A:\\LUT17.LOG" not in sd_nv12
+            log13 = sd_nv12.get("A:\\S5_DK.LOG", b"").decode("utf-8", errors="replace")
+            assert "g=33" in log13 and "mono=1" in log13 and "pri=222" in log13, f"Bad 33^3 mono log:\n{log13}"
             print("[PASS] QEMU Test 13 (NV12 17^3/33^3 Vertical Chroma Avg NEON+Tail=0-LSB EXACT + 33^3 Mono NV16/NV12): 100% PASS!")
         finally:
             qb.__exit__(None, None, None)

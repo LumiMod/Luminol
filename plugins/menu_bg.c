@@ -688,7 +688,7 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
         s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
 
     s_sys->trace_push('B');
-    s_sys->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");
+    S5_SYS_LOG(s_sys, "[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");
     return 0;
 }
 

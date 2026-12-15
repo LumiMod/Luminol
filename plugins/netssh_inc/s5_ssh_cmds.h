@@ -316,10 +316,10 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  poke <addr> <8|16|32> <v>    - Write LE integer (same guard + undo)\n"
         "  patch_list                   - List active SSH memory patches\n"
         "  patch_undo <id|all>          - Restore original bytes for patch #id or all\n"
-        " [Logs]\n"
+        " [Logs (gated by Global Settings -> Debug Log)]\n"
         "  log [tail_bytes]             - Dump 4KB persistent DevKit ring log (alias: dmesg)\n"
         "  log_clear                    - Clear persistent DevKit ring log\n"
-        "  log_file [dk|ui|lut|neon]    - View A:\\/B:\\ S5_DK/S5_UI/LUT17/NEON.LOG\n"
+        "  log_file [dk]                - View unified A:\\/B:\\ S5_DK.LOG\n"
         " [Fast Remote Debug (Zero-Recompile)]\n"
         "  trace_add <0xADDR> [bl|inline]- Live dynamic hook capturing r0..r3, lr, ret\n"
         "  trace_list / trace_read [--clear] / trace_del <id|all>\n"
@@ -976,7 +976,12 @@ static void cmd_handle_patch_undo(const S5CoreApi *api, SshServer *srv, const ch
 }
 
 __attribute__((noinline))
-static void cmd_handle_log(SshServer *srv, const char *arg, int from_shell) {
+static void cmd_handle_log(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     char tok[24];
     const char *ap = arg;
     uint32_t want_tail = SSH_RING_LOG_CAP;
@@ -1025,6 +1030,11 @@ static void cmd_handle_log(SshServer *srv, const char *arg, int from_shell) {
 
 __attribute__((noinline))
 static void cmd_handle_log_clear(const S5CoreApi *api, SshServer *srv, int from_shell) {
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     volatile SshRingLogHdr *hdr = (volatile SshRingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
     volatile uint8_t *body = (volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(SshRingLogHdr));
     for (uint32_t i = 0u; i < SSH_RING_LOG_CAP; ++i) body[i] = 0u;
@@ -1039,16 +1049,17 @@ static void cmd_handle_log_clear(const S5CoreApi *api, SshServer *srv, int from_
 
 __attribute__((noinline))
 static void cmd_handle_log_file(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     char which[16];
     const char *ap = arg;
     const char *fname = "S5_DK.LOG";
     if (cmd_next_tok(&ap, which, sizeof(which))) {
-        if (cmd_streq(which, "dk"))        fname = "S5_DK.LOG";
-        else if (cmd_streq(which, "ui"))   fname = "S5_UI.LOG";
-        else if (cmd_streq(which, "lut"))  fname = "LUT17.LOG";
-        else if (cmd_streq(which, "neon")) fname = "NEON.LOG";
-        else {
-            ssh_send_chan_str(srv, "ERR usage: log_file [dk|ui|lut|neon]\n", 1);
+        if (!cmd_streq(which, "dk")) {
+            ssh_send_chan_str(srv, "ERR usage: log_file [dk] (all logs unified in S5_DK.LOG)\n", 1);
             cmd_finish(srv, from_shell, 1u);
             return;
         }
@@ -1213,7 +1224,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "patch_list")) { cmd_handle_patch_list(srv, from_shell); return 1; }
     if (cmd_streq(verb, "patch_undo")) { cmd_handle_patch_undo(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "log") || cmd_streq(verb, "dmesg")) {
-        cmd_handle_log(srv, arg, from_shell); return 1;
+        cmd_handle_log(api, srv, arg, from_shell); return 1;
     }
     if (cmd_streq(verb, "log_clear"))  { cmd_handle_log_clear(api, srv, from_shell); return 1; }
     if (cmd_streq(verb, "log_file"))   { cmd_handle_log_file(api, srv, arg, from_shell); return 1; }

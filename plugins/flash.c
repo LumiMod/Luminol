@@ -2849,7 +2849,7 @@ static int flash_on_register(const S5PluginCtx *ctx) {
     }
 
     api->trace_push('F');
-    api->log_str("[flash] 4-in-1 ready: TTL v4.5 + FLASH120 + MBURST + TTL-FastBurst + Fn2\n");
+    S5_API_LOG(api, "[flash] 4-in-1 ready: TTL v4.5 + FLASH120 + MBURST + TTL-FastBurst + Fn2\n");
     return 0;
 }
 

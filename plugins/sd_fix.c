@@ -617,7 +617,7 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('K');
-    s_sys->log_str("[sd_fix] SD UHS-I current/cache/playback-remount fix ready\n");
+    S5_SYS_LOG(s_sys, "[sd_fix] SD UHS-I current/cache/playback-remount fix ready\n");
     return 0;
 }
 

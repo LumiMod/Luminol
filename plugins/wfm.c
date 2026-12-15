@@ -369,7 +369,7 @@ static void wfm_ensure_pb1_hook(void) {
                             &s_hk_wfm_upd, (void **)&s_next_wfm_upd) == S5_HOOK_OK) {
             s_pb1_hooked = 1u;
             s_last_valid = 0u;
-            if (s_sys) s_sys->log_str("[wfm] 05_postboot1 WFM hook active @ 0x0727BEC2\n");
+            S5_SYS_LOG(s_sys, "[wfm] 05_postboot1 WFM hook active @ 0x0727BEC2\n");
         }
     }
 }
@@ -744,7 +744,7 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('W');
-    s_sys->log_str("[wfm] Hardware Waveform & Vectorscope plugin ready (0x0727BEC2 -> AVIO_SetWfm)\n");
+    S5_SYS_LOG(s_sys, "[wfm] Hardware Waveform & Vectorscope plugin ready (0x0727BEC2 -> AVIO_SetWfm)\n");
     return 0;
 }
 

@@ -688,7 +688,7 @@ def main() -> None:
             send_ui_key(g, h, K_Q_MENU, expect_rv=1)
             send_ui_key(g, h, 0, expect_rv=0)
             ui_opens = [e for e in st["fs_events"][fs_n0:] if e[0] == "open"]
-            allowed_core_files = ("A:\\S5_UI.LOG", "A:\\S5_DK.LOG", "A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")
+            allowed_core_files = ("A:\\S5_DK.LOG", "A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")
             assert all(e[1] in allowed_core_files for e in ui_opens), \
                 f"Unexpected non-Core SD file opened during UI lifecycle: {ui_opens}"
             fs_n1 = len(st["fs_events"])

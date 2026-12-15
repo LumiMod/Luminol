@@ -243,7 +243,7 @@ typedef struct {
     uint32_t cache_evict_inter;       /* Inter-frame vgFinish() glyph cache evictions */
     uint32_t cache_evict_intra;       /* Intra-frame vgFinish() overflow evictions (>128 glyphs) */
     uint32_t pb1_heal_cnt;            /* 05_postboot1.bin hook self-heal count */
-    uint32_t diag_flush_cnt;          /* Number of S5_UI.LOG diagnostic flushes to SD */
+    uint32_t diag_flush_cnt;          /* Number of UI-initiated unified S5_DK.LOG flushes to SD */
     uint32_t total_item_count;        /* Exact active item count (>255 safe; item_count saturates at 255) */
 } S5UiRuntimeState;
 
@@ -261,7 +261,7 @@ typedef struct {
 #define S5_UI_SKIP_SURF_MISMATCH  4u
 #define S5_UI_SKIP_INIT_FAIL      5u
 
-/* Real-hardware UI diagnostic telemetry (dumped to A:\S5_UI.LOG for zero-guesswork debugging) */
+/* Real-hardware UI diagnostic telemetry (dumped to unified A:\S5_DK.LOG when Debug Log is ON) */
 #define S5_UI_DIAG_MAX_KEYS  16u
 #define S5_UI_DIAG_MAX_ROWS  4u
 #define S5_UI_DIAG_MAX_EVTS  24u
@@ -343,7 +343,7 @@ typedef struct {
 extern S5UiRuntimeState g_ui_state;
 extern S5UiDiagState    g_ui_diag;
 
-void s5_ui_flush_diag_log(void);
+int  s5_ui_flush_diag_log(void);
 void s5_ui_diag_event(const char *tag, uint32_t a, uint32_t b, uint32_t c);
 void s5_ui_on_egl_context_lost(uint32_t dpy, uint32_t ctx, int is_terminate);
 int  s5_ui_is_rendering(void);
@@ -387,6 +387,10 @@ int        s5_ui_cfg_load_owner(int32_t owner_slot);
 int        s5_ui_cfg_save(void);
 void       s5_ui_reset_defaults(void);
 void       s5_ui_refresh_system_pages(void);
+void       s5_ui_request_system_refresh(void);
+void       s5_ui_process_pending_ops(void);
+void       s5_ui_flush_pre_poweroff(void);
+int        s5_ui_is_mutating(void);
 
 /* Renderer entrypoints (implemented in s5_ui_render.c) */
 void       s5_ui_ensure_cjk_font(void);
@@ -405,6 +409,7 @@ void        s5_ui_get_nav_view(uint32_t *out_cursor, uint32_t *out_scroll_top,
 void        s5_ui_get_rail_view(S5UiRailView *out_view);
 uint32_t    s5_ui_collect_visible_items(S5UiHandle page, S5UiHandle *out_ids, uint32_t max_ids);
 const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item);
+int         s5_ui_get_item_spec_copy(S5UiHandle item, S5UiItemSpec *out_spec);
 void        s5_ui_format_item_value(S5UiHandle item, char *buf, uint32_t max_len, int *out_is_active);
 const char           *s5_ui_get_active_toast(void);
 int                   s5_ui_snapshot_toast(char *out_buf, uint32_t max_len);
