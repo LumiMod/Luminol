@@ -300,13 +300,19 @@ def main() -> None:
                 return bytes(u)
 
             VA_LENS_FOCUS = 0x08B46B54
+            VA_LENS_APEX = 0x08B44746
             VA_LENS_FOCAL = 0x08B46BD4
             g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
             g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))  # 50.0 mm
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))      # f/1.0
             set_stable_va = (base + elf_sym_offset(elf, "dof_set_stable_mode")) | 1
             stable_va = base + elf_sym_offset(elf, "s_stable_mode")
-            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
-                         r0=stable_va, r1=1, lr=RET_TRAP)
+
+            def set_stable(v: int) -> None:
+                vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
+                             r0=stable_va, r1=v, lr=RET_TRAP)
+
+            set_stable(1)
 
             write_dfd_map(uniform_map(8))
             render()
@@ -363,9 +369,79 @@ def main() -> None:
             assert g13 > r13 + 0.03 and g13 > b13 + 0.03, \
                 f"stable: anchor restore did not refresh cached map {(r13, g13, b13)}"
 
+            # +/-1 code anchor change must clear the hysteresis history, not be
+            # swallowed by the stable-mode 1-code margin (P2-1).
+            set_stable(0)
+            set_stable(1)
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
+            g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))
+            write_dfd_map(uniform_map(9))
+            render()
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03 and g13 > b13 + 0.03, \
+                f"stable: anchor-8 baseline not green {(r13, g13, b13)}"
+            vq.run_thumb(g, set_anchor_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=anchor_va, r1=7, lr=RET_TRAP)
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert b13 > g13 + 0.03, \
+                f"stable: +/-1 anchor change swallowed by hysteresis {(r13, g13, b13)}"
+            vq.run_thumb(g, set_anchor_va, 0x0A002FF0, {RET_TRAP}, h,
+                         r0=anchor_va, r1=8, lr=RET_TRAP)
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03 and g13 > b13 + 0.03, \
+                f"stable: anchor-8 restore did not reclassify {(r13, g13, b13)}"
+
+            # Physical-band change (aperture f/1 -> f/16) must bypass dedup even
+            # when the DFD snapshot is unchanged and forced_done is set (P1-1).
+            set_stable(0)
+            set_stable(1)
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
+            g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))
+            write_dfd_map(uniform_map(10))
+            for _ in range(4):
+                render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert b13 > g13 + 0.03, \
+                f"stable: far-edge blue expected before aperture change {(r13, g13, b13)}"
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 2048))  # f/16
+            render()
+            r13, g13, b13 = rgb_at(480, 300)
+            assert g13 > r13 + 0.03 and g13 > b13 + 0.03, \
+                f"stable: physical band not refreshed under dedup {(r13, g13, b13)}"
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))
+
+            # Isolated glitch 8 -> 4(reject) -> 8(dedup skip) -> 4(reject):
+            # the dedup-skipped frame must clear pending candidates (P1-2).
+            set_stable(0)
+            set_stable(1)
+            g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
+            g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))
+            write_dfd_map(uniform_map(8))
+            render()
+            render()
+            rej_before = struct.unpack("<I", g.rmem(rej_va, 4))[0]
+            write_dfd_map(uniform_map(4))
+            render()
+            assert struct.unpack("<I", g.rmem(rej_va, 4))[0] == rej_before + 1, \
+                "stable: first glitch frame was not rejected"
+            write_dfd_map(uniform_map(8))   # same as last accepted raw -> dedup skip
+            render()
+            rej_mid = struct.unpack("<I", g.rmem(rej_va, 4))[0]
+            assert rej_mid == rej_before + 1, "stable: recovery frame was not a clean dedup skip"
+            write_dfd_map(uniform_map(4))
+            render()
+            rej_after = struct.unpack("<I", g.rmem(rej_va, 4))[0]
+            assert rej_after == rej_before + 2, \
+                f"stable: stale gate_pend bypassed debounce ({rej_before}->{rej_mid}->{rej_after})"
+
             # Off again: the same kind of unexplained jump renders immediately.
-            vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
-                         r0=stable_va, r1=0, lr=RET_TRAP)
+            set_stable(0)
             write_dfd_map(uniform_map(1))
             render()
             render()
@@ -373,10 +449,12 @@ def main() -> None:
             assert r13 > g13 + 0.03, f"stable: off-state did not follow the map {(r13, g13, b13)}"
             print("[PASS] Test 13 (stable mode gate + debounce + focus-predicted shift): PASS!")
 
-            # 14. Per-cell gate (stable mode v2): a local 5x5 block jump that the
-            # global median does not see is held for one frame, then confirmed.
+            # 14. Per-cell gate (introduced in stable mode v2; active in v4):
+            # a local 5x5 block jump that the global median does not see is held
+            # for one frame, then confirmed.
             g.wmem(VA_LENS_FOCUS, struct.pack("<I", 2000))
             g.wmem(VA_LENS_FOCAL, struct.pack("<H", 500))
+            g.wmem(VA_LENS_APEX, struct.pack("<h", 0))
             vq.run_thumb(g, set_stable_va, 0x0A002FF0, {RET_TRAP}, h,
                          r0=stable_va, r1=1, lr=RET_TRAP)
             write_dfd_map(uniform_map(8))

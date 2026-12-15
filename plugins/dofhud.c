@@ -71,9 +71,9 @@
  * identical snapshots instead of feeding duplicates into the temporal median;
  * after DOF_DEDUP_FRAMES identical ticks accept once as a new stable state. */
 #define DOF_DEDUP_FRAMES            3u
-/* Per-cell gate (stable mode v2): a cell whose code differs from its
- * focus-shifted reference by more than 2 codes is held for one frame and
- * only accepted when the next frame agrees (1 code). */
+/* Per-cell gate (introduced in stable mode v2; unchanged in v4): a cell whose
+ * code differs from its focus-shifted reference by more than 2 codes is held
+ * for one frame and only accepted when the next frame agrees (1 code). */
 #define DOF_CELL_THR_Q3             16         /* 2.0 codes */
 #define DOF_CELL_CONFIRM_Q3         8          /* 1.0 code */
 #define DOF_CELL_INVALID            0xFFFFu
@@ -118,6 +118,11 @@ static uint8_t         s_band_prev[DOF_FMAP_OW * DOF_FMAP_OH]; /* hysteresis */
 static uint8_t         s_fmap_init;
 static uint8_t         s_fmap_params_dirty; /* menu/band params changed: bypass dedup once */
 static uint8_t         s_band_valid;      /* s_fmap_band holds a drawable frame */
+/* Last [lo_q3, hi_q3] actually applied to the band map: physical-band changes
+ * (aperture/zoom/focus distance) must also bypass snapshot dedup. */
+static int32_t         s_band_geom_lo_q3;
+static int32_t         s_band_geom_hi_q3;
+static uint8_t         s_band_geom_valid;
 static uint8_t         s_lv_active;       /* clean live view last frame */
 static uint32_t        s_last_pipe_ms;    /* last full pipeline run */
 static uint8_t         s_pipe_bands __attribute__((used)); /* 5 or 3, QEMU telemetry */
@@ -144,6 +149,8 @@ static uint8_t         s_last_raw_valid;
 static uint8_t         s_same_run;
 static uint8_t         s_forced_done;
 static uint32_t        s_dedup_skips __attribute__((used)); /* QEMU telemetry */
+
+static void dof_cell_pend_clear(void);
 
 static int32_t dof_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
     if (v < lo) return lo;
@@ -252,6 +259,14 @@ static void dof_cell_gate_reset(void) {
     s_cell_prev_valid = 0u;
 }
 
+/* Drop only the one-frame per-cell candidates; keep the accepted references.
+ * A dedup-skipped snapshot is not a new measurement and must not confirm a
+ * pending cell candidate. */
+static void dof_cell_pend_clear(void) {
+    for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_W * DOF_FMAP_H; ++i)
+        s_cell_pend[i] = DOF_CELL_INVALID;
+}
+
 static void dof_gate_reset(void) {
     s_gate_valid = 0u;
     s_gate_pend = 0u;
@@ -336,7 +351,7 @@ static int dof_gate_accept(int32_t med, uint32_t focus_mm, uint16_t focal_01) {
     return 0;
 }
 
-/* Per-cell focus-predicted gate (stable mode v2).
+/* Per-cell focus-predicted gate (introduced in stable mode v2, active in v4).
  *
  * Each cell keeps its last accepted code in Q3. Every accepted frame shifts
  * all references by the focus-predicted global shift 4.5*log2(f_prev/f_now)
@@ -855,6 +870,9 @@ static void dof_reset_temporal(void) {
     s_fmap_init   = 0u;
     s_fmap_params_dirty = 0u;
     s_band_valid  = 0u;
+    s_band_geom_valid = 0u;
+    s_band_geom_lo_q3 = 0;
+    s_band_geom_hi_q3 = 0;
     s_last_pipe_ms = 0u;
     dof_gate_reset();
     dof_dedup_reset();
@@ -931,6 +949,9 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             hi_q3 = phi;
         }
     }
+    uint8_t band_geom_changed =
+        (!s_band_geom_valid ||
+         lo_q3 != s_band_geom_lo_q3 || hi_q3 != s_band_geom_hi_q3) ? 1u : 0u;
 
     /* 1. Snapshot the raw 23x15 codes. The AF engine may rewrite the block
      * while we read it; drop the cached lines before EACH read, otherwise the
@@ -975,6 +996,7 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             s_band_prev[i] = 0u;
         }
         s_band_valid = 0u;
+        s_band_geom_valid = 0u;
         s_pipe_bands = 0u;
         s_fmap_params_dirty = 0u;
         dof_gate_reset();
@@ -989,7 +1011,7 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
      * the DFD snapshot is unchanged. */
     uint8_t force_temporal = 0u;
     if (s_stable_mode) {
-        if (s_fmap_params_dirty) {
+        if (s_fmap_params_dirty || band_geom_changed) {
             s_same_run = 1u;
             s_forced_done = 0u;
         } else if (s_last_raw_valid &&
@@ -998,6 +1020,11 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
                 ++s_same_run;
             if (s_same_run < DOF_DEDUP_FRAMES || s_forced_done) {
                 ++s_dedup_skips;
+                /* A skipped snapshot is not a consecutive candidate frame:
+                 * drop any pending global/per-cell candidate so an isolated
+                 * glitch cannot bypass the two-frame confirmation. */
+                s_gate_pend = 0u;
+                dof_cell_pend_clear();
                 if (s_band_valid)
                     dof_draw_band_rects(vp_w, vp_h, alpha);
                 return;
@@ -1031,7 +1058,14 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
             dof_store_last_raw(s_fmap_raw);
         }
     }
-    s_fmap_params_dirty = 0u;
+    if (s_fmap_params_dirty) {
+        /* A menu/band parameter change must reclassify without the old
+         * hysteresis history; otherwise a +/-1 code tweak can be swallowed by
+         * the 1-code stable-mode margin (and the 0.5-code normal margin). */
+        for (uint32_t i = 0u; i < (uint32_t)DOF_FMAP_OW * DOF_FMAP_OH; ++i)
+            s_band_prev[i] = 0u;
+        s_fmap_params_dirty = 0u;
+    }
 
     int32_t valid_cells = 0;
     for (int32_t r = 0; r < DOF_FMAP_H; ++r) {
@@ -1128,6 +1162,9 @@ static void dof_draw_focus_map(int32_t vp_w, int32_t vp_h) {
         return;
 
     /* 3. Upsample, classify, and bound the draw cost. */
+    s_band_geom_lo_q3 = lo_q3;
+    s_band_geom_hi_q3 = hi_q3;
+    s_band_geom_valid = 1u;
     dof_fmap_build();
     dof_fmap_classify(5, lo_q3, hi_q3);
     int32_t bands = 5;
@@ -1298,8 +1335,12 @@ static int dof_on_register(const S5PluginCtx *ctx) {
         .on_key        = 0,
     };
     s_hud_handle = s_ui->register_hud(&hud_spec);
-    if (s_hud_handle >= 0 && s_ui->set_hud_visible)
-        (void)s_ui->set_hud_visible(s_hud_handle, 0);
+    /* register_hud() already starts hidden (visible = 0); avoid a redundant
+     * set_hud_visible() -> commit_ui() during registration. */
+    if (s_hud_handle < 0) {
+        dof_on_deinit();
+        return -12;
+    }
 
     S5UiHandle l1 = s_ui->add_l1_tab("焦点图", FOURCC_DOFH);
     if (l1 < 0) {
@@ -1390,8 +1431,9 @@ static void dof_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
 static void dof_on_config_ready(const S5PluginCtx *ctx) {
     (void)ctx;
     s_cfg_ready = 1u;
-    if (s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
-        (void)s_ui->set_hud_visible(s_hud_handle, s_enabled ? 1 : 0);
+    /* HUD starts hidden; only an enabled persisted config needs a commit. */
+    if (s_enabled && s_ui && s_hud_handle >= 0 && s_ui->set_hud_visible)
+        (void)s_ui->set_hud_visible(s_hud_handle, 1);
 }
 
 static const S5PluginDesc g_dof_desc = {

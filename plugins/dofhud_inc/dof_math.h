@@ -16,12 +16,15 @@ static inline float dof_pow2(float x) {
     return p;
 }
 
-/* log2(1+u) for u >= 0. Reduce 1+u into [1,2), then use the atanh series
- * in z = (x-1)/(x+1) (|z| <= 1/3). */
+/* log2(1+u) for u > 0. Reduce 1+u into [1,2), then use the atanh series
+ * in z = (x-1)/(x+1) (|z| <= 1/3). Guarded against non-positive / NaN / huge
+ * inputs so the reduction loop is always bounded. */
 static inline float dof_log2_1p(float u) {
+    if (!(u > 0.0f)) return 0.0f;
+    if (u > 1.0e9f) u = 1.0e9f;
     float x = 1.0f + u;
     int32_t k = 0;
-    while (x >= 2.0f) {
+    while (x >= 2.0f && k < 64) {
         x *= 0.5f;
         ++k;
     }

@@ -30,6 +30,17 @@ int main(void) {
     }
 
     check(dof_alpha_from_pct(20) == 51u, "alpha 20%");
+
+    /* Guarded log2_1p inputs: non-positive / NaN / huge must stay finite. */
+    check(dof_log2_1p(0.0f) == 0.0f, "log2_1p zero");
+    check(dof_log2_1p(-1.0f) == 0.0f, "log2_1p negative");
+    check(dof_log2_1p(NAN) == 0.0f, "log2_1p NaN");
+    {
+        float linf = dof_log2_1p(INFINITY);
+        check(linf > 28.0f && linf < 31.0f, "log2_1p INF finite");
+        float lcap = dof_log2_1p(1.0e9f);
+        check(lcap > 28.0f && lcap < 31.0f, "log2_1p cap finite");
+    }
     check(dof_alpha_from_pct(60) == 153u, "alpha 60%");
     check(dof_alpha_from_pct(90) == 230u, "alpha 90%");
     check(dof_alpha_from_pct(0) == 51u, "alpha clamp low");
