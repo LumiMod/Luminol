@@ -248,6 +248,15 @@ static uint32_t         s_labidx_crc     = 0u;
 static uint8_t          s_tab_seen       = 0u;
 static volatile uint8_t s_rescan_due     = 0u;
 
+/* LUT favorites: compact array of 32-bit fname hashes, persisted in KV "favs".
+ * Favorites bind to the on-card filename (unique inside s_catalog[]) rather than a
+ * catalog row index, so rescanning / adding / removing LUTs never shifts marks. */
+#define LUT17_FAV_MAX      MAX_SD_LUTS
+static uint32_t         s_favs[LUT17_FAV_MAX];
+static uint32_t         s_fav_cnt      = 0u;
+static uint8_t          s_fav_mask[(MAX_SD_LUTS + 7u) / 8u];
+static uint8_t          s_picker_page  = 0u; /* 0 = all LUTs, 1 = favorites page */
+
 static S5ProfSession    s_cur_prof;
 static S5LvLutState     s_lv;
 static S5SmpPool        s_smp         __attribute__((aligned(64)));
@@ -1252,6 +1261,102 @@ static void __attribute__((noinline)) apply_labidx_titles(void) {
     }
 }
 
+/* ============================================================================
+ * LUT Favorites (KV "favs" = array of little-endian uint32 fname hashes)
+ * ============================================================================ */
+static uint32_t lut17_fav_hash(const char *fname) {
+    uint32_t h = 2166136261u; /* FNV-1a 32, ASCII case-folded */
+    if (fname) {
+        while (*fname) {
+            uint8_t c = (uint8_t)*fname++;
+            if (c >= (uint8_t)'a' && c <= (uint8_t)'z')
+                c = (uint8_t)(c - (uint32_t)'a' + (uint32_t)'A');
+            h ^= (uint32_t)c;
+            h *= 16777619u;
+        }
+    }
+    return h ? h : 1u; /* 0 is reserved for "empty" */
+}
+
+static int lut17_fav_has(uint32_t h) {
+    for (uint32_t i = 0u; i < s_fav_cnt; ++i) {
+        if (s_favs[i] == h)
+            return 1;
+    }
+    return 0;
+}
+
+static int lut17_fav_add(uint32_t h) {
+    if (lut17_fav_has(h))
+        return 1;
+    if (s_fav_cnt >= LUT17_FAV_MAX)
+        return 0;
+    s_favs[s_fav_cnt++] = h;
+    return 1;
+}
+
+static void lut17_fav_remove(uint32_t h) {
+    for (uint32_t i = 0u; i < s_fav_cnt; ++i) {
+        if (s_favs[i] == h) {
+            s_fav_cnt--;
+            s_favs[i] = s_favs[s_fav_cnt];
+            return;
+        }
+    }
+}
+
+static int lut17_row_is_fav(uint32_t row) {
+    if (row == 0u || !s_catalog || row > s_catalog_cnt)
+        return 0;
+    uint32_t idx = row - 1u;
+    return (s_fav_mask[idx >> 3] & (uint8_t)(1u << (idx & 7u))) != 0u;
+}
+
+static void lut17_rebuild_fav_mask(void) {
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_fav_mask); ++i)
+        s_fav_mask[i] = 0u;
+    if (!s_catalog)
+        return;
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+        if (lut17_fav_has(lut17_fav_hash(s_catalog[i].fname)))
+            s_fav_mask[i >> 3] |= (uint8_t)(1u << (i & 7u));
+    }
+}
+
+static void lut17_load_favs_kv(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_get_blob)
+        return;
+    uint32_t got = 0u;
+    if (s_api->kv_get_blob(s_kv, "favs", s_favs, (uint32_t)sizeof(s_favs), &got) != S5_KV_OK)
+        return; /* keep any in-RAM favorites if the key is missing/unreadable */
+    uint32_t n = got / 4u;
+    if (n > LUT17_FAV_MAX) n = LUT17_FAV_MAX;
+    s_fav_cnt = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t h = s_favs[i];
+        if (h == 0u || lut17_fav_has(h))
+            continue;
+        s_favs[s_fav_cnt++] = h;
+    }
+}
+
+static void lut17_save_favs_kv(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE)
+        return;
+    int saved = 0;
+    if (s_api->kv_set_blob) {
+        uint32_t len = s_fav_cnt * 4u;
+        if (s_api->kv_set_blob(s_kv, "favs", s_favs, len) == S5_KV_OK)
+            saved = 1;
+    }
+    if (s_api->ui_mark_cfg_dirty)
+        s_api->ui_mark_cfg_dirty();
+    /* Persist right away: favorite toggles must survive an immediate power-off or card
+     * removal, without relying on the deferred shutdown KV flush. */
+    if (saved && s_api->kv_flush)
+        (void)s_api->kv_flush();
+}
+
 static void scan_sd_luts(void) {
     s_catalog_cnt = 0u;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_labidx_mask); ++i)
@@ -1267,6 +1372,7 @@ static void scan_sd_luts(void) {
     /* 2. Native directory enumeration via Core api->dir_list (discovers arbitrary *.S5L / *.VLT / *.CUB / *.CUBE) */
     if (scan_dir_luts()) {
         apply_labidx_titles();
+        lut17_rebuild_fav_mask();
         return;
     }
 
@@ -1297,6 +1403,7 @@ static void scan_sd_luts(void) {
         }
     }
     apply_labidx_titles();
+    lut17_rebuild_fav_mask();
 }
 
 static int lut_ensure_buf(void) {
@@ -4861,7 +4968,11 @@ static uint8_t lut17_picker_filter(void) {
 }
 
 static int lut17_row_visible(uint32_t row, uint8_t ft) {
-    if (row == 0u || ft == LUT_STYLE_NONE || !s_catalog)
+    if (row == 0u || !s_catalog)
+        return 1;
+    if (s_picker_page == 1u && !lut17_row_is_fav(row))
+        return 0;
+    if (ft == LUT_STYLE_NONE)
         return 1;
     uint8_t st = s_catalog[row - 1u].style;
     return (st == ft || st == LUT_STYLE_NONE) ? 1 : 0;
@@ -4933,6 +5044,77 @@ static void lut17_picker_select_row(uint32_t row) {
     lut17_sync_picker_scroll(row);
     if (s_api && s_api->ui_mark_cfg_dirty)
         s_api->ui_mark_cfg_dirty();
+    lut17_invalidate_hud();
+}
+
+/* Toggle favorite for the current picker row (row 0 = bypass -> ignored).
+ * On the favorites page, removing a row immediately hops to the adjacent visible
+ * favorite and applies it; if none remain, the active LUT is left untouched. */
+static void lut17_toggle_fav_row(uint32_t row) {
+    if (row == 0u || !s_catalog || row > s_catalog_cnt) {
+        if (s_api && s_api->ui_toast)
+            s_api->ui_toast("请先选择LUT", 1200u);
+        return;
+    }
+    uint32_t h = lut17_fav_hash(s_catalog[row - 1u].fname);
+    int was = lut17_fav_has(h);
+    if (!was) {
+        if (s_fav_cnt >= LUT17_FAV_MAX) {
+            if (s_api && s_api->ui_toast)
+                s_api->ui_toast("收藏夹已满", 1200u);
+            return;
+        }
+        (void)lut17_fav_add(h);
+    } else {
+        lut17_fav_remove(h);
+    }
+    lut17_rebuild_fav_mask();
+    lut17_save_favs_kv();
+    if (s_api && s_api->ui_toast)
+        s_api->ui_toast(was ? "已取消收藏" : "已加入收藏", 1100u);
+    if (s_picker_page == 1u && was) {
+        uint8_t ft = lut17_picker_filter();
+        uint32_t cat = s_catalog ? s_catalog_cnt : 0u;
+        uint32_t next = 0u;
+        for (uint32_t r = row + 1u; r <= cat; ++r) {
+            if (lut17_row_visible(r, ft)) { next = r; break; }
+        }
+        if (next == 0u) {
+            for (uint32_t r = row; r > 1u; --r) {
+                if (lut17_row_visible(r - 1u, ft)) { next = r - 1u; break; }
+            }
+        }
+        if (next != 0u) {
+            lut17_picker_select_row(next);
+            return;
+        }
+        s_picker_scroll = 0u;
+    }
+    lut17_invalidate_hud();
+}
+
+/* Switch between the "all LUTs" (0) and "favorites" (1) picker pages.
+ * Entering the favorites page auto-selects + applies the first visible favorite. */
+static void lut17_picker_switch_page(uint8_t page) {
+    uint8_t want = page ? 1u : 0u;
+    if (want == s_picker_page)
+        return;
+    s_picker_page = want;
+    if (want == 1u) {
+        uint8_t ft = lut17_picker_filter();
+        uint32_t cat = s_catalog ? s_catalog_cnt : 0u;
+        uint32_t first = 0u;
+        for (uint32_t r = 1u; r <= cat; ++r) {
+            if (lut17_row_visible(r, ft)) { first = r; break; }
+        }
+        if (first != 0u) {
+            lut17_picker_select_row(first);
+            return;
+        }
+        s_picker_scroll = 0u;
+    } else {
+        lut17_sync_picker_scroll(lut17_active_picker_row());
+    }
     lut17_invalidate_hud();
 }
 
@@ -5063,13 +5245,17 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     int32_t hdr_right = cx + cw - 20 - cnt_w - 12;
     int32_t lut_w = s_api->gfx_measure_text(0u, "LUT");
     lut17_draw_text_trunc(cx + 32, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - (cx + 32), 0, "LUT");
-    if (ft != LUT_STYLE_NONE) {
-        /* Compensate trailing advance on "LUT" (~5px) vs leading bearing on tag (~2px) for true visual centering */
-        int32_t dcx = cx + 32 + lut_w + 12;
-        int32_t tag_x = dcx + 15;
-        if (tag_x + 24 <= hdr_right) {
-            lut17_draw_diamond(dcx, cy + 31, 5, 0xF0AD14FFu);
-            lut17_draw_text_trunc(tag_x, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - tag_x, 0,
+    {
+        const char *page_label = (s_picker_page == 1u) ? "收藏" : "全部";
+        int32_t px = cx + 32 + lut_w + 12;
+        int32_t plw = s_api->gfx_measure_text(0u, page_label);
+        if (px + 15 + plw <= hdr_right) {
+            lut17_draw_diamond(px, cy + 31, 5, 0xF0AD14FFu);
+            lut17_draw_text_trunc(px + 15, cy + 16, 0u, S5_UI_COL_WHITE, hdr_right - (px + 15), 0, page_label);
+            px = px + 15 + plw + 12;
+        }
+        if (ft != LUT_STYLE_NONE && px + 24 <= hdr_right) {
+            lut17_draw_text_trunc(px, cy + 16, 0u, S5_UI_COL_MUTED, hdr_right - px, 0,
                                   (ft <= LUT_STYLE_MAX) ? LUT_STYLE_TAGS[ft] : "--");
         }
     }
@@ -5100,7 +5286,12 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
             s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
 
         uint8_t lcol = is_sel ? S5_UI_COL_DARK : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
-        lut17_draw_text_trunc(cx + 26, ry + 12, 1u, lcol, cw - 122, 0, rlabel);
+        int fav_mark = (row > 0u && lut17_row_is_fav(row));
+        lut17_draw_text_trunc(cx + 26, ry + 12, 1u, lcol,
+                              fav_mark ? (cw - 142) : (cw - 122), 0, rlabel);
+        if (fav_mark)
+            lut17_draw_diamond(cx + cw - 98, ry + 22, 5,
+                               is_sel ? 0x14161AFFu : 0xF0AD14FFu);
 
         int32_t tag_w = 60;
         int32_t tag_h = 28;
@@ -5112,6 +5303,19 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
         int32_t tgx = tag_x + ((tgw < tag_w) ? ((tag_w - tgw) / 2) : 2);
         s_api->gfx_draw_text(tgx, ry + 12, 1u,
                              is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, rtag);
+    }
+
+    if (total_rows <= 1u && s_picker_page == 1u) {
+        const char *hint = (s_fav_cnt == 0u) ? "收藏夹为空" : "当前格调下无收藏";
+        const char *hint2 = "在全部页按 DISP 收藏 LUT";
+        int32_t hw = s_api->gfx_measure_text(0u, hint);
+        int32_t hx = cx + (cw - hw) / 2;
+        if (hx < cx + 16) hx = cx + 16;
+        lut17_draw_text_trunc(hx, list_y + row_h + 16, 0u, S5_UI_COL_MUTED, cw - 32, 0, hint);
+        int32_t h2w = s_api->gfx_measure_text(0u, hint2);
+        int32_t h2x = cx + (cw - h2w) / 2;
+        if (h2x < cx + 16) h2x = cx + 16;
+        lut17_draw_text_trunc(h2x, list_y + row_h + 42, 0u, S5_UI_COL_MUTED, cw - 32, 0, hint2);
     }
 
     if (total_rows > PICKER_VIS_ROWS) {
@@ -5216,6 +5420,7 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
     if (!s_picker_open) {
         if (lut17_is_trigger_key(key)) {
             s_picker_open = 1u;
+            s_picker_page = 0u;
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
             return 1;
@@ -5257,8 +5462,12 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
         s_picker_open = 0u;
         return 1;
     }
+    if (key == S5_UI_KEY_DISP) {
+        lut17_toggle_fav_row(lut17_active_picker_row());
+        return 1;
+    }
 
-    /* Any other camera action (Half-Shutter S1, Full-Shutter S2, Q.Menu, Play, Delete, Disp, etc.):
+    /* Any other camera action (Half-Shutter S1, Full-Shutter S2, Q.Menu, Play, Delete, etc.):
      * collapse immediately to the 1-line LUT badge and pass the key straight through to firmware! */
     s_picker_open = 0u;
     if (s_api) {
@@ -5282,6 +5491,7 @@ static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
             (void)s_api->key_set_active(s_key_h, 1);
         s_picker_open = s_picker_open ? 0u : 1u;
         if (s_picker_open) {
+            s_picker_page = 0u;
             lut17_sync_picker_scroll(lut17_active_picker_row());
             lut17_schedule_rescan_on_open();
         }
@@ -5334,6 +5544,21 @@ static int lut17_on_phys_key(void *ctx, const S5KeyEvent *ev) {
         }
         if (s_picker_key == PICKER_KEY_FN1_DEL && ev->key_id != S5_KEY_ID_DELETE)
             return S5_KEY_PASS;
+    }
+    /* Rear dial switches the open picker between the All-LUTs and Favorites pages.
+     * REAR_DIAL_L = bank B1 0x00000004, REAR_DIAL_R = bank B1 0x00000008.
+     * Front dial / control dial keep their existing in-page UP/DOWN navigation. */
+    if (s_picker_open &&
+        (ev->ev_flags & (S5_KEY_EV_PRESS | S5_KEY_EV_REPEAT)) != 0u) {
+        uint32_t rear_bits = (ev->b1_trig | ev->b1_rep) & 0x0000000Cu;
+        if (rear_bits != 0u) {
+            lut17_picker_switch_page((rear_bits & 0x00000008u) ? 1u : 0u);
+            if (s_api) {
+                if (s_api->ui_invalidate) s_api->ui_invalidate();
+                if (s_api->fw_commit_ui)  s_api->fw_commit_ui();
+            }
+            return S5_KEY_CONSUME_ALL;
+        }
     }
     if ((ev->ev_flags & S5_KEY_EV_PRESS) == 0u) {
         if (!s_picker_open)
@@ -5398,6 +5623,43 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
     }
 }
 
+/* Menu toggle "收藏当前LUT": reflects & updates the active LUT's favorite state. */
+static int32_t get_cur_fav(void *ctx) {
+    (void)ctx;
+    if (s_mode <= 0 || !s_catalog || (uint32_t)s_mode > s_catalog_cnt)
+        return 0;
+    return lut17_row_is_fav((uint32_t)s_mode) ? 1 : 0;
+}
+
+static void set_cur_fav(void *ctx, int32_t v) {
+    (void)ctx;
+    if (s_mode <= 0 || !s_catalog || (uint32_t)s_mode > s_catalog_cnt) {
+        if (v && s_api && s_api->ui_toast)
+            s_api->ui_toast("请先选择LUT", 1200u);
+        return;
+    }
+    uint32_t row = (uint32_t)s_mode;
+    uint32_t h = lut17_fav_hash(s_catalog[row - 1u].fname);
+    int was = lut17_fav_has(h);
+    int want = v ? 1 : 0;
+    if (want == was)
+        return;
+    if (want) {
+        if (s_fav_cnt >= LUT17_FAV_MAX) {
+            if (s_api && s_api->ui_toast)
+                s_api->ui_toast("收藏夹已满", 1200u);
+            return;
+        }
+        (void)lut17_fav_add(h);
+    } else {
+        lut17_fav_remove(h);
+    }
+    lut17_rebuild_fav_mask();
+    lut17_save_favs_kv();
+    if (s_api && s_api->ui_invalidate)
+        s_api->ui_invalidate();
+}
+
 /* ============================================================================
  * Plugin Entry Point (ABI v3 S5PluginDesc)
  * ============================================================================ */
@@ -5409,6 +5671,7 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     s_api      = api;
     s_hb_timer = S5_SCHED_INVALID_HANDLE;
     s_kv       = (api->kv_open_self) ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
+    lut17_load_favs_kv();
     s5_lv_lut_init(&s_lv, api, s_beef_act);
     s5_smp_pool_init(&s_smp, s_w_stk, (uint32_t)sizeof(s_w_stk[0]), S5_SMP_BG_WORKER_PRI);
 
@@ -5543,6 +5806,12 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
         .label = "刷新LUT列表",
         .on_action = on_rescan_luts,
     };
+    static const S5UiItemSpec it_fav = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 14u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "收藏当前LUT",
+        .get_val = get_cur_fav, .set_val = set_cur_fav,
+    };
 
     /* Page 1 (rows 0..5): daily shooting workflow controls */
     if (api->ui_register_item(l1, &it_en)     < 0) return -10;
@@ -5557,7 +5826,9 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_smp)    < 0) return -18;
     if (api->ui_register_item(l1, &it_stat)   < 0) return -16;
     if (api->ui_register_item(l1, &it_picker) < 0) return -21;
+    /* Page 3 (rows 12..): live SD/LUMIX Lab LUT catalog rescan + favorite toggle */
     if (api->ui_register_item(l1, &it_rescan) < 0) return -22;
+    if (api->ui_register_item(l1, &it_fav) < 0) return -23;
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register_action) + sizeof(api->key_register_action)) &&
         api->key_register_action) {
