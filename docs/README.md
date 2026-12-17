@@ -16,7 +16,7 @@
 | 文档 | 主题 |
 | :--- | :--- |
 | [`install-and-rescue.md`](user/install-and-rescue.md) | 新机首刷部署、EEPROM 备份、SD 卡体检、日常热更新与通道 4 离线救砖 |
-| [`plugins.md`](user/plugins.md) | 全部 13 个内置插件操作说明、`LIST.TXT` 预设模板与 FAQ |
+| [`plugins.md`](user/plugins.md) | 全部内置插件操作说明、`LIST.TXT` 预设模板与 FAQ |
 | [`flash-guide.md`](user/flash-guide.md) | `flash.s5p` 闪光灯四合一优化与多品牌机内调参 |
 
 ## 二、开发者任务指南（`docs/guides/`）
@@ -47,6 +47,9 @@
 | [`v3-architecture-rfc.md`](design/v3-architecture-rfc.md) | Luminol v3 运行时重构 RFC 与 M0–M5 实机启动加速基准（`1,258 ms → 106 ms`） |
 | [`vpatch-pitfalls.md`](design/vpatch-pitfalls.md) | 6K Open Gate 与 400M ALL-I 视频解锁实机踩坑复盘 |
 | [`sd-driver-speed-analysis.md`](design/sd-driver-speed-analysis.md) | DC-S5 原生 SDD 驱动深度逆向、UHS-I 200 mA 限流 Bug 与加速方案研究 |
+| [`dfd-focus-map.md`](design/dfd-focus-map.md) | DC-S5 DFD 深度码图只读定位、23×15 格式、相对深度标定与 `dofhud.s5p` 焦点图实现；含视频模式限制摘要 |
+| [`dofhud-technical.md`](design/dofhud-technical.md) | `dofhud.s5p` 完整技术路线、全部参数（地址/码值/景深/渲染/性能）、验证矩阵与视频模式实测限制 |
+| [`dfd-video-mode-research.md`](design/dfd-video-mode-research.md) | 视频模式焦点图研究：0.06–0.17 次/秒更新率、门控/事件时间线实测，缓存修复与 DFD 抽动悖论 |
 
 ## 五、AI Agent 局部规则与贡献指南
 

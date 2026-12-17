@@ -418,7 +418,7 @@ def main() -> None:
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -535,6 +535,13 @@ def main() -> None:
         "-lm", "-o", str(hdrgm_exe),
     ], check=True)
     subprocess.run([str(hdrgm_exe)], check=True)
+    dofhud_math_exe = build_dir / _exe("test_dofhud_math")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        str(DEVKIT_ROOT / "tests" / "test_dofhud_math.c"),
+        "-lm", "-o", str(dofhud_math_exe),
+    ], check=True)
+    subprocess.run([str(dofhud_math_exe)], check=True)
     plgmgr_srcs = [
         *host_test_srcs[:-1],
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c"),
@@ -592,6 +599,15 @@ def main() -> None:
             "-lm", "-o", str(hdrgm_san_exe),
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
+        dofhud_math_san_exe = build_dir / _exe("test_dofhud_math_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g",
+            "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            str(DEVKIT_ROOT / "tests" / "test_dofhud_math.c"),
+            "-lm", "-o", str(dofhud_math_san_exe),
+        ], check=True)
+        subprocess.run([str(dofhud_math_san_exe)], check=True)
         timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
         subprocess.run([
             "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
@@ -697,6 +713,7 @@ def main() -> None:
             "# flash.s5p\n"
             "# shutoff.s5p\n"
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
+            "# dofhud.s5p  # DFD focus-map HUD (opt-in; photo/video live view)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
@@ -871,7 +888,7 @@ def main() -> None:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "dofhud", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
