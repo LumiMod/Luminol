@@ -37,7 +37,7 @@
   2. **Gate 2**：Host 原生单元测试（Thumb-16/32 序言分类器、链式 Hook 增删/回滚、UI 框架、A/B KV 存储、DevLink PTP、托管动态 DRAM 堆 `s5_heap`）。
   3. **Gate 3**：ARMv7 交叉编译 + 5 项二进制审计——**FAT32 8.3 文件名**、**SoftFP-ABI 强检（禁 `hard`，Stage-1 Loader 强检 Zero-FPU）**、**Zero-ARM-BLX**、**单函数静态栈 `<= 1024 B`（禁 VLA）**、**重定位白名单（仅 PC 相对 + 4B 对齐 `R_ARM_ABS32`/`R_ARM_TARGET1`，零未定义符号）**，以及 `.bss` 起始偏移零填充与 `> 64 KiB` 静态 `.bss` 膨胀警告。
   4. **Gate 4**：零依赖 5 轮 AES-128-CBC 重打包内部中间 ROM（`build/S5___V29_DEVKIT_BASE.bin`，`--strict`）+ 注入 `[30] rootfs1` 产出对外唯一底座 `out/S5___V29_DEVKIT_NET.bin`（`safe-updater v2.1 --strict --allow-partition rootfs1`，`FAIL=0, WARN=0`；无 `squashfs-tools` 时可传 `--no-net` 仅产出内部中间产物）。
-  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真 + **20 个 L2 套件**（含 `cnlang` 及官方 1.75 GiB DRAM 后端验证）与 L3 `pvc03v` / `deploy`（详见 [`testing-and-qemu.md`](testing-and-qemu.md)）。
+  5. **Gate 5**：真实 `qemu-system-arm` (Cortex-A7) 14 场景仿真及 L2 / L3 回归（详见 [`testing-and-qemu.md`](testing-and-qemu.md)）。
 
 ---
 
