@@ -262,22 +262,33 @@ int      s5_ui_render_check_truncated(uint8_t f, int hl2, int sc, const char *l,
 }
 
 /* ========================= Synthetic S5P3 Builder ========================= */
-static void put_valid_s5p(const char *path) {
-    uint8_t buf[sizeof(S5PluginHeader) + 32u];
-    memset(buf, 0, sizeof(buf));
+static void make_s5p_buf(uint8_t *buf, uint32_t ver_magic, uint32_t req_base, uint32_t req_core) {
+    memset(buf, 0, sizeof(S5PluginHeader) + 32u);
     uint8_t *payload = buf + sizeof(S5PluginHeader);
     for (uint32_t i = 0u; i < 32u; ++i) payload[i] = (uint8_t)(0xA0u + i);
     S5PluginHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.magic        = S5_PLUGIN_HDR_MAGIC;
-    hdr.abi_major    = S5_PLUGIN_ABI_MAJOR;
-    hdr.entry_off    = 1u;
-    hdr.payload_size = 32u;
-    hdr.bss_size     = 64u;
-    hdr.reloc_count  = 0u;
-    hdr.crc32        = ~s5_crc32_update(0xFFFFFFFFu, payload, 32u);
+    hdr.magic            = S5_PLUGIN_HDR_MAGIC;
+    hdr.abi_major        = S5_PLUGIN_ABI_MAJOR;
+    hdr.entry_off        = 1u;
+    hdr.payload_size     = 32u;
+    hdr.bss_size         = 64u;
+    hdr.reloc_count      = 0u;
+    hdr.crc32            = ~s5_crc32_update(0xFFFFFFFFu, payload, 32u);
+    hdr.ver_magic        = ver_magic;
+    hdr.req_base_version = req_base;
+    hdr.req_core_version = req_core;
     memcpy(buf, &hdr, sizeof(hdr));
+}
+
+static void put_custom_s5p(const char *path, uint32_t ver_magic, uint32_t req_base, uint32_t req_core) {
+    uint8_t buf[sizeof(S5PluginHeader) + 32u];
+    make_s5p_buf(buf, ver_magic, req_base, req_core);
     vsd_put(path, buf, (uint32_t)sizeof(buf));
+}
+
+static void put_valid_s5p(const char *path) {
+    put_custom_s5p(path, S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION);
 }
 
 /* ========================= Synthetic Mock Plugins ========================= */
@@ -287,7 +298,10 @@ static int32_t a_get(void *ctx) { (void)ctx; return s_a_val; }
 static void    a_set(void *ctx, int32_t v) { (void)ctx; s_a_val = v; }
 
 static int mod_a_reg(const S5PluginCtx *ctx) {
-    (void)ctx;
+    assert(ctx != 0);
+    assert(ctx->ver_magic == S5_VER_HANDSHAKE_MAGIC);
+    assert(ctx->base_version == s5_core_get_base_version());
+    assert(ctx->core_version == s5_core_get_core_version());
     s_a_val = 10;
     s_a_cfg_ready = 0;
     S5UiHandle tab = s5_ui_add_l1_tab("TabA", 0x41414141u);
@@ -650,6 +664,9 @@ int main(void) {
         memset(&bh, 0, sizeof(bh));
         bh.magic = S5_PLUGIN_HDR_MAGIC; bh.abi_major = S5_PLUGIN_ABI_MAJOR;
         bh.entry_off = 1u; bh.payload_size = 32u; bh.bss_size = 32u; bh.crc32 = 0xDEADBEEFu;
+        bh.ver_magic = S5_VER_HANDSHAKE_MAGIC;
+        bh.req_base_version = S5_BASE_VERSION;
+        bh.req_core_version = S5_CORE_VERSION;
         memcpy(bad, &bh, sizeof(bh));
         vsd_put("A:\\MODS\\bad1.s5p", bad, (uint32_t)sizeof(bad));
         vsd_put("A:\\MODS\\LIST.TXT", "bad1.s5p\n", 9u);
@@ -706,6 +723,65 @@ int main(void) {
     s5_ui_rollback_owner(5);
     assert(s5_ui_get_current_page() != S5_UI_PAGE_ROOT); /* Re-anchored cleanly to 全局设置! */
     s5_ui_close(0);
+
+    /* ---- Test 12: 3-Layer Strict Version Gate (Base + Core Exact Match + UI Status + Hot-Load) ---- */
+    vsd_reset();
+    v_drive_a_present = 1;
+    s5_core_set_runtime_versions(S5_BASE_VERSION, S5_CORE_VERSION);
+    put_valid_s5p("A:\\MODS\\mod_a.s5p");
+    put_custom_s5p("A:\\MODS\\bad_base.s5p", S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION ^ 1u, S5_CORE_VERSION);
+    put_custom_s5p("A:\\MODS\\bad_core.s5p", S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION ^ 1u);
+    put_custom_s5p("A:\\MODS\\bad_mag.s5p", 0x12345678u, S5_BASE_VERSION, S5_CORE_VERSION);
+    {
+        const char *vl = "mod_a.s5p\nbad_base.s5p\nbad_core.s5p\nbad_mag.s5p\n";
+        vsd_put("A:\\MODS\\LIST.TXT", vl, (uint32_t)strlen(vl));
+    }
+    boot_core_subsystems();
+    assert(s5_plugin_mgr_load_list() == 1);
+    assert(g_plugin_ledger.listed_count == 4u);
+    assert(g_plugin_ledger.loaded_count == 1u);
+    assert(g_plugin_ledger.failed_count == 3u);
+    assert(g_plugin_ledger.records[0].status == S5_PLG_OK);
+    assert(g_plugin_ledger.records[1].status == S5_PLG_ERR_VER);
+    assert(g_plugin_ledger.records[2].status == S5_PLG_ERR_VER);
+    assert(g_plugin_ledger.records[3].status == S5_PLG_ERR_VER);
+
+    /* Plugin Manager UI MUST display "失败:版本不符" for skipped mismatched plugins */
+    s5_ui_finalize_boot();
+    s5_ui_open(S5_UI_PAGE_ROOT);
+    assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1); /* LIST -> L1 */
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1); /* L1 -> 全局设置 (L2 defaults to 插件管理) */
+    vcnt = s5_ui_collect_visible_items(s5_ui_get_current_page(), vis, 16u);
+    assert(vcnt == 4u);
+    s5_ui_format_item_value(vis[0], val_buf, sizeof(val_buf), &is_act);
+    assert(strcmp(val_buf, "已启用") == 0 && is_act == 1);
+    s5_ui_format_item_value(vis[1], val_buf, sizeof(val_buf), &is_act);
+    assert(strcmp(val_buf, "失败:版本不符") == 0 && is_act == 0);
+    s5_ui_format_item_value(vis[2], val_buf, sizeof(val_buf), &is_act);
+    assert(strcmp(val_buf, "失败:版本不符") == 0 && is_act == 0);
+    s5_ui_format_item_value(vis[3], val_buf, sizeof(val_buf), &is_act);
+    assert(strcmp(val_buf, "失败:版本不符") == 0 && is_act == 0);
+    s5_ui_close(0);
+
+    /* Hot-load MUST reject mismatched plugins with S5_PLG_ERR_VER without disturbing live mod_a.s5p */
+    {
+        uint8_t hbuf[sizeof(S5PluginHeader) + 32u];
+        uint32_t out_slot = 0u, out_base = 0u;
+        int32_t out_rc = 0;
+        make_s5p_buf(hbuf, S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION ^ 1u, S5_CORE_VERSION);
+        assert(s5_plugin_hot_load("mod_a.s5p", hbuf, (uint32_t)sizeof(hbuf), &out_slot, &out_base, &out_rc) == (int)S5_PLG_ERR_VER);
+        make_s5p_buf(hbuf, S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION ^ 1u);
+        assert(s5_plugin_hot_load("mod_a.s5p", hbuf, (uint32_t)sizeof(hbuf), &out_slot, &out_base, &out_rc) == (int)S5_PLG_ERR_VER);
+        make_s5p_buf(hbuf, 0xCAFEBABEu, S5_BASE_VERSION, S5_CORE_VERSION);
+        assert(s5_plugin_hot_load("mod_a.s5p", hbuf, (uint32_t)sizeof(hbuf), &out_slot, &out_base, &out_rc) == (int)S5_PLG_ERR_VER);
+        assert(g_plugin_ledger.records[0].status == S5_PLG_OK && g_plugin_ledger.loaded_count == 1u);
+
+        /* Runtime base_version mismatch MUST reject even a compile-time-stamped plugin */
+        s5_core_set_runtime_versions(S5_BASE_VERSION ^ 0xFFu, S5_CORE_VERSION);
+        make_s5p_buf(hbuf, S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION);
+        assert(s5_plugin_hot_load("mod_z.s5p", hbuf, (uint32_t)sizeof(hbuf), &out_slot, &out_base, &out_rc) == (int)S5_PLG_ERR_VER);
+        s5_core_set_runtime_versions(S5_BASE_VERSION, S5_CORE_VERSION);
+    }
 
     /* Clean shutdown */
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);

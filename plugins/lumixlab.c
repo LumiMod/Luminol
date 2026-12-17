@@ -1737,8 +1737,8 @@ static void lab_show_need_net_dialog(void) {
     if (!s_api) return;
     if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_show_dialog) {
         S5UiDialogSpec dlg = {
-            .title       = "需要 NET 底座固件",
-            .message     = "当前为普通基座，无 CPU3 网络桥接\nBLE/Wi-Fi 需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin",
+            .title       = "需要统一底座固件",
+            .message     = "当前未检测到 CPU3 网络桥接\nBLE/Wi-Fi 需刷入最新统一底座固件:\nS5___V29_DEVKIT_NET.bin",
             .btn_left    = "知道了",
             .btn_right   = 0,
             .default_btn = 0u,
@@ -1747,7 +1747,7 @@ static void lab_show_need_net_dialog(void) {
         };
         (void)s_api->ui_show_dialog(&dlg);
     } else if (s_api->ui_toast) {
-        s_api->ui_toast("需要刷入 NET 底座固件", 2200u);
+        s_api->ui_toast("需要刷入最新统一底座固件", 2200u);
     }
 }
 
@@ -1786,7 +1786,7 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
     if (from_ui) {
         s_api->ui_invalidate();
         if (ble_warn == 2)
-            s_api->ui_toast("USB-C已开(BLE/热点需NET底座)", 2200u);
+            s_api->ui_toast("USB-C已开(BLE/热点需统一底座)", 2200u);
         else if (ble_warn == 1)
             s_api->ui_toast("USB-C已开，但BLE启动失败(请关原厂蓝牙)", 1800u);
         else
@@ -1810,7 +1810,7 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
             if (rc == S5_NET_ERR_NO_DAEMON) {
                 lab_show_need_net_dialog();
             } else if (rc != 0) {
-                s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "请先关闭原厂Wi-Fi/蓝牙" : "BLE启动失败(需NET底座)", 1800u);
+                s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "请先关闭原厂Wi-Fi/蓝牙" : "BLE启动失败(需统一底座)", 1800u);
             } else if (pair_mode) {
                 s_api->ui_toast("BLE配对广播已开(App可搜索)", 1800u);
             } else {
@@ -1838,7 +1838,7 @@ static void lab_set_ap(void *ctx, int32_t new_val) {
             if (rc == S5_NET_ERR_NO_DAEMON)
                 lab_show_need_net_dialog();
             else
-                s_api->ui_toast((rc == -4) ? "请先关闭原厂Wi-Fi/蓝牙" : "热点启动失败(需NET底座)", 1800u);
+                s_api->ui_toast((rc == -4) ? "请先关闭原厂Wi-Fi/蓝牙" : "热点启动失败(需统一底座)", 1800u);
         }
         return;
     }

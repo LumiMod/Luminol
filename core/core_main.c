@@ -430,6 +430,16 @@ static void core_format_diag_header(char *log, uint32_t *pos, uint32_t cap) {
     uint32_t boots = (bg->magic == S5_BOOT_GUARD_MAGIC) ? bg->total_boots : 0u;
     uint32_t drv   = (env && env->magic == S5_DK_ENV_MAGIC) ? env->drive_idx : 0u;
     core_append_str(log, pos, cap, "S5_CORE_V3_UI_OK\n");
+    {
+        char vbuf[16];
+        core_append_str(log, pos, cap, "bv=");
+        s5_format_version(vbuf, (uint32_t)sizeof(vbuf), s5_core_get_base_version());
+        core_append_str(log, pos, cap, vbuf);
+        core_append_str(log, pos, cap, " cv=");
+        s5_format_version(vbuf, (uint32_t)sizeof(vbuf), s5_core_get_core_version());
+        core_append_str(log, pos, cap, vbuf);
+        core_append_str(log, pos, cap, " ");
+    }
     core_append_str(log, pos, cap, "drv=");
     core_append_str(log, pos, cap, (drv == 0u) ? "A" : "B");
     core_append_str(log, pos, cap, " bt=");
@@ -468,8 +478,16 @@ static void core_deferred_diag_log(void *ctx) {
 
 __attribute__((section(".text.s5_devkit_main")))
 int s5_devkit_main(volatile S5BootstrapEnv *env) {
-    if (!env || env->magic != S5_DK_ENV_MAGIC || env->abi_major != S5_DK_ABI_MAJOR)
-        return -1;
+    if (!env ||
+        env->magic != S5_DK_ENV_MAGIC ||
+        env->abi_major != S5_DK_ABI_MAJOR ||
+        env->struct_size < (uint32_t)(offsetof(S5BootstrapEnv, base_version) + sizeof(env->base_version)) ||
+        env->ver_magic != S5_VER_HANDSHAKE_MAGIC ||
+        env->base_version != S5_BASE_VERSION) {
+        return S5_ENTRY_ERR_VER_MISMATCH;
+    }
+
+    s5_core_set_runtime_versions(env->base_version, S5_CORE_VERSION);
 
     uint32_t t_entry = s5_sys_tick_ms();
     s_boot_env       = env;

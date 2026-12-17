@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "s5_memmap.h"
+#include "s5_version.h"
 #include "s5_service_abi.h"
 
 /* ============================================================================
@@ -22,8 +23,8 @@
 
 #define S5_PLUGIN_HDR_MAGIC        0x33503553u  /* "S5P3" */
 #define S5_PLUGIN_DESC_MAGIC       0x33443553u  /* "S5D3" */
-#define S5_PLUGIN_ABI_MAJOR        3u
-#define S5_PLUGIN_ABI_MINOR        0u
+#define S5_PLUGIN_ABI_MAJOR        S5_PLG_ABI_MAJOR_GEN
+#define S5_PLUGIN_ABI_MINOR        S5_PLG_ABI_MINOR_GEN
 
 #define S5_PLUGIN_ARENA_ADDR       S5_MM_PLG_ARENA0_BASE    /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
 #define S5_PLUGIN_ARENA_SIZE       S5_MM_PLG_ARENA0_SIZE
@@ -50,6 +51,7 @@
 #define S5_PLG_ERR_INIT           6u
 #define S5_PLG_UNLOADED           7u
 #define S5_PLG_QUIESCING          8u
+#define S5_PLG_ERR_VER            9u
 
 #define S5_PLUGIN_CATALOG_MAX     32u
 
@@ -63,20 +65,26 @@
 #define S5_SEEK_END      2u
 #endif
 
-/* 32-byte header at offset 0 of every *.s5p file:
- *   [S5PluginHeader (32 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
+/* 48-byte header at offset 0 of every *.s5p file:
+ *   [S5PluginHeader (48 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
  *   CRC32 is computed over payload[0..payload_size) || relocs[0..reloc_count*4).
  */
 typedef struct {
-    uint32_t magic;        /* S5_PLUGIN_HDR_MAGIC ("S5P3") */
-    uint32_t abi_major;    /* S5_PLUGIN_ABI_MAJOR (3) */
-    uint32_t entry_off;    /* Thumb offset from load_base (|1) of s5_plugin_entry() */
-    uint32_t payload_size; /* 4-byte padded progbits length (exact start of .bss) */
-    uint32_t bss_size;     /* bytes to zero at load_base + payload_size */
-    uint32_t reloc_count;  /* number of uint32_t R_ARM_ABS32 byte offsets following payload */
-    uint32_t crc32;        /* IEEE 802.3 CRC32 over payload + reloc table */
-    uint32_t flags;        /* reserved, 0 */
+    uint32_t magic;            /* +0x00: S5_PLUGIN_HDR_MAGIC ("S5P3") */
+    uint32_t abi_major;        /* +0x04: S5_PLUGIN_ABI_MAJOR (3) */
+    uint32_t entry_off;        /* +0x08: Thumb offset from load_base (|1) of s5_plugin_entry() */
+    uint32_t payload_size;     /* +0x0C: 4-byte padded progbits length (exact start of .bss) */
+    uint32_t bss_size;         /* +0x10: bytes to zero at load_base + payload_size */
+    uint32_t reloc_count;      /* +0x14: number of uint32_t R_ARM_ABS32 byte offsets following payload */
+    uint32_t crc32;            /* +0x18: IEEE 802.3 CRC32 over payload + reloc table */
+    uint32_t flags;            /* +0x1C: reserved, 0 */
+    uint32_t ver_magic;        /* +0x20: S5_VER_HANDSHAKE_MAGIC ("S5VR") */
+    uint32_t req_base_version; /* +0x24: required Stage-1 Base version (must match runtime env->base_version) */
+    uint32_t req_core_version; /* +0x28: required Stage-2 Core SDK version (must match S5_CORE_VERSION) */
+    uint32_t reserved;         /* +0x2C: reserved, 0 (48 B total, 16B-aligned) */
 } S5PluginHeader;
+
+_Static_assert(sizeof(S5PluginHeader) == 48u, "S5PluginHeader must be 48 bytes");
 
 typedef enum {
     S5_DEINIT_UNLOAD    = 0u, /* Hot-unload via DevLink: full quiescence & cleanup */
@@ -85,12 +93,16 @@ typedef enum {
 
 typedef struct S5PluginCtx {
     uint32_t    abi_major;      /* S5_PLUGIN_ABI_MAJOR (3) */
-    uint32_t    abi_minor;      /* S5_PLUGIN_ABI_MINOR (0) */
+    uint32_t    abi_minor;      /* S5_PLUGIN_ABI_MINOR (1) */
     int32_t     plugin_slot;    /* 0..S5_PLUGIN_MAX_COUNT-1 */
     const char *plugin_name;    /* LIST.TXT filename */
     const void *(*query_service)(uint32_t fourcc, uint32_t min_ver);
     int         (*register_service)(uint32_t fourcc, uint32_t ver, const void *vtable);
     int         (*unregister_service)(uint32_t fourcc);
+    /* Version handshake propagated from Stage-1 Base & Stage-2 Core SDK */
+    uint32_t    ver_magic;      /* S5_VER_HANDSHAKE_MAGIC ("S5VR") */
+    uint32_t    base_version;   /* Runtime Stage-1 Base version */
+    uint32_t    core_version;   /* Runtime Stage-2 Core SDK version */
 } S5PluginCtx;
 
 #define S5_PLG_FLAG_NONE          0u
@@ -330,7 +342,11 @@ static inline int s5_api_log_flush(const S5CoreApi *api) {
 #define S5_API_LOG_FLUSH(api)    ((void)s5_api_log_flush((api)))
 
 static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
-    if (!ctx || !out || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
+    if (!ctx || !out || ctx->abi_major != S5_PLUGIN_ABI_MAJOR ||
+        ctx->abi_minor < S5_PLUGIN_ABI_MINOR || !ctx->query_service ||
+        ctx->ver_magic != S5_VER_HANDSHAKE_MAGIC ||
+        ctx->base_version != S5_BASE_VERSION ||
+        ctx->core_version != S5_CORE_VERSION)
         return -1;
     uint8_t *p = (uint8_t *)out;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(*out); ++i) p[i] = 0u;

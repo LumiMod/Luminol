@@ -241,6 +241,38 @@ static void plg_init_ctx(S5PluginCtx *ctx, int32_t slot, const char *name) {
     ctx->query_service      = s5_service_query;
     ctx->register_service   = s5_service_register;
     ctx->unregister_service = s5_service_unregister;
+    ctx->ver_magic          = S5_VER_HANDSHAKE_MAGIC;
+    ctx->base_version       = s5_core_get_base_version();
+    ctx->core_version       = s5_core_get_core_version();
+}
+
+__attribute__((noinline))
+static int plg_check_header_version(const S5PluginHeader *hdr, const char *name) {
+    uint32_t run_base = s5_core_get_base_version();
+    uint32_t run_core = s5_core_get_core_version();
+    if (!hdr ||
+        hdr->ver_magic != S5_VER_HANDSHAKE_MAGIC ||
+        run_base == 0u || run_core == 0u ||
+        hdr->req_base_version != run_base ||
+        hdr->req_core_version != run_core) {
+        S5_LOG_BLOCK({
+            char vl[112];
+            char vb[16];
+            uint32_t p = 0u;
+            s5_fmt_str(vl, &p, sizeof(vl), "[plg] skip ");
+            s5_fmt_str(vl, &p, sizeof(vl), name ? name : "?");
+            s5_fmt_str(vl, &p, sizeof(vl), " ver mismatch (want ");
+            s5_format_version(vb, (uint32_t)sizeof(vb), run_base);
+            s5_fmt_str(vl, &p, sizeof(vl), vb);
+            s5_fmt_str(vl, &p, sizeof(vl), "/");
+            s5_format_version(vb, (uint32_t)sizeof(vb), run_core);
+            s5_fmt_str(vl, &p, sizeof(vl), vb);
+            s5_fmt_str(vl, &p, sizeof(vl), ")\n");
+            s5_log_str(vl);
+        });
+        return 0;
+    }
+    return 1;
 }
 
 static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
@@ -566,9 +598,17 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         return -1;
     }
 
-    if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
-        hdr.abi_major != S5_PLUGIN_ABI_MAJOR ||
-        hdr.payload_size == 0u ||
+    if (hdr.magic != S5_PLUGIN_HDR_MAGIC) {
+        s5_file_stream_close(fd);
+        rec->status = S5_PLG_ERR_HDR;
+        return -1;
+    }
+    if (hdr.abi_major != S5_PLUGIN_ABI_MAJOR || !plg_check_header_version(&hdr, name)) {
+        s5_file_stream_close(fd);
+        rec->status = S5_PLG_ERR_VER;
+        return -1;
+    }
+    if (hdr.payload_size == 0u ||
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||
@@ -1037,9 +1077,11 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     /* Step 1: Parse & verify entire S5P3 header + CRC32 BEFORE unloading any live plugin! */
     S5PluginHeader hdr;
     __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
-    if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
-        hdr.abi_major != S5_PLUGIN_ABI_MAJOR ||
-        hdr.payload_size == 0u ||
+    if (hdr.magic != S5_PLUGIN_HDR_MAGIC)
+        return (int)S5_PLG_ERR_HDR;
+    if (hdr.abi_major != S5_PLUGIN_ABI_MAJOR || !plg_check_header_version(&hdr, name))
+        return (int)S5_PLG_ERR_VER;
+    if (hdr.payload_size == 0u ||
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
         !(hdr.entry_off & 1u) ||

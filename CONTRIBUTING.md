@@ -7,7 +7,7 @@
 
 ## 一、安全基线与分层原则
 
-1. **严格遵守硬件红线**：详参 [`AGENTS.md`](AGENTS.md) 与 [`docs/guides/core-engineering.md`](docs/guides/core-engineering.md)（55 保护区、`0x0F000000` 禁写、严禁 `MC801e.upd`、FAT32 8.3、`FS_OPEN=0x0001`、热路径零阻塞写盘）。引入新固件地址须附反汇编或实机/QEMU 依据；高风险未实测插件请标注 `[不稳定测试版]` 并在默认 `LIST.TXT` 中注释关闭。
+1. **严格遵守硬件红线**：详参 [`AGENTS.md`](AGENTS.md) 与 [`docs/guides/core-engineering.md`](docs/guides/core-engineering.md)（56 保护区、`0x0F000000` 禁写、严禁 `MC801e.upd`、FAT32 8.3、`FS_OPEN=0x0001`、热路径零阻塞写盘）。引入新固件地址须附反汇编或实机/QEMU 依据；高风险未实测插件请标注 `[不稳定测试版]` 并在默认 `LIST.TXT` 中注释关闭。
 2. **非必要不改动底层**：优先在 `plugins/` 层基于现有 ABI v3 服务实现功能，避免为单插件私有需求修改 `sdk/`、`core/`、`loader/`、`safe-updater/` 或 `registry/`。确需改动底层时：
    - 先开 Issue 对齐，拆为独立极简 PR；
    - ABI 仅在结构体**尾部追加**并同步更新 `struct_size`，保持向前兼容；
@@ -59,7 +59,7 @@ node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.b
 
 ## 五、PR 提交前自检清单（请复制到 PR 描述）
 
-- [ ] **硬件安全与 8.3 兼容**：路径/文件名符合 FAT32 8.3；未触碰 55 保护区与 `0x0F000000`；热路径无阻塞写盘；未引导创建 `MC801e.upd`。
+- [ ] **硬件安全与 8.3 兼容**：路径/文件名符合 FAT32 8.3；未触碰 56 保护区与 `0x0F000000`；热路径无阻塞写盘；未引导创建 `MC801e.upd`。
 - [ ] **分层与 ABI 边界**：PR 职责单一；非必要未改动 `sdk/core/loader/safe-updater/registry`（如改动已说明并保持 ABI 向前兼容）。
 - [ ] **仓库与文档卫生**：无媒体/固件/构建产物；无重复或孤立文档；`python3 tools/check_docs.py` 通过。
 - [ ] **内存与生命周期**：栈 `<= 1,024 B`、`>= 16 KiB` 走 `api->heap_alloc()`、DMA `64 B`（纹理 `128 B`）对齐、已实现 `on_deinit` 且多轮热卸载无泄漏。

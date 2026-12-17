@@ -246,7 +246,8 @@ def main():
             assert [sd.get(path) for path in slots] == before_return
             key(KEY_DELETE)                       # backing out of the list saves and closes
             ui = read_ui()
-            assert not ui["visible"] and ui["cfg_saved_records"] == 7, ui
+            # 7 timelapse items + 1 global Debug Log switch (0xF005)
+            assert not ui["visible"] and ui["cfg_saved_records"] == 8, ui
             saved = saved_settings(sd)
             assert saved == {b"_ui.1": 1, b"_ui.2": 1, b"_ui.3": 6, b"_ui.4": -36,
                              b"_ui.5": 6, b"_ui.6": 3, b"_ui.7": 2}, saved

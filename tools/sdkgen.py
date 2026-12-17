@@ -2,8 +2,9 @@
 """Single-Source-of-Truth SDK Generator & Binary Verifier for lumix-s5-devkit.
 
 Generates from registry/s5_v29.json:
+  - sdk/include/generated/s5_version.h        (auto-derived Base/Core version handshake constants & formatter)
   - sdk/include/generated/s5_fw_api.h         (typed C API for both ARMv7 target & Host Mock HAL)
-  - sdk/include/generated/s5_redlines.h       (55-region runtime firewall + 0x070F8000 safe-updater lock)
+  - sdk/include/generated/s5_redlines.h       (56-region runtime firewall + Safe-Updater + Loader + BootEnv lock)
   - sdk/include/generated/s5_fw_syms.S        (ELF STT_FUNC typed Thumb-2 symbol bindings — prevents GNU ld ARM BLX bug!)
   - sdk/include/generated/s5_loader.ld        (Stage-1 loader @ 0x070FA000, strictly disjoint from 0x070F8000 gate!)
   - sdk/include/generated/s5_pb3_bridge.ld    (Cross-domain postboot3 stub @ 0x879F7900)
@@ -21,6 +22,10 @@ import sys
 from pathlib import Path
 
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from s5_version import compute_versions, render_version_header  # noqa: E402
 
 
 def parse_hex(v: str | int) -> int:
@@ -191,6 +196,10 @@ def generate_all(reg: dict, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     mm = reg["target"]["memory_map"]
 
+    # 0. Auto-derived 3-layer version handshake header (Base -> Core SDK -> Plugins)
+    ver_info = compute_versions(DEVKIT_ROOT, reg)
+    (out_dir / "s5_version.h").write_text(render_version_header(ver_info), encoding="utf-8")
+
     # 1. Linker scripts for Minimal Stage-1 Bootstrapper, Stage-2 Core Runtime & Relocatable .S5P Plugins
     write_linker_script(out_dir / "s5_loader.ld", "LOADER_CODE", mm["loader_code"]["addr"], mm["loader_code"]["size"], "ldr_soft_key_boot", ".text.ldr_soft_key_boot")
     write_linker_script(out_dir / "s5_mod.ld", "MOD_CODE", mm["mod_code"]["addr"], mm["mod_code"]["size"], "s5_devkit_main", ".text.s5_devkit_main")
@@ -256,15 +265,17 @@ def generate_all(reg: dict, out_dir: Path) -> None:
     h_lines += ["#endif", "#endif /* S5_FW_API_H */", ""]
     (out_dir / "s5_fw_api.h").write_text("\n".join(h_lines), encoding="utf-8")
 
-    # 4. Runtime Redlines Firewall Header (14 Ch4 regions + Safe-To-Flash Gate @ 0x070F8000..0x070FA000!)
+    # 4. Runtime Redlines Firewall Header (53 FW/kernel regions + Safe-To-Flash Gate + Stage-1 Loader + BootEnv ABI region!)
     all_protected = list(reg["protected_regions"]) + [
         {"name": "safe_updater_in_camera_gate", "lo": mm["safe_updater_gate"]["addr"],
          "hi": f"0x{parse_hex(mm['safe_updater_gate']['addr']) + parse_hex(mm['safe_updater_gate']['size']):08X}"},
         {"name": "devkit_stage1_loader", "lo": mm["loader_code"]["addr"],
          "hi": f"0x{parse_hex(mm['loader_code']['addr']) + parse_hex(mm['loader_code']['size']):08X}"},
+        {"name": "devkit_stage1_boot_env", "lo": mm["abi_region"]["addr"],
+         "hi": f"0x{parse_hex(mm['abi_region']['addr']) + parse_hex(mm['abi_region']['size']):08X}"},
     ]
     rl_lines = [
-        f"/* AUTO-GENERATED Runtime Dynamic-Hook Firewall ({len(all_protected)} protected regions + Safe-Updater Gate + Loader) */",
+        f"/* AUTO-GENERATED Runtime Dynamic-Hook Firewall ({len(all_protected)} protected regions + Safe-Updater Gate + Loader + BootEnv) */",
         "#ifndef S5_REDLINES_H",
         "#define S5_REDLINES_H",
         "#include <stdint.h>",

@@ -1,5 +1,14 @@
 {
   "schema_version": 2,
+  "versioning": {
+    "ver_magic": "0x52563553",
+    "base_abi_major": 3,
+    "base_abi_minor": 2,
+    "core_abi_major": 3,
+    "core_abi_minor": 2,
+    "plugin_abi_major": 3,
+    "plugin_abi_minor": 1
+  },
   "target": {
     "model": "MC801",
     "firmware_version": "2.90",

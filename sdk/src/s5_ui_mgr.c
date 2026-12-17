@@ -2194,8 +2194,19 @@ static const char *ui_plg_status_text(uint8_t status) {
     case S5_PLG_ERR_OOM:   return "失败:内存满";
     case S5_PLG_ERR_RELOC: return "失败:重定位";
     case S5_PLG_ERR_INIT:  return "失败:初始化";
+    case S5_PLG_ERR_VER:   return "失败:版本不符";
     default:               return "失败:未知";
     }
+}
+
+static void ui_sys_fmt_base_ver(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    s5_format_version(buf, max_len, s5_core_get_base_version());
+}
+
+static void ui_sys_fmt_core_ver(void *ctx, char *buf, uint32_t max_len) {
+    (void)ctx;
+    s5_format_version(buf, max_len, s5_core_get_core_version());
 }
 
 static void ui_sys_fmt_global_summary(void *ctx, char *buf, uint32_t max_len) {
@@ -2878,6 +2889,20 @@ void s5_ui_finalize_boot(void) {
                 .get_val       = ui_sys_get_debug_log,
                 .set_val       = ui_sys_set_debug_log,
             };
+            static const S5UiItemSpec sys_base_ver = {
+                .plugin_fourcc = S5_UI_FOURCC_SYS,
+                .item_id       = S5_UI_ITEM_BASE_VER,
+                .kind          = S5_UI_INFO,
+                .label         = "底座版本",
+                .format_val    = ui_sys_fmt_base_ver,
+            };
+            static const S5UiItemSpec sys_core_ver = {
+                .plugin_fourcc = S5_UI_FOURCC_SYS,
+                .item_id       = S5_UI_ITEM_CORE_VER,
+                .kind          = S5_UI_INFO,
+                .label         = "核心版本",
+                .format_val    = ui_sys_fmt_core_ver,
+            };
             (void)s5_ui_register_item(l2_cfg, &sys_save);
             (void)s5_ui_register_item(l2_cfg, &sys_reset);
             (void)s5_ui_register_item(l2_cfg, &sys_cnt);
@@ -2887,6 +2912,8 @@ void s5_ui_finalize_boot(void) {
                 s_items[dbg_h].default_val = 0;
                 s_items[dbg_h].has_default = 1u;
             }
+            (void)s5_ui_register_item(l2_cfg, &sys_base_ver);
+            (void)s5_ui_register_item(l2_cfg, &sys_core_ver);
         }
 
         s_sys_l2_keymap = s5_ui_add_l2_tab(l1_global, "按键映射");

@@ -63,7 +63,7 @@ python3 tools/deploy_sd.py sync-mods --target /path/to/sd_card
 
 ## 从源码构建
 
-需要 `arm-none-eabi-gcc`、`gcc`、Python 3（`capstone` / `pyelftools` / `pillow` / `numpy`）、Node.js、`squashfs-tools`（Linux / Windows WSL2，用于打包统一 NET 底座 `[30] rootfs1`；纯 RTOS 仿真可加 `--no-net` 跳过），以及用于本地仿真的 QEMU（可选，构建脚本见 [`qemu/README.md`](qemu/README.md)）。
+需要 `arm-none-eabi-gcc`、`gcc`、Python 3（`capstone` / `pyelftools` / `pillow` / `numpy`）、Node.js、`squashfs-tools`（Linux / Windows WSL2，用于打包统一底座 `[30] rootfs1`；纯 RTOS 仿真可加 `--no-net` 跳过），以及用于本地仿真的 QEMU（可选，构建脚本见 [`qemu/README.md`](qemu/README.md)）。
 
 ```bash
 python3 tools/doctor.py                                    # 自检

@@ -65,7 +65,13 @@ uint32_t s5_sys_tick_ms(void);
 void     s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s);
 void     s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v);
 #define S5_UI_ITEM_DEBUG_LOG  0xF005u
+#define S5_UI_ITEM_BASE_VER   0xF006u
+#define S5_UI_ITEM_CORE_VER   0xF007u
 #define S5_KV_KEY_DEBUG_LOG   "_ui.61445"
+
+void     s5_core_set_runtime_versions(uint32_t base_ver, uint32_t core_ver);
+uint32_t s5_core_get_base_version(void);
+uint32_t s5_core_get_core_version(void);
 
 typedef void (*s5_log_section_fn)(char *buf, uint32_t *pos, uint32_t cap);
 

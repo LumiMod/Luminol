@@ -28,6 +28,19 @@ from pathlib import Path
 from typing import Any
 
 from bake_s5l import read_verified_s5l
+from s5_version import (
+    S5_DK_ABI_MAJOR as S5_DK_ABI,
+    S5_DK_HDR_MAGIC as S5_DK_MAGIC,
+    S5_DK_HDR_SIZE,
+    S5_PLG_ABI_MAJOR as S5_PLG_ABI,
+    S5_PLG_HDR_MAGIC as S5_PLG_MAGIC,
+    S5_PLG_HDR_SIZE,
+    S5_VER_HANDSHAKE_MAGIC,
+    extract_firmware_base_version,
+    format_version,
+    unpack_devkit_header,
+    unpack_plugin_header,
+)
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -40,13 +53,8 @@ SAFE_UPDATER_VERIFY = DEVKIT_ROOT / "safe-updater" / "tools" / "verify_s5_v29_fl
 OFFICIAL_V29_SHA256 = "b2ec4aeec209693b874df8dfdf11fc85b38fa4675b44ec554b7a167f430827e1"
 EXPECTED_UPD_SIZE = 90_238_464
 
-S5_DK_MAGIC = 0x4B443553   # "S5DK"
-S5_DK_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
-
-S5_PLG_MAGIC = 0x33503553  # "S5P3"
-S5_PLG_ABI = 3
 # 3-segment safe 03_program tail RWX plugin arenas (matches sdk/src/s5_plugin_mgr.c Best-Fit 1:1):
 #   Arena 0: 0x07205000..0x07266FFF (392 KiB)
 #   Arena 1: 0x07140000..0x071BFFFF (512 KiB; 0x071C0000..0x071FFFFF reserved for DevLink RX)
@@ -192,16 +200,28 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise RuntimeError(f"S5_DK.BIN not found: {path}")
     raw = path.read_bytes()
-    if len(raw) < 32:
-        raise RuntimeError(f"S5_DK.BIN truncated ({len(raw)} B): {path}")
-    magic, abi, load_va, entry_va, payload_sz, bss_sz, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
+    if len(raw) < S5_DK_HDR_SIZE:
+        raise RuntimeError(f"S5_DK.BIN truncated ({len(raw)} B < {S5_DK_HDR_SIZE} B): {path}")
+    hdr = unpack_devkit_header(raw)
+    magic = hdr["magic"]
+    abi = hdr["abi_major"]
+    load_va = hdr["load_addr"]
+    entry_va = hdr["entry_addr"]
+    payload_sz = hdr["payload_size"]
+    bss_sz = hdr["bss_size"]
+    crc_hdr = hdr["crc32"]
     if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:
         raise RuntimeError(
             f"Invalid S5_DK.BIN header: magic=0x{magic:08X} abi={abi} load_va=0x{load_va:08X}"
         )
-    if len(raw) != 32 + payload_sz:
-        raise RuntimeError(f"S5_DK.BIN size mismatch: file={len(raw)}, header expects {32 + payload_sz}")
-    crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
+    if hdr["ver_magic"] != S5_VER_HANDSHAKE_MAGIC or hdr["base_version"] == 0 or hdr["core_version"] == 0:
+        raise RuntimeError(
+            f"Invalid S5_DK.BIN version block: ver_magic=0x{hdr['ver_magic']:08X} "
+            f"base=0x{hdr['base_version']:08X} core=0x{hdr['core_version']:08X}"
+        )
+    if len(raw) != S5_DK_HDR_SIZE + payload_sz:
+        raise RuntimeError(f"S5_DK.BIN size mismatch: file={len(raw)}, header expects {S5_DK_HDR_SIZE + payload_sz}")
+    crc_calc = zlib.crc32(raw[S5_DK_HDR_SIZE:]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"S5_DK.BIN CRC32 mismatch: hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
     total_ram = payload_sz + bss_sz
@@ -216,6 +236,10 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
         "headroom_bytes": MOD_CODE_LIMIT - total_ram,
         "entry_va": f"0x{entry_va:08X}",
         "crc32": f"0x{crc_hdr:08X}",
+        "base_version": hdr["base_version"],
+        "core_version": hdr["core_version"],
+        "base_version_str": format_version(hdr["base_version"]),
+        "core_version_str": format_version(hdr["core_version"]),
     }
 
 
@@ -225,17 +249,29 @@ def verify_s5p_plugin(path: Path) -> dict[str, Any]:
     if not is_valid_fat32_83(path.name):
         raise RuntimeError(f"Plugin filename violates strict FAT32 8.3: {path.name}")
     raw = path.read_bytes()
-    if len(raw) < 32:
-        raise RuntimeError(f"Plugin truncated ({len(raw)} B): {path.name}")
-    magic, abi, entry_off, payload_sz, bss_sz, reloc_cnt, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
+    if len(raw) < S5_PLG_HDR_SIZE:
+        raise RuntimeError(f"Plugin truncated ({len(raw)} B < {S5_PLG_HDR_SIZE} B): {path.name}")
+    hdr = unpack_plugin_header(raw)
+    magic = hdr["magic"]
+    abi = hdr["abi_major"]
+    entry_off = hdr["entry_off"]
+    payload_sz = hdr["payload_size"]
+    bss_sz = hdr["bss_size"]
+    reloc_cnt = hdr["reloc_count"]
+    crc_hdr = hdr["crc32"]
     if magic != S5_PLG_MAGIC or abi != S5_PLG_ABI:
         raise RuntimeError(f"{path.name}: bad header magic=0x{magic:08X} abi={abi}")
+    if hdr["ver_magic"] != S5_VER_HANDSHAKE_MAGIC or hdr["req_base_version"] == 0 or hdr["req_core_version"] == 0:
+        raise RuntimeError(
+            f"{path.name}: missing/invalid version block ver_magic=0x{hdr['ver_magic']:08X} "
+            f"base=0x{hdr['req_base_version']:08X} core=0x{hdr['req_core_version']:08X}"
+        )
     if (entry_off & 1) == 0:
         raise RuntimeError(f"{path.name}: entry_off=0x{entry_off:X} missing Thumb bit")
-    expected_len = 32 + payload_sz + reloc_cnt * 4
+    expected_len = S5_PLG_HDR_SIZE + payload_sz + reloc_cnt * 4
     if len(raw) != expected_len:
         raise RuntimeError(f"{path.name}: size {len(raw)} != expected {expected_len}")
-    crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
+    crc_calc = zlib.crc32(raw[S5_PLG_HDR_SIZE:]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"{path.name}: CRC32 mismatch hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
     # Loader aligns both peak_bytes and arena_bytes to 128 bytes (matches plg_arena_alloc)
@@ -251,6 +287,8 @@ def verify_s5p_plugin(path: Path) -> dict[str, Any]:
         "arena_bytes": arena_bytes,
         "reloc_count": reloc_cnt,
         "crc32": f"0x{crc_hdr:08X}",
+        "req_base_version": hdr["req_base_version"],
+        "req_core_version": hdr["req_core_version"],
     }
 
 
@@ -372,7 +410,17 @@ def _stage_mods_tree(
 
     plugin_infos: dict[str, dict[str, Any]] = {}
     for p in s5ps:
-        plugin_infos[p.name.lower()] = verify_s5p_plugin(p)
+        pinfo = verify_s5p_plugin(p)
+        if (
+            pinfo["req_base_version"] != dk_info["base_version"]
+            or pinfo["req_core_version"] != dk_info["core_version"]
+        ):
+            raise RuntimeError(
+                f"{p.name}: version mismatch vs S5_DK.BIN "
+                f"({format_version(pinfo['req_base_version'])}/{format_version(pinfo['req_core_version'])} != "
+                f"{dk_info['base_version_str']}/{dk_info['core_version_str']}); rebuild plugins and S5_DK.BIN together"
+            )
+        plugin_infos[p.name.lower()] = pinfo
 
     # Decide LIST.TXT content and validate enabled plugin arena footprint BEFORE copying
     dst_mods = target / "MODS"
@@ -403,7 +451,18 @@ def _stage_mods_tree(
             retained = retained_plugins.get(key)
             if retained is None:
                 raise RuntimeError(f"LIST.TXT references missing .s5p: {name}")
-            plugin_infos[key] = verify_s5p_plugin(retained)
+            pinfo = verify_s5p_plugin(retained)
+            if (
+                pinfo["req_base_version"] != dk_info["base_version"]
+                or pinfo["req_core_version"] != dk_info["core_version"]
+            ):
+                raise RuntimeError(
+                    f"Retained enabled plugin {retained.name}: version mismatch vs S5_DK.BIN "
+                    f"({format_version(pinfo['req_base_version'])}/{format_version(pinfo['req_core_version'])} != "
+                    f"{dk_info['base_version_str']}/{dk_info['core_version_str']}); "
+                    f"update or disable it in LIST.TXT before syncing"
+                )
+            plugin_infos[key] = pinfo
     fits, arena_used, fit_err = simulate_best_fit_arenas(enabled, plugin_infos)
     if not fits:
         raise RuntimeError(
@@ -461,6 +520,19 @@ def cmd_stage_first_flash(args: argparse.Namespace) -> int:
         raise SystemExit(f"REFUSED: --fw-name '{fw_name}' violates strict FAT32 8.3 (would fail with 0xA402 on <=32 GB FAT32 cards)!")
     if fw_name.lower() == "mc801e.upd":
         raise SystemExit("REFUSED: Never name a firmware file MC801e.upd!")
+
+    if not args.only_firmware:
+        dk_pre = verify_s5_dk_bin(Path(args.mod_bin).resolve())
+        fw_base_ver = extract_firmware_base_version(fw_src, DEVKIT_ROOT)
+        if fw_base_ver is None:
+            raise SystemExit(
+                f"REFUSED: {fw_src.name} lacks Stage-1 version stamp (rebuild base firmware with current loader)."
+            )
+        if fw_base_ver != dk_pre["base_version"]:
+            raise SystemExit(
+                f"REFUSED: Base firmware version {format_version(fw_base_ver)} does not match "
+                f"S5_DK.BIN required base version {dk_pre['base_version_str']}; rebuild firmware + S5_DK.BIN together!"
+            )
 
     if not args.json:
         print(f"[2/4] Copying {fw_src.name} -> {target / fw_name} ({hdr['size_bytes']:,} B, ver={hdr['version_bcd']}) + full read-back SHA-256...")
@@ -681,12 +753,15 @@ def run_audit(target: Path) -> dict[str, Any]:
 
     # 3. S5_DK.BIN check
     dk_path = target / "S5_DK.BIN"
+    dk_ver_pair: tuple[int, int] | None = None
     if dk_path.is_file():
         try:
             dk = verify_s5_dk_bin(dk_path)
+            dk_ver_pair = (dk["base_version"], dk["core_version"])
             add(
                 "core.S5_DK.BIN", "PASS",
-                f"CRC={dk['crc32']} RAM={dk['ram_bytes']:,}/{MOD_CODE_LIMIT:,} B (free {dk['headroom_bytes']:,} B)",
+                f"CRC={dk['crc32']} ver={dk['base_version_str']}/{dk['core_version_str']} "
+                f"RAM={dk['ram_bytes']:,}/{MOD_CODE_LIMIT:,} B (free {dk['headroom_bytes']:,} B)",
             )
         except Exception as exc:
             add("core.S5_DK.BIN", "FAIL", str(exc))
@@ -702,19 +777,38 @@ def run_audit(target: Path) -> dict[str, Any]:
         else:
             add("mods.fat32_83", "PASS", "all entries in MODS/ comply with strict FAT32 8.3")
 
+        list_path = mods_dir / "LIST.TXT"
+        enabled_set = (
+            {n.lower() for n in parse_list_txt(list_path.read_text(encoding="utf-8", errors="replace"))}
+            if list_path.is_file()
+            else set()
+        )
         plg_map: dict[str, dict[str, Any]] = {}
         plg_bad: list[str] = []
+        plg_warn: list[str] = []
         for p in _glob_s5p(mods_dir):
             try:
-                plg_map[p.name.lower()] = verify_s5p_plugin(p)
+                pinfo = verify_s5p_plugin(p)
+                if dk_ver_pair is not None and (pinfo["req_base_version"], pinfo["req_core_version"]) != dk_ver_pair:
+                    msg = (
+                        f"{p.name}: version mismatch ({format_version(pinfo['req_base_version'])}/"
+                        f"{format_version(pinfo['req_core_version'])} != "
+                        f"{format_version(dk_ver_pair[0])}/{format_version(dk_ver_pair[1])})"
+                    )
+                    if p.name.lower() in enabled_set or not enabled_set:
+                        plg_bad.append(msg)
+                    else:
+                        plg_warn.append(msg)
+                else:
+                    plg_map[p.name.lower()] = pinfo
             except Exception as exc:
                 plg_bad.append(str(exc))
         if plg_bad:
             add("mods.plugins", "FAIL", "; ".join(plg_bad))
+        elif plg_warn:
+            add("mods.plugins", "WARN", f"{len(plg_map)} matching; disabled stale .s5p: " + "; ".join(plg_warn))
         else:
-            add("mods.plugins", "PASS", f"{len(plg_map)} .s5p plugin(s) passed header + CRC32")
-
-        list_path = mods_dir / "LIST.TXT"
+            add("mods.plugins", "PASS", f"{len(plg_map)} .s5p plugin(s) passed header, version & CRC32")
         if list_path.is_file():
             enabled = parse_list_txt(list_path.read_text(encoding="utf-8", errors="replace"))
             missing: list[str] = []

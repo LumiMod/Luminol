@@ -169,7 +169,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 
 常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x200F` (`AccessDenied`，调试日志关闭时拦截 `LOG_READ`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
 
-> **TODO（CPU3 Linux `s5_sae.ko`）**：`linux/s5_sae.c` 的内核 `printk`（仅入 CPU3 Linux `dmesg`，不落 SD 卡）因改动需重刷 `DEVKIT_NET` 底座暂未接入全局开关，计划在下次底座升级时通过 `0x87A00000` SHM 标志位联控。
+> **TODO（CPU3 Linux `s5_sae.ko`）**：`linux/s5_sae.c` 的内核 `printk`（仅入 CPU3 Linux `dmesg`，不落 SD 卡）因改动需重刷统一底座暂未接入全局开关，计划在下次底座升级时通过 `0x87A00000` SHM 标志位联控。
 
 ---
 

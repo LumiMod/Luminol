@@ -4,9 +4,9 @@ Applies when editing build, deployment, verification, or QEMU harness scripts un
 
 ## Tooling Invariants
 
-1. **ABI v3 Sync Across All Host Tools**: Every tool that parses `S5_DK.BIN` or `*.s5p` (`build_devkit.py`, `doctor.py`, `deploy_sd.py`, `s5_dev.py`) MUST agree on:
-   - `S5_DK_MAGIC = 0x4B443553` (`S5DK`), `S5_DK_ABI = 3`
-   - `S5_PLG_MAGIC = 0x33503553` (`S5P3`), `S5_PLG_ABI = 3`
+1. **ABI v3 Sync Across All Host Tools**: Every tool that parses `S5_DK.BIN` or `*.s5p` (`build_devkit.py`, `doctor.py`, `deploy_sd.py`, `s5_dev.py`) MUST reuse [`tools/s5_version.py`](s5_version.py) and agree on:
+   - `S5_DK_MAGIC = 0x4B443553` (`S5DK`), 48-byte `S5DevKitHeader` (`S5_DK_ABI = 3`, `ver_magic = "S5VR"`, `base_version`, `core_version`)
+   - `S5_PLG_MAGIC = 0x33503553` (`S5P3`), 48-byte `S5PluginHeader` (`S5_PLG_ABI = 3`, `ver_magic = "S5VR"`, `req_base_version`, `req_core_version`)
    - `PLUGIN_MAX_COUNT = 24`, 3-segment arena total `1,036,288 B` (`1,012 KiB`)
 2. **Compiler & Static Audit Gates (`build_devkit.py`)**:
    - Always keep `-fno-optimize-sibling-calls`, `-mno-unaligned-access`, `-Wall -Wextra -Werror`, `-fstack-usage`, and `MAX_FUNC_STACK = 1024`.

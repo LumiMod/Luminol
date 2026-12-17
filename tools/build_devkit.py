@@ -36,6 +36,15 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 from qemu_common import find_default_qemu  # noqa: E402
+from s5_version import (  # noqa: E402
+    S5_DK_HDR_MAGIC,
+    S5_PLG_HDR_MAGIC,
+    S5_VER_HANDSHAKE_MAGIC,
+    compute_versions,
+    format_version,
+    pack_devkit_header,
+    pack_plugin_header,
+)
 
 SAFE_UPDATER_DIR = DEVKIT_ROOT / "safe-updater"
 SAFE_UPDATER_BUILD = SAFE_UPDATER_DIR / "tools" / "build_s5_v29_safe_updater.mjs"
@@ -100,10 +109,6 @@ APP_STATE_CLEAR_SIZE = 0x5000  # 8 KB reserved state + 8 KB BootGuard/log + 4 KB
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB Stage-2 Core budget (0x07100000..0x0713FFFF; 0x07140000..0x071BFFFF = 512 KiB Arena 1; 0x071C0000..0x071FFFFF = 256 KiB DevLink RX)
 MOD_CODE_WARN_FREE = 16384
-S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
-S5_DK_ABI_MAJOR = 3
-S5_PLG_HDR_MAGIC = 0x33503553  # "S5P3"
-S5_PLG_ABI_MAJOR = 3
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -331,7 +336,14 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
     return payload, bss_sz, syms, max_stk, elf_path
 
 
-def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir: Path, mods_out_dir: Path) -> dict:
+def build_s5p_plugin(
+    arm_bin: Path | None,
+    src: Path,
+    plugin_ld: Path,
+    build_dir: Path,
+    mods_out_dir: Path,
+    ver_info: dict,
+) -> dict:
     name = src.stem
     if len(name) > 8 or not all(c.isalnum() or c == "_" for c in name):
         raise RuntimeError(
@@ -354,16 +366,23 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
     reloc_bytes = struct.pack(f"<{len(relocs)}I", *relocs) if relocs else b""
     entry_off = syms["s5_plugin_entry"] | 1
     crc = zlib.crc32(payload + reloc_bytes) & 0xFFFFFFFF
-    hdr = struct.pack(
-        "<8I",
-        S5_PLG_HDR_MAGIC, S5_PLG_ABI_MAJOR, entry_off,
-        len(payload), bss_sz, len(relocs), crc, 0,
+    hdr = pack_plugin_header(
+        ver_info["plugin_abi_major"],
+        entry_off,
+        len(payload),
+        bss_sz,
+        len(relocs),
+        crc,
+        ver_info["base_version"],
+        ver_info["core_version"],
+        ver_magic=ver_info["ver_magic"],
     )
     out_s5p = mods_out_dir / f"{name}.s5p"
     out_s5p.write_bytes(hdr + payload + reloc_bytes)
     print(
         f"[PASS] Gate 3 [plugin:{name}.s5p]: payload={len(payload)} B, bss={bss_sz} B, "
         f"relocs={len(relocs)}, total={len(hdr) + len(payload) + len(reloc_bytes)} B, "
+        f"ver={ver_info['base_version_str']}/{ver_info['core_version_str']}, "
         f"FPU=NEON-VFPv4(softfp), Zero-ARM-BLX=OK, max_stack={max_stk} B"
     )
     if bss_sz > 64 * 1024:
@@ -380,6 +399,9 @@ def build_s5p_plugin(arm_bin: Path | None, src: Path, plugin_ld: Path, build_dir
         "reloc_count": len(relocs),
         "total_bytes": len(hdr) + len(payload) + len(reloc_bytes),
         "crc32": f"0x{crc:08X}",
+        "ver_magic": f"0x{ver_info['ver_magic']:08X}",
+        "req_base_version": f"0x{ver_info['base_version']:08X}",
+        "req_core_version": f"0x{ver_info['core_version']:08X}",
         "max_stack_bytes": max_stk,
     }
 
@@ -416,7 +438,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "verchain", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
@@ -493,6 +515,12 @@ def main() -> None:
             "--out-dir", str(gen_dir),
             "--verify-dec-dir", str(base_dec),
         ], check=True)
+    ver_info = compute_versions(DEVKIT_ROOT)
+    print(
+        f"[PASS] Version SSOT: Base={ver_info['base_version_str']} (0x{ver_info['base_version']:08X}), "
+        f"Core={ver_info['core_version_str']} (0x{ver_info['core_version']:08X}), "
+        f"Magic=0x{ver_info['ver_magic']:08X}"
+    )
     # Text rendering now uses Panasonic's native 10 MiB FDL vector font engine (05_postboot1 @ 0x072A09B7);
     # no embedded 536 KB TTF font pack is compiled into S5_DK.BIN (--font is kept as a harmless no-op).
     print("[PASS] Font backend: Native DC-S5 V2.90 FDL vector font (0 B embedded .rodata, 0 B glyph cache .bss)")
@@ -666,7 +694,17 @@ def main() -> None:
 
         mod_entry = mod_syms["s5_devkit_main"] | 1
         mod_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
-        mod_hdr = struct.pack("<8I", S5_DK_HDR_MAGIC, S5_DK_ABI_MAJOR, MOD_LOAD_VA, mod_entry, len(mod_payload), mod_bss, mod_crc, 0)
+        mod_hdr = pack_devkit_header(
+            ver_info["base_abi_major"],
+            MOD_LOAD_VA,
+            mod_entry,
+            len(mod_payload),
+            mod_bss,
+            mod_crc,
+            ver_info["base_version"],
+            ver_info["core_version"],
+            ver_magic=ver_info["ver_magic"],
+        )
         out_mod.write_bytes(mod_hdr + mod_payload)
 
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
@@ -677,7 +715,7 @@ def main() -> None:
             if stale.name not in expected_s5p:
                 stale.unlink()
         plugin_infos = [
-            build_s5p_plugin(args.arm_bin, psrc, gen_dir / "s5_plugin.ld", build_dir, mods_out_dir)
+            build_s5p_plugin(args.arm_bin, psrc, gen_dir / "s5_plugin.ld", build_dir, mods_out_dir, ver_info)
             for psrc in plugin_srcs
         ]
 
@@ -711,6 +749,11 @@ def main() -> None:
 
         mod_manifest = {
             "mod_file": str(out_mod),
+            "ver_magic": f"0x{ver_info['ver_magic']:08X}",
+            "base_version": f"0x{ver_info['base_version']:08X}",
+            "base_version_str": ver_info["base_version_str"],
+            "core_version": f"0x{ver_info['core_version']:08X}",
+            "core_version_str": ver_info["core_version_str"],
             "total_bytes": len(mod_hdr) + len(mod_payload),
             "payload_bytes": len(mod_payload),
             "bss_bytes": mod_bss,
@@ -730,6 +773,7 @@ def main() -> None:
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
                     "s5_net_set_enabled", "s5_net_poll",
                     "s5_log_is_enabled", "s5_log_set_enabled", "s5_log_flush_sd",
+                    "s5_core_get_base_version", "s5_core_get_core_version",
                 )
                 if k in mod_syms
             },
@@ -742,7 +786,7 @@ def main() -> None:
             ldr_payload, ldr_bss, ldr_syms, ldr_stk, _ = compile_and_link(
                 args.arm_bin, [DEVKIT_ROOT / "loader" / "s5_devkit_loader.c"],
                 syms_obj, gen_dir / "s5_loader.ld", build_dir, "s5_devkit_loader",
-                extra_ld=["-Wl,-u,ldr_phys_key_boot"],
+                extra_ld=["-Wl,-u,ldr_phys_key_boot", "-Wl,-u,s5_ldr_ver_stamp"],
                 allow_fpu=False,
             )
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
@@ -868,7 +912,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+            "verchain", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])

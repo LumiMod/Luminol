@@ -289,8 +289,8 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
         s_net_enable = 0;
         if (s_api->ui_show_dialog) {
             S5UiDialogSpec dlg = {
-                .title       = "需要 NET 底座固件",
-                .message     = "未检测到 CPU3 网络桥接 (s5netd)\n网络调试插件需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin",
+                .title       = "需要统一底座固件",
+                .message     = "未检测到 CPU3 网络桥接 (s5netd)\n网络调试插件需刷入最新统一底座固件:\nS5___V29_DEVKIT_NET.bin",
                 .btn_left    = "知道了",
                 .btn_right   = 0,
                 .default_btn = 0u,
@@ -299,7 +299,7 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
             };
             (void)s_api->ui_show_dialog(&dlg);
         } else {
-            s_api->ui_toast("需要刷入 NET 底座固件", 2200u);
+            s_api->ui_toast("需要刷入最新统一底座固件", 2200u);
         }
         s_api->ui_invalidate();
         return;
@@ -355,7 +355,7 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
     S5NetStatus st;
     int st_rc = s_api->net_get_status(&st);
     if (st_rc == S5_NET_ERR_NO_DAEMON) {
-        netssh_append_str(buf, &pos, cap, "需刷入 NET 底座固件");
+        netssh_append_str(buf, &pos, cap, "需刷入统一底座固件");
         return;
     }
     if (!s_net_enable) {

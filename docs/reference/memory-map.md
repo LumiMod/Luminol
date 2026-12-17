@@ -14,7 +14,7 @@
 | `S5_MM_PLG_ARENA2` | `0x070DD000..0x070F7FFF` | `108 KiB` | **Plugin Arena 2**（门禁前尾洞） | 128 B 对齐，Best-Fit 可合并 |
 | `S5_MM_SAFE_GATE` | `0x070F8000..0x070F9FFF` | `8 KiB` | **Safe-Updater v2.1 机内硬门禁**（实占 `5,224 B`） | **LOCKED**，运行时防火墙红线 |
 | `S5_MM_LOADER_CODE` | `0x070FA000..0x070FBFFF` | `8 KiB` | **Stage-1 引导器**（实占 `~1.1 KiB`，`bss=0`） | **LOCKED**，运行时防火墙红线 |
-| `S5_MM_BOOT_ENV` | `0x070FC000..0x070FFFFF` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`)、锁 (`+0x0100`)、`14 KiB` Stage-1 DMA (`+0x0400`) | 64 B 对齐 |
+| `S5_MM_BOOT_ENV` | `0x070FC000..0x070FFFFF` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`，含 `ver_magic`/`base_version`)、锁 (`+0x0100`)、`14 KiB` Stage-1 DMA (`+0x0400`) | **LOCKED**，64 B 对齐，运行时防火墙红线 |
 | `S5_MM_CORE_MOD` | `0x07100000..0x0713FFFF` | `256 KiB` | **Stage-2 Core (`A:\S5_DK.BIN`)** | 载荷 + `.bss <= 256 KiB`（v3 动态表后实占 `~129 KiB`，余量 `> 125 KiB`） |
 | `S5_MM_PLG_ARENA1` | `0x07140000..0x071BFFFF` | `512 KiB` | **Plugin Arena 1**（Core 尾洞回收） | 128 B 对齐，供大体积单插件与多插件共存 |
 | `S5_MM_DEVLINK_STAGE` | `0x071C0000..0x071FFFFF` | `256 KiB` | **DevLink USB-C PTP RX 暂存区** | 独占非竞技场区（单包热推送上限 `256 KiB - 32 B`） |
@@ -57,5 +57,5 @@
 
 1. **`0x0F000000..0x0F9FFFFF`（`20_osdover.bin` 10 MiB 映射）**：含原厂字库与英文字符串指针表（`0x0F300000`），**严禁任何写入或放置代码**。
 2. **`0x062A0000..0x063AFFFF`（活体 EEPROM / 历史 / `lens_hist` 镜像）**：含 `eep_ow_a/b`、`eep_adj`、`eep_fix`、`eep_act`（`0x06320000`）、`[17] history`（`0x06320400..0x063503FF`，192 KiB）及 **`[18] lens_hist` 实时 DMA 镜像（`0x06360000..0x063AFFFF`，320 KiB，每次 `0x068324CA` 均写回 NAND）**——**严禁当作代码洞使用**。
-3. **55 个运行时 Hook 保护红线（`sdk/include/generated/s5_redlines.h`）**：含 53 个官方固件/内核/MMU/OSD/通道 4 保护区（47 个原有固件保护区 + `0x00000000..0x00020FFF` 向量/ThreadX + `0x06270000..0x0627FFFF` L1 MMU 页表 + `0x066BFE9A` 关机 EEPROM 刷写 + `0x073111F0..0x07311E40` PB1 788 项跳转岛 + `21_osddata` + `20_osdover`）+ `0x070F8000` Safe-Updater v2.1 门禁 + `0x070FA000` Stage-1 引导器（内置 Bank-0 高/低 VA 规范化与 u32 溢出防护）。
+3. **56 个运行时 Hook 保护红线（`sdk/include/generated/s5_redlines.h`）**：含 53 个官方固件/内核/MMU/OSD/通道 4 保护区（47 个原有固件保护区 + `0x00000000..0x00020FFF` 向量/ThreadX + `0x06270000..0x0627FFFF` L1 MMU 页表 + `0x066BFE9A` 关机 EEPROM 刷写 + `0x073111F0..0x07311E40` PB1 788 项跳转岛 + `21_osddata` + `20_osdover`）+ `0x070F8000` Safe-Updater v2.1 门禁 + `0x070FA000` Stage-1 引导器 + `0x070FC000` Stage-1 BootEnv 共享区（内置 Bank-0 高/低 VA 规范化与 u32 溢出防护）。
 4. **Bank 1 物理地址（`>= 0x40000000`）**：无低 VA 直接映射，高分辨率拍照等场景访问高 Bank 物理帧必须经 `+0x80000000` Uncached High-VA 别名并配合 `dsb sy`。

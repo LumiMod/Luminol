@@ -965,3 +965,27 @@ void s5_log_shutdown_poweroff(void) {
     s5_log_register_header_cb(0);
     s5_log_register_ui_cb(0);
 }
+
+/* ============================================================================
+ * Runtime 3-Layer Version Store (Stage-1 Base -> Stage-2 Core -> Stage-3 Plugins)
+ * ============================================================================ */
+#ifdef S5_HOST_TEST
+static uint32_t s_runtime_base_ver = S5_BASE_VERSION;
+static uint32_t s_runtime_core_ver = S5_CORE_VERSION;
+#else
+static uint32_t s_runtime_base_ver = 0u;
+static uint32_t s_runtime_core_ver = S5_CORE_VERSION;
+#endif
+
+void s5_core_set_runtime_versions(uint32_t base_ver, uint32_t core_ver) {
+    __atomic_store_n(&s_runtime_base_ver, base_ver, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_runtime_core_ver, core_ver, __ATOMIC_RELEASE);
+}
+
+uint32_t s5_core_get_base_version(void) {
+    return __atomic_load_n(&s_runtime_base_ver, __ATOMIC_ACQUIRE);
+}
+
+uint32_t s5_core_get_core_version(void) {
+    return __atomic_load_n(&s_runtime_core_ver, __ATOMIC_ACQUIRE);
+}

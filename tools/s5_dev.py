@@ -30,6 +30,17 @@ import sys
 import time
 from pathlib import Path
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from s5_version import (  # noqa: E402
+    S5_PLG_ABI_MAJOR,
+    S5_PLG_HDR_MAGIC,
+    S5_PLG_HDR_SIZE,
+    S5_VER_HANDSHAKE_MAGIC,
+    unpack_plugin_header,
+)
+
 PANASONIC_VID = 0x04DA
 S5_PTP_PID_DEFAULT = 0x2382
 
@@ -108,6 +119,7 @@ PLG_STATUS_NAMES = {
     6: "ERR_INIT",
     7: "UNLOADED",
     8: "QUIESCING",
+    9: "ERR_VER",
 }
 
 UI_KEY_MAP = {
@@ -530,8 +542,15 @@ def cmd_push(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         raise SystemExit(f"Plugin file not found: {target}")
 
     s5p_bytes = target.read_bytes()
-    if len(s5p_bytes) < 32 or s5p_bytes[:4] != b"S5P3":
-        raise SystemExit(f"Not a valid S5P3 plugin binary: {target}")
+    if len(s5p_bytes) < S5_PLG_HDR_SIZE:
+        raise SystemExit(f"Not a valid S5P3 (48B versioned) plugin binary: {target}")
+    phdr = unpack_plugin_header(s5p_bytes)
+    if (
+        phdr["magic"] != S5_PLG_HDR_MAGIC
+        or phdr["abi_major"] != S5_PLG_ABI_MAJOR
+        or phdr["ver_magic"] != S5_VER_HANDSHAKE_MAGIC
+    ):
+        raise SystemExit(f"Not a valid S5P3 (48B versioned) plugin binary: {target}")
     max_s5p = MAX_TX_CHUNK - 32
     if len(s5p_bytes) > max_s5p:
         raise SystemExit(

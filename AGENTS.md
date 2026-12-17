@@ -15,7 +15,7 @@ Luminol/
 ├── core/  + sdk/             # Stage-2 Core runtime (A:\S5_DK.BIN)  -> read core/AGENTS.md
 ├── plugins/                  # Relocatable S5P3 ABI v3 plugins      -> read plugins/AGENTS.md
 ├── tools/                    # 5-gate builder, deploy, DevLink, QEMU -> read tools/AGENTS.md
-├── linux/                    # CPU3 s5netd / s5_sae.ko (DEVKIT_NET) -> read linux/AGENTS.md
+├── linux/                    # CPU3 s5netd / s5_sae.ko (统一底座 [30] rootfs1) -> read linux/AGENTS.md
 ├── safe-updater/             # Safe-Updater v2.1 gate & verifier    -> read safe-updater/docs/SPEC.md
 ├── qemu/                     # L3 pvc03v full-chain QEMU machine    -> read qemu/README.md
 └── docs/{user,guides,reference,design}/

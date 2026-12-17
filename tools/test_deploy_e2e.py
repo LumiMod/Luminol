@@ -82,12 +82,20 @@ def _test_sync_retained_plugins(tmp_path: Path, mod_bin: Path) -> None:
     list_text = "extra.s5p\nupdate.s5p\n"
     list_path.write_text(list_text, encoding="ascii")
 
+    dk_info = deploy_sd.verify_s5_dk_bin(mod_bin)
+
     # Only the headers and CRC are needed to exercise the host-side arena check.
-    def plugin_with_footprint(size: int) -> bytes:
-        payload = b"\x70\x47"  # Thumb bx lr
+    def plugin_with_footprint(
+        size: int,
+        *,
+        base_ver: int = dk_info["base_version"],
+        core_ver: int = dk_info["core_version"],
+    ) -> bytes:
+        payload = b"\x70\x47\x00\x00"  # 4B-aligned Thumb bx lr
         return struct.pack(
-            "<8I", deploy_sd.S5_PLG_MAGIC, deploy_sd.S5_PLG_ABI, 1, len(payload),
-            size - len(payload), 0, zlib.crc32(payload), 0,
+            "<12I", deploy_sd.S5_PLG_MAGIC, deploy_sd.S5_PLG_ABI, 1, len(payload),
+            size - len(payload), 0, zlib.crc32(payload) & 0xFFFFFFFF, 0,
+            deploy_sd.S5_VER_HANDSHAKE_MAGIC, base_ver, core_ver, 0,
         ) + payload
 
     retained = plugin_with_footprint(512 * 1024)
@@ -102,6 +110,20 @@ def _test_sync_retained_plugins(tmp_path: Path, mod_bin: Path) -> None:
     deploy_script = TOOLS_DIR / "deploy_sd.py"
     result = _run_py(deploy_script, *sync_args)
     assert result.returncode == 0, result.stderr
+
+    # Mismatched retained enabled plugin MUST be refused BEFORE overwriting S5_DK.BIN or installed plugins.
+    bad_retained = plugin_with_footprint(512 * 1024, base_ver=dk_info["base_version"] ^ 0x1)
+    (sd_mods / "EXTRA.S5P").write_bytes(bad_retained)
+    update.write_bytes(original)
+    ret_rejected = _run_py(deploy_script, *sync_args)
+    assert ret_rejected.returncode != 0 and "version mismatch" in ret_rejected.stderr, ret_rejected.stderr
+    (sd_mods / "EXTRA.S5P").write_bytes(retained)
+
+    # Mismatched incoming plugin version MUST be refused before copying.
+    update.write_bytes(plugin_with_footprint(392 * 1024, core_ver=dk_info["core_version"] ^ 0x1))
+    ver_rejected = _run_py(deploy_script, *sync_args)
+    assert ver_rejected.returncode != 0 and "version mismatch" in ver_rejected.stderr, ver_rejected.stderr
+    assert (sd_mods / update.name).read_bytes() == original, "version-mismatched sync overwrote installed plugin"
 
     # Both plugins now need the only 512 KiB segment. Refuse before replacing the installed file.
     update.write_bytes(plugin_with_footprint(512 * 1024))

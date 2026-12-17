@@ -62,7 +62,8 @@ from qemu_common import (  # noqa: E402
 )
 
 SUITE_META = (
-    ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
+    ("core",     "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
+    ("verchain", "L2", " ~4s", "6 firmware-free ARMv7 3-layer version handshake, dram_sleep recovery & plugin filter tests"),
     ("fdl_cjk","L2", "~18s", "12 real-stock 05_postboot1 FDL CJK auto-loader, CAS restore, owner=-1 & sleep/wake tests"),
     ("vpatch", "L2", " ~4s", "12 fused v_patch.s5p (default 200M, 6 stock guards, 91MiB redline, rec-lock, SVPT & rollback) tests"),
     ("vpnroff","L2", " ~3s", "10 merged v_patch+nroff boot-time, anchor/model fail-closed, rec-lock, LV/panel hot-reload, POWER_OFF & replay tests"),
@@ -90,7 +91,7 @@ ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
     "l2": (
-        "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "core", "verchain", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab",
     ),
@@ -188,6 +189,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
     ]
     if suite == "core":
         return [sys.executable, str(TOOLS_DIR / "verify_qemu.py"), *common]
+    if suite == "verchain":
+        return [sys.executable, str(TOOLS_DIR / "test_version_chain_qemu.py"), "--qemu", str(qemu_bin)]
     if suite == "fdl_cjk":
         return [sys.executable, str(TOOLS_DIR / "test_fdl_cjk_qemu.py"), *common]
     if suite == "vpatch":

@@ -646,8 +646,18 @@ static void test_ui_framework(void) {
     assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* dismiss detail dialog */
     assert(s5_ui_is_dialog_open() == 0);
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L2 */
-    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (4 items incl. 调试日志) */
-    assert(s5_ui_collect_visible_items(s5_ui_get_current_page(), 0, S5_UI_MAX_ITEMS) == 4u);
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "配置管理" (6 items incl. 调试日志/底座版本/核心版本) */
+    {
+        S5UiHandle cfg_vis[8];
+        uint32_t cfg_cnt = s5_ui_collect_visible_items(s5_ui_get_current_page(), cfg_vis, 8u);
+        assert(cfg_cnt == 6u);
+        char vbuf[32];
+        int is_act = 0;
+        s5_ui_format_item_value(cfg_vis[4], vbuf, sizeof(vbuf), &is_act);
+        assert(strcmp(vbuf, S5_BASE_VERSION_STR) == 0);
+        s5_ui_format_item_value(cfg_vis[5], vbuf, sizeof(vbuf), &is_act);
+        assert(strcmp(vbuf, S5_CORE_VERSION_STR) == 0);
+    }
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L2 -> "按键映射" */
     s5_ui_get_rail_view(&rv);
     assert(rv.l2_count == 3u && rv.l2_sel == 2u);
@@ -1549,8 +1559,14 @@ static void test_devlink_and_ownership(void) {
 
     /* ABI v3.2 backward compatibility: v1 S5SysSvc vs v2 S5SysSvc + S5_SYS_LOG* / S5_API_LOG* helpers */
     {
-        S5PluginCtx ctx_v1 = { S5_PLUGIN_ABI_MAJOR, 0u, 0, "v1.s5p", test_query_svc_v1, 0, 0 };
-        S5PluginCtx ctx_v2 = { S5_PLUGIN_ABI_MAJOR, 0u, 0, "v2.s5p", test_query_svc_v2, 0, 0 };
+        S5PluginCtx ctx_v1 = {
+            S5_PLUGIN_ABI_MAJOR, S5_PLUGIN_ABI_MINOR, 0, "v1.s5p", test_query_svc_v1, 0, 0,
+            S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION,
+        };
+        S5PluginCtx ctx_v2 = {
+            S5_PLUGIN_ABI_MAJOR, S5_PLUGIN_ABI_MINOR, 0, "v2.s5p", test_query_svc_v2, 0, 0,
+            S5_VER_HANDSHAKE_MAGIC, S5_BASE_VERSION, S5_CORE_VERSION,
+        };
         S5CoreApi api_v1, api_v2;
         assert(s5_plugin_bind_api(&ctx_v1, &api_v1) == 0);
         assert(api_v1.log_is_enabled == 0 && api_v1.log_flush == 0);
@@ -1569,6 +1585,20 @@ static void test_devlink_and_ownership(void) {
         /* Pre-v3.2 truncated S5CoreApi struct_size guard */
         api_v2.struct_size = (uint32_t)(offsetof(S5CoreApi, file_size64) + sizeof(api_v2.file_size64));
         assert(S5_API_LOG_ENABLED(&api_v2) == 0);
+
+        /* Version handshake guard inside s5_plugin_bind_api() */
+        S5PluginCtx ctx_bad = ctx_v2;
+        ctx_bad.ver_magic = 0xDEADBEEFu;
+        assert(s5_plugin_bind_api(&ctx_bad, &api_v2) == -1);
+        ctx_bad = ctx_v2;
+        ctx_bad.base_version ^= 1u;
+        assert(s5_plugin_bind_api(&ctx_bad, &api_v2) == -1);
+        ctx_bad = ctx_v2;
+        ctx_bad.core_version ^= 1u;
+        assert(s5_plugin_bind_api(&ctx_bad, &api_v2) == -1);
+
+        /* Stage-1 BootEnv (0x070FC000) MUST be protected by runtime redline firewall */
+        assert(s5_addr_is_protected(S5_BOOT_ENV_ADDR, 4u) == 1);
     }
 
     /* KV persistence + early preload + empty-KV mod_count hygiene + reset-defaults always restores OFF (0) */

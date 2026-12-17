@@ -37,12 +37,22 @@ from qemu_common import (  # noqa: E402
     qemu_capabilities,
     sha256_file,
 )
+from s5_version import (  # noqa: E402
+    S5_DK_ABI_MAJOR as S5_DK_ABI,
+    S5_DK_HDR_MAGIC as S5_DK_MAGIC,
+    S5_DK_HDR_SIZE,
+    S5_PLG_ABI_MAJOR as S5_PLG_ABI,
+    S5_PLG_HDR_MAGIC as S5_PLG_MAGIC,
+    S5_PLG_HDR_SIZE,
+    S5_VER_HANDSHAKE_MAGIC,
+    compute_versions,
+    extract_loader_base_version,
+    format_version,
+    unpack_devkit_header,
+    unpack_plugin_header,
+)
 
 EXPECTED_UPD_SIZE = 90_238_464
-S5_DK_MAGIC = 0x4B443553   # "S5DK"
-S5_DK_ABI = 3
-S5_PLG_MAGIC = 0x33503553  # "S5P3"
-S5_PLG_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000
 MOD_CODE_WARN_FREE = 16384
@@ -159,28 +169,61 @@ def _check_artifacts() -> list[dict]:
 
     # 3. Stage-2 Core S5_DK.BIN + MOD_CODE headroom
     mod_path = DEVKIT_ROOT / "out" / "S5_DK.BIN"
+    dk_ver_pair: tuple[int, int] | None = None
     if not mod_path.is_file():
         add("artifacts.s5_dk_bin", "SKIP", "out/S5_DK.BIN not built yet")
     else:
         raw = mod_path.read_bytes()
-        if len(raw) < 32:
-            add("artifacts.s5_dk_bin", "FAIL", f"truncated S5_DK.BIN ({len(raw)} B)")
+        if len(raw) < S5_DK_HDR_SIZE:
+            add("artifacts.s5_dk_bin", "FAIL", f"truncated S5_DK.BIN ({len(raw)} B < {S5_DK_HDR_SIZE} B)")
         else:
-            magic, abi, load_va, _entry, pay_sz, bss_sz, crc, _flags = struct.unpack_from("<8I", raw, 0)
-            payload = raw[32:]
+            hdr = unpack_devkit_header(raw)
+            magic = hdr["magic"]
+            abi = hdr["abi_major"]
+            load_va = hdr["load_addr"]
+            pay_sz = hdr["payload_size"]
+            bss_sz = hdr["bss_size"]
+            crc = hdr["crc32"]
+            payload = raw[S5_DK_HDR_SIZE:]
             calc_crc = zlib.crc32(payload) & 0xFFFFFFFF
             used = pay_sz + bss_sz
             free = MOD_CODE_LIMIT - used
             if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:
                 add("artifacts.s5_dk_bin", "FAIL", f"bad header magic={magic:#x} abi={abi} load_va={load_va:#x}")
+            elif hdr["ver_magic"] != S5_VER_HANDSHAKE_MAGIC or hdr["base_version"] == 0 or hdr["core_version"] == 0:
+                add(
+                    "artifacts.s5_dk_bin",
+                    "FAIL",
+                    f"bad version header ver_magic={hdr['ver_magic']:#x} base={hdr['base_version']:#x} core={hdr['core_version']:#x}",
+                )
             elif len(payload) != pay_sz or calc_crc != crc:
                 add("artifacts.s5_dk_bin", "FAIL", f"payload/CRC mismatch (len={len(payload)}/{pay_sz}, crc={calc_crc:#x}/{crc:#x})")
             elif free < 0:
                 add("artifacts.s5_dk_bin", "FAIL", f"MOD_CODE overflow by {-free} B")
-            elif free < MOD_CODE_WARN_FREE:
-                add("artifacts.s5_dk_bin", "WARN", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B (tight headroom: {free:,} B free)")
             else:
-                add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free)")
+                dk_ver_pair = (hdr["base_version"], hdr["core_version"])
+                ver_tag = f"ver={format_version(hdr['base_version'])}/{format_version(hdr['core_version'])}"
+                ssot = compute_versions(DEVKIT_ROOT)
+                ldr_bin = DEVKIT_ROOT / "build" / "s5_devkit_loader.bin"
+                ldr_ver = extract_loader_base_version(ldr_bin.read_bytes()) if ldr_bin.is_file() else None
+                if ldr_ver is not None and ldr_ver != hdr["base_version"]:
+                    add(
+                        "artifacts.s5_dk_bin",
+                        "FAIL",
+                        f"Base version mismatch: S5_DK.BIN expects {format_version(hdr['base_version'])} "
+                        f"but build/s5_devkit_loader.bin has {format_version(ldr_ver)} (rebuild base + Core together)",
+                    )
+                elif (hdr["base_version"], hdr["core_version"]) != (ssot["base_version"], ssot["core_version"]):
+                    add(
+                        "artifacts.s5_dk_bin",
+                        "WARN",
+                        f"CRC={crc:#010x} OK, built {ver_tag} differs from current source SSOT "
+                        f"{ssot['base_version_str']}/{ssot['core_version_str']} (rebuild recommended)",
+                    )
+                elif free < MOD_CODE_WARN_FREE:
+                    add("artifacts.s5_dk_bin", "WARN", f"CRC={crc:#010x} OK, {ver_tag}, total={used:,}/{MOD_CODE_LIMIT:,} B (tight headroom: {free:,} B free)")
+                else:
+                    add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, {ver_tag}, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free)")
 
     # 4. Built .s5p plugins + LIST.TXT consistency (case-insensitive for FAT32 .S5P)
     mods_dir = DEVKIT_ROOT / "out" / "mods"
@@ -204,21 +247,29 @@ def _check_artifacts() -> list[dict]:
                 bad.append(f"{p.name}: non-8.3")
                 continue
             raw = p.read_bytes()
-            if len(raw) < 32:
+            if len(raw) < S5_PLG_HDR_SIZE:
                 bad.append(f"{p.name}: truncated")
                 continue
-            magic, abi, _ent, pay_sz, bss_sz, rel_cnt, crc, _fl = struct.unpack_from("<8I", raw, 0)
-            body = raw[32:]
-            if magic != S5_PLG_MAGIC or abi != S5_PLG_ABI:
+            phdr = unpack_plugin_header(raw)
+            body = raw[S5_PLG_HDR_SIZE:]
+            if phdr["magic"] != S5_PLG_MAGIC or phdr["abi_major"] != S5_PLG_ABI:
                 bad.append(f"{p.name}: bad header")
-            elif len(body) != pay_sz + rel_cnt * 4:
+            elif phdr["ver_magic"] != S5_VER_HANDSHAKE_MAGIC or phdr["req_base_version"] == 0 or phdr["req_core_version"] == 0:
+                bad.append(f"{p.name}: missing/invalid version header")
+            elif dk_ver_pair is not None and (phdr["req_base_version"], phdr["req_core_version"]) != dk_ver_pair:
+                bad.append(
+                    f"{p.name}: version mismatch ({format_version(phdr['req_base_version'])}/"
+                    f"{format_version(phdr['req_core_version'])} != "
+                    f"{format_version(dk_ver_pair[0])}/{format_version(dk_ver_pair[1])})"
+                )
+            elif len(body) != phdr["payload_size"] + phdr["reloc_count"] * 4:
                 bad.append(f"{p.name}: length mismatch")
-            elif (zlib.crc32(body) & 0xFFFFFFFF) != crc:
+            elif (zlib.crc32(body) & 0xFFFFFFFF) != phdr["crc32"]:
                 bad.append(f"{p.name}: CRC mismatch")
             else:
-                total_arena_est += (pay_sz + bss_sz + 127) & ~127
-                if bss_sz > PLUGIN_BSS_WARN_BYTES:
-                    bss_warns.append(f"{p.name} (.bss={bss_sz:,} B > 64 KiB)")
+                total_arena_est += (phdr["payload_size"] + phdr["bss_size"] + 127) & ~127
+                if phdr["bss_size"] > PLUGIN_BSS_WARN_BYTES:
+                    bss_warns.append(f"{p.name} (.bss={phdr['bss_size']:,} B > 64 KiB)")
         list_txt = mods_dir / "LIST.TXT"
         if list_txt.is_file():
             for line in list_txt.read_text(encoding="utf-8", errors="replace").splitlines():

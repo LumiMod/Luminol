@@ -3,7 +3,7 @@
  * Design philosophy:
  *   - ZERO hardcoded UI / EGL / LUT / Menu / JPEG hooks in NAND!
  *   - ONLY wakes up on first physical button (0x06642F5C) or soft key (0x064759C6),
- *     verifies & loads A:\S5_DEVKIT.BIN (fallback B:\S5_DEVKIT.BIN), syncs 4-core I-Cache,
+ *     verifies & loads A:\S5_DK.BIN (fallback B:\S5_DK.BIN), syncs 4-core I-Cache,
  *     and calls s5_devkit_main(env).
  *   - 100% of ALL feature hooks are installed dynamically at runtime by the SD module's
  *     clean-slate Dynamic Hook Engine (s5_hook.c), with zero NAND reflashing!
@@ -16,6 +16,15 @@
 /* Strictly FAT32 8.3 filenames (<= 8 chars base, <= 3 chars ext) — required by Panasonic
  * FAT32 parser @ 0x06678908 which returns 0xA402 for any non-8.3 path on SDHC FAT32 cards! */
 static const char *const DEVKIT_PATHS[2] = { "A:\\S5_DK.BIN", "B:\\S5_DK.BIN" };
+
+/* Embedded 16-byte Stage-1 version stamp in .rodata for host pre-flight tools (doctor / deploy_sd). */
+__attribute__((used))
+const uint32_t s5_ldr_ver_stamp[4] = {
+    S5_LDR_STAMP_MAGIC,
+    S5_VER_HANDSHAKE_MAGIC,
+    S5_BASE_VERSION,
+    ((uint32_t)S5_DK_ABI_MAJOR << 16) | (uint32_t)S5_DK_ABI_MINOR,
+};
 
 static void ldr_dcache_clean(uint32_t addr, uint32_t bytes) {
     uint32_t p = addr & ~31u;
@@ -102,19 +111,23 @@ static volatile S5BootstrapEnv *ldr_get_env(void) {
         volatile uint8_t *p = (volatile uint8_t *)env;
         for (uint32_t i = 0u; i < sizeof(S5BootstrapEnv); ++i)
             p[i] = 0u;
-        env->abi_major        = S5_DK_ABI_MAJOR;
-        env->abi_minor        = S5_DK_ABI_MINOR;
-        env->struct_size      = (uint32_t)sizeof(S5BootstrapEnv);
-        env->dcache_clean     = ldr_dcache_clean;
-        env->dcache_clean_inv = ldr_dcache_clean_inv;
-        env->icache_sync_smp  = ldr_icache_sync_smp;
-        env->crc32            = ldr_crc32;
-        env->dma_bounce_buf   = (void *)(uintptr_t)S5_LOADER_DMA_BUF_ADDR;
-        env->dma_bounce_size  = S5_LOADER_DMA_BUF_SIZE;
-        __asm__ volatile("dmb sy" ::: "memory");
-        env->magic = S5_DK_ENV_MAGIC;
-        ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
     }
+    /* Always refresh immutable Stage-1-owned fields & version handshake from protected Stage-1 code
+     * so warm-reboot DRAM retention can never carry stale/tampered version or function pointers. */
+    env->abi_major        = S5_DK_ABI_MAJOR;
+    env->abi_minor        = S5_DK_ABI_MINOR;
+    env->struct_size      = (uint32_t)sizeof(S5BootstrapEnv);
+    env->dcache_clean     = ldr_dcache_clean;
+    env->dcache_clean_inv = ldr_dcache_clean_inv;
+    env->icache_sync_smp  = ldr_icache_sync_smp;
+    env->crc32            = ldr_crc32;
+    env->dma_bounce_buf   = (void *)(uintptr_t)S5_LOADER_DMA_BUF_ADDR;
+    env->dma_bounce_size  = S5_LOADER_DMA_BUF_SIZE;
+    env->ver_magic        = S5_VER_HANDSHAKE_MAGIC;
+    env->base_version     = S5_BASE_VERSION;
+    __asm__ volatile("dmb sy" ::: "memory");
+    env->magic = S5_DK_ENV_MAGIC;
+    ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
     return env;
 }
 
@@ -127,16 +140,25 @@ static uint32_t ldr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
     return stat[1];
 }
 
+static int ldr_in_ver_cooldown(const volatile S5BootstrapEnv *env) {
+    if (env->load_err != S5_LOAD_ERR_VER_MISMATCH)
+        return 0;
+    uint32_t now = *(const volatile uint32_t *)(uintptr_t)VA_LOADER_SYSTIM_MS;
+    /* Across dram_sleep warm wake, crt0 resets SYSTIM to 0 (now < last_probe_ms) -> immediate re-probe! */
+    return (now >= env->last_probe_ms && (now - env->last_probe_ms) < S5_VER_MISMATCH_COOLDOWN_MS) ? 1 : 0;
+}
+
 static void ldr_try_bootstrap(void) {
     volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
-    if (env->magic == S5_DK_ENV_MAGIC && (env->loaded || env->safe_mode))
+    if (env->magic == S5_DK_ENV_MAGIC &&
+        (env->loaded || env->safe_mode || ldr_in_ver_cooldown(env)))
         return;
 
     volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
     if (__sync_lock_test_and_set(lock, 1u) != 0u)
         return;
     env = ldr_get_env();
-    if (env->loaded || env->safe_mode) {
+    if (env->loaded || env->safe_mode || ldr_in_ver_cooldown(env)) {
         __sync_lock_release(lock);
         return;
     }
@@ -177,9 +199,19 @@ static void ldr_try_bootstrap(void) {
         for (uint32_t i = 0u; i < sizeof(S5DevKitHeader); ++i)
             hdst[i] = io[i];
 
-        if (hdr.magic != S5_DK_HDR_MAGIC ||
-            hdr.abi_major != S5_DK_ABI_MAJOR ||
-            hdr.load_addr != S5_MOD_LOAD_ADDR ||
+        if (hdr.magic != S5_DK_HDR_MAGIC) {
+            s5_fw_fs_close(fd, 0u);
+            last_err = S5_LOAD_ERR_BAD_HDR;
+            continue;
+        }
+        if (hdr.abi_major != S5_DK_ABI_MAJOR ||
+            hdr.ver_magic != S5_VER_HANDSHAKE_MAGIC ||
+            hdr.base_version != S5_BASE_VERSION) {
+            s5_fw_fs_close(fd, 0u);
+            last_err = S5_LOAD_ERR_VER_MISMATCH;
+            continue;
+        }
+        if (hdr.load_addr != S5_MOD_LOAD_ADDR ||
             hdr.payload_size == 0u ||
             hdr.payload_size > S5_MOD_MAX_SIZE ||
             hdr.bss_size > S5_MOD_MAX_SIZE - hdr.payload_size ||
@@ -234,9 +266,12 @@ static void ldr_try_bootstrap(void) {
         env->mod_crc32 = crc;
         env->load_err  = S5_LOAD_OK;
         env->stage1_ms = *(const volatile uint32_t *)(uintptr_t)VA_LOADER_SYSTIM_MS - t_s1;
+        __asm__ volatile("dmb sy" ::: "memory");
+        ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
 
         s5_devkit_entry_fn entry = (s5_devkit_entry_fn)(uintptr_t)hdr.entry_addr;
-        if (entry(env) == 0) {
+        int rc = entry(env);
+        if (rc == S5_ENTRY_OK) {
             bg->consecutive_fail = 0u;
             ldr_dcache_clean(S5_BOOT_GUARD_ADDR, (uint32_t)sizeof(S5BootGuard));
             __asm__ volatile("dmb sy" ::: "memory");
@@ -245,10 +280,29 @@ static void ldr_try_bootstrap(void) {
             __sync_lock_release(lock);
             return;
         }
+        if (rc == S5_ENTRY_ERR_VER_MISMATCH) {
+            /* Clean version mismatch is NOT a crash: roll back BootGuard counters & wipe Core slot */
+            if (bg->consecutive_fail > 0u)
+                bg->consecutive_fail--;
+            if (bg->total_boots > 0u)
+                bg->total_boots--;
+            ldr_dcache_clean(S5_BOOT_GUARD_ADDR, (uint32_t)sizeof(S5BootGuard));
+            env->mod_size  = 0u;
+            env->mod_crc32 = 0u;
+            ldr_zero_fast(dst, hdr.payload_size + hdr.bss_size);
+            ldr_icache_sync_smp(S5_MOD_LOAD_ADDR, hdr.payload_size + hdr.bss_size);
+            last_err = S5_LOAD_ERR_VER_MISMATCH;
+            continue;
+        }
         last_err = S5_LOAD_ERR_BAD_HDR;
     }
 
     env->load_err = last_err;
+    if (last_err == S5_LOAD_ERR_VER_MISMATCH) {
+        /* Keep safe_mode=0 so dram_sleep warm wake & SD hot-swap recover without battery pull,
+         * while 5s cooldown keeps rapid keypresses O(1) zero-I/O stock passthrough. */
+        env->last_probe_ms = *(const volatile uint32_t *)(uintptr_t)VA_LOADER_SYSTIM_MS;
+    }
     ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
     __sync_lock_release(lock);
 }

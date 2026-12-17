@@ -453,7 +453,7 @@ int s5_net_set_enabled(int enable) {
                     s_net.enabled = 0u;
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                     s_net.no_daemon = 1u;
-                    S5_LOG("[net] REFUSED: CPU3 s5netd absent (requires DEVKIT_NET base)\n");
+                    S5_LOG("[net] REFUSED: CPU3 s5netd absent (requires unified base)\n");
                     return S5_NET_ERR_NO_DAEMON;
                 }
             }
@@ -1293,7 +1293,7 @@ int s5_net_poll(void) {
                     s_net.bt_status.advertising = 0u;
                     s_net.bt_status.scanning = 0u;
                     s_net.bt_status.last_err = S5_BT_ERR_NO_DAEMON;
-                    S5_LOG("[net] auto-disabled: CPU3 s5netd absent (requires DEVKIT_NET)\n");
+                    S5_LOG("[net] auto-disabled: CPU3 s5netd absent (requires unified base)\n");
                     /* Notify active listeners/conns & BT callbacks before clearing slots */
                     for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
                         if (s_net.listeners[i].used) {
@@ -1322,7 +1322,7 @@ int s5_net_poll(void) {
                         s_net.udps[i].ctx = 0;
                     }
                     bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
-                    s5_ui_toast("需要NET底座固件(未检测到s5netd)", 2600u);
+                    s5_ui_toast("需要统一底座固件(未检测到s5netd)", 2600u);
                     __sync_lock_release(&s_net.poll_busy);
                     return 0;
                 }

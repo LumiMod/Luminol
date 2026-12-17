@@ -54,6 +54,11 @@ from qemu_common import (  # noqa: E402, F401
     pick_port_pair,
     resolve_qemu_bin,
 )
+from s5_version import (  # noqa: E402
+    S5_PLG_HDR_SIZE,
+    S5_VER_HANDSHAKE_MAGIC,
+    compute_versions,
+)
 
 DEFAULT_QEMU = find_default_qemu()
 IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -1386,6 +1391,29 @@ def main() -> None:
             assert g.rmem(0x070FC000 + 12, 4) == b"\x01\x00\x00\x01"
             print("[PASS] QEMU Test 2 (CRC32 + Dual-Slot): Corrupt A:\\ rejected (err=3) & valid B:\\ loaded")
 
+        # Test 2B: Base <-> Core Version Mismatch -> Skip Core, Cooldown Stock Passthrough & dram_sleep Wake Recovery
+        ver_bad_mod = bytearray(mod_bytes)
+        ver_bad_mod[36] ^= 0x01  # mutate S5DevKitHeader.base_version
+        sd_2ver = {"A:\\S5_DK.BIN": bytes(ver_bad_mod)}
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t2ver") as qb:
+            g, h, c, _ = init_box(qb, sd_2ver)
+            g.wmem(0x08AB6394, struct.pack("<I", 1000))  # SYSTIM = 1000 ms
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert g.rmem(0x070FC000 + 12, 3) == b"\x00\x00\x06" and c["orig_key"] == 1
+            assert g.rmem(0x064C3CDA, 4) == stock_egl_bytes and g.rmem(0x0685942A, 4) == stock_om_bytes
+            # Immediate 2nd keypress within 5s cooldown skips SD re-probe
+            probes_1 = struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0]
+            g.wmem(0x08AB6394, struct.pack("<I", 2000))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == probes_1 and c["orig_key"] == 2
+            # Normal power-OFF/ON (dram_sleep retains 0x070FC000, crt0 resets SYSTIM=0) + updated SD -> auto-recovers!
+            sd_2ver["A:\\S5_DK.BIN"] = mod_bytes
+            g.wmem(0x08AB6394, struct.pack("<I", 0))
+            run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00" and c["orig_key"] == 3
+            print("[PASS] QEMU Test 2B (Base/Core Version Mismatch): Core skipped (err=6, cooldown stock OK) & dram_sleep wake recovered!")
+
         # Test 4: Boot-Loop Breaker safely relocated to 0x07202000 (avoids 20_osdover @ 0x0F000000!)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t4") as qb:
             g, h, c, _ = init_box(qb, {"A:\\S5_DK.BIN": mod_bytes})
@@ -1430,11 +1458,16 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00"
-            # Verify M4 Stage-1 14 KiB DMA bounce buffer + ABI v3.1 env fields
+            # Verify M4 Stage-1 14 KiB DMA bounce buffer + ABI v3.2 version handshake env fields
             _env_abi_maj, _env_abi_min, _env_sz = struct.unpack("<HHI", g.rmem(0x070FC000 + 4, 8))
             _dma_sz = struct.unpack("<I", g.rmem(0x070FC000 + 48, 4))[0]
-            assert _env_abi_maj == 3 and _env_abi_min == 1 and _dma_sz == 14336, (
-                f"Unexpected M4 S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
+            _ver_mag, _base_ver = struct.unpack("<II", g.rmem(0x070FC000 + 56, 8))
+            _exp_ver = compute_versions(DEVKIT_ROOT)
+            assert _env_abi_maj == 3 and _env_abi_min == 2 and _env_sz == 68 and _dma_sz == 14336, (
+                f"Unexpected S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
+            )
+            assert _ver_mag == S5_VER_HANDSHAKE_MAGIC and _base_ver == _exp_ver["base_version"], (
+                f"Unexpected S5BootstrapEnv version handshake: magic=0x{_ver_mag:08X} base=0x{_base_ver:08X}"
             )
             # Global Settings -> Debug Log defaults to OFF: zero SD log files even after heartbeat!
             assert "A:\\S5_DK.LOG" not in sd_6
@@ -1496,12 +1529,14 @@ def main() -> None:
             assert led7["records"][1]["name"] == "lut17.s5p" and led7["records"][1]["status"] == 0
             print("[PASS] QEMU Test 7 (Reversed LIST.TXT Order [v_patch.s5p, lut17.s5p]): exact reversed load order verified!")
 
-        # Test 8: Fault Isolation inside LIST.TXT
-        bad_lut17 = bytearray(lut17_bytes); bad_lut17[40] ^= 0x01
+        # Test 8: Fault Isolation inside LIST.TXT (CRC mismatch + Version mismatch skipping)
+        bad_lut17 = bytearray(lut17_bytes); bad_lut17[S5_PLG_HDR_SIZE + 4] ^= 0x01
+        ver_bad_plg = bytearray(lut17_bytes); ver_bad_plg[40] ^= 0x01  # mutate req_core_version
         sd_8 = {
             "A:\\S5_DK.BIN": mod_bytes,
-            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nwfm.s5p\nv_patch.s5p\n",
             "A:\\MODS\\lut17.s5p": bytes(bad_lut17),
+            "A:\\MODS\\wfm.s5p": bytes(ver_bad_plg),
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t8") as qb:
@@ -1509,10 +1544,11 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             led = read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 1 and led["failed_count"] == 1
+            assert led["loaded_count"] == 1 and led["failed_count"] == 2
             assert led["records"][0]["name"] == "lut17.s5p" and led["records"][0]["status"] == 3
-            assert led["records"][1]["name"] == "v_patch.s5p" and led["records"][1]["status"] == 0
-            print("[PASS] QEMU Test 8 (Fault Isolation in LIST.TXT): Corrupt lut17.s5p skipped (CRC err=3), v_patch.s5p loaded!")
+            assert led["records"][1]["name"] == "wfm.s5p" and led["records"][1]["status"] == 9
+            assert led["records"][2]["name"] == "v_patch.s5p" and led["records"][2]["status"] == 0
+            print("[PASS] QEMU Test 8 (Fault & Version Isolation): Corrupt lut17 (err=3) + bad-ver wfm (err=9) skipped, v_patch loaded!")
 
         # Test 9: LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000)
         t9_res = test_in_camera_safe_gate(args.qemu, args.firmware, prog_bin, tbl_bin, td_path)

@@ -89,7 +89,7 @@ flowchart LR
 #### 3. RTOS 核心运行时扩展：[sdk/src/s5_net.c](../../sdk/src/s5_net.c)、[sdk/src/s5_sdk_core.c](../../sdk/src/s5_sdk_core.c)、[core/core_main.c](../../core/core_main.c)
 - **`s5_net.c`**：
   - `s5_net_poll()` 挂入 `s5_ui_on_poll_tick()`（单次 UI 心跳仅轮询一次，并带 `poll_busy` 原子防重入守卫），关闭时首行 `if (!s_net.enabled) return 0;` 立即返回；支持多插件 `enable_refcnt` 引用计数、`s5_net_prepare_shutdown()` 与 `s5_net_release_owner()` 按槽自动回收。
-  - **底包自动探测与休眠自愈**：`s5_net_set_enabled()` 检测 `0x87A00FFC == "LXNT"`，在纯 `DEVKIT_BASE` 固件上自动熔断返回 `S5_NET_ERR_NO_DAEMON (-8)`；并识别 `dram_sleep` 后残留的 `linux_ready == 1` 且 `linux_ticks` 冻结状态自动重同步。
+  - **底包自动探测与休眠自愈**：`s5_net_set_enabled()` 检测 `0x87A00FFC == "LXNT"`，在内部 `--no-net` 底座上自动熔断返回 `S5_NET_ERR_NO_DAEMON (-8)`；并识别 `dram_sleep` 后残留的 `linux_ready == 1` 且 `linux_ticks` 冻结状态自动重同步。
   - **RTOS 侧 MT6630 硬件电源轨与 SDIO0 Pinmux 控制**：复现 `09_postboot5` `vWlanModuleInit (0x07F57520)`，经 `s5_fw_pmic_gpio_set (0x06549C14)` 与 `s5_fw_wlan_pwr_rail (0x06745B84)` 控电复位（50 ms / 155 ms 延时），配置 SDIO0 引脚复用（`0x7C30A610 &= ~0x7F`、`0x7C30AB44/48 = 0x00130700`），并尊重原厂 `netmw_init_net_module` 共存引用计数位图 **`0x0C11BC5C`**。
   - 开启时先对低 VA 缓存别名 `0x07A00000..0x07A5FFFF` 执行防御性 `s5_dcache_clean_inv()`，再按 `tx_cap/rx_cap/version -> dmb -> magic/rtos_enabled -> dmb` 顺序发布共享头，随后发 `S5_NET_ICC_ENABLE`。关闭时先清 `s_net.enabled = 0`，发送 `S5_NET_ICC_DISABLE` 并有界等待 `linux_ready == 0`。
   - **冷启动抗竞态**：若开机时 CPU3 尚未完成 `modprobe cpu_iccdrv`，`s5_net_poll()` 每 ~1s 自动重发 `S5_NET_ICC_ENABLE` 直到 `hdr->linux_ready == 1`。
@@ -109,10 +109,10 @@ flowchart LR
 - **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h`，全量驻留 `.s5p`，0 B 占用 `S5_DK.BIN` 与 NAND 底包）**：
   - **系统、网络与文件**：`status`、`reboot`、`get_file`、`send_file`、`rm`（严格 8.3 删除 SD 文件）、`stat`（检查文件/目录及 64-bit 大小）、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`udp_echo <port|off|status>`（Plan A 零拷贝 UDP 回显压测）。
   - **相机参数与控制**：`cam_info`（固件 BCD、RTOS 运行时间、RTC 时钟、照片格调 28 项真表、实时 LUT 槽位/LCD/HDMI 辅助、系统频率、驱动拨盘 ADC、语言、更新菜单门控、电池/手柄/AC 10-bit 原始 SAR ADC、快门计数、镜头强刷/高容标志与 SD 卡容量/速度模式）、`cam_set`（实时调整 `photo_style / lut_slot / va_lcd / va_hdmi / sys_freq`）、`toast`（在相机 LCD 弹出提示条）、`ui`（查询/打开/关闭 Luminol 控制中心）、`beep`（触发原生 0..27 提示音）、`kv_flush`（立刻落盘 A/B KV 存储）。
-  - **内存读取与红线保护热补丁**：`mem_read`（别名 `hexdump`，1..4096 B 十六进制+ASCII 转储，地址上限安全封顶至 `0xFFFE0000`）、`peek`（8/16/32 位对齐单值读取）、`mem_dump`（1 B..1 MiB 原始二进制流式导出）、`patch` / `poke`（支持 1..64 B 写入，强制经由 **55 区间 Safe-Updater/Ch4 硬件红线防火墙**，同时规范化 High-VA `0x80..0xBF` 别名防绕过，并硬拦截 Luminol 核心/插件竞技场 / BootEnv / BootGuard / 活体 `s5_net` SHM / `20_osdover`；写入前自动备份原字节至 32 槽回滚表，写后自动维护原子代码写入 + `dcache_clean` + High-VA 低别名 `dcache_clean_inv` + 代码区含 `09_postboot5` `icache_sync_smp`）、`patch_list`、`patch_undo <id|all>`（逆序原子恢复并同步缓存）。
+  - **内存与红线保护热补丁**：`mem_read`（别名 `hexdump`，1..4096 B 十六进制+ASCII 转储，地址上限安全封顶至 `0xFFFE0000`）、`peek`（8/16/32 位对齐单值读取）、`mem_dump`（1 B..1 MiB 原始二进制流式导出）、`patch` / `poke`（支持 1..64 B 写入，强制经由 **56 区间 Safe-Updater/Ch4 硬件红线防火墙**，同时规范化 High-VA `0x80..0xBF` 别名防绕过，并硬拦截 Luminol 核心/插件竞技场 / BootEnv / BootGuard / 活体 `s5_net` SHM / `20_osdover`；写入前自动备份原字节至 32 槽回滚表，写后自动维护原子代码写入 + `dcache_clean` + High-VA 低别名 `dcache_clean_inv` + 代码区含 `09_postboot5` `icache_sync_smp`）、`patch_list`、`patch_undo <id|all>`（逆序原子恢复并同步缓存）。
   - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 Arena 2（`0x070DD000..0x07267000`）/ BootEnv / DevKit / SHM / 堆 / 红线地址；探针计数与序号均采用原子递增。
   - **日志诊断（受全局「调试日志」开关管控）**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk]`（读取单一统一 SD 诊断日志 `A:\S5_DK.LOG`，自动 `A:\ -> B:\` 回退；全局调试日志关闭时 `log`/`log_file`/`log_clear` 统一拒绝并提示开启）。
-  - **TODO（CPU3 Linux `s5_sae.ko` `printk`）**：`linux/s5_sae.c` 内 28 处 `printk` 仅输出至 CPU3 Linux 内存 `dmesg`（不写 SD 卡），由于修改需重刷 `DEVKIT_NET` 底座 `[30] rootfs1` 分区暂未接入全局开关，计划在后续底座升级时通过 `0x87A00000` SHM 标志位联控。
+  - **TODO（CPU3 Linux `s5_sae.ko` `printk`）**：`linux/s5_sae.c` 内 28 处 `printk` 仅输出至 CPU3 Linux 内存 `dmesg`（不写 SD 卡），由于修改需重刷统一底座 `[30] rootfs1` 分区暂未接入全局开关，计划在后续底座升级时通过 `0x87A00000` SHM 标志位联控。
 - **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络调试」，提供「网络层总开关」「调试服务(明文)」「服务端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
 
 ### 2.4 其他插件如何复用 `s5_net` 通用网络层（TCP + UDP / KCP 就绪）

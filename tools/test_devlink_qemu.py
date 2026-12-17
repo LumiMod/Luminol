@@ -329,7 +329,7 @@ def main() -> None:
 
             # --- Test 4: Corrupt CRC32 push MUST fail WITHOUT harming live v_patch.s5p ---
             bad_vpatch = bytearray(vpatch_bytes)
-            bad_vpatch[40] ^= 0xFF
+            bad_vpatch[52] ^= 0xFF
             bad_payload = b"v_patch.s5p".ljust(32, b"\x00") + bytes(bad_vpatch)
             rc, pars, _ = drv.transact(
                 s5_dev.OP_PUSH_PLUGIN, (0, len(bad_payload)),
@@ -339,6 +339,19 @@ def main() -> None:
             _, limit_still = vq.run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert limit_still == 0, "Corrupt push damaged already-running plugin!"
             print("[PASS] DevLink Test 4 (Corrupt CRC32 Isolation): rejected ERR_CRC(3), live plugin untouched")
+
+            # --- Test 4B: Version-mismatched push MUST return ERR_VER(9) WITHOUT harming live v_patch.s5p ---
+            ver_bad_vpatch = bytearray(vpatch_bytes)
+            ver_bad_vpatch[40] ^= 0x01  # mutate req_core_version
+            ver_bad_payload = b"v_patch.s5p".ljust(32, b"\x00") + bytes(ver_bad_vpatch)
+            rc, pars, _ = drv.transact(
+                s5_dev.OP_PUSH_PLUGIN, (0, len(ver_bad_payload)),
+                data_out=ver_bad_payload, out_chunk_size=1500,
+            )
+            assert rc == 0x2002 and pars[0] == 9, f"Expected ERR_VER(9), got rc=0x{rc:X} pars={pars}"
+            _, limit_still2 = vq.run_thumb(g, 0x06826102, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert limit_still2 == 0, "Version-mismatched push damaged already-running plugin!"
+            print("[PASS] DevLink Test 4B (Version Mismatch Isolation): rejected ERR_VER(9), live plugin untouched")
 
             # --- Test 5: Repeated Hot-Reload reuses EXACT load_base (0 B leaked, 0 dup hooks!) ---
             for rep in (2, 3):

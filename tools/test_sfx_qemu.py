@@ -394,9 +394,9 @@ def main() -> None:
         cnlang_raw = cnlang_bin.read_bytes()
         # Craft a valid ~403 KiB .s5p (strict 8.3 "pad400k.s5p") by expanding cn_lang's .bss to 400 KiB;
         # Best-Fit MUST place it into 512 KiB Arena 1 (0x07140000..0x071BFFFF) since > 392K Arena 0 & > 108K Arena 2!
-        pad_hdr = bytearray(cnlang_raw[:32])
+        pad_hdr = bytearray(cnlang_raw[:48])
         struct.pack_into("<I", pad_hdr, 16, 400 * 1024)  # bss_size = 400 KiB (CRC covers payload+relocs only)
-        pad400k_bytes = bytes(pad_hdr) + cnlang_raw[32:]
+        pad400k_bytes = bytes(pad_hdr) + cnlang_raw[48:]
         gate_before = prog_bytes[0x070F8000 - 0x06280000 : 0x070F8000 - 0x06280000 + 64]
 
         sd_multi = {

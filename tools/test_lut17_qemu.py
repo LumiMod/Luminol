@@ -323,7 +323,7 @@ def main() -> None:
     # so upstream photo plugins chained in s5_photo.c never have dirty cache lines dropped.
     lut17_blob = lut17_bin.read_bytes()
     _plg_sz = struct.unpack_from("<I", lut17_blob, 12)[0]
-    _plg_code = lut17_blob[32 : 32 + _plg_sz]
+    _plg_code = lut17_blob[48 : 48 + _plg_sz]
     _dcimvac, _dccimvac = 0, 0
     for _off in range(0, len(_plg_code) - 2, 2):
         _hw1, _hw2 = struct.unpack_from("<HH", _plg_code, _off)
