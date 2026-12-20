@@ -378,10 +378,21 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
 
 /* Append a new node to an existing active site S (TAIL-APPEND -> preserves LIST.TXT order!). */
 static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+    S5HookSite *s = &s_sites[site_idx];
+
+    /* Guard against duplicate replacement or shared next_fn_slot on the same site:
+     * prevents self-referential next_fn_slot infinite recursion under concurrent callers. */
+    uint32_t steps = 0u;
+    for (int16_t cur = s->head_node; cur >= 0 && steps < S5_HOOK_MAX_NODES; cur = s_nodes[cur].next_node, ++steps) {
+        if (s_nodes[cur].replacement == replacement ||
+            s_nodes[cur].next_fn_slot == next_fn_slot) {
+            return S5_HOOK_ERR_CONFLICT;
+        }
+    }
+
     int nidx = alloc_node();
     if (nidx < 0) return S5_HOOK_ERR_FULL;
 
-    S5HookSite *s = &s_sites[site_idx];
     S5HookNode *n = &s_nodes[nidx];
     int16_t old_tail = s->tail_node;
 
@@ -409,6 +420,7 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
     /* Self-heal: if a postboot module reload reverted live RAM bytes back to stock
      * orig_bytes while another plugin stayed attached to this site, re-emit the head jump! */
     if (s->head_node >= 0) {
+        s5_dcache_clean_inv(s->target_addr, s->patch_len);
         const volatile uint8_t *live = (const volatile uint8_t *)(uintptr_t)s->target_addr;
         int reverted = 1;
         for (uint32_t i = 0u; i < s->patch_len; ++i) {

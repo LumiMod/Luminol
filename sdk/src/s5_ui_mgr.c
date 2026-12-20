@@ -134,6 +134,7 @@ static uint32_t s_last_hb_ms = 0u;
 static uint8_t  s_hw_ms_init = 0u;
 static uint8_t  s_hb_div     = 0u;
 static uint8_t  s_boot_hb_logged = 0u;
+static S5TryLock s_pb1_heal_lock = S5_TRYLOCK_INIT;
 #endif
 
 static char     s_toast_msg[S5_UI_TOAST_MAX];
@@ -3582,6 +3583,11 @@ static void ui_hook_heartbeat(void) {
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             s_last_hb_ms = hw;
+            if (!s_hw_ms_init) {
+                s_last_hw_ms = hw;
+                s5_dmb_sy();
+                s_hw_ms_init = 1u;
+            }
             int need_ui = (g_ui_state.visible || g_ui_state.dialog_open ||
                            s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) ? 1 : 0;
             if (!s_boot_hb_logged) {
@@ -3629,10 +3635,19 @@ static int ui_try_install_postboot1_hooks(void) {
 #ifdef S5_HOST_TEST
     return 0;
 #else
-    /* 05_postboot1.bin (0x07267000) is DMA-loaded asynchronously from NAND after 03_program boots!
-     * Wait until exact stock prologue 70b5 0446 (0x4604B570) appears in RAM — AND automatically
-     * re-install if postboot1 DMA overwrites it later! */
+    if (!s5_trylock_acquire(&s_pb1_heal_lock))
+        return 0;
+    /* 05_postboot1.bin (0x07267000) is DMA-loaded asynchronously from NAND by TID 254
+     * (core-local DCCISW only). Invalidate L1 D-Cache before checking "LOAD" magic and
+     * reading stock prologue 70b5 0446 (0x4604B570) so CPU0 never pins pre-DMA zeroes. */
+    s5_dcache_clean_inv(S5_PB1_BASE_ADDR, 4u);
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB1_BASE_ADDR != S5_PB_LOAD_MAGIC) {
+        s5_trylock_release(&s_pb1_heal_lock);
+        return 0;
+    }
     const uint32_t STOCK_PROLOGUE = 0x4604B570u; /* push {r4,r5,r6,lr}; mov r4, r0 */
+    s5_dcache_clean_inv(VA_OSD_GET_STR, 4u);
+    s5_dcache_clean_inv(VA_OSD_GET_CHAR, 4u);
     /* Aligned halfword reads (VA_OSD_GET_STR = 0x073636F2 is 4n+2 aligned) */
     const volatile uint16_t *p_str = (const volatile uint16_t *)(uintptr_t)VA_OSD_GET_STR;
     const volatile uint16_t *p_chr = (const volatile uint16_t *)(uintptr_t)VA_OSD_GET_CHAR;
@@ -3668,6 +3683,7 @@ static int ui_try_install_postboot1_hooks(void) {
             }
         }
     }
+    s5_trylock_release(&s_pb1_heal_lock);
     return installed;
 #endif
 }
@@ -3733,14 +3749,11 @@ __attribute__((weak)) void s5_devlink_poll_heal(void) {}
 __attribute__((weak)) void s5_photo_poll_heal(void) {}
 
 /* Entry #3: Physical key poll gate (0x06642F5C) — captures pkt=[sp+0x48] BEFORE 0x066BFD22/0x066ADCFC!
- * Drives L3 Live Ticker + postboot1/postboot3/postboot5 self-heal + hardware-proven direct button interception! */
+ * Drives L3 Live Ticker + hardware-proven direct button interception.
+ * Note: postboot1/3/5 self-heal runs solely on ui_hook_heartbeat() (single-task uiTSK)
+ * to eliminate cross-task SMP races against physical key polling. */
 static int __attribute__((used, noinline)) ui_hook_phys_gate_with_pkt(uint32_t *pkt) {
     s_poll_seq++;
-    if ((s_poll_seq & 7u) == 0u) {
-        (void)ui_try_install_postboot1_hooks();
-        s5_devlink_poll_heal();
-        s5_photo_poll_heal();
-    }
     (void)s5_ui_drain_injected_key();
     s5_ui_on_poll_tick(S5_UI_POLL_TICK_MS);
 
@@ -4038,6 +4051,7 @@ void s5_ui_init(void) {
     s_hw_ms_init = 0u;
     s_hb_div     = 0u;
     s_boot_hb_logged = 0u;
+    s5_trylock_init(&s_pb1_heal_lock);
 #endif
     s_toast_msg[0] = '\0';
     s_toast_expire_ms = 0u;

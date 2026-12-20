@@ -1382,8 +1382,11 @@ static void lab_apply_model_spoof(int enable) {
     }
 }
 
-/* Safe 2-byte aligned Thumb-2 halfword pair read (avoids unaligned LDR at 4n+2 BL callsites) */
+/* Safe 2-byte aligned Thumb-2 halfword pair read (avoids unaligned LDR at 4n+2 BL callsites)
+ * with L1 D-Cache invalidate so CPU0 never pins pre-DMA zeroes after TID 254 loads postboot5. */
 static inline uint32_t lab_rd32_hw2(uint32_t va) {
+    if (s_api && s_api->dcache_clean_inv)
+        s_api->dcache_clean_inv(va, 4u);
     uint32_t lo = (uint32_t)*(const volatile uint16_t *)(uintptr_t)va;
     uint32_t hi = (uint32_t)*(const volatile uint16_t *)(uintptr_t)(va + 2u);
     return lo | (hi << 16);
@@ -1402,6 +1405,11 @@ static void lab_reinstall_bl_if_stock(uint32_t va, uint32_t stock_word, void *fn
 
 static void lab_ensure_hooks(void) {
     if (!s_api || s_deinited) return;
+    /* Gate on 09_postboot5.bin "LOAD" header magic (with D-Cache invalidate) before probing callsites */
+    if (s_api->dcache_clean_inv)
+        s_api->dcache_clean_inv(S5_PB5_BASE_ADDR, 4u);
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB5_BASE_ADDR != S5_PB_LOAD_MAGIC)
+        return;
     /* Install or self-heal 09_postboot5 hooks if postboot5 was reloaded in RAM (Issue #79) */
     lab_reinstall_bl_if_stock(VA_PB5_PID_CALL_A, PB5_PID_CALL_A_STOCK,
                               (void *)lab_hook_pid_a, &s_hk_pid_a, (void **)&s_next_pid_a);

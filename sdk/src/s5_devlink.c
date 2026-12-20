@@ -33,6 +33,7 @@ typedef enum {
 static S5HookId   s_hk_ptp       = S5_HOOK_INVALID_ID;
 static ptp_msg_fn s_next_ptp_msg = 0;
 static uint32_t   s_ptp_heals    = 0u;
+static S5TryLock  s_poll_heal_lock = S5_TRYLOCK_INIT;
 static const S5DevLinkTransport *s_custom_tr = 0;
 
 /* Active transaction state (single-threaded inside USB PTP task) */
@@ -700,10 +701,19 @@ static void devlink_hook_ptp_msg(S5PtpMsg *msg) {
 void s5_devlink_poll_heal(void) {
 #ifndef S5_HOST_TEST
     if (s_custom_tr) return;
-    /* 09_postboot5.bin (0x07F07000) is loaded asynchronously by TID 254.
-     * Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
+    if (!s5_trylock_acquire(&s_poll_heal_lock)) return;
+    /* 09_postboot5.bin (0x07F07000) is DMA-loaded asynchronously by TID 254, which only
+     * runs core-local DCCISW after DMA. Invalidate L1 D-Cache before reading both the
+     * "LOAD" header magic and the BL callsite so CPU0 never pins pre-DMA zeroes. */
+    s5_dcache_clean_inv(S5_PB5_BASE_ADDR, 4u);
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB5_BASE_ADDR != S5_PB_LOAD_MAGIC) {
+        s5_trylock_release(&s_poll_heal_lock);
+        return;
+    }
+    /* Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
      * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE.
      * Use two aligned uint16_t reads (0x07F6943E is 4n+2 halfword-aligned). */
+    s5_dcache_clean_inv(S5_VA_PTP_MSG_CALLSITE, 4u);
     const volatile uint16_t *pw = (const volatile uint16_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
     uint32_t w = (uint32_t)pw[0] | ((uint32_t)pw[1] << 16);
     if (w == S5_PTP_MSG_CALLSITE_STOCK ||
@@ -720,6 +730,7 @@ void s5_devlink_poll_heal(void) {
             S5_LOG("[devlink] usb ptp hook active\n");
         }
     }
+    s5_trylock_release(&s_poll_heal_lock);
 #endif
 }
 
@@ -728,6 +739,7 @@ void s5_devlink_set_transport(const S5DevLinkTransport *tr) {
 }
 
 void s5_devlink_init(void) {
+    s5_trylock_init(&s_poll_heal_lock);
     s_hk_ptp       = S5_HOOK_INVALID_ID;
     s_next_ptp_msg = 0;
     s_ptp_heals    = 0u;

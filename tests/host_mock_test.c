@@ -430,12 +430,35 @@ static void test_hook_engine(void) {
     assert(s5_hook_inline(0x064C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
     assert(s5_hook_inline(0x864C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
 
+    /* Duplicate replacement OR shared next_fn_slot on the same site must return CONFLICT
+     * (prevents self-referential next_fn_slot infinite recursion under concurrent poll_heal) */
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x864C3CDAu, (void *)fn_b, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_stock, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_c, &id_bad, (void **)&s_next_c) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_site_count() == 1u && s5_hook_active_count() == 3u);
+
     trace_reset(); assert(fn_a(0) == 107); assert(strcmp(g_trace, "ABC*") == 0);
     assert(s5_hook_remove(id_b) == S5_HOOK_OK);
     trace_reset(); assert(fn_a(0) == 105); assert(strcmp(g_trace, "AC*") == 0);
     assert(s5_hook_remove(id_a) == S5_HOOK_OK);
     trace_reset(); assert(fn_c(0) == 104); assert(strcmp(g_trace, "C*") == 0);
     assert(s5_hook_remove(id_c) == S5_HOOK_OK);
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+
+    /* Same-site duplicate guard on BL hooks (reproduces DevLink concurrent poll_heal race) */
+    s_next_a = fn_stock;
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_a, (void **)&s_next_a) == S5_HOOK_OK);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_b, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s_next_a == fn_stock && s5_hook_site_count() == 1u && s5_hook_active_count() == 1u);
+    trace_reset(); assert(fn_a(0) == 101); assert(strcmp(g_trace, "A*") == 0);
+    assert(s5_hook_remove(id_a) == S5_HOOK_OK);
+    /* Re-attaching the same replacement/slot after clean removal must succeed */
+    s_next_a = fn_stock;
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_a, (void **)&s_next_a) == S5_HOOK_OK);
+    assert(s5_hook_remove(id_a) == S5_HOOK_OK);
     assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
 
     /* Capacity & trampoline pool boundary test: fill all S5_HOOK_MAX_SITES (128) sites & S5_HOOK_MAX_NODES (256) nodes */
