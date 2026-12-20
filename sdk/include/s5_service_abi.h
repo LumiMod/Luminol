@@ -219,6 +219,8 @@ typedef struct {
     void     (*zc_rx_release)(int32_t slot_id);
     int      (*wifi_ctrl)(const S5NetWifiCtrlReq *req);
     int      (*send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
+    int      (*wifi_bench_set_enabled)(int enable);
+    int      (*wifi_bench_is_enabled)(void);
 } S5NetSvc;
 
 /* --- 11. Cross-CPU Bluetooth Layer (HCI / Scan / BLE Adv) --- */

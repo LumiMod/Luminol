@@ -246,6 +246,8 @@ typedef struct {
     uint16_t      (*net_udp_get_port)(int32_t udp_id);
     int           (*net_wifi_ctrl)(const S5NetWifiCtrlReq *req);
     int           (*net_send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
+    int           (*net_bench_set_enabled)(int enable);
+    int           (*net_bench_is_enabled)(void);
     int           (*bt_adv_raw)(uint8_t connectable, uint16_t interval_ms,
                                 const uint8_t *adv_data, uint8_t adv_len,
                                 const uint8_t *scan_rsp, uint8_t scan_rsp_len);
@@ -489,7 +491,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->photo_set_active = ph->set_active; out->photo_notify_cfg_changed = ph->notify_cfg_changed;
         out->photo_get_dag_stats = ph->get_dag_stats; out->photo_set_exif = ph->set_exif;
     }
-    if (net && net->struct_size >= (uint32_t)sizeof(S5NetSvc)) {
+    if (net && net->struct_size >= (uint32_t)(offsetof(S5NetSvc, send_phys) + sizeof(net->send_phys))) {
         out->net_set_enabled = net->set_enabled; out->net_is_enabled = net->is_enabled;
         out->net_get_status = net->get_status; out->net_tcp_listen = net->tcp_listen;
         out->net_tcp_unlisten = net->tcp_unlisten; out->net_tcp_connect = net->tcp_connect;
@@ -500,6 +502,10 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->net_zc_tx_send_tcp = net->zc_tx_send_tcp; out->net_zc_tx_send_udp = net->zc_tx_send_udp;
         out->net_zc_rx_retain = net->zc_rx_retain; out->net_zc_rx_release = net->zc_rx_release;
         out->net_wifi_ctrl = net->wifi_ctrl; out->net_send_phys = net->send_phys;
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, wifi_bench_is_enabled) + sizeof(net->wifi_bench_is_enabled))) {
+            out->net_bench_set_enabled = net->wifi_bench_set_enabled;
+            out->net_bench_is_enabled  = net->wifi_bench_is_enabled;
+        }
     }
     if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {
         out->bt_set_enabled = bt->set_enabled; out->bt_get_status = bt->get_status;

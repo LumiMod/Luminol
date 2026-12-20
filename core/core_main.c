@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include "s5_sched_abi.h"
 #include "s5_cpu3.h"
+#include "s5_wifi_ui.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -209,8 +210,10 @@ static const S5NetSvc g_svc_net = {
     .zc_tx_send_udp = s5_net_zc_tx_send_udp,
     .zc_rx_retain   = s5_net_zc_rx_retain,
     .zc_rx_release  = s5_net_zc_rx_release,
-    .wifi_ctrl      = s5_net_wifi_ctrl,
-    .send_phys      = s5_net_send_phys,
+    .wifi_ctrl              = s5_net_wifi_ctrl,
+    .send_phys              = s5_net_send_phys,
+    .wifi_bench_set_enabled = s5_wifi_ui_set_bench_enabled,
+    .wifi_bench_is_enabled  = s5_wifi_ui_is_bench_enabled,
 };
 
 static const S5BtSvc g_svc_bt = {

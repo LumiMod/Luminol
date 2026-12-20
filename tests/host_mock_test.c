@@ -5009,10 +5009,12 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_save_profile("Cafe_2G", "cafepass88", S5_NET_WIFI_SEC_WPA2) >= 0);
     assert(s5_wifi_ui_save_profile("Home_5G", "homepass99", S5_NET_WIFI_SEC_WPA2) >= 0);
     assert(s5_wifi_ui_saved_count() == 2u);
+    assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
+    assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_5G) == 0);
     assert(s5_wifi_ui_set_auto_connect(1) == 0);
     assert(s5_kv_flush() == S5_KV_OK);
 
-    /* Simulate reboot: re-init KV + UI -> profiles & auto_connect MUST survive! */
+    /* Simulate reboot: re-init KV + UI -> profiles, auto_connect & band_pref MUST survive! */
     s5_ui_shutdown();
     s5_net_shutdown();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -5024,6 +5026,9 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_find_profile("Home_5G") >= 0);
     assert(s5_wifi_ui_find_profile("Cafe_2G") >= 0);
     assert(s5_wifi_ui_get_auto_connect() == 1);
+    assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_5G);
+    assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_AUTO) == 0);
+    assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
 
     /* 3. Deferred Boot Auto-Connect: waits 1500 ms -> SCAN -> prefers 5 GHz saved AP -> STA connect */
     S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
