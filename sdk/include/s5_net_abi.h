@@ -159,6 +159,10 @@ typedef struct {
     volatile uint32_t asset_sae_phys;   /* Physical DRAM address (High-VA | 0x80000000) of s5_sae.ko, or 0 */
     volatile uint32_t asset_sae_size;   /* Byte size of s5_sae.ko (0 if absent) */
     volatile uint32_t asset_sae_crc32;  /* IEEE 802.3 CRC32 of s5_sae.ko */
+
+    /* Debug log mirror from RTOS Global Settings (0 = OFF / zero overhead, 1 = ON) */
+    volatile uint8_t  debug_log;
+    uint8_t           debug_pad[3];
 } S5NetShmHdr;
 
 _Static_assert(sizeof(S5NetShmHdr) <= S5_NET_SHM_HDR_SIZE - 4u, "S5NetShmHdr overlaps boot marker at +0xFFC");
@@ -193,6 +197,7 @@ typedef struct {
 #define S5_NET_MSG_RECV_DATA      0x8005u /* payload: raw bytes */
 #define S5_NET_MSG_CONN_CLOSED    0x8006u /* payload: int32_t reason */
 #define S5_NET_MSG_WIFI_SCAN_RES  0x8007u /* payload: S5NetWifiScanResult */
+#define S5_NET_MSG_DEBUG_LOG      0x8008u /* payload: ASCII log text (emitted only when hdr->debug_log != 0) */
 #define S5_NET_MSG_UDP_ACK        0x8010u /* payload: S5NetUdpAck (rc + bound_port) */
 #define S5_NET_MSG_UDP_RECV       0x8011u /* payload: S5NetUdpDgramHdr + raw datagram */
 /* 0x8020..0x802F reserved for s5_bt_abi.h */
@@ -204,6 +209,7 @@ typedef struct {
 #define S5_NET_WIFI_MODE_AP       1u
 #define S5_NET_WIFI_MODE_STA      2u /* Connect wlan0 to external AP (wpa_supplicant + dhcpcd) */
 #define S5_NET_WIFI_MODE_SCAN     3u /* Trigger wlan0 active Wi-Fi scan */
+#define S5_NET_WIFI_MODE_STA_PS   4u /* Live toggle wlan0 STA 802.11 Power Save (flags bit1) */
 
 /* STA connection states (S5NetShmHdr.sta_state) */
 #define S5_NET_STA_IDLE           0u
@@ -249,6 +255,7 @@ typedef struct {
 
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
+#define S5_NET_WIFI_F_STA_PS      (1u << 1)  /* STA 802.11 Power Save ON (0 = CAM / PS OFF, default) */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */

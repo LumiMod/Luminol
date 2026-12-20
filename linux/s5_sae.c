@@ -582,36 +582,46 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq, u32 chan_width
 }
 
 /* Unlock 5 GHz channels + VHT80 on wlan0's primary STA wiphy (mtk_band_5ghz)
- * so wpa_supplicant scans and associates on 5 GHz UNII-1/2/2e/3 channels. */
-static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue, u8 *sta_band5_sym)
+ * so wpa_supplicant scans and associates on 5 GHz UNII-1/2/2e/3 channels.
+ * NOTE: Linux 3.18 kallsyms omits data symbols (CONFIG_KALLSYMS_ALL=n), so read
+ * wiphy->bands[IEEE80211_BAND_5GHZ] directly from sta_wiphy instead of looking up
+ * the data symbol `mtk_band_5ghz`. */
+static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
 {
     void *prGlueInfo, *prAdapter;
-    u8 *sta_wiphy, *chans;
+    u8 *sta_wiphy, *band5, *chans;
     u32 n_ch, i, unlocked = 0u;
-    if (!get_glue || !sta_band5_sym) return;
+    u32 ch36_before = 0xffffffffu, ch48_before = 0xffffffffu, ch149_before = 0xffffffffu;
+    if (!get_glue) return;
     prGlueInfo = get_glue();
     if (!prGlueInfo) return;
 
     /* Verified in wlan_gen3.ko mtk_cfg80211_scan: prGlueInfo == wiphy_priv(wiphy) == wiphy + 0x1e0 */
     sta_wiphy = (u8 *)prGlueInfo - 0x1e0u;
-    if (*(u8 **)(sta_wiphy + 0xa4u) != sta_band5_sym) return;
-    if (*(u32 *)(sta_band5_sym + 0x08u) != 1u) return;
+    band5 = *(u8 **)(sta_wiphy + 0xa4u); /* wiphy->bands[IEEE80211_BAND_5GHZ] */
+    if (!band5 || *(u32 *)(band5 + 0x08u) != 1u) {
+        printk(KERN_ERR "[s5_sae] sta 5GHz skip: wiphy=%p band5=%p\n", sta_wiphy, band5);
+        return;
+    }
 
     s5_patch_wiphy_5g_vht(sta_wiphy);
 
-    chans = *(u8 **)(sta_band5_sym + 0x00u);
-    n_ch  = *(u32 *)(sta_band5_sym + 0x0cu);
+    chans = *(u8 **)(band5 + 0x00u);
+    n_ch  = *(u32 *)(band5 + 0x0cu);
     if (chans && n_ch > 0u && n_ch <= 64u) {
         for (i = 0u; i < n_ch; ++i) {
             u8 *ch = chans + i * 0x34u;
             u16 freq = *(u16 *)(ch + 0x04u);
+            if (freq == 5180u) ch36_before  = *(u32 *)(ch + 0x08u);
+            if (freq == 5240u) ch48_before  = *(u32 *)(ch + 0x08u);
+            if (freq == 5745u) ch149_before = *(u32 *)(ch + 0x08u);
             if ((freq >= 5180u && freq <= 5240u) || (freq >= 5745u && freq <= 5825u)) {
                 /* Non-DFS UNII-1 (36..48) & UNII-3 (149..165): fully open */
                 *(u32 *)(ch + 0x08u) = 0u;
                 *(u32 *)(ch + 0x1cu) = 0u;
                 unlocked++;
-            } else if (freq >= 5260u && freq <= 5720u) {
-                /* DFS UNII-2/2e (52..144): clear DISABLED/NO_HT40/NO_80MHZ so STA can scan/join */
+            } else if (freq >= 5260u && freq <= 5700u) {
+                /* DFS UNII-2/2e (52..140): clear DISABLED/NO_HT40/NO_80MHZ so STA can scan/join */
                 u32 clr = 0x01u | 0x10u | 0x20u | 0x80u;
                 *(u32 *)(ch + 0x08u) &= ~clr;
                 *(u32 *)(ch + 0x1cu) &= ~clr;
@@ -634,11 +644,12 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue, u8 *sta_band5_
             *p_rtype = 0u;      /* Lookup by u2CountryCode */
             *p_dom   = 0u;      /* Reload rlmDomainGetDomainInfo() */
         }
-        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p ch=%u en5g=%u->1 cc=0x%04x->0x5553\n",
-               sta_wiphy, unlocked, (u32)old_en5g, (u32)old_cc);
+        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p band5=%p n=%u ch=%u f36=0x%x f48=0x%x f149=0x%x en5g=%u->1 cc=0x%04x->0x5553\n",
+               sta_wiphy, band5, n_ch, unlocked, ch36_before, ch48_before, ch149_before,
+               (u32)old_en5g, (u32)old_cc);
     } else {
-        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p ch=%u (adapter=NULL)\n",
-               sta_wiphy, unlocked);
+        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p band5=%p n=%u ch=%u (adapter=NULL)\n",
+               sta_wiphy, band5, n_ch, unlocked);
     }
 }
 
@@ -1517,10 +1528,7 @@ int init_module(void)
     }
 
     /* Also live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy */
-    s5_unlock_sta_wiphy_5g(
-        (fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo"),
-        (u8 *)resolve_sym("mtk_band_5ghz")
-    );
+    s5_unlock_sta_wiphy_5g((fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo"));
 
     /* 5..11. Remaining pre-validated code patches */
     if (apply_patch(PATCH_AUTH_RX,     (u32 *)(fn_auth_rx + 0xc4u),     0xe1d521bau, 0xffffffffu, insn_auth) < 0 ||

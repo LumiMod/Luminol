@@ -556,6 +556,7 @@ static int net_set_enabled_locked(int enable) {
         hdr->asset_sae_phys  = sae_phys;
         hdr->asset_sae_size  = sae_size;
         hdr->asset_sae_crc32 = sae_crc;
+        hdr->debug_log       = S5_LOG_ENABLED() ? 1u : 0u;
         net_dmb();
         hdr->magic           = S5_NET_SHM_MAGIC;
         hdr->rtos_enabled    = 1u;
@@ -1071,7 +1072,7 @@ uint16_t s5_net_udp_get_port(int32_t udp_id) {
 
 int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
-    if (!req || req->mode > S5_NET_WIFI_MODE_SCAN) return S5_NET_ERR_INVAL;
+    if (!req || req->mode > S5_NET_WIFI_MODE_STA_PS) return S5_NET_ERR_INVAL;
     if (req->mode == S5_NET_WIFI_MODE_AP ||
         req->mode == S5_NET_WIFI_MODE_STA ||
         req->mode == S5_NET_WIFI_MODE_SCAN) {
@@ -1552,6 +1553,25 @@ static void net_notify_and_clear_slots(int8_t bt_err, int clear_bt_listeners) {
     }
 }
 
+static void net_ingest_debug_log(const uint8_t *data, uint16_t len, int do_flush) {
+    if (!data || len == 0u || !S5_LOG_ENABLED()) return;
+    uint32_t off = 0u;
+    while (off < (uint32_t)len) {
+        char chunk[241];
+        uint32_t n = (uint32_t)len - off;
+        if (n > 240u) n = 240u;
+        for (uint32_t k = 0u; k < n; ++k) {
+            uint8_t c = data[off + k];
+            chunk[k] = (c == 0u) ? ' ' : (char)c;
+        }
+        chunk[n] = '\0';
+        s5_log_str(chunk);
+        off += n;
+    }
+    if (do_flush)
+        S5_LOG_FLUSH();
+}
+
 int s5_net_poll(void) {
     /* Strict zero-overhead early exit when disabled */
     if (!s_net.enabled) return 0;
@@ -1563,6 +1583,13 @@ int s5_net_poll(void) {
         return 0;
     }
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+
+    /* Mirror RTOS Debug Log toggle into SHM only on change (1B compare, 0 overhead) */
+    uint8_t want_dbg = S5_LOG_ENABLED() ? 1u : 0u;
+    if (hdr->debug_log != want_dbg) {
+        hdr->debug_log = want_dbg;
+        net_dmb();
+    }
 
     /* Cold-boot handoff & bounded retry / crash recovery:
      *   - Before "C3LD" appears: NEVER send premature 0xC003 ICC_ENABLE kicks.
@@ -1963,6 +1990,8 @@ int s5_net_poll(void) {
                 s_net.wifi_scan_cb(s_net.wifi_scan_ctx,
                                    (const S5NetWifiScanResult *)(const void *)rx_tmp);
             }
+        } else if (fh.type == S5_NET_MSG_DEBUG_LOG && fh.len > 0u) {
+            net_ingest_debug_log(rx_tmp, fh.len, (fh.handle != 0) ? 1 : 0);
         }
     }
     /* Deliver periodic tick ONLY to currently active TCP/UDP sockets (0 overhead when idle;

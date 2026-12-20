@@ -21,11 +21,13 @@
 #define __NR_close        6
 #define __NR_unlink       10
 #define __NR_execve       11
+#define __NR_lseek        19
 #define __NR_getpid       20
 #define __NR_kill         37
 #define __NR_mkdir        39
 #define __NR_ioctl        54
 #define __NR_munmap       91
+#define __NR_syslog       103
 #define __NR_wait4        114
 #define __NR_nanosleep    162
 #define __NR_poll         168
@@ -57,6 +59,9 @@
 #define O_NONBLOCK        0x800
 #define O_CLOEXEC         0x80000
 #define O_SYNC            0x101000
+#define SEEK_SET          0
+#define SEEK_END          2
+#define SYSLOG_ACTION_READ_ALL 3
 #define SIGKILL           9
 #define SIGTERM           15
 #define SIGCHLD           17
@@ -95,6 +100,7 @@
 #define TCP_USER_TIMEOUT  18
 #define MSG_DONTWAIT      0x0040
 #define MSG_NOSIGNAL      0x4000
+#define MSG_MORE          0x8000
 
 #define POLLIN            0x0001
 #define POLLOUT           0x0004
@@ -209,6 +215,8 @@ static inline int32_t sys_wait4(int32_t pid, int32_t *status, int32_t opts, void
 }
 static inline int32_t sys_open(const char *path, int flags, int mode) { return sys3(__NR_open, (int32_t)(uintptr_t)path, flags, mode); }
 static inline int32_t sys_close(int fd) { return sys1(__NR_close, fd); }
+static inline int32_t sys_lseek(int fd, int32_t off, int whence) { return sys3(__NR_lseek, fd, off, whence); }
+static inline int32_t sys_syslog(int type, char *buf, int len) { return sys3(__NR_syslog, type, (int32_t)(uintptr_t)buf, len); }
 static inline int32_t sys_unlink(const char *path) { return sys1(__NR_unlink, (int32_t)(uintptr_t)path); }
 static inline int32_t sys_getpid(void) { return sys1(__NR_getpid, 0); }
 static inline int32_t sys_mkdir(const char *path, int mode) { return sys2(__NR_mkdir, (int32_t)(uintptr_t)path, mode); }
