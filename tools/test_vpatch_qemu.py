@@ -7,7 +7,7 @@ Proves against real decrypted stock MC801 V2.90 03_program.bin + 05_postboot1.bi
      11/11 core anchors, 13/13 0x067E6DD8 format-table direct writes (Low-VA & High-VA, 0 hook on
      0x067E6DA4!), 6/6 clean chained hooks, table pointers untouched, 0x08A68654 next table untouched,
      100% stock 8-bit & 10-bit modes preserved, ALL 6 VBV2 slots stay stock 182400, rcp_prof/rc12
-     pass through 100% stock ROM pointers, and A:\\VPAT.LOG readback verified.
+     pass through 100% stock ROM pointers, and unified A:\\S5_DK.LOG readback verified.
   2. Full Native Stock Execution for ALL 17 NTSC Unlocked Modes under default 200M + unlimited time
      (including real stock 30-min 0x707 -> 0x57E3F branch of 0x06826102).
   3. [CRITICAL #2] ALL 6 Pre-Whitelist Stock Hardware/Mode Safety Guards (0x06462892..0x06462960)
@@ -31,7 +31,7 @@ Proves against real decrypted stock MC801 V2.90 03_program.bin + 05_postboot1.bi
   8. MP4 / Non-MOV Boot Safety: skips live 0x08A6836C safely without corrupting MP4.
   9. Core Firmware Anchor Mismatch Guard: aborts with 0 hooks, 0 RAM writes, err=ANCHOR.
  10. [HIGH #1] Partial Hook Install Failure Rollback: hook #6 failure rolls back hooks #1..#5 cleanly
-     with s_core_valid cleared BEFORE deinit (0 RAM writes), A:\\VPAT.LOG reports anc=11/11 hk=0/6
+     with s_core_valid cleared BEFORE deinit (0 RAM writes), unified A:\\S5_DK.LOG reports anc=11/11 hk=0/6
      err=HOOK, and UI status reports "Hook挂接失败(已回滚)" (never "锚点异常 11/11").
  11. [CODEX HIGH #3] Persistent Write-Once Tables @ 0x07201000 (Core S5_APP_STATE_ADDR upper 4 KiB):
      Boosted rcp_prof()/rcp_rc12() pointers live outside plugin arena; real s5_plugin_unload()
@@ -335,6 +335,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_a = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -427,13 +428,14 @@ def main() -> None:
                 if has_crop:
                     assert (q | 0x8000) in live_vis, f"Crop pair missing for {label}"
 
-            # Normal-boot VPAT.LOG is deferred off s5_devkit_main() onto s5_sched -> pump 1 heartbeat!
-            assert "A:\\VPAT.LOG" not in vsd_a, "Normal-boot VPAT.LOG must be deferred off s5_devkit_main()!"
+            # Normal-boot unified S5_DK.LOG is deferred off s5_devkit_main() onto s5_sched -> pump 1 heartbeat!
+            assert "A:\\VPAT.LOG" not in vsd_a and "A:\\S5_DK.LOG" not in vsd_a, "Normal-boot log must be deferred off s5_devkit_main()!"
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
-            log_a = vsd_a.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
-            assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_a, f"Bad VPAT.LOG: {log_a!r}"
-            assert "live=NTSC(63) br=200M vbv2=182400 fmtA9=03FC og=1 ai=1" in log_a, f"Bad VPAT.LOG body: {log_a!r}"
-            print("[PASS] QEMU Test 1 (Default 200M Stock Passthrough + Instant Sync 34->63 + 13/13 Fmt + 6/6 Hooks + VPAT.LOG): PASS!")
+            assert "A:\\VPAT.LOG" not in vsd_a, "VPAT.LOG must be unified into A:\\S5_DK.LOG!"
+            log_a = vsd_a.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
+            assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_a, f"Bad unified S5_DK.LOG: {log_a!r}"
+            assert "live=NTSC(63) br=200M vbv2=182400 fmtA9=03FC og=1 ai=1" in log_a, f"Bad unified S5_DK.LOG body: {log_a!r}"
+            print("[PASS] QEMU Test 1 (Default 200M Stock Passthrough + Instant Sync 34->63 + 13/13 Fmt + 6/6 Hooks + unified S5_DK.LOG): PASS!")
 
             # Test 2: Full Native Stock Execution for ALL 16 NTSC Unlocked Modes under Default 200M + Unlimited Time
             vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
@@ -706,18 +708,18 @@ def main() -> None:
             assert len(read_menu_entries(g)) == 63
             assert all(ru32(g, va) == 0x03FC for va in FMT_PATCH_ADDRS_ALL)
 
-            # Row 6: Refresh Action
-            for _ in range(3):
+            # Row 7: Refresh Action
+            for _ in range(4):
                 key(K_DOWN); key(0x00)
-            vsd_a.pop("A:\\VPAT.LOG", None)
+            vsd_a.pop("A:\\S5_DK.LOG", None)
             key(K_CENTER); key(0x00)
-            assert "A:\\VPAT.LOG" in vsd_a
-            log_ref = vsd_a["A:\\VPAT.LOG"].decode("ascii", errors="replace")
-            assert "br=265M vbv2=258905" in log_ref, f"Bad refreshed VPAT.LOG: {log_ref!r}"
+            assert "A:\\VPAT.LOG" not in vsd_a and "A:\\S5_DK.LOG" in vsd_a
+            log_ref = vsd_a["A:\\S5_DK.LOG"].decode("ascii", errors="replace")
+            assert "br=265M vbv2=258905" in log_ref, f"Bad refreshed unified S5_DK.LOG: {log_ref!r}"
 
-            # Close & persist KV under "v_patch" namespace!
+            # Close & persist KV under "v_patch" namespace (A/B ping-pong from pre-seeded Slot A -> Slot B)!
             key(0x2000)
-            assert "A:\\S5_UD_A.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_B.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_B.BIN"]
 
             # Full PAL Support + Strict NTSC/PAL Isolation (at 265M -> PAL clamped to 210M!)
             g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")
@@ -762,6 +764,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_b = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -772,7 +775,7 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
-            log_b = vsd_b.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_b = vsd_b.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=6/6 fmt=13/13" in log_b and "live=SKIP(0)" in log_b, f"Bad MP4 log: {log_b!r}"
             assert ru16(g, 0x08A6845C) == 0x00FC and ru16(g, 0x08A6846C) == 0x00FD
 
@@ -788,6 +791,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_c = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -797,7 +801,7 @@ def main() -> None:
             g.wmem(0x066B493A, struct.pack("<H", 0xDEAD))
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            log_c = vsd_c.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_c = vsd_c.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=10/11 hk=0/6 fmt=0/13 err=ANCHOR" in log_c, f"Bad mismatch log: {log_c!r}"
             for va, exp_b in hook_sites.items():
                 assert g.rmem(va, 4) == exp_b
@@ -810,6 +814,7 @@ def main() -> None:
         # ----------------------------------------------------------------------
         vsd_d = {
             "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\S5_UD_A.BIN": vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
             "A:\\MODS\\v_patch.s5p": vpatch_bytes,
         }
@@ -827,7 +832,7 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
-            log_d = vsd_d.get("A:\\VPAT.LOG", b"").decode("ascii", errors="replace")
+            log_d = vsd_d.get("A:\\S5_DK.LOG", b"").decode("ascii", errors="replace")
             assert "VPAT anc=11/11 hk=0/6 fmt=0/13 err=HOOK" in log_d, f"Bad hook-rollback log: {log_d!r}"
 
             # Verify hooks #1..#5 were ALL cleanly rolled back to exact stock bytes!
@@ -838,13 +843,13 @@ def main() -> None:
             assert all(ru32(g, va) == 182400 for va in VBV2_ADDRS)
             assert len(read_menu_entries(g)) == 34
 
-            # Verify UI status item (item_id=6, index 5) reports Hook failure (NEVER "锚点异常 11/11"!)
+            # Verify UI status item (item_id=6, index 6) reports Hook failure (NEVER "锚点异常 11/11"!)
             status_buf_va = 0x0A003200
             active_out_va = 0x0A003280
             g.wmem(status_buf_va, b"\x00" * 64)
             vq.run_thumb(
                 g, fmt_item_fn & ~1, 0x0A002FF0, {RET_TRAP}, h,
-                r0=5, r1=status_buf_va, r2=64, r3=active_out_va, lr=RET_TRAP,
+                r0=6, r1=status_buf_va, r2=64, r3=active_out_va, lr=RET_TRAP,
             )
             st_text = read_cstr(g, status_buf_va, 64)
             assert "Hook挂接失败" in st_text and "锚点异常" not in st_text, (
@@ -970,7 +975,445 @@ def main() -> None:
             assert g.rmem(VP_PERSIST_TBL_VA, VP_PERSIST_TBL_SIZE) == persist_snap, "Persistent table mutated on hot-reload!"
             print("[PASS] QEMU Test 11 (Hot-Unload Arena Wipe + 0x06547C8C Pointer Survival + Hot-Reload Zero-Mutation): PASS!")
 
-    print(f"[DONE] ALL 12/12 FUSED v_patch.s5p QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
+        # =====================================================================
+        # TEST 12-14: 3K Open Gate (48p / 59.94p NTSC + 50p PAL) Full Live
+        #             Cortex-A7 Stub Execution, PB3/PB1 Self-Heal & Teardown
+        # =====================================================================
+        OG3K_DETOUR_SITES = [
+            0x0649F870, 0x0649E096, 0x0653D240, 0x0653DB7C, 0x0653D6D0,
+            0x0656E026, 0x066DF866, 0x06794EB0, 0x0653D644, 0x0656E02C,
+            0x066DF8E6, 0x0653D232, 0x0653D5E8, 0x0653D2AE, 0x0653D95E,
+            0x0656E05E, 0x066DF93E, 0x06794F36, 0x077C1820, 0x077C20E4,
+        ]
+        OG3K_LV_HOOK_VA = 0x0679FA9A
+        OG3K_PERSIST_VA = 0x07201700
+        OG3K_DIR1_VA    = 0x07201740
+        OG3K_TG48_VA    = 0x07201A80
+        OG3K_T4_ADDRS   = {
+            "og48": (0x074DC4C6, "3840x2160(16:9),47.95p", "2880x1920(3:2),48.00p"),
+            "og60": (0x074DBFFA, "4096x2160(17:9),59.94p", "2880x1920(3:2),59.94p"),
+            "og50": (0x074DC1F0, "4096x2160(17:9),50.00p", "2880x1920(3:2),50.00p"),
+        }
+
+        def read_utf16_ascii(gdb: vq.GDB, va: int, max_chars: int = 24) -> str:
+            raw = gdb.rmem(va, max_chars * 2)
+            out = []
+            for i in range(max_chars):
+                ch = struct.unpack_from("<H", raw, i * 2)[0]
+                if ch == 0:
+                    break
+                out.append(chr(ch))
+            return "".join(out)
+
+        vsd_f = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+        }
+        with vq.QemuBox(qemu_bin, "3G", qemu_loads, td_path / "run_og3k") as qb:
+            g, h, _ = setup_box(qb, vsd_f)
+            clear_all_hw_guard_flags(g)
+            for stop_va in (
+                0x0679FA9E, 0x0653D244, 0x0653DB80, 0x0653D6D4,
+                0x0653D64C, 0x0653D23E, 0x0653D5EC, 0x0653D2B2, 0x0653D962,
+                0x0656E02A, 0x0656E030, 0x0656E062,
+                0x066DF86A, 0x066DF8EA, 0x066DF942,
+                0x06794EB8, 0x06794F3A, 0x077C1828, 0x077C20E8,
+            ):
+                g.bp(stop_va)
+
+            # Snapshot ALL stock 3K Open Gate bytes before plugin loads
+            og3k_stock_detours = {va: g.rmem(va, 4) for va in OG3K_DETOUR_SITES}
+            og3k_stock_lv      = g.rmem(OG3K_LV_HOOK_VA, 4)
+            og3k_stock_pb3_fps = g.rmem(0x078945EE, 2)
+            og3k_stock_admit   = g.rmem(0x066B7898, 10)
+            og3k_stock_dir1    = g.rmem(0x06FB0778, 8)
+            og3k_stock_tg48e   = g.rmem(0x06FC0488, 12)
+            og3k_stock_tg50    = (ru32(g, 0x06FBA4B4), ru32(g, 0x06FBA4B8), ru32(g, 0x06FBA36C), ru32(g, 0x06FBA390))
+            og3k_stock_fc0360  = struct.unpack("<H", g.rmem(0x06FC0360, 2))[0]
+            og3k_stock_fmt9d   = ru32(g, 0x067E7044)
+            og3k_stock_desc48  = g.rmem(0x06A09150, 0x44)
+            og3k_stock_desc60  = g.rmem(0x06A08840, 0x44)
+            og3k_stock_desc50  = g.rmem(0x06A088B4, 0x44)
+            og3k_stock_t4      = {k: read_utf16_ascii(g, v[0]) for k, v in OG3K_T4_ADDRS.items()}
+            for k, (_, exp_stk, _) in OG3K_T4_ADDRS.items():
+                assert og3k_stock_t4[k] == exp_stk, f"Stock T4[{k}] mismatch: {og3k_stock_t4[k]!r}"
+
+            # Boot NTSC MOV + v_patch.s5p (default 3K OG = OFF -> ZERO 3K OG bytes touched!)
+            g.wmem(ADDR_ACTIVE_FMT, b"\x06")
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+            g.wmem(ADDR_OSD_MOVIE_REC, b"\x00")
+            vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+
+            for va, exp_b in og3k_stock_detours.items():
+                assert g.rmem(va, 4) == exp_b, f"Detour @ 0x{va:08X} touched while 3K OG is OFF!"
+            assert g.rmem(OG3K_LV_HOOK_VA, 4) == og3k_stock_lv
+            assert g.rmem(0x078945EE, 2) == og3k_stock_pb3_fps
+            assert g.rmem(0x066B7898, 10) == og3k_stock_admit
+            assert ru32(g, 0x067E7044) == 0x03FA
+
+            def send_key_f(k: int) -> None:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, k)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+
+            # Open Luminol UI, navigate to Row 4 (item_id=8 "解锁 3K OpenGate"), cycle 3x -> VP_OG3K_ALL (3)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key_f(0x00)
+            for _ in range(4):
+                send_key_f(K_DOWN); send_key_f(0x00)
+            for _ in range(3):
+                send_key_f(K_CENTER); send_key_f(0x00)
+            send_key_f(0x2000)  # close UI
+
+            # Verify NTSC live menu expanded 63 -> 65 with strict (0x009D, 0x809D) pair!
+            live_ntsc_3k = [q for q, _ in read_menu_entries(g)]
+            assert len(live_ntsc_3k) == 65, f"Expected 65 NTSC entries with 3K OG 48p, got {len(live_ntsc_3k)}"
+            assert 0x009D in live_ntsc_3k and 0x809D in live_ntsc_3k, "0x009D/0x809D pair missing!"
+
+            # Verify stock FN_QID_SANITIZE(0x009D), FN_QID_TO_FORMAT(0x009D), FN_MENU_QID_ALLOWED(0x009D/0x809D)
+            g.wmem(ADDR_ACTIVE_FMT, b"\x06")
+            g.wmem(ADDR_CFG_SHADOW_MOV_QID, struct.pack("<H", 0x009D))
+            _, san_9d = vq.run_thumb(g, FN_QID_SANITIZE, 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+            assert san_9d == 0x009D, f"FN_QID_SANITIZE(0x009D) failed: got 0x{san_9d:04X}"
+            _, fmt_9d = vq.run_thumb(g, FN_QID_TO_FORMAT, 0x0A002FF0, {RET_TRAP}, h, r0=0x009D, lr=RET_TRAP)
+            assert fmt_9d == 6, f"FN_QID_TO_FORMAT(0x009D) expected 6, got {fmt_9d}"
+            _, allow_9d = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=0x009D, lr=RET_TRAP)
+            _, allow_809d = vq.run_thumb(g, FN_MENU_QID_ALLOWED, 0x0A002FF0, {RET_TRAP}, h, r0=0x809D, lr=RET_TRAP)
+            assert allow_9d == 1 and allow_809d == 1, f"0x009D/0x809D allow failed: {allow_9d}/{allow_809d}"
+
+            # Verify persistent DIR1 + TG48 tables @ 0x07201700
+            assert ru32(g, OG3K_PERSIST_VA) == 0x33474F56, "VpOg3kPersistTables magic mismatch!"
+            assert ru32(g, 0x06FB0778) == OG3K_DIR1_VA and ru32(g, 0x06FB077C) == 41
+            assert struct.unpack("<5I", g.rmem(OG3K_DIR1_VA + 39 * 20, 20)) == (0x62, 0x11, 0x22, 48, 0x08AABE9F)
+            assert struct.unpack("<5I", g.rmem(OG3K_DIR1_VA + 40 * 20, 20)) == (0x92, 0x11, 0x42, 48, 0x08AABF65)
+            assert ru32(g, 0x06FC0488) == 7 and ru32(g, 0x06FC0490) == OG3K_TG48_VA + 0x290
+            assert ru32(g, OG3K_TG48_VA + 0x150) == 48 and ru32(g, OG3K_TG48_VA + 0x174) == 1350
+            assert ru32(g, OG3K_TG48_VA + 0x298) == 0x02710271 and ru32(g, OG3K_TG48_VA + 0x29C) == 2700
+            assert ru32(g, OG3K_TG48_VA + 0x2B0) == OG3K_TG48_VA
+            # Verify encoder descriptors & PB3 & PB1 T4 strings for NTSC (48p + 60p applied, PAL 50p untouched!)
+            assert (ru32(g, 0x06A09150), ru32(g, 0x06A09154), ru32(g, 0x06A09190)) == (2880, 1920, 10800)
+            assert (ru32(g, 0x06A08840), ru32(g, 0x06A08844), ru32(g, 0x06A08880)) == (2880, 1920, 10800)
+            assert (ru32(g, 0x06A088B4), ru32(g, 0x06A088B8)) == (4096, 2160)  # PAL 50p still stock in NTSC!
+            assert struct.unpack("<H", g.rmem(0x06FC0360, 2))[0] == 5994       # 5994 still stock in NTSC!
+            assert struct.unpack("<H", g.rmem(0x078945EE, 2))[0] == 0x2001     # PB3 FPS admit active!
+            assert read_utf16_ascii(g, 0x074DC4C6) == "2880x1920(3:2),48.00p"
+            assert read_utf16_ascii(g, 0x074DBFFA) == "2880x1920(3:2),59.94p"
+            assert read_utf16_ascii(g, 0x074DC1F0) == "4096x2160(17:9),50.00p"
+
+            # Helper to execute ANY mid-function detour site LIVE on Cortex-A7 and check regs + APSR NZCV!
+            def run_detour(entry_va: int, stop_va: int, regs: dict[int, int],
+                           cpsr_nzcv: int = 0xA0000000, sp: int = 0x0A002FC0, lr: int = RET_TRAP) -> dict[int, int]:
+                cpsr_init = (cpsr_nzcv & 0xF0000000) | 0x33  # Supervisor + Thumb
+                g.wreg(25, cpsr_init)
+                for r in range(13):
+                    g.wreg(r, regs.get(r, 0x11110000 + r))
+                g.wreg(13, sp)
+                g.wreg(14, lr | 1)
+                g.wreg(15, entry_va & ~1)
+                for _ in range(500):
+                    g.cont()
+                    cur = g.rreg(15) & ~1
+                    if cur == (stop_va & ~1):
+                        out = {r: g.rreg(r) for r in range(15)}
+                        out[25] = g.rreg(25)
+                        return out
+                    if cur in h:
+                        h[cur](g)
+                    else:
+                        raise AssertionError(f"Unexpected stop 0x{cur:08X} running detour 0x{entry_va:08X} -> 0x{stop_va:08X}")
+                raise AssertionError(f"Timeout running detour 0x{entry_va:08X}")
+
+            def set_active_mov_qid(qid: int) -> None:
+                g.wmem(ADDR_HDMI_RAW_EN, b"\x00")
+                g.wmem(ADDR_ACTIVE_FMT, b"\x06")
+                g.wmem(ADDR_ACTIVE_MOV_QID, struct.pack("<H", qid))
+
+            # --- LIVE CORTEX-A7 EXECUTION OF ALL 21 HOOKS FOR 0x009D (48p), 0x008B (60p), 0x00A1 (stock) ---
+            # 1. hook_lut @ 0x0649F870 (index 0x2C -> stock 0x12, 3K OG -> 0x07)
+            for qid, exp_lut in [(0x009D, 0x07), (0x008B, 0x07), (0x00A1, 0x12)]:
+                set_active_mov_qid(qid)
+                res = run_detour(0x0649F870, RET_TRAP, {0: 0x2C})
+                assert res[0] == exp_lut, f"hook_lut(qid=0x{qid:04X}): got 0x{res[0]:X}, expected 0x{exp_lut:X}"
+
+            # 2. hook_w2 @ 0x0649E096 (ldr r0,[r1,r0]; pop {r3,r4,r5,pc})
+            w2_buf = 0x0A003400
+            for qid, in_w2, exp_w2 in [
+                (0x009D, 0x22, 0x2E), (0x009D, 0x42, 0x2E), (0x009D, 0x20, 0x20),
+                (0x008B, 0x20, 0x2C), (0x008B, 0x40, 0x2C), (0x008B, 0x22, 0x22),
+                (0x00A1, 0x22, 0x22), (0x00A1, 0x20, 0x20),
+            ]:
+                set_active_mov_qid(qid)
+                g.wmem(w2_buf, struct.pack("<I", in_w2))
+                sp_w2 = 0x0A002FB0
+                g.wmem(sp_w2, struct.pack("<4I", 0x33, 0x44, 0x55, RET_TRAP | 1))
+                res = run_detour(0x0649E096, RET_TRAP, {0: 0, 1: w2_buf}, sp=sp_w2)
+                assert res[0] == exp_w2, f"hook_w2(qid=0x{qid:04X}, w2=0x{in_w2:02X}): got 0x{res[0]:02X}, exp 0x{exp_w2:02X}"
+
+            # 3. hook_lv @ 0x0679FA9A (inline hook -> stop at 0x0679FA9E right after trampoline prologue,
+            #    inspect r1, then return through pushed lr so vp_cb_leave() completes cleanly!)
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1000))
+            for qid, in_asp, exp_asp in [
+                (0x009D, 0x00090010, 0x00020003), (0x008B, 0x00870100, 0x00020003),
+                (0x00A1, 0x00090010, 0x00090010),
+            ]:
+                set_active_mov_qid(qid)
+                res = run_detour(OG3K_LV_HOOK_VA, 0x0679FA9E, {0: 0x0A003500, 1: in_asp, 2: 0})
+                assert res[1] == exp_asp, f"hook_lv(qid=0x{qid:04X}): got 0x{res[1]:08X}, exp 0x{exp_asp:08X}"
+                # Emulate stock epilogue pop {r4-r8, pc} so vp_hook_lv_aspect executes vp_cb_leave()!
+                sp_lv = res[13]
+                saved_regs = struct.unpack("<6I", g.rmem(sp_lv, 24))
+                for idx, reg_n in enumerate((4, 5, 6, 7, 8)):
+                    g.wreg(reg_n, saved_regs[idx])
+                g.wreg(13, sp_lv + 24)
+                g.wreg(0, 0)
+                g.wreg(15, saved_regs[5] & ~1)
+                for _ in range(50):
+                    g.cont()
+                    if (g.rreg(15) & ~1) == RET_TRAP:
+                        break
+                assert (g.rreg(15) & ~1) == RET_TRAP, "hook_lv did not return cleanly via vp_cb_leave!"
+
+            # 4-6. crop1 (0x0653D240), crop2 (0x0653DB7C), crop3 (0x0653D6D0)
+            crop_src = 0x0A003600
+            crop_dst = 0x0A003800
+            for qid, sw, sh, ew, eh in [
+                (0x009D, 3984, 2240, 6000, 4000), (0x008B, 4128, 2176, 6000, 4000),
+                (0x00A1, 3984, 2240, 3984, 2240),
+            ]:
+                set_active_mov_qid(qid)
+                g.wmem(crop_src + 0x118, struct.pack("<2I", sw, sh))
+                r1 = run_detour(0x0653D240, 0x0653D244, {5: crop_src})
+                assert (r1[0], r1[1]) == (ew, eh), f"crop1(0x{qid:04X}): {(r1[0], r1[1])}"
+                r2 = run_detour(0x0653DB7C, 0x0653DB80, {0: crop_src})
+                assert (r2[1], r2[0]) == (ew, eh), f"crop2(0x{qid:04X}): {(r2[1], r2[0])}"
+                r3 = run_detour(0x0653D6D0, 0x0653D6D4, {0: sw, 1: sh, 5: crop_dst})
+                assert struct.unpack("<2I", g.rmem(crop_dst, 8)) == (ew, eh), f"crop3(0x{qid:04X})"
+
+            # 7-11. ff3k_crop, c4k_crop, c4k_crop_h (APSR), c4k_w2ae (APSR), c4k_lvh
+            for qid, e_r1, e_r0 in [(0x009D, 6000, 4000), (0x00A1, 3984, 2240)]:
+                set_active_mov_qid(qid)
+                r = run_detour(0x0653D644, 0x0653D64C, {})
+                assert (r[1], r[0]) == (e_r1, e_r0)
+            for qid, ew, eh, ec_h, ew2, elv in [
+                (0x008B, 6000, 4000, 4000, 2880, 777),
+                (0x00A1, 4128, 2176, 3168, 4096, 1088),
+            ]:
+                set_active_mov_qid(qid)
+                run_detour(0x0653D232, 0x0653D23E, {4: crop_dst})
+                assert struct.unpack("<2I", g.rmem(crop_dst, 8)) == (ew, eh)
+                rh = run_detour(0x0653D5E8, 0x0653D5EC, {}, cpsr_nzcv=0x60000000)
+                assert rh[2] == ec_h and (rh[25] & 0xF0000000) == 0x60000000
+                rw = run_detour(0x0653D2AE, 0x0653D2B2, {}, cpsr_nzcv=0x90000000)
+                assert rw[6] == ew2 and (rw[25] & 0xF0000000) == 0x90000000
+                rl = run_detour(0x0653D95E, 0x0653D962, {7: 777})
+                assert rl[4] == elv
+
+            # 12-21. S3, S4, SEL, VCL (PB3!) width/height + APSR preservation
+            for qid, e_h, e_u_w, e_c_w, e_s4, e_s11, e_v2, e_v6, e_vc1 in [
+                (0x009D, 1920, 2880, 4096, 2880, 1920,  960, 1440, 4096),
+                (0x008B, 1920, 3840, 2880, 3840, 1920,  960, 1920, 2880),
+                (0x00A1, 2160, 3840, 4096, 3840, 2160, 1080, 1920, 4096),
+            ]:
+                set_active_mov_qid(qid)
+                r = run_detour(0x0656E026, 0x0656E02A, {}, cpsr_nzcv=0x50000000)
+                assert r[7] == e_h and (r[25] & 0xF0000000) == 0x50000000
+                r = run_detour(0x0656E02C, 0x0656E030, {}, cpsr_nzcv=0xA0000000)
+                assert r[0] == e_u_w and (r[25] & 0xF0000000) == 0xA0000000
+                r = run_detour(0x0656E05E, 0x0656E062, {}, cpsr_nzcv=0xC0000000)
+                assert r[0] == e_c_w and (r[25] & 0xF0000000) == 0xC0000000
+                r = run_detour(0x066DF866, 0x066DF86A, {}, cpsr_nzcv=0x30000000)
+                assert r[10] == e_h and (r[25] & 0xF0000000) == 0x30000000
+                r = run_detour(0x066DF8E6, 0x066DF8EA, {}, cpsr_nzcv=0x70000000)
+                assert r[0] == e_u_w and (r[25] & 0xF0000000) == 0x70000000
+                r = run_detour(0x066DF93E, 0x066DF942, {}, cpsr_nzcv=0xB0000000)
+                assert r[0] == e_c_w and (r[25] & 0xF0000000) == 0xB0000000
+                r = run_detour(0x06794EB0, 0x06794EB8, {}, cpsr_nzcv=0x40000000)
+                assert (r[4], r[11]) == (e_s4, e_s11) and (r[25] & 0xF0000000) == 0x40000000
+                r = run_detour(0x06794F36, 0x06794F3A, {}, cpsr_nzcv=0x80000000)
+                assert r[4] == e_c_w and (r[25] & 0xF0000000) == 0x80000000
+                r = run_detour(0x077C1820, 0x077C1828, {}, cpsr_nzcv=0x60000000)
+                assert (r[2], r[6]) == (e_v2, e_v6) and (r[25] & 0xF0000000) == 0x60000000
+                r = run_detour(0x077C20E4, 0x077C20E8, {}, cpsr_nzcv=0xE0000000)
+                assert r[1] == e_vc1 and (r[25] & 0xF0000000) == 0xE0000000
+            print("[PASS] QEMU Test 12 (3K Open Gate NTSC 48p+60p: All 21 Live Hooks/Stubs + APSR + DIR1/TG48 + T4 + PB3): PASS!")
+
+            # --- TEST 13: PAL 50.00p Dynamic Switch + PB3/PB1 Reload Self-Heal + Recording Lock ---
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")
+            vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
+            # NTSC 48p/60p cleanly restored; PAL 50p active!
+            assert g.rmem(0x066B7898, 10) == og3k_stock_admit, "NTSC FPS admit not restored on PAL switch!"
+            assert g.rmem(0x06FB0778, 8) == og3k_stock_dir1, "DIR1 ptr not restored on PAL switch!"
+            assert g.rmem(0x06FC0488, 12) == og3k_stock_tg48e, "TG48 entry not restored on PAL switch!"
+            assert g.rmem(0x078945EE, 2) == og3k_stock_pb3_fps, "PB3 FPS admit not restored on PAL switch!"
+            assert (ru32(g, 0x06FBA4B4), ru32(g, 0x06FBA4B8), ru32(g, 0x06FBA36C), ru32(g, 0x06FBA390)) == (0x021C021C, 3000, 50, 1500)
+            assert struct.unpack("<H", g.rmem(0x06FC0360, 2))[0] == 5000
+            assert (ru32(g, 0x06A088B4), ru32(g, 0x06A088B8), ru32(g, 0x06A088F4)) == (2880, 1920, 10800)
+            assert read_utf16_ascii(g, 0x074DC4C6) == "3840x2160(16:9),47.95p"
+            assert read_utf16_ascii(g, 0x074DBFFA) == "4096x2160(17:9),59.94p"
+            assert read_utf16_ascii(g, 0x074DC1F0) == "2880x1920(3:2),50.00p"
+            # Live Cortex-A7 execution for PAL 50.00p (QID 0x008C)
+            set_active_mov_qid(0x008C)
+            assert run_detour(0x0649F870, RET_TRAP, {0: 0x2C})[0] == 0x07
+            for in_w2, exp_w2 in [(0x21, 0x2D), (0x41, 0x2D), (0x20, 0x20)]:
+                g.wmem(w2_buf, struct.pack("<I", in_w2))
+                sp_w2 = 0x0A002FB0
+                g.wmem(sp_w2, struct.pack("<4I", 0, 0, 0, RET_TRAP | 1))
+                assert run_detour(0x0649E096, RET_TRAP, {0: 0, 1: w2_buf}, sp=sp_w2)[0] == exp_w2
+            r_v = run_detour(0x077C1820, 0x077C1828, {}, cpsr_nzcv=0x60000000)
+            assert (r_v[2], r_v[6]) == (960, 1920)
+            assert run_detour(0x077C20E4, 0x077C20E8, {}, cpsr_nzcv=0xE0000000)[1] == 2880
+
+            # Simulate 07_postboot3 + 05_postboot1 DMA reload overwriting back to stock, then tick s5_sched!
+            g.wmem(0x077C1820, og3k_stock_detours[0x077C1820])
+            g.wmem(0x077C20E4, og3k_stock_detours[0x077C20E4])
+            g.wmem(0x074DC1F0, "4096x2160(17:9),50.00p\x00".encode("utf-16-le"))
+            # Advance real 1 ms SYSTIM counter (0x08AB6394) by +600 ms so 500 ms heal timer fires!
+            cur_ms = ru32(g, 0x08AB6394)
+            g.wmem(0x08AB6394, struct.pack("<I", (cur_ms + 600) & 0xFFFFFFFF))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            g.wmem(0x08AB6394, struct.pack("<I", (cur_ms + 1200) & 0xFFFFFFFF))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert g.rmem(0x077C1820, 4) != og3k_stock_detours[0x077C1820], "PB3 0x077C1820 did not self-heal!"
+            assert g.rmem(0x077C20E4, 4) != og3k_stock_detours[0x077C20E4], "PB3 0x077C20E4 did not self-heal!"
+            assert read_utf16_ascii(g, 0x074DC1F0) == "2880x1920(3:2),50.00p", "PB1 T4 did not self-heal!"
+
+            # Recording lock: toggling Row 4 while 0x0B3939D8==1 must be blocked!
+            g.wmem(ADDR_OSD_MOVIE_REC, b"\x01")
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key_f(0x00)
+            send_key_f(K_CENTER); send_key_f(0x00)
+            send_key_f(0x2000)
+            assert struct.unpack("<H", g.rmem(0x06FC0360, 2))[0] == 5000, "3K OG mutated while recording!"
+            g.wmem(ADDR_OSD_MOVIE_REC, b"\x00")
+            print("[PASS] QEMU Test 13 (PAL 50.00p Dynamic Switch + PB3/PB1 Reload Self-Heal + Recording Lock): PASS!")
+
+            # --- TEST 14: Hot-Unload 100% Byte-for-Byte Stock Restoration + Persistent 0x07201700 Survival ---
+            og3k_persist_snap = g.rmem(OG3K_PERSIST_VA, 0x680)
+            name_va = 0x0A003100
+            g.wmem(name_va, b"v_patch.s5p\x00")
+            _, ul_rc = vq.run_thumb(g, unload_fn & ~1, 0x0A002FF0, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
+            assert ul_rc == 0, f"s5_plugin_unload failed with 3K OG active: rc={ul_rc}"
+            for va, exp_b in og3k_stock_detours.items():
+                assert g.rmem(va, 4) == exp_b, f"Detour @ 0x{va:08X} not restored on unload!"
+            assert g.rmem(OG3K_LV_HOOK_VA, 4) == og3k_stock_lv, "hook_lv not restored on unload!"
+            assert g.rmem(0x078945EE, 2) == og3k_stock_pb3_fps, "PB3 FPS admit not restored on unload!"
+            assert g.rmem(0x066B7898, 10) == og3k_stock_admit
+            assert g.rmem(0x06FB0778, 8) == og3k_stock_dir1
+            assert g.rmem(0x06FC0488, 12) == og3k_stock_tg48e
+            assert (ru32(g, 0x06FBA4B4), ru32(g, 0x06FBA4B8), ru32(g, 0x06FBA36C), ru32(g, 0x06FBA390)) == og3k_stock_tg50
+            assert struct.unpack("<H", g.rmem(0x06FC0360, 2))[0] == og3k_stock_fc0360
+            assert ru32(g, 0x067E7044) == og3k_stock_fmt9d
+            assert g.rmem(0x06A09150, 0x44) == og3k_stock_desc48
+            assert g.rmem(0x06A08840, 0x44) == og3k_stock_desc60
+            assert g.rmem(0x06A088B4, 0x44) == og3k_stock_desc50
+            for k, (va, exp_stk, _) in OG3K_T4_ADDRS.items():
+                assert read_utf16_ascii(g, va) == exp_stk, f"T4[{k}] not restored on unload!"
+            assert g.rmem(OG3K_PERSIST_VA, 0x680) == og3k_persist_snap, "Persistent 0x07201700 clobbered on unload!"
+
+            # Hot-reload v_patch.s5p: persisted KV "_ui.8 = 3" auto-restores PAL 50p + reuses 0x07201700 verbatim!
+            stage_va = 0x0A010000
+            g.wmem(stage_va, vpatch_bytes)
+            sp_hl = 0x0A002FE0
+            g.wmem(sp_hl, struct.pack("<II", 0, 0))
+            _, hl_rc = vq.run_thumb(
+                g, hot_load_fn & ~1, sp_hl, {RET_TRAP}, h,
+                r0=name_va, r1=stage_va, r2=len(vpatch_bytes), r3=0, lr=RET_TRAP,
+            )
+            assert hl_rc == 0, f"s5_plugin_hot_load failed: rc={hl_rc}"
+            assert struct.unpack("<H", g.rmem(0x06FC0360, 2))[0] == 5000, "Persisted _ui.8 did not auto-restore PAL 50p on hot-reload!"
+            assert g.rmem(OG3K_PERSIST_VA, 0x680) == og3k_persist_snap, "0x07201700 mutated on hot-reload!"
+
+            # Regression (AICR P1 #2): NTSC "仅 48p" switched to PAL without FN_MENU_BUILD -> timer must clean up!
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+            vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
+            # Cycle Row 4 from 3 (ALL) -> 0 (OFF) -> 1 (VP_OG3K_48P)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key_f(0x00)
+            for _ in range(4):
+                send_key_f(K_DOWN); send_key_f(0x00)
+            send_key_f(K_CENTER); send_key_f(0x00)  # 3 -> 0
+            send_key_f(K_CENTER); send_key_f(0x00)  # 0 -> 1 (VP_OG3K_48P)
+            send_key_f(0x2000)
+            assert ru32(g, 0x06FB0778) == OG3K_DIR1_VA and ru32(g, 0x06FB077C) == 41
+            assert (ru32(g, 0x06A08840), ru32(g, 0x06A08844)) == (4096, 2160)  # 60p stays stock in 48p-only!
+            # Flip sys freq to PAL without calling FN_MENU_BUILD, advance 300ms -> 200ms timer cleans up 48p!
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")
+            cur_ms = ru32(g, 0x08AB6394)
+            g.wmem(0x08AB6394, struct.pack("<I", (cur_ms + 300) & 0xFFFFFFFF))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            g.wmem(0x08AB6394, struct.pack("<I", (cur_ms + 600) & 0xFFFFFFFF))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert g.rmem(0x066B7898, 10) == og3k_stock_admit, "Timer failed to clean up NTSC 48p on PAL switch!"
+            assert g.rmem(0x06FB0778, 8) == og3k_stock_dir1, "Timer failed to restore DIR1 on PAL switch!"
+            assert g.rmem(0x06FC0488, 12) == og3k_stock_tg48e, "Timer failed to restore TG48 on PAL switch!"
+            assert g.rmem(0x078945EE, 2) == og3k_stock_pb3_fps, "Timer failed to restore PB3 FPS on PAL switch!"
+
+            # Power-Off (S5_DEINIT_POWER_OFF via 0x0644F9BE dram_sleep) with 3K OG active: ZERO dly_tsk sleeps + 100% restore!
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+            vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
+            assert ru32(g, 0x06FB0778) == OG3K_DIR1_VA  # 48p active again in NTSC
+            po_dly_calls = [0]
+            orig_dly_f = h[0x066C23E8]
+            def count_po_dly(gdb: vq.GDB) -> None:
+                po_dly_calls[0] += 1
+                orig_dly_f(gdb)
+            h[0x066C23E8] = count_po_dly
+            g.bp(0x0644F9C2)
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {0x0644F9C2}, h, lr=RET_TRAP)
+            h[0x066C23E8] = orig_dly_f
+            assert po_dly_calls[0] == 0, f"S5_DEINIT_POWER_OFF must NEVER sleep via dly_tsk, got {po_dly_calls[0]} calls!"
+            for va, exp_b in og3k_stock_detours.items():
+                assert g.rmem(va, 4) == exp_b, f"Detour @ 0x{va:08X} not restored on POWER_OFF!"
+            assert g.rmem(OG3K_LV_HOOK_VA, 4) == og3k_stock_lv, "hook_lv not restored on POWER_OFF!"
+            assert g.rmem(0x078945EE, 2) == og3k_stock_pb3_fps
+            assert g.rmem(0x066B7898, 10) == og3k_stock_admit
+            assert g.rmem(0x06FB0778, 8) == og3k_stock_dir1
+            assert g.rmem(0x06FC0488, 12) == og3k_stock_tg48e
+            assert ru32(g, 0x067E7044) == og3k_stock_fmt9d
+            for k, (va, exp_stk, _) in OG3K_T4_ADDRS.items():
+                assert read_utf16_ascii(g, va) == exp_stk, f"T4[{k}] not restored on POWER_OFF!"
+            print("[PASS] QEMU Test 14 (3K OG Hot-Unload + Hot-Reload KV + 48p->PAL Timer Cleanup + Zero-Sleep POWER_OFF): PASS!")
+
+        # =====================================================================
+        # TEST 15: 3K Open Gate Anchor Mismatch Isolation (Core 6K/5.9K/ALL-I intact!)
+        # =====================================================================
+        vsd_g = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"v_patch.s5p\n",
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+        }
+        with vq.QemuBox(qemu_bin, "3G", qemu_loads, td_path / "run_og3k_anchor_err") as qb:
+            g, h, _ = setup_box(qb, vsd_g)
+            clear_all_hw_guard_flags(g)
+            g.wmem(ADDR_ACTIVE_FMT, b"\x06")
+            g.wmem(ADDR_SYS_FREQ_PAL, b"\x00")
+            vq.run_thumb(g, FN_MENU_BUILD, 0x0A002FF0, {VA_MENU_BUILD_AFTER_COPY}, h, lr=RET_TRAP)
+            # Corrupt one 3K OG anchor (DESC_OG60 width @ 0x06A08840) while keeping all 11 core anchors valid!
+            g.wmem(0x06A08840, struct.pack("<I", 0xDEAD1234))
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            # Core video unlock must STILL succeed (63 entries), while 3K OG refuses to activate!
+            assert len(read_menu_entries(g)) == 63, "Core 6K/5.9K/ALL-I should remain unaffected by 3K OG anchor mismatch!"
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            def send_key_g(k: int) -> None:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, k)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            send_key_g(0x00)
+            for _ in range(4):
+                send_key_g(K_DOWN); send_key_g(0x00)
+            send_key_g(K_CENTER); send_key_g(0x00)
+            og3k_toast = get_active_toast(g, h, get_toast_fn)
+            assert "3K OpenGate" in og3k_toast and "锚点" in og3k_toast, f"Unexpected 3K OG anchor toast: {og3k_toast!r}"
+            assert ru32(g, 0x067E7044) == 0x03FA, "3K OG wrote 0x067E7044 despite anchor mismatch!"
+            print("[PASS] QEMU Test 15 (3K OG Anchor Mismatch Guard: Safe Abort + Core 6K/5.9K/ALL-I Unaffected): PASS!")
+
+    print(f"[DONE] ALL 16/16 FUSED v_patch.s5p + 3K OPEN GATE QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

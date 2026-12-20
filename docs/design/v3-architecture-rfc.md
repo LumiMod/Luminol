@@ -1,7 +1,7 @@
 # Luminol Architecture V3.5 / V4 重审与重构蓝图 (RFC)
 
 > **文档类型**：历史架构设计 RFC 与演进基准归档（**Status: Implemented**，现行权威规范请以 [`docs/reference/abi-v3.md`](../reference/abi-v3.md)、[`docs/reference/memory-map.md`](../reference/memory-map.md) 与源码为准）  
-> **分支**：`arch/v3-runtime-fastboot`（基线 `main @ 25cbc6b`）  
+> **分支**：`arch/v3-runtime-fastboot`（基线 `main @ 25cbc6b`，已通过 PR #99 合入 `main`）  
 > **定位**：记录 Luminol v3 运行时（Memory Map SSOT、Plugin ABI v3、统一调度器 `s5_sched`、统一并发原语 `s5_sync`、动态 UI/KV 表与启动加速）的设计动机、架构裁定与 M0–M5 实机基准数据。
 
 ---

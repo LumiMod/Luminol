@@ -51,6 +51,7 @@ typedef struct {
 /* Core lifecycle & internal owner-tracked heap API */
 void     s5_heap_init(void);
 void     s5_heap_shutdown(void);
+void     s5_heap_shutdown_poweroff(void);
 void     s5_heap_set_loading_owner(int32_t owner_slot);
 void    *s5_heap_alloc_for_owner(uint32_t size, uint32_t align, int32_t owner_slot);
 void    *s5_heap_alloc(uint32_t size, uint32_t align);

@@ -299,6 +299,7 @@ def main() -> None:
         # ======================================================================
         sd: dict[str, bytes] = {
             "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
+            "A:\\S5_UD_A.BIN":      vq.make_debug_kv_bytes(1),
             "A:\\MODS\\LIST.TXT":   b"netssh.s5p\n",
             "A:\\MODS\\netssh.s5p": netssh_bin.read_bytes(),
             "A:\\TESTDL.BIN":       dl_fixture,
@@ -313,6 +314,9 @@ def main() -> None:
 
             # Map 0x70029000..0x70029FFF? On -M none, 0x70029CF4 is RAM inside 3G!
             g.wmem(VA_WARM_FLAG, b"\x01")
+            # Seed AON crash telemetry registers (0x7C0151F4 flags/DFSR, 0x7C015200 Fault PC)
+            g.wmem(0x7C0151F4, struct.pack("<I", 0x00001234))
+            g.wmem(0x7C015200, struct.pack("<I", 0x0655AA00))
             # Pre-fill 0x87A00000 SHM header with sentinel 0xA5 to prove 0 touches when disabled!
             g.wmem(VA_SHM, b"\xA5" * 256)
 
@@ -407,6 +411,7 @@ def main() -> None:
 
             rc0, out0, err0 = run_ssh_with_qemu_bridge(g, pump_tick, [r"get_file A:\S5_DK.LOG"], ssh_env, cid=0)
             assert rc0 == 0 and out0.startswith(b"S5_CORE_V3_UI_OK\n"), f"get_file S5_DK.LOG failed: rc={rc0} out={out0!r} err={err0!r}"
+            assert b"rst=00001234 fpc=0655AA00" in out0, f"S5_DK.LOG missing AON crash telemetry: {out0!r}"
 
             rc1, out1, err1 = run_ssh_with_qemu_bridge(g, pump_tick, [r"get_file A:\TESTDL.BIN"], ssh_env, cid=1)
             assert rc1 == 0 and out1 == dl_fixture, f"get_file TESTDL.BIN failed: rc={rc1} len={len(out1)} err={err1!r}"
@@ -441,14 +446,40 @@ def main() -> None:
             g.wmem(0x08CC59EC, bytes([0]))    # 59.94Hz NTSC
             g.wmem(0x08E21132, struct.pack("<H", 670))  # Single drive dial
             g.wmem(0x08A749BE, bytes([4]))    # update menu enabled
+            g.wmem(0x062A9200, struct.pack("<H", 782))       # raw 10-bit battery SAR ADC (0..1023)
+            g.wmem(0x062BF004, struct.pack("<I", 12345))     # shutter count
+            g.wmem(0x08AA96F4, bytes([1]))                   # lens_ff
+            g.wmem(0x08AB18AB, bytes([1]))                   # high_cap
+            g.wmem(0x08AF57C8 + 0x08, struct.pack("<I", 124903424))  # SD card0 sectors
+            g.wmem(0x08AF57C8 + 0xE8, struct.pack("<I", 0x00000003)) # SD card0 speed_mode
             mem_fix = bytes((i * 29 + 7) & 0xFF for i in range(2048))
             g.wmem(0x08D10000, mem_fix)
 
-            # 1) cam_info & cam_set
+            # 1) cam_info & cam_set + FS v2 stat/rm
             r_ci, o_ci, e_ci = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_info"], ssh_env, cid=0)
-            assert r_ci == 0 and b"2026-11-30 12:30:45" in o_ci and b"V-Log" in o_ci and b"Single" in o_ci, f"cam_info: {r_ci} {o_ci!r} {e_ci!r}"
+            assert (
+                r_ci == 0
+                and b"2026-11-30 12:30:45" in o_ci
+                and b"V-Log" in o_ci
+                and b"Single" in o_ci
+                and b"battery_adc : 782" in o_ci
+                and b"shutter_cnt : 12345" in o_ci
+                and b"lens_ff=1 high_cap=1" in o_ci
+                and b"sectors=124903424 speed_mode=0x00000003" in o_ci
+            ), f"cam_info: {r_ci} {o_ci!r} {e_ci!r}"
             r_cs, o_cs, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["cam_set photo_style 7"], ssh_env, cid=1)
             assert r_cs == 0 and b"11 -> 7" in o_cs and g.rmem(0x08CC1864, 1) == b"\x07", f"cam_set: {r_cs} {o_cs!r}"
+            # FS v2: stat file (64-bit raw fstat), stat dir, guarded rm MC801E.UPD, rm real file
+            r_sf, o_sf, e_sf = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS\PUSH.S5P"], ssh_env, cid=2)
+            assert r_sf == 0 and b"type=file size_hi=0x00000000 size_lo=4096" in o_sf, f"stat file: {r_sf} {o_sf!r} {e_sf!r}"
+            r_sd, o_sd, e_sd = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS"], ssh_env, cid=3)
+            assert r_sd == 0 and b"type=dir" in o_sd, f"stat dir: {r_sd} {o_sd!r} {e_sd!r}"
+            r_rm_blk, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"rm A:\MC801E.UPD"], ssh_env, cid=0)
+            assert r_rm_blk != 0, "rm A:\\MC801E.UPD MUST be blocked!"
+            r_rm, o_rm, e_rm = run_ssh_with_qemu_bridge(g, pump_tick, [r"rm A:\MODS\PUSH.S5P"], ssh_env, cid=1)
+            assert r_rm == 0 and b"OK removed A:\\MODS\\PUSH.S5P" in o_rm and "A:\\MODS\\PUSH.S5P" not in sd, f"rm: {r_rm} {o_rm!r} {e_rm!r}"
+            r_sf2, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"stat A:\MODS\PUSH.S5P"], ssh_env, cid=2)
+            assert r_sf2 != 0, "stat after rm MUST report not found!"
 
             # 2) mem_read, peek, raw binary mem_dump (2048 B bit-exact)
             r_mr, o_mr, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_read 0x08D10000 32"], ssh_env, cid=2)
@@ -478,11 +509,19 @@ def main() -> None:
             r_un, o_un, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["patch_undo all"], ssh_env, cid=3)
             assert r_un == 0 and b"restored 2" in o_un and g.rmem(0x08D10000, 2048) == mem_fix, f"patch_undo: {r_un} {o_un!r}"
 
-            # 4) Persistent ring log (`log`), SD log (`log_file dk`), streaming `sha256`, `toast`, `ui`, `status`
+            # 4) Persistent ring log (`log`), unified SD log (`log_file dk`), legacy per-plugin reject, Debug-OFF gate, `crc32`, `toast`, `status`
             r_lg, o_lg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log"], ssh_env, cid=0)
             assert r_lg == 0 and b"[netssh] init ok" in o_lg, f"log: {r_lg} {o_lg!r}"
             r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
             assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
+            r_lfb, _, e_lfb = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file ui"], ssh_env, cid=1)
+            assert r_lfb != 0 and b"unified in S5_DK.LOG" in e_lfb, f"expected legacy log_file ui reject: {r_lfb} {e_lfb!r}"
+            assert "s5_log_set_enabled" in exp, "Missing s5_log_set_enabled export in mod_manifest.json!"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=0, lr=RET_TRAP)
+            for cmd_off in ("log", "log_file dk", "log_clear"):
+                r_off, _, e_off = run_ssh_with_qemu_bridge(g, pump_tick, [cmd_off], ssh_env, cid=0)
+                assert r_off != 0 and b"debug log disabled" in e_off, f"{cmd_off} should fail when OFF: {r_off} {e_off!r}"
+            vq.run_thumb(g, int(exp["s5_log_set_enabled"], 16), 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
             exp_dl_crc = f"0x{zlib.crc32(dl_fixture) & 0xFFFFFFFF:08X}".encode()
             r_sh, o_sh, _ = run_ssh_with_qemu_bridge(g, pump_tick, [r"crc32 A:\TESTDL.BIN"], ssh_env, cid=2)
             assert r_sh == 0 and exp_dl_crc in o_sh and b"size=4096" in o_sh, f"crc32: {r_sh} {o_sh!r}"
@@ -549,7 +588,7 @@ def main() -> None:
             r_wd, o_wd, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["watch_del all"], ssh_env, cid=0)
             assert r_wd == 0 and b"removed 1" in o_wd, f"watch_del: {r_wd} {o_wd!r}"
             r_bg, o_bg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bootguard"], ssh_env, cid=1)
-            assert r_bg == 0 and b"0x47423553" in o_bg, f"bootguard: {r_bg} {o_bg!r}"
+            assert r_bg == 0 and b"0x47423553" in o_bg and b"rst=0x00001234 fpc=0x0655AA00" in o_bg, f"bootguard: {r_bg} {o_bg!r}"
             r_mm, o_mm, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mem_map"], ssh_env, cid=2)
             assert r_mm == 0 and b"0x87A00000" in o_mm, f"mem_map: {r_mm} {o_mm!r}"
             print("[PASS] QEMU Test 4C (Fast Remote Debug): live trace_add/read/del + call RPC + mem_find(str/hex) + mem_snap/diff + watch + bootguard/mem_map ALL PASS!")

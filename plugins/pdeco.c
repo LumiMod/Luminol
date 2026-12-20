@@ -1,4 +1,3 @@
-/* S5_ALLOW_NEON */
 /* Direct SOOC Photo Frame, Center-Align & Retro Date Stamp Plugin: pdeco.s5p (ABI v3 S5P3, FAT32 8.3)
  *
  * Hooks Core's unified Photo Processing Pipeline (S5_SVC_PHOTO v2) in the
@@ -488,40 +487,105 @@ static void pdeco_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
 }
 
 /* ============================================================================
+ * Bilingual i18n Table (ZH / EN — registered via S5_API_REG_TR)
+ * ============================================================================ */
+
+static const S5TrEntry k_pdec_tr[] = {
+    TRANSLATION("pdec.dust_hi",      S5_LANG_ZH, "重度"),
+    TRANSLATION("pdec.dust_hi",      S5_LANG_EN, "Heavy"),
+    TRANSLATION("pdec.dust_lo",      S5_LANG_ZH, "轻度"),
+    TRANSLATION("pdec.dust_lo",      S5_LANG_EN, "Light"),
+    TRANSLATION("pdec.dust_md",      S5_LANG_ZH, "中度"),
+    TRANSLATION("pdec.dust_md",      S5_LANG_EN, "Medium"),
+    TRANSLATION("pdec.it_dust",      S5_LANG_ZH, "蒙尘做旧"),
+    TRANSLATION("pdec.it_dust",      S5_LANG_EN, "Film Dust"),
+    TRANSLATION("pdec.it_hud",       S5_LANG_ZH, "取景构图框"),
+    TRANSLATION("pdec.it_hud",       S5_LANG_EN, "Frame Guide HUD"),
+    TRANSLATION("pdec.it_msh",       S5_LANG_ZH, "白框阴影"),
+    TRANSLATION("pdec.it_msh",       S5_LANG_EN, "Mat Shadow"),
+    TRANSLATION("pdec.it_orient",    S5_LANG_ZH, "边框方向"),
+    TRANSLATION("pdec.it_orient",    S5_LANG_EN, "Orientation"),
+    TRANSLATION("pdec.it_smp",       S5_LANG_ZH, "多核SMP加速"),
+    TRANSLATION("pdec.it_smp",       S5_LANG_EN, "3-Core SMP"),
+    TRANSLATION("pdec.it_stamp",     S5_LANG_ZH, "时间水印"),
+    TRANSLATION("pdec.it_stamp",     S5_LANG_EN, "Date Stamp"),
+    TRANSLATION("pdec.it_stat",      S5_LANG_ZH, "运行状态"),
+    TRANSLATION("pdec.it_stat",      S5_LANG_EN, "Status"),
+    TRANSLATION("pdec.it_stsz",      S5_LANG_ZH, "水印大小"),
+    TRANSLATION("pdec.it_stsz",      S5_LANG_EN, "Stamp Size"),
+    TRANSLATION("pdec.it_style",     S5_LANG_ZH, "边框风格"),
+    TRANSLATION("pdec.it_style",     S5_LANG_EN, "Frame Style"),
+    TRANSLATION("pdec.off",          S5_LANG_ZH, "关闭"),
+    TRANSLATION("pdec.off",          S5_LANG_EN, "Off"),
+    TRANSLATION("pdec.or_land",      S5_LANG_ZH, "横屏底边"),
+    TRANSLATION("pdec.or_land",      S5_LANG_EN, "Landscape"),
+    TRANSLATION("pdec.or_port_l",    S5_LANG_ZH, "竖拍左底 (270度)"),
+    TRANSLATION("pdec.or_port_l",    S5_LANG_EN, "Portrait (270 CW)"),
+    TRANSLATION("pdec.or_port_r",    S5_LANG_ZH, "竖拍右底 (90度)"),
+    TRANSLATION("pdec.or_port_r",    S5_LANG_EN, "Portrait (90 CW)"),
+    TRANSLATION("pdec.sh_inset",     S5_LANG_ZH, "向内 (默认)"),
+    TRANSLATION("pdec.sh_inset",     S5_LANG_EN, "Inset (Default)"),
+    TRANSLATION("pdec.sh_outset",    S5_LANG_ZH, "向外"),
+    TRANSLATION("pdec.sh_outset",    S5_LANG_EN, "Outset"),
+    TRANSLATION("pdec.st_film",      S5_LANG_ZH, "老式胶片 (35mm)"),
+    TRANSLATION("pdec.st_film",      S5_LANG_EN, "35mm Film"),
+    TRANSLATION("pdec.st_modern",    S5_LANG_ZH, "现代白底 (LUMIX)"),
+    TRANSLATION("pdec.st_modern",    S5_LANG_EN, "Modern (LUMIX)"),
+    TRANSLATION("pdec.st_polaroid",  S5_LANG_ZH, "经典拍立得 (下宽)"),
+    TRANSLATION("pdec.st_polaroid",  S5_LANG_EN, "Polaroid (Classic)"),
+    TRANSLATION("pdec.st_whitemat",  S5_LANG_ZH, "极简白框 (居中)"),
+    TRANSLATION("pdec.st_whitemat",  S5_LANG_EN, "White Mat (Center)"),
+    TRANSLATION("pdec.stat_hits",    S5_LANG_ZH, "拍:"),
+    TRANSLATION("pdec.stat_hits",    S5_LANG_EN, "Shots:"),
+    TRANSLATION("pdec.stat_off",     S5_LANG_ZH, "已关闭 (可单开时间水印)"),
+    TRANSLATION("pdec.stat_off",     S5_LANG_EN, "Off (Stamp works alone)"),
+    TRANSLATION("pdec.stat_ready",   S5_LANG_ZH, "就绪 拍:0张"),
+    TRANSLATION("pdec.stat_ready",   S5_LANG_EN, "Ready (0 shots)"),
+    TRANSLATION("pdec.sz_lg",        S5_LANG_ZH, "大"),
+    TRANSLATION("pdec.sz_lg",        S5_LANG_EN, "Large"),
+    TRANSLATION("pdec.sz_md",        S5_LANG_ZH, "中"),
+    TRANSLATION("pdec.sz_md",        S5_LANG_EN, "Medium"),
+    TRANSLATION("pdec.sz_sm",        S5_LANG_ZH, "小"),
+    TRANSLATION("pdec.sz_sm",        S5_LANG_EN, "Small"),
+    TRANSLATION("pdec.tab",          S5_LANG_ZH, "相框水印"),
+    TRANSLATION("pdec.tab",          S5_LANG_EN, "Photo Frame"),
+};
+
+/* ============================================================================
  * Declarative Luminol UI Callbacks
  * ============================================================================ */
 
 static const char *const STYLE_LABELS[PF_STYLE_COUNT] = {
-    "关闭",
-    "现代白底 (LUMIX)",
-    "极简白框 (居中)",
-    "经典拍立得 (下宽)",
-    "老式胶片 (35mm)",
+    "pdec.off",
+    "pdec.st_modern",
+    "pdec.st_whitemat",
+    "pdec.st_polaroid",
+    "pdec.st_film",
 };
 
 static const char *const ORIENT_LABELS[PF_ORIENT_COUNT] = {
-    "横屏底边",
-    "竖拍右底 (90度)",
-    "竖拍左底 (270度)",
+    "pdec.or_land",
+    "pdec.or_port_r",
+    "pdec.or_port_l",
 };
 
 static const char *const DUST_LABELS[4] = {
-    "关闭",
-    "轻度",
-    "中度",
-    "重度",
+    "pdec.off",
+    "pdec.dust_lo",
+    "pdec.dust_md",
+    "pdec.dust_hi",
 };
 
 static const char *const STAMP_SIZE_LABELS[3] = {
-    "小",
-    "中",
-    "大",
+    "pdec.sz_sm",
+    "pdec.sz_md",
+    "pdec.sz_lg",
 };
 
 static const char *const MAT_SHADOW_LABELS[PF_SHADOW_COUNT] = {
-    "向内 (默认)",
-    "向外",
-    "关闭",
+    "pdec.sh_inset",
+    "pdec.sh_outset",
+    "pdec.off",
 };
 
 static int32_t get_i32(void *ctx) { return *(int32_t *)ctx; }
@@ -574,7 +638,7 @@ static void format_stamp_fmt(void *ctx, char *buf, uint32_t max_len) {
     (void)ctx;
     if (s_cfg.stamp_fmt <= 0) {
         uint32_t p = 0u;
-        pf_str_append(buf, &p, max_len, "关闭");
+        pf_str_append(buf, &p, max_len, S5_API_TR(s_api, "pdec.off"));
         return;
     }
     S5PhotoExposure exp;
@@ -627,12 +691,12 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
         if (ex[0] != '\0')
             pf_str_append(buf, &pos, max_len, ex);
         else
-            pf_str_append(buf, &pos, max_len, "已关闭 (可单开时间水印)");
+            pf_str_append(buf, &pos, max_len, S5_API_TR(s_api, "pdec.stat_off"));
         return;
     }
 
     if (s_hits > 0u) {
-        pf_str_append(buf, &pos, max_len, "拍:");
+        pf_str_append(buf, &pos, max_len, S5_API_TR(s_api, "pdec.stat_hits"));
         pf_str_u32(buf, &pos, max_len, s_hits);
         pf_str_append(buf, &pos, max_len, " ");
         pf_str_u32(buf, &pos, max_len, s_last_dt_ms);
@@ -651,7 +715,7 @@ static void format_status(void *ctx, char *buf, uint32_t max_len) {
         if (ex[0] != '\0')
             pf_str_append(buf, &pos, max_len, ex);
         else
-            pf_str_append(buf, &pos, max_len, "就绪 拍:0张");
+            pf_str_append(buf, &pos, max_len, S5_API_TR(s_api, "pdec.stat_ready"));
     }
 }
 
@@ -736,29 +800,32 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     };
     s_hud_h = api->ui_register_hud(&hud_spec);
 
-    /* Register Luminol L1 Tab ("相框水印" — immediately discoverable for standalone date stamp too!) */
-    S5UiHandle l1 = api->ui_add_l1_tab("相框水印", FOURCC_PDEC);
+    /* Register ZH/EN i18n translations (auto-unregistered on hot-unload) */
+    S5_API_REG_TR(api, k_pdec_tr);
+
+    /* Register Luminol L1 Tab ("相框水印" / "Photo Frame") */
+    S5UiHandle l1 = api->ui_add_l1_tab("pdec.tab", FOURCC_PDEC);
     if (l1 < 0)
         return -4;
 
     static const S5UiItemSpec it_style = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 1u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "边框风格",
+        .label = "pdec.it_style",
         .enum_labels = STYLE_LABELS, .enum_count = PF_STYLE_COUNT,
         .ctx = &s_cfg.style, .get_val = get_i32, .set_val = set_style,
     };
     static const S5UiItemSpec it_orient = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 2u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "边框方向",
+        .label = "pdec.it_orient",
         .enum_labels = ORIENT_LABELS, .enum_count = PF_ORIENT_COUNT,
         .ctx = &s_cfg.orient, .get_val = get_i32, .set_val = set_orient,
     };
     static const S5UiItemSpec it_dust = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 3u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "蒙尘做旧",
+        .label = "pdec.it_dust",
         .enum_labels = DUST_LABELS, .enum_count = 4u,
         .ctx = &s_cfg.dust, .get_val = get_i32, .set_val = set_dust,
     };
@@ -766,7 +833,7 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 4u, .kind = S5_UI_INT,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
         .refresh_ms = 1000u,
-        .label = "时间水印",
+        .label = "pdec.it_stamp",
         .int_min = 0, .int_max = 6, .int_step = 1, .int_fast_step = 1,
         .ctx = &s_cfg.stamp_fmt, .get_val = get_i32, .set_val = set_stamp_fmt,
         .format_val = format_stamp_fmt,
@@ -774,7 +841,7 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_stsz = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 5u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "水印大小",
+        .label = "pdec.it_stsz",
         .enum_labels = STAMP_SIZE_LABELS, .enum_count = 3u,
         .ctx = &s_cfg.stamp_size, .get_val = get_i32, .set_val = set_stamp_size,
         .is_visible = is_stamp_visible,
@@ -782,14 +849,14 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_hud = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "取景构图框",
+        .label = "pdec.it_hud",
         .ctx = &s_hud_guide, .get_val = get_i32, .set_val = set_hud_guide,
         .is_visible = is_frame_visible,
     };
     static const S5UiItemSpec it_msh = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 7u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST,
-        .label = "白框阴影",
+        .label = "pdec.it_msh",
         .enum_labels = MAT_SHADOW_LABELS, .enum_count = PF_SHADOW_COUNT,
         .ctx = &s_cfg.mat_shadow, .get_val = get_i32, .set_val = set_mat_shadow,
         .is_visible = is_polaroid_visible,
@@ -797,13 +864,13 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     static const S5UiItemSpec it_smp = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 8u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "多核SMP加速",
+        .label = "pdec.it_smp",
         .ctx = &s_smp_en, .get_val = get_i32, .set_val = set_smp_en,
     };
     static const S5UiItemSpec it_stat = {
         .plugin_fourcc = FOURCC_PDEC, .item_id = 9u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-        .label = "运行状态",
+        .label = "pdec.it_stat",
         .format_val = format_status,
     };
 
@@ -818,7 +885,7 @@ static int pdeco_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_stat)   < 0) return -18;
 
     pdeco_sync_state();
-    api->log_str("[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/MinimalMat/Film + Stamp + HUD)\n");
+    S5_API_LOG(api, "[pdeco] initialized (ABI v3 S5P3 + POST_COMPOSE + LUMIX/WhiteMat/Polaroid/Film + Stamp + HUD)\n");
     return 0;
 }
 
@@ -826,7 +893,7 @@ static const S5PluginDesc g_pdeco_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
     .name            = "pdeco",
-    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .flags           = 0u,
     .on_register     = pdeco_on_register,
     .on_config_ready = pdeco_on_config_ready,
     .on_deinit       = pdeco_on_deinit,

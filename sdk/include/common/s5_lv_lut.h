@@ -3,7 +3,7 @@
 
 /* ============================================================================
  * Panasonic Lumix DC-S5 (MC801 V2.9) Live View 9^3 Hardware LUT & Playback AVIO SDK
- * Header-only, freestanding, Zero-FPU, Zero-libc, -mno-unaligned-access safe.
+ * Header-only, freestanding, Zero-libc, -mno-unaligned-access safe.
  * Compiles cleanly for both ARMv7-A (.s5p plugins) and host tests (-DS5_HOST_TEST).
  *
  * Verified DC-S5 V2.9 (03_program.bin) Live View / Playback LUT Pipeline:

@@ -219,6 +219,38 @@ typedef enum {
     S5_KEY_ID_COUNT
 } S5KeyId;
 
+/* Native MC801 V2.90 129-entry key/event table (0x06F1003C, {uint32_t code; const char *name;}).
+ * Physical keys start at 0x06F10054; remaining entries cover mode/drive dials and hidden
+ * engineering actions (COLOR_BAR, TEST_TONE, CAPTURE_SCREEN, SET_OSDMSG, LED_*, SYSTEM_FREQUENCY). */
+#define S5_KEYEVENT_TBL_VA       0x06F1003Cu
+#define S5_KEYEVENT_PHYS_VA      0x06F10054u
+
+/* Left-shoulder Drive Mode Dial decoded values (pkt+0x30[7:4] / ADC 0x08E21132) */
+#define S5_DRIVE_DIAL_BURST1     0u /* ADC ~490 */
+#define S5_DRIVE_DIAL_SINGLE     1u /* ADC ~670 */
+#define S5_DRIVE_DIAL_TIMELAPSE  3u /* ADC ~160 */
+#define S5_DRIVE_DIAL_SELFTIMER  4u /* ADC 0..0x38 */
+#define S5_DRIVE_DIAL_BURST2     7u /* ADC ~319 */
+
+/* Right Mode Dial decoded values (pkt+0x3A, verified from 0x06F1003C table) */
+#define S5_MODE_DIAL_IA          0x16u
+#define S5_MODE_DIAL_P           0x17u
+#define S5_MODE_DIAL_A           0x18u
+#define S5_MODE_DIAL_S           0x19u
+#define S5_MODE_DIAL_M           0x1Au
+#define S5_MODE_DIAL_MOVIE       0x1Bu
+#define S5_MODE_DIAL_SQ          0x1Cu
+#define S5_MODE_DIAL_C1          0x1Du
+#define S5_MODE_DIAL_C2          0x1Eu
+#define S5_MODE_DIAL_C3          0x1Fu
+
+/* Hidden LED event IDs (0x06F1003C table) */
+#define S5_LED_ID_POWER          0u
+#define S5_LED_ID_SELF           1u
+#define S5_LED_ID_WIFI           2u
+#define S5_LED_ID_SD_CARD1       3u
+#define S5_LED_ID_SD_CARD2       4u
+
 /* Static metadata descriptor returned by api->key_get_desc() */
 typedef struct {
     uint32_t    id;       /* S5KeyId */

@@ -8,7 +8,7 @@
  *                   or trusted local dev LAN — never expose to untrusted networks)
  *       Auth      : constant-time token (default "lumixs5", optional A:\SSH.CFG override)
  *                   with global cross-session backoff lockout on repeated failures
- *   - Commands  : status, reboot, ls, get_file, send_file, crc32, mem_read/dump/find/snap/diff,
+ *   - Commands  : status, reboot, get_file, send_file, rm, stat, crc32, mem_read/dump/find/snap/diff,
  *                 patch/poke (49-redline guarded), trace_*, watch_*, call, udp_echo, bt_*, log
  *   - Control Center UI: L1 tab "网络调试" (GB2312 L1 + ASCII -> 0B font bloat)
  */
@@ -19,6 +19,73 @@
 #define FOURCC_NETSSH     0x4853534Eu /* "NSSH" */
 #define SSH_DEFAULT_PORT  2222
 #define SSH_DEFAULT_PASS  "lumixs5"
+
+static const S5TrEntry k_ssh_tr[] = {
+    TRANSLATION("ssh.dlg.cancel",           S5_LANG_EN, "Cancel"),
+    TRANSLATION("ssh.dlg.cancel",           S5_LANG_ZH, "取消"),
+    TRANSLATION("ssh.dlg.no_net.msg",       S5_LANG_EN, "CPU3 net bridge (s5netd) not found.\nNet Debug requires NET base FW:\nS5___V29_DEVKIT_NET.bin"),
+    TRANSLATION("ssh.dlg.no_net.msg",       S5_LANG_ZH, "未检测到 CPU3 网络桥接 (s5netd)\n网络调试插件需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin"),
+    TRANSLATION("ssh.dlg.no_net.title",     S5_LANG_EN, "NET Base FW Required"),
+    TRANSLATION("ssh.dlg.no_net.title",     S5_LANG_ZH, "需要 NET 底座固件"),
+    TRANSLATION("ssh.dlg.ok",               S5_LANG_EN, "OK"),
+    TRANSLATION("ssh.dlg.ok",               S5_LANG_ZH, "知道了"),
+    TRANSLATION("ssh.dlg.reboot.msg",       S5_LANG_EN, "Save config and cold-reboot camera?\nEnsure SD card is not in use."),
+    TRANSLATION("ssh.dlg.reboot.msg",       S5_LANG_ZH, "将保存配置并执行相机硬件冷重启\n请确保未在读写SD卡"),
+    TRANSLATION("ssh.dlg.reboot.ok",        S5_LANG_EN, "Reboot"),
+    TRANSLATION("ssh.dlg.reboot.ok",        S5_LANG_ZH, "重启"),
+    TRANSLATION("ssh.dlg.reboot.title",     S5_LANG_EN, "Confirm Cold Reboot"),
+    TRANSLATION("ssh.dlg.reboot.title",     S5_LANG_ZH, "确认冷重启"),
+    TRANSLATION("ssh.item.addr",            S5_LANG_EN, "Address"),
+    TRANSLATION("ssh.item.addr",            S5_LANG_ZH, "连接地址"),
+    TRANSLATION("ssh.item.net_en",          S5_LANG_EN, "Network Bridge"),
+    TRANSLATION("ssh.item.net_en",          S5_LANG_ZH, "网络层总开关"),
+    TRANSLATION("ssh.item.port",            S5_LANG_EN, "Listen Port"),
+    TRANSLATION("ssh.item.port",            S5_LANG_ZH, "监听端口"),
+    TRANSLATION("ssh.item.reboot",          S5_LANG_EN, "Cold Reboot"),
+    TRANSLATION("ssh.item.reboot",          S5_LANG_ZH, "相机冷重启"),
+    TRANSLATION("ssh.item.ssh_en",          S5_LANG_EN, "Debug Server (Plain)"),
+    TRANSLATION("ssh.item.ssh_en",          S5_LANG_ZH, "调试服务(明文)"),
+    TRANSLATION("ssh.item.stats",           S5_LANG_EN, "Auth & Stats"),
+    TRANSLATION("ssh.item.stats",           S5_LANG_ZH, "认证与统计"),
+    TRANSLATION("ssh.st.held",              S5_LANG_EN, "Bridge held by other plugin"),
+    TRANSLATION("ssh.st.held",              S5_LANG_ZH, "桥接由其他插件保持"),
+    TRANSLATION("ssh.st.no_net",            S5_LANG_EN, "NET base FW required"),
+    TRANSLATION("ssh.st.no_net",            S5_LANG_ZH, "需刷入 NET 底座固件"),
+    TRANSLATION("ssh.st.off",               S5_LANG_EN, "OFF (0 overhead)"),
+    TRANSLATION("ssh.st.off",               S5_LANG_ZH, "已关闭 (零开销)"),
+    TRANSLATION("ssh.st.ssh_idle",          S5_LANG_EN, " (SSH idle)"),
+    TRANSLATION("ssh.st.ssh_idle",          S5_LANG_ZH, " (SSH未监听)"),
+    TRANSLATION("ssh.st.wait_cpu3",         S5_LANG_EN, "Waiting for CPU3 bridge..."),
+    TRANSLATION("ssh.st.wait_cpu3",         S5_LANG_ZH, "等待CPU3桥接..."),
+    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_EN, "Ready / Enable camera Wi-Fi"),
+    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_ZH, "就绪 / 请开原厂Wi-Fi"),
+    TRANSLATION("ssh.stat.cmd",             S5_LANG_EN, " Cmd:"),
+    TRANSLATION("ssh.stat.cmd",             S5_LANG_ZH, " 命令:"),
+    TRANSLATION("ssh.stat.pass_custom",     S5_LANG_EN, "Custom pass"),
+    TRANSLATION("ssh.stat.pass_custom",     S5_LANG_ZH, "自定义口令"),
+    TRANSLATION("ssh.stat.pass_def",        S5_LANG_EN, "Default pass"),
+    TRANSLATION("ssh.stat.pass_def",        S5_LANG_ZH, "默认口令"),
+    TRANSLATION("ssh.stat.sess",            S5_LANG_EN, " Sess:"),
+    TRANSLATION("ssh.stat.sess",            S5_LANG_ZH, " 会话:"),
+    TRANSLATION("ssh.tab",                  S5_LANG_EN, "Net Debug"),
+    TRANSLATION("ssh.tab",                  S5_LANG_ZH, "网络调试"),
+    TRANSLATION("ssh.toast.busy",           S5_LANG_EN, "Net bridge busy, retry later"),
+    TRANSLATION("ssh.toast.busy",           S5_LANG_ZH, "网络桥接忙，请稍后重试"),
+    TRANSLATION("ssh.toast.listen_fail",    S5_LANG_EN, "SSH listen failed"),
+    TRANSLATION("ssh.toast.listen_fail",    S5_LANG_ZH, "SSH 端口监听失败"),
+    TRANSLATION("ssh.toast.net_fail",       S5_LANG_EN, "Failed to enable network"),
+    TRANSLATION("ssh.toast.net_fail",       S5_LANG_ZH, "网络层开启失败"),
+    TRANSLATION("ssh.toast.net_off",        S5_LANG_EN, "Network OFF (0 overhead)"),
+    TRANSLATION("ssh.toast.net_off",        S5_LANG_ZH, "网络层已关闭 (0开销)"),
+    TRANSLATION("ssh.toast.net_on",         S5_LANG_EN, "Network enabled"),
+    TRANSLATION("ssh.toast.net_on",         S5_LANG_ZH, "网络层已开启"),
+    TRANSLATION("ssh.toast.no_net",         S5_LANG_EN, "NET base firmware required"),
+    TRANSLATION("ssh.toast.no_net",         S5_LANG_ZH, "需要刷入 NET 底座固件"),
+    TRANSLATION("ssh.toast.off_held",       S5_LANG_EN, "OFF (kept up by other plugin)"),
+    TRANSLATION("ssh.toast.off_held",       S5_LANG_ZH, "已关闭(其他插件保持桥接)"),
+    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_EN, "Net ON, SSH listen failed"),
+    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_ZH, "网络层已开，SSH监听失败"),
+};
 
 void *memset(void *dst, int c, unsigned int n) {
     uint8_t *p = (uint8_t *)dst;
@@ -47,7 +114,7 @@ static char       s_cfg_pass[32];
 static SshServer *s_ssh_srv     = 0; /* Lazily allocated via Core s5_heap only when enabled (0 B when OFF!) */
 
 /* ============================================================================
- * Helpers (Zero-libc, Zero-FPU, stack-bounded)
+ * Helpers (Zero-libc, stack-bounded)
  * ============================================================================ */
 
 static void netssh_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
@@ -155,14 +222,14 @@ static int be_file_close(void *ctx, uint32_t fd) {
 
 static void be_on_reboot(void *ctx) {
     (void)ctx;
-    s_api->log_str("[netssh] executing safe cold reboot\n");
+    S5_API_LOG(s_api, "[netssh] executing safe cold reboot\n");
     s_api->yield_ms(200u);
     s_api->hw_cold_reboot();
 }
 
 static void be_log_str(void *ctx, const char *msg) {
     (void)ctx;
-    s_api->log_str(msg);
+    S5_API_LOG(s_api, msg);
 }
 
 static int be_exec_ext(void *ctx, SshServer *srv, const char *verb, const char *arg, int from_shell) {
@@ -289,9 +356,9 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
         s_net_enable = 0;
         if (s_api->ui_show_dialog) {
             S5UiDialogSpec dlg = {
-                .title       = "需要 NET 底座固件",
-                .message     = "未检测到 CPU3 网络桥接 (s5netd)\n网络调试插件需刷入 NET 底座固件:\nS5___V29_DEVKIT_NET.bin",
-                .btn_left    = "知道了",
+                .title       = "ssh.dlg.no_net.title",
+                .message     = "ssh.dlg.no_net.msg",
+                .btn_left    = "ssh.dlg.ok",
                 .btn_right   = 0,
                 .default_btn = 0u,
                 .ctx         = 0,
@@ -299,7 +366,7 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
             };
             (void)s_api->ui_show_dialog(&dlg);
         } else {
-            s_api->ui_toast("需要刷入 NET 底座固件", 2200u);
+            s_api->ui_toast("ssh.toast.no_net", 2200u);
         }
         s_api->ui_invalidate();
         return;
@@ -308,14 +375,17 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
     if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_net_enable) {
         if (!s_net_held)
-            s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "网络桥接忙，请稍后重试" : "网络层开启失败", 1600u);
+            s_api->ui_toast((rc == S5_NET_ERR_BUSY)
+                            ? "ssh.toast.busy"
+                            : "ssh.toast.net_fail", 1600u);
         else if (s_ssh_enable && s_listener_id < 0)
-            s_api->ui_toast("网络层已开，SSH监听失败", 1600u);
+            s_api->ui_toast("ssh.toast.ssh_fail_net_on", 1600u);
         else
-            s_api->ui_toast("网络层已开启", 1500u);
+            s_api->ui_toast("ssh.toast.net_on", 1500u);
     } else {
         s_api->ui_toast((s_api->net_is_enabled && s_api->net_is_enabled())
-                        ? "已关闭(其他插件保持桥接)" : "网络层已关闭 (0开销)", 1500u);
+                        ? "ssh.toast.off_held"
+                        : "ssh.toast.net_off", 1500u);
     }
     s_api->ui_invalidate();
 }
@@ -328,7 +398,7 @@ static void    ui_set_ssh_en(void *ctx, int32_t v) {
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "ssh_en", s_ssh_enable);
     if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_net_enable && s_ssh_enable && s_listener_id < 0)
-        s_api->ui_toast("SSH 端口监听失败", 1500u);
+        s_api->ui_toast("ssh.toast.listen_fail", 1500u);
     s_api->ui_invalidate();
 }
 
@@ -355,27 +425,27 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
     S5NetStatus st;
     int st_rc = s_api->net_get_status(&st);
     if (st_rc == S5_NET_ERR_NO_DAEMON) {
-        netssh_append_str(buf, &pos, cap, "需刷入 NET 底座固件");
+        netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.no_net"));
         return;
     }
     if (!s_net_enable) {
         if (s_api->net_is_enabled && s_api->net_is_enabled())
-            netssh_append_str(buf, &pos, cap, "桥接由其他插件保持");
+            netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.held"));
         else
-            netssh_append_str(buf, &pos, cap, "已关闭 (零开销)");
+            netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.off"));
         return;
     }
     if (st_rc != S5_NET_OK || !st.linux_ready) {
-        netssh_append_str(buf, &pos, cap, "等待CPU3桥接...");
+        netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.wait_cpu3"));
         return;
     }
     if (!st.wifi_up || st.ipv4_be == 0u) {
-        netssh_append_str(buf, &pos, cap, "就绪 / 请开原厂Wi-Fi");
+        netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.wait_wifi"));
         return;
     }
     if (!s_ssh_enable || s_listener_id < 0) {
         netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
-        netssh_append_str(buf, &pos, cap, " (SSH未监听)");
+        netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.ssh_idle"));
         return;
     }
     netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
@@ -386,10 +456,12 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
 static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
-    netssh_append_str(buf, &pos, cap, s_custom_pass ? "自定义口令" : "默认口令");
-    netssh_append_str(buf, &pos, cap, " 会话:");
+    netssh_append_str(buf, &pos, cap, s_custom_pass
+                      ? S5_API_TR(s_api, "ssh.stat.pass_custom")
+                      : S5_API_TR(s_api, "ssh.stat.pass_def"));
+    netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.stat.sess"));
     netssh_append_u32(buf, &pos, cap, s_ssh_srv ? s_ssh_srv->total_sessions : 0u);
-    netssh_append_str(buf, &pos, cap, " 命令:");
+    netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.stat.cmd"));
     netssh_append_u32(buf, &pos, cap, s_ssh_srv ? s_ssh_srv->cmd_count : 0u);
 }
 
@@ -403,10 +475,10 @@ static void ui_reboot_dlg_cb(void *ctx, int32_t btn) {
 static void ui_action_reboot(void *ctx) {
     (void)ctx;
     S5UiDialogSpec dlg = {
-        .title       = "确认冷重启",
-        .message     = "将保存配置并执行相机硬件冷重启\n请确保未在读写SD卡",
-        .btn_left    = "取消",
-        .btn_right   = "重启",
+        .title       = "ssh.dlg.reboot.title",
+        .message     = "ssh.dlg.reboot.msg",
+        .btn_left    = "ssh.dlg.cancel",
+        .btn_right   = "ssh.dlg.reboot.ok",
         .default_btn = 0u,
         .ctx         = 0,
         .on_result   = ui_reboot_dlg_cb,
@@ -438,6 +510,7 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
         return -1;
     const S5CoreApi *api = &s_api_store;
     s_api = api;
+    (void)S5_API_REG_TR(s_api, k_ssh_tr);
     s_listener_id = -1;
     s_net_held    = 0u;
     s_srv_inited  = 0u;
@@ -456,43 +529,43 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     }
 
     /* Register Luminol L1 Tab "网络调试" (GB2312 L1 only -> 0B font bloat) */
-    S5UiHandle tab = api->ui_add_l1_tab("网络调试", FOURCC_NETSSH);
+    S5UiHandle tab = api->ui_add_l1_tab("ssh.tab", FOURCC_NETSSH);
     if (tab != S5_UI_INVALID_HANDLE) {
         S5UiItemSpec it_net = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 1u,
             .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "网络层总开关",
+            .label = "ssh.item.net_en",
             .get_val = ui_get_net_en, .set_val = ui_set_net_en,
         };
         S5UiItemSpec it_ssh = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 2u,
             .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "调试服务(明文)",
+            .label = "ssh.item.ssh_en",
             .get_val = ui_get_ssh_en, .set_val = ui_set_ssh_en,
         };
         S5UiItemSpec it_port = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 3u,
             .kind = S5_UI_INT, .flags = S5_UI_FLAG_NONE,
-            .label = "监听端口",
+            .label = "ssh.item.port",
             .int_min = 22, .int_max = 9999, .int_step = 1, .int_fast_step = 100,
             .get_val = ui_get_port, .set_val = ui_set_port,
         };
         S5UiItemSpec it_st = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 4u,
             .kind = S5_UI_INFO, .flags = S5_UI_FLAG_LIVE,
-            .label = "连接地址", .refresh_ms = 500u,
+            .label = "ssh.item.addr", .refresh_ms = 500u,
             .format_val = ui_fmt_status,
         };
         S5UiItemSpec it_stat = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 5u,
             .kind = S5_UI_INFO, .flags = S5_UI_FLAG_LIVE,
-            .label = "认证与统计", .refresh_ms = 500u,
+            .label = "ssh.item.stats", .refresh_ms = 500u,
             .format_val = ui_fmt_stats,
         };
         S5UiItemSpec it_reb = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 6u,
             .kind = S5_UI_ACTION, .flags = S5_UI_FLAG_NONE,
-            .label = "相机冷重启",
+            .label = "ssh.item.reboot",
             .on_action = ui_action_reboot,
         };
         (void)api->ui_register_item(tab, &it_net);
@@ -507,7 +580,7 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     if (s_net_enable) netssh_apply_state();
 
     api->trace_push('N');
-    api->log_str("[netssh] init ok\n");
+    S5_API_LOG(api, "[netssh] init ok\n");
     return 0;
 }
 

@@ -136,6 +136,369 @@
 #define FN2_KEY_ISO_MASK            0x00800000u /* pkt[1]/pkt[2]/pkt[3] bit 23: KEY_ISO */
 #define FN2_KEY_SHUTTER_MASK        0x00000300u /* pkt[0]/pkt[1] bits 8..9: KEY_SHUTTER_HALF|FULL */
 
+static const S5TrEntry k_fl_tr[] = {
+    TRANSLATION("fl.btn_close",        S5_LANG_EN, "Close"),
+    TRANSLATION("fl.btn_close",        S5_LANG_ZH, "关闭"),
+    TRANSLATION("fl.btn_next",         S5_LANG_EN, "Next"),
+    TRANSLATION("fl.btn_next",         S5_LANG_ZH, "下一页"),
+    TRANSLATION("fl.btn_ok",           S5_LANG_EN, "OK"),
+    TRANSLATION("fl.btn_ok",           S5_LANG_ZH, "知道了"),
+    TRANSLATION("fl.btn_prev",         S5_LANG_EN, "Prev"),
+    TRANSLATION("fl.btn_prev",         S5_LANG_ZH, "上一页"),
+    TRANSLATION("fl.dlg_hss_msg",      S5_LANG_EN, "Before using HSS high-speed sync,\nswitch TTL Latency Opt back to Stock Off,\nor photos may be severely overexposed."),
+    TRANSLATION("fl.dlg_hss_msg",      S5_LANG_ZH, "开启 TTL 延迟优化后，若使用 HSS 高速同步闪光，\n请务必先将此项切回「原厂关闭」，\n否则可能导致照片严重过曝。"),
+    TRANSLATION("fl.dlg_hss_title",    S5_LANG_EN, "HSS Safety Warning"),
+    TRANSLATION("fl.dlg_hss_title",    S5_LANG_ZH, "HSS 高速同步安全提示"),
+    TRANSLATION("fl.fps_af",           S5_LANG_EN, "AF-Only 120fps"),
+    TRANSLATION("fl.fps_af",           S5_LANG_ZH, "仅AF时升至120fps"),
+    TRANSLATION("fl.fps_auto",         S5_LANG_EN, "Flash 120(EVF)"),
+    TRANSLATION("fl.fps_auto",         S5_LANG_ZH, "插灯120(EVF)"),
+    TRANSLATION("fl.fps_lock",         S5_LANG_EN, "Lock 120(EVF)"),
+    TRANSLATION("fl.fps_lock",         S5_LANG_ZH, "锁120(EVF)"),
+    TRANSLATION("fl.fps_stock",        S5_LANG_EN, "Stock 60fps"),
+    TRANSLATION("fl.fps_stock",        S5_LANG_ZH, "原厂 60fps"),
+    TRANSLATION("fl.help_item_bright", S5_LANG_EN, "Bright Fallback"),
+    TRANSLATION("fl.help_item_bright", S5_LANG_ZH, "亮区回退参数"),
+    TRANSLATION("fl.help_item_dist",   S5_LANG_EN, "Use Focus Distance"),
+    TRANSLATION("fl.help_item_dist",   S5_LANG_ZH, "应用对焦距离"),
+    TRANSLATION("fl.help_item_fblock", S5_LANG_EN, "Fallback Lock Power"),
+    TRANSLATION("fl.help_item_fblock", S5_LANG_ZH, "回退锁单闪功率"),
+    TRANSLATION("fl.help_item_fps",    S5_LANG_EN, "FPS Policy"),
+    TRANSLATION("fl.help_item_fps",    S5_LANG_ZH, "帧率策略说明"),
+    TRANSLATION("fl.help_item_pf",     S5_LANG_EN, "Pre-Flash Power P"),
+    TRANSLATION("fl.help_item_pf",     S5_LANG_ZH, "预闪功率P调法"),
+    TRANSLATION("fl.help_item_stat",   S5_LANG_EN, "Status & Reset"),
+    TRANSLATION("fl.help_item_stat",   S5_LANG_ZH, "状态码与复位"),
+    TRANSLATION("fl.help_item_ttl",    S5_LANG_EN, "Choosing TTL Mode"),
+    TRANSLATION("fl.help_item_ttl",    S5_LANG_ZH, "TTL模式怎么选"),
+    TRANSLATION("fl.hp0_m",  S5_LANG_EN, "Adaptive (19-35ms): fast 1-PF+fb\n"
+                                         "Safe 1-PF (45-59ms): stock -2EV cal\n"
+                                         "Dual Fast (80-95ms): dual-PF+120fps"),
+    TRANSLATION("fl.hp0_m",  S5_LANG_ZH, "自适应v4.5(19-35ms):极速单闪,强光近距回退\n"
+                                         "稳妥单闪(45-59ms):单闪+原厂-2EV,标定用\n"
+                                         "双闪提速(80-95ms):原厂双闪+120fps提速"),
+    TRANSLATION("fl.hp0_t",  S5_LANG_EN, "Choosing TTL Mode (1/2)"),
+    TRANSLATION("fl.hp0_t",  S5_LANG_ZH, "TTL模式怎么选 (1/2)"),
+    TRANSLATION("fl.hp10_m", S5_LANG_EN, "Too many slow fallbacks on lamps:\n"
+                                         "raise thresh(42k) or min zones(8-10).\n"
+                                         "Harsh backlight: switch to Safe 1-PF."),
+    TRANSLATION("fl.hp10_m", S5_LANG_ZH, "画面仅零星小灯就频繁回退导致变慢时:\n"
+                                         "调高亮区阈值(38k->42k)或增格数(8-10)\n"
+                                         "强逆光室外补光也可直接切稳妥单闪模式"),
+    TRANSLATION("fl.hp10_t", S5_LANG_EN, "Bright Fallback (2/2)"),
+    TRANSLATION("fl.hp10_t", S5_LANG_ZH, "亮区回退参数 (2/2)"),
+    TRANSLATION("fl.hp11_m", S5_LANG_EN, "Flash 120: 120 on flash, 60 off+DFD.\n"
+                                         "Lock 120: always 120fps EVF refresh.\n"
+                                         "AF-Only: less stable, may drop 60fps."),
+    TRANSLATION("fl.hp11_m", S5_LANG_ZH, "插灯120(EVF):挂灯120拔灯60,含DFD防卡死\n"
+                                         "锁120(EVF):全程锁定120fps高刷取景\n"
+                                         "仅AF时升至120fps:不够稳定,偶尔掉到60fps"),
+    TRANSLATION("fl.hp11_t", S5_LANG_EN, "FPS Policy Guide"),
+    TRANSLATION("fl.hp11_t", S5_LANG_ZH, "帧率策略说明"),
+    TRANSLATION("fl.hp12_m", S5_LANG_EN, "Needs Flash M + Mech H (6.6fps AF-S).\n"
+                                         "5 HW guards: TTL/Off = stock bypass.\n"
+                                         "Use low power (1/16-1/128) in burst."),
+    TRANSLATION("fl.hp12_m", S5_LANG_ZH, "需闪光灯设M档+机械快门H,AF-S可达6.6fps\n"
+                                         "5重硬件守卫:切回TTL或关灯100%透传原厂\n"
+                                         "连拍请用低功率(1/16~1/128)防回电漏闪"),
+    TRANSLATION("fl.hp12_t", S5_LANG_EN, "M-Burst Fix Guide"),
+    TRANSLATION("fl.hp12_t", S5_LANG_ZH, "M档连拍修复说明"),
+    TRANSLATION("fl.hp13_m", S5_LANG_EN, "1: Custom>Op>Fn Btn>Rec Fn2 = Off.\n"
+                                         "2: Monitor>Constant Preview = ON.\n"
+                                         "Fn2: ambient, dial: sync, S1: exit."),
+    TRANSLATION("fl.hp13_m", S5_LANG_ZH, "必配1:自定义>操作>Fn按钮>录制Fn2=关\n"
+                                         "必配2:监视器>始终显示预览=ON(光圈快门)\n"
+                                         "按Fn2看环境光,拨轮刷新,半按快门退出"),
+    TRANSLATION("fl.hp13_t", S5_LANG_EN, "Fn2 Live Preview Setup"),
+    TRANSLATION("fl.hp13_t", S5_LANG_ZH, "Fn2实时预览设置"),
+    TRANSLATION("fl.hp14_m", S5_LANG_EN, "Unstbl: G0=FPS G1=dark TV/SV=exp.\n"
+                                         "M: Ready=on Blk:TTL/RDY0=wait.\n"
+                                         "Fn2: T=tick S=2 preview E=presses."),
+    TRANSLATION("fl.hp14_m", S5_LANG_ZH, "未稳:G0切频 G1未稳/暗室慢快门 TV快门 SV\n"
+                                         "M档:就绪=接管 拦TTL=在TTL 拦RDY0=未回电\n"
+                                         "Fn2:T心跳 S=2已预览 E=前部Fn2按键次数"),
+    TRANSLATION("fl.hp14_t", S5_LANG_EN, "Status Codes & Reset (1/2)"),
+    TRANSLATION("fl.hp14_t", S5_LANG_ZH, "状态码与保存复位 (1/2)"),
+    TRANSLATION("fl.hp15_m", S5_LANG_EN, "Press Q to save config to SD card.\n"
+                                         "Use 'Reset Tuning' to reset values.\n"
+                                         "Power-off/pull SD restores stock."),
+    TRANSLATION("fl.hp15_m", S5_LANG_ZH, "改完按Q保存SD卡,下次开机自动恢复\n"
+                                         "重置数值请用本插件「重置参数默认」\n"
+                                         "关机自动逐字节还原,拔卡即纯原厂"),
+    TRANSLATION("fl.hp15_t", S5_LANG_EN, "Status Codes & Reset (2/2)"),
+    TRANSLATION("fl.hp15_t", S5_LANG_ZH, "状态码与保存复位 (2/2)"),
+    TRANSLATION("fl.hp16_m", S5_LANG_EN, "Meters shot 1, reuses TTL for burst.\n"
+                                         "Resets on release; 1-shot/HSS bypass.\n"
+                                         "Stacks w/ TTL Opt; use low-mid power."),
+    TRANSLATION("fl.hp16_m", S5_LANG_ZH, "首张TTL测光,后续直接复用功率免预闪\n"
+                                         "松开快门即重置,单拍/HSS自动透传\n"
+                                         "可叠加TTL延迟优化,连拍宜用中低功率"),
+    TRANSLATION("fl.hp16_t", S5_LANG_EN, "TTL Fast Burst Guide"),
+    TRANSLATION("fl.hp16_t", S5_LANG_ZH, "TTL快速连拍说明"),
+    TRANSLATION("fl.hp1_m",  S5_LANG_EN, "Disable TTL Opt for HSS (>1/250s).\n"
+                                         "Slow shutter (<1/120s) -> G1 (~55ms)\n"
+                                         "Wider aperture restores fast 1-PF."),
+    TRANSLATION("fl.hp1_m",  S5_LANG_ZH, "HSS高速同步(>1/250s)务必关TTL优化,防过曝\n"
+                                         "暗室小光圈慢于1/120s会回退未稳(G1),正常\n"
+                                         "回退约52-67ms,换大光圈稳1/120s可回极速"),
+    TRANSLATION("fl.hp1_t",  S5_LANG_EN, "Choosing TTL Mode (2/2)"),
+    TRANSLATION("fl.hp1_t",  S5_LANG_ZH, "TTL模式怎么选 (2/2)"),
+    TRANSLATION("fl.hp2_m",  S5_LANG_EN, "Reads bounce flag, sets Dv=+512.\n"
+                                         "Disable for old units with no flag,\n"
+                                         "misreads, or off-camera TTL flash."),
+    TRANSLATION("fl.hp2_m",  S5_LANG_ZH, "读取灯头直/跳闪,跳闪自动置Dv=+512\n"
+                                         "不向机身汇报跳闪状态的老灯、误判直/跳闪\n"
+                                         "或离机闪时,请关闭「跳闪标志识别」"),
+    TRANSLATION("fl.hp2_t",  S5_LANG_EN, "Bounce Detect Guide"),
+    TRANSLATION("fl.hp2_t",  S5_LANG_ZH, "跳闪标志识别说明"),
+    TRANSLATION("fl.hp3_m",  S5_LANG_EN, "Uses lens dist in direct flash to\n"
+                                         "prevent close blowout. Turn OFF for\n"
+                                         "off-cam, unflagged bounce/adapters."),
+    TRANSLATION("fl.hp3_m",  S5_LANG_ZH, "直闪时读镜头焦距算Dv,防近距预闪过曝\n"
+                                         "离机闪、不报跳闪的灯打跳闪、或转接/\n"
+                                         "副厂头距离上报不准时,请关闭此项"),
+    TRANSLATION("fl.hp3_t",  S5_LANG_EN, "Use Focus Distance (1/2)"),
+    TRANSLATION("fl.hp3_t",  S5_LANG_ZH, "应用对焦距离 (1/2)"),
+    TRANSLATION("fl.hp4_m",  S5_LANG_EN, "Manual lenses (no pins) & <50mm\n"
+                                         "auto-ignored (Dv=0); keep enabled.\n"
+                                         "Independent from Bounce Detect."),
+    TRANSLATION("fl.hp4_m",  S5_LANG_ZH, "无触点手动头及<50mm异常值已自动忽略\n"
+                                         "归零为Dv=0,无触点手动头无需手动关闭\n"
+                                         "与「跳闪标志识别」解耦,可按需独立开关"),
+    TRANSLATION("fl.hp4_t",  S5_LANG_EN, "Use Focus Distance (2/2)"),
+    TRANSLATION("fl.hp4_t",  S5_LANG_ZH, "应用对焦距离 (2/2)"),
+    TRANSLATION("fl.hp5_m",  S5_LANG_EN, "Locks fallback (-2EV) power to 280\n"
+                                         "instead of 192/135 at high ISO/near.\n"
+                                         "Prevents dark shots on old/3rd units."),
+    TRANSLATION("fl.hp5_m",  S5_LANG_ZH, "触发安全回退(-2EV)时锁定使用单闪功率280\n"
+                                         "不再随高ISO/近距降档到192或135\n"
+                                         "适合低功率非线性副厂灯/老灯,防回退偏暗"),
+    TRANSLATION("fl.hp5_t",  S5_LANG_EN, "Fallback Lock Power"),
+    TRANSLATION("fl.hp5_t",  S5_LANG_ZH, "回退锁单闪功率说明"),
+    TRANSLATION("fl.hp6_m",  S5_LANG_EN, "Guide for Adaptive pre-flash P.\n"
+                                         "Safe 1-PF/Dual use stock curves.\n"
+                                         "Safe 1-PF power (def 280) tunable."),
+    TRANSLATION("fl.hp6_m",  S5_LANG_ZH, "主要提供自适应档的预闪功率修改指南\n"
+                                         "单闪/双闪为原厂调教,较保守不易严重过曝\n"
+                                         "亦提供修改原厂单闪功率(默认280)选项"),
+    TRANSLATION("fl.hp6_t",  S5_LANG_EN, "Pre-Flash Power P (1/3)"),
+    TRANSLATION("fl.hp6_t",  S5_LANG_ZH, "预闪功率P调法 (1/3)"),
+    TRANSLATION("fl.hp7_m",  S5_LANG_EN, "Low/Mid/High sets P by blowout risk.\n"
+                                         "Higher risk = lower P (defaults:\n"
+                                         "271 / 192 / 135). Tune per flash."),
+    TRANSLATION("fl.hp7_m",  S5_LANG_ZH, "低/中/高风险是不同过曝风险下的预闪强度\n"
+                                         "风险越高数值越低(默认低271/中192/高135)\n"
+                                         "可根据闪光灯实际响应情况自行调整"),
+    TRANSLATION("fl.hp7_t",  S5_LANG_EN, "Pre-Flash Power P (2/3)"),
+    TRANSLATION("fl.hp7_t",  S5_LANG_ZH, "预闪功率P调法 (2/3)"),
+    TRANSLATION("fl.hp8_m",  S5_LANG_EN, "Overexposed: P too high -> lower it.\n"
+                                         "(Min effective P varies by flash.)\n"
+                                         "Unstable metering: raise P slightly."),
+    TRANSLATION("fl.hp8_m",  S5_LANG_ZH, "照片经常过曝:说明数值较高,调低数值\n"
+                                         "(注意不同闪光灯的最低有效数值不同)\n"
+                                         "测光不稳定:预闪太弱信噪比不足,适当调高"),
+    TRANSLATION("fl.hp8_t",  S5_LANG_EN, "Pre-Flash Power P (3/3)"),
+    TRANSLATION("fl.hp8_t",  S5_LANG_ZH, "预闪功率P调法 (3/3)"),
+    TRANSLATION("fl.hp9_m",  S5_LANG_EN, "Zones >=38k count bright; >=6 runs\n"
+                                         "stock -2EV fallback. If bright areas\n"
+                                         "clip: lower thresh(32-35k)/min(3-4)."),
+    TRANSLATION("fl.hp9_m",  S5_LANG_ZH, "144区亮度≥阈值(38k)计1亮区,满格数(6)回退\n"
+                                         "回退后走原厂-2EV防高光过曝\n"
+                                         "窗边/强光过曝:降阈值(32-35k)或减格数(3-4)"),
+    TRANSLATION("fl.hp9_t",  S5_LANG_EN, "Bright Fallback (1/2)"),
+    TRANSLATION("fl.hp9_t",  S5_LANG_ZH, "亮区回退参数 (1/2)"),
+    TRANSLATION("fl.ht0",    S5_LANG_EN, "Adapt/1-PF/Dual"),
+    TRANSLATION("fl.ht0",    S5_LANG_ZH, "自适应/单闪/双闪"),
+    TRANSLATION("fl.ht1",    S5_LANG_EN, "Off for old/remote"),
+    TRANSLATION("fl.ht1",    S5_LANG_ZH, "老灯/离机闪关闭"),
+    TRANSLATION("fl.ht10",   S5_LANG_EN, "G0/G1/Save info"),
+    TRANSLATION("fl.ht10",   S5_LANG_ZH, "G0/G1/保存说明"),
+    TRANSLATION("fl.ht2",    S5_LANG_EN, "Off if inaccurate"),
+    TRANSLATION("fl.ht2",    S5_LANG_ZH, "离机/不准时关闭"),
+    TRANSLATION("fl.ht3",    S5_LANG_EN, "Safe floor old/3rd"),
+    TRANSLATION("fl.ht3",    S5_LANG_ZH, "副厂/老灯保底"),
+    TRANSLATION("fl.ht4",    S5_LANG_EN, "Adaptive tuning"),
+    TRANSLATION("fl.ht4",    S5_LANG_ZH, "自适应档调参指南"),
+    TRANSLATION("fl.ht5",    S5_LANG_EN, "Thresh 38k / 6z"),
+    TRANSLATION("fl.ht5",    S5_LANG_ZH, "阈值38k / 6格"),
+    TRANSLATION("fl.ht6",    S5_LANG_EN, "EVF 120fps policy"),
+    TRANSLATION("fl.ht6",    S5_LANG_ZH, "EVF 120fps策略"),
+    TRANSLATION("fl.ht7",    S5_LANG_EN, "Mech H up to 6.6fps"),
+    TRANSLATION("fl.ht7",    S5_LANG_ZH, "机械H可达6.6fps"),
+    TRANSLATION("fl.ht8",    S5_LANG_EN, "Meter 1st, reuse"),
+    TRANSLATION("fl.ht8",    S5_LANG_ZH, "首张测光后续复用"),
+    TRANSLATION("fl.ht9",    S5_LANG_EN, "2 camera settings"),
+    TRANSLATION("fl.ht9",    S5_LANG_ZH, "机身必配两项"),
+    TRANSLATION("fl.ht_view", S5_LANG_EN, "View"),
+    TRANSLATION("fl.ht_view", S5_LANG_ZH, "查看"),
+    TRANSLATION("fl.item_amb_thr",     S5_LANG_EN, "Bright Fallback Thr"),
+    TRANSLATION("fl.item_amb_thr",     S5_LANG_ZH, "亮区回退阈值"),
+    TRANSLATION("fl.item_bounce",      S5_LANG_EN, "Bounce Detect"),
+    TRANSLATION("fl.item_bounce",      S5_LANG_ZH, "跳闪标志识别"),
+    TRANSLATION("fl.item_bright_z",    S5_LANG_EN, "Bright Fallback Zones"),
+    TRANSLATION("fl.item_bright_z",    S5_LANG_ZH, "亮区回退格数"),
+    TRANSLATION("fl.item_dist",        S5_LANG_EN, "Use Focus Dist"),
+    TRANSLATION("fl.item_dist",        S5_LANG_ZH, "应用对焦距离"),
+    TRANSLATION("fl.item_fb_lock",     S5_LANG_EN, "Fallback Lock P"),
+    TRANSLATION("fl.item_fb_lock",     S5_LANG_ZH, "回退锁单闪功率"),
+    TRANSLATION("fl.item_fn2",         S5_LANG_EN, "Fn2 Live Preview"),
+    TRANSLATION("fl.item_fn2",         S5_LANG_ZH, "Fn2实时预览"),
+    TRANSLATION("fl.item_fps",         S5_LANG_EN, "FPS Policy"),
+    TRANSLATION("fl.item_fps",         S5_LANG_ZH, "帧率策略"),
+    TRANSLATION("fl.item_mburst",      S5_LANG_EN, "M-Mode Burst Fix"),
+    TRANSLATION("fl.item_mburst",      S5_LANG_ZH, "M档连拍修复"),
+    TRANSLATION("fl.item_pf_fb",       S5_LANG_EN, "1-PF / Fallback P"),
+    TRANSLATION("fl.item_pf_fb",       S5_LANG_ZH, "单闪/回退功率"),
+    TRANSLATION("fl.item_pf_high",     S5_LANG_EN, "High-Risk PF P (Adapt)"),
+    TRANSLATION("fl.item_pf_high",     S5_LANG_ZH, "高风险预闪功率（自适应档）"),
+    TRANSLATION("fl.item_pf_low",      S5_LANG_EN, "Low-Risk PF P (Adapt)"),
+    TRANSLATION("fl.item_pf_low",      S5_LANG_ZH, "低风险预闪功率（自适应档）"),
+    TRANSLATION("fl.item_pf_mid",      S5_LANG_EN, "Mid-Risk PF P (Adapt)"),
+    TRANSLATION("fl.item_pf_mid",      S5_LANG_ZH, "中风险预闪功率（自适应档）"),
+    TRANSLATION("fl.item_reset_all",   S5_LANG_EN, "Restore All Stock"),
+    TRANSLATION("fl.item_reset_all",   S5_LANG_ZH, "全部恢复原厂"),
+    TRANSLATION("fl.item_reset_tune",  S5_LANG_EN, "Reset Tuning Defaults"),
+    TRANSLATION("fl.item_reset_tune",  S5_LANG_ZH, "重置参数默认"),
+    TRANSLATION("fl.item_st_dist",     S5_LANG_EN, "Head & Focus Dist"),
+    TRANSLATION("fl.item_st_dist",     S5_LANG_ZH, "灯头与对焦距"),
+    TRANSLATION("fl.item_st_fn2",      S5_LANG_EN, "Fn2 Preview"),
+    TRANSLATION("fl.item_st_fn2",      S5_LANG_ZH, "Fn2 预览状态"),
+    TRANSLATION("fl.item_st_fps",      S5_LANG_EN, "Live FPS"),
+    TRANSLATION("fl.item_st_fps",      S5_LANG_ZH, "实时帧率"),
+    TRANSLATION("fl.item_st_guards",   S5_LANG_EN, "Byte Guards"),
+    TRANSLATION("fl.item_st_guards",   S5_LANG_ZH, "字节守卫状态"),
+    TRANSLATION("fl.item_st_mb",       S5_LANG_EN, "M-Burst Stats"),
+    TRANSLATION("fl.item_st_mb",       S5_LANG_ZH, "M档连拍统计"),
+    TRANSLATION("fl.item_st_tb",       S5_LANG_EN, "TTL Fast Burst"),
+    TRANSLATION("fl.item_st_tb",       S5_LANG_ZH, "TTL快速连拍"),
+    TRANSLATION("fl.item_st_ttl",      S5_LANG_EN, "TTL Metering"),
+    TRANSLATION("fl.item_st_ttl",      S5_LANG_ZH, "TTL 测光状态"),
+    TRANSLATION("fl.item_tburst",      S5_LANG_EN, "TTL Burst Mode"),
+    TRANSLATION("fl.item_tburst",      S5_LANG_ZH, "TTL连拍模式"),
+    TRANSLATION("fl.item_ttl",         S5_LANG_EN, "TTL Latency Opt"),
+    TRANSLATION("fl.item_ttl",         S5_LANG_ZH, "TTL延迟优化"),
+    TRANSLATION("fl.item_ver",         S5_LANG_EN, "Plugin Version"),
+    TRANSLATION("fl.item_ver",         S5_LANG_ZH, "插件版本"),
+    TRANSLATION("fl.mb_0",             S5_LANG_EN, "Ready"),
+    TRANSLATION("fl.mb_0",             S5_LANG_ZH, "就绪"),
+    TRANSLATION("fl.mb_1",             S5_LANG_EN, "Off"),
+    TRANSLATION("fl.mb_1",             S5_LANG_ZH, "关"),
+    TRANSLATION("fl.mb_2",             S5_LANG_EN, "Blk:RDY0"),
+    TRANSLATION("fl.mb_2",             S5_LANG_ZH, "拦RDY0"),
+    TRANSLATION("fl.mb_3",             S5_LANG_EN, "Blk:TTL"),
+    TRANSLATION("fl.mb_3",             S5_LANG_ZH, "拦TTL"),
+    TRANSLATION("fl.mb_4",             S5_LANG_EN, "Blk:HND"),
+    TRANSLATION("fl.mb_4",             S5_LANG_ZH, "拦HND"),
+    TRANSLATION("fl.mb_5",             S5_LANG_EN, "Blk:CFG0"),
+    TRANSLATION("fl.mb_5",             S5_LANG_ZH, "拦CFG0"),
+    TRANSLATION("fl.st_bounce",        S5_LANG_EN, "Bounce "),
+    TRANSLATION("fl.st_bounce",        S5_LANG_ZH, "跳闪 "),
+    TRANSLATION("fl.st_direct",        S5_LANG_EN, "Direct "),
+    TRANSLATION("fl.st_direct",        S5_LANG_ZH, "直闪 "),
+    TRANSLATION("fl.st_dist_inf",      S5_LANG_EN, "Inf"),
+    TRANSLATION("fl.st_dist_inf",      S5_LANG_ZH, "无穷远"),
+    TRANSLATION("fl.st_dist_na",       S5_LANG_EN, "Dist N/A"),
+    TRANSLATION("fl.st_dist_na",       S5_LANG_ZH, "距离N/A"),
+    TRANSLATION("fl.st_dist_off",      S5_LANG_EN, "Dist Off"),
+    TRANSLATION("fl.st_dist_off",      S5_LANG_ZH, "距已关"),
+    TRANSLATION("fl.st_fn2_idle",      S5_LANG_EN, "Idle "),
+    TRANSLATION("fl.st_fn2_idle",      S5_LANG_ZH, "待 "),
+    TRANSLATION("fl.st_fn2_off",       S5_LANG_EN, "Off"),
+    TRANSLATION("fl.st_fn2_off",       S5_LANG_ZH, "未开启"),
+    TRANSLATION("fl.st_fn2_prev",      S5_LANG_EN, "Prev "),
+    TRANSLATION("fl.st_fn2_prev",      S5_LANG_ZH, "预览 "),
+    TRANSLATION("fl.st_fn2_sw",        S5_LANG_EN, "Sw "),
+    TRANSLATION("fl.st_fn2_sw",        S5_LANG_ZH, "切 "),
+    TRANSLATION("fl.st_fps_dfd",       S5_LANG_EN, " DFD:"),
+    TRANSLATION("fl.st_fps_dfd",       S5_LANG_ZH, " 护"),
+    TRANSLATION("fl.st_fps_sw",        S5_LANG_EN, "fps / sw "),
+    TRANSLATION("fl.st_fps_sw",        S5_LANG_ZH, "fps / 切"),
+    TRANSLATION("fl.st_guards_err",    S5_LANG_EN, "ErrCode="),
+    TRANSLATION("fl.st_guards_err",    S5_LANG_ZH, "异常码="),
+    TRANSLATION("fl.st_guards_ok",     S5_LANG_EN, "All Guards OK"),
+    TRANSLATION("fl.st_guards_ok",     S5_LANG_ZH, "全部守卫正常"),
+    TRANSLATION("fl.st_nobounce",      S5_LANG_EN, "NoBounce "),
+    TRANSLATION("fl.st_nobounce",      S5_LANG_ZH, "忽略跳闪 "),
+    TRANSLATION("fl.st_off",           S5_LANG_EN, "Off"),
+    TRANSLATION("fl.st_off",           S5_LANG_ZH, "关闭"),
+    TRANSLATION("fl.st_tb_reuse",      S5_LANG_EN, " R:"),
+    TRANSLATION("fl.st_tb_reuse",      S5_LANG_ZH, " 复"),
+    TRANSLATION("fl.st_ttl_dual",      S5_LANG_EN, "Dual Fast P=280"),
+    TRANSLATION("fl.st_ttl_dual",      S5_LANG_ZH, "双闪提速 P=280"),
+    TRANSLATION("fl.st_ttl_safe_pfx",  S5_LANG_EN, "Safe 1-PF P="),
+    TRANSLATION("fl.st_ttl_safe_pfx",  S5_LANG_ZH, "稳妥单闪 P="),
+    TRANSLATION("fl.tab",              S5_LANG_EN, "Flash Opt"),
+    TRANSLATION("fl.tab",              S5_LANG_ZH, "闪光灯优化"),
+    TRANSLATION("fl.tab_ctl",          S5_LANG_EN, "Controls"),
+    TRANSLATION("fl.tab_ctl",          S5_LANG_ZH, "功能开关"),
+    TRANSLATION("fl.tab_help",         S5_LANG_EN, "Help"),
+    TRANSLATION("fl.tab_help",         S5_LANG_ZH, "使用帮助"),
+    TRANSLATION("fl.tab_stat",         S5_LANG_EN, "Status"),
+    TRANSLATION("fl.tab_stat",         S5_LANG_ZH, "运行状态"),
+    TRANSLATION("fl.tab_tune",         S5_LANG_EN, "Tuning"),
+    TRANSLATION("fl.tab_tune",         S5_LANG_ZH, "参数调校"),
+    TRANSLATION("fl.tb_3",             S5_LANG_EN, "Blk:M"),
+    TRANSLATION("fl.tb_3",             S5_LANG_ZH, "拦M档"),
+    TRANSLATION("fl.tb_5",             S5_LANG_EN, "Blk:1Shot"),
+    TRANSLATION("fl.tb_5",             S5_LANG_ZH, "拦单拍"),
+    TRANSLATION("fl.tb_6",             S5_LANG_EN, "Blk:HSS"),
+    TRANSLATION("fl.tb_6",             S5_LANG_ZH, "拦HSS"),
+    TRANSLATION("fl.tb_7",             S5_LANG_EN, "Blk:RC"),
+    TRANSLATION("fl.tb_7",             S5_LANG_ZH, "拦RC"),
+    TRANSLATION("fl.tb_fast",          S5_LANG_EN, "Fast (1st TTL)"),
+    TRANSLATION("fl.tb_fast",          S5_LANG_ZH, "快速(首张测光)"),
+    TRANSLATION("fl.tb_stock",         S5_LANG_EN, "Stock/Shot"),
+    TRANSLATION("fl.tb_stock",         S5_LANG_ZH, "原厂逐张"),
+    TRANSLATION("fl.tier_0",           S5_LANG_EN, "Bright"),
+    TRANSLATION("fl.tier_0",           S5_LANG_ZH, "亮区"),
+    TRANSLATION("fl.tier_1",           S5_LANG_EN, "Fast-L"),
+    TRANSLATION("fl.tier_1",           S5_LANG_ZH, "极速低"),
+    TRANSLATION("fl.tier_2",           S5_LANG_EN, "Fast-M"),
+    TRANSLATION("fl.tier_2",           S5_LANG_ZH, "极速中"),
+    TRANSLATION("fl.tier_3",           S5_LANG_EN, "Fast-H"),
+    TRANSLATION("fl.tier_3",           S5_LANG_ZH, "极速高"),
+    TRANSLATION("fl.tier_4",           S5_LANG_EN, "Unstbl"),
+    TRANSLATION("fl.tier_4",           S5_LANG_ZH, "未稳"),
+    TRANSLATION("fl.tier_5",           S5_LANG_EN, "Close"),
+    TRANSLATION("fl.tier_5",           S5_LANG_ZH, "近距"),
+    TRANSLATION("fl.tier_idle",        S5_LANG_EN, "Idle"),
+    TRANSLATION("fl.tier_idle",        S5_LANG_ZH, "待机"),
+    TRANSLATION("fl.toast_fn2_fail",   S5_LANG_EN, "Fn2 preview hook failed, rolled back"),
+    TRANSLATION("fl.toast_fn2_fail",   S5_LANG_ZH, "Fn2 预览挂钩失败，已回滚"),
+    TRANSLATION("fl.toast_fn2_on",     S5_LANG_EN, "Set camera Fn2=Off & Const.Preview=ON"),
+    TRANSLATION("fl.toast_fn2_on",     S5_LANG_ZH, "需设机身 Fn2=关 且 始终显示预览=开"),
+    TRANSLATION("fl.toast_fps_fail",   S5_LANG_EN, "FPS hook verify failed, rolled back"),
+    TRANSLATION("fl.toast_fps_fail",   S5_LANG_ZH, "帧率钩子校验失败，已回滚"),
+    TRANSLATION("fl.toast_mb_fail",    S5_LANG_EN, "M-Burst hook failed, rolled back"),
+    TRANSLATION("fl.toast_mb_fail",    S5_LANG_ZH, "M档连拍挂钩失败，已回滚"),
+    TRANSLATION("fl.toast_mb_on",      S5_LANG_EN, "M-Burst ON (TTL/Off auto-bypass)"),
+    TRANSLATION("fl.toast_mb_on",      S5_LANG_ZH, "M档连拍已开启 (TTL/关闪自动透传)"),
+    TRANSLATION("fl.toast_pf_fail",    S5_LANG_EN, "Single-flash write failed, aborted"),
+    TRANSLATION("fl.toast_pf_fail",    S5_LANG_ZH, "单闪功率写入失败，已中止"),
+    TRANSLATION("fl.toast_reset_err",  S5_LANG_EN, "Partial restore error, check status"),
+    TRANSLATION("fl.toast_reset_err",  S5_LANG_ZH, "部分补丁回滚异常，请检查状态"),
+    TRANSLATION("fl.toast_reset_ok",   S5_LANG_EN, "All flash patches restored to stock"),
+    TRANSLATION("fl.toast_reset_ok",   S5_LANG_ZH, "全部闪光灯补丁已逐字节回滚原厂"),
+    TRANSLATION("fl.toast_tb_fail",    S5_LANG_EN, "TTL Fast Burst hook failed, rolled back"),
+    TRANSLATION("fl.toast_tb_fail",    S5_LANG_ZH, "TTL快速连拍挂钩失败，已回滚"),
+    TRANSLATION("fl.toast_tb_on",      S5_LANG_EN, "TTL Fast Burst: meter 1st, reuse rest"),
+    TRANSLATION("fl.toast_tb_on",      S5_LANG_ZH, "TTL快速连拍: 首张测光, 后续复用"),
+    TRANSLATION("fl.toast_ttl_fail",   S5_LANG_EN, "TTL patch verify failed, aborted"),
+    TRANSLATION("fl.toast_ttl_fail",   S5_LANG_ZH, "TTL 补丁字节校验失败，已中止"),
+    TRANSLATION("fl.toast_tune_reset", S5_LANG_EN, "TTL tuning reset to defaults"),
+    TRANSLATION("fl.toast_tune_reset", S5_LANG_ZH, "TTL 调校参数已恢复默认"),
+    TRANSLATION("fl.ttl_adapt",        S5_LANG_EN, "Adaptive v4.5"),
+    TRANSLATION("fl.ttl_adapt",        S5_LANG_ZH, "自适应 v4.5"),
+    TRANSLATION("fl.ttl_dual",         S5_LANG_EN, "Dual Fast"),
+    TRANSLATION("fl.ttl_dual",         S5_LANG_ZH, "双闪提速"),
+    TRANSLATION("fl.ttl_off",          S5_LANG_EN, "Stock Off"),
+    TRANSLATION("fl.ttl_off",          S5_LANG_ZH, "原厂关闭"),
+    TRANSLATION("fl.ttl_safe",         S5_LANG_EN, "Safe 1-PF"),
+    TRANSLATION("fl.ttl_safe",         S5_LANG_ZH, "稳妥单闪"),
+    TRANSLATION("fl.unit_zone",        S5_LANG_EN, "z"),
+    TRANSLATION("fl.unit_zone",        S5_LANG_ZH, "格"),
+};
+
 typedef uint32_t (*mb_fn4_t)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
 typedef uint32_t (*f120_dfd_fn_t)(void);
 typedef void     (*pwr_off_fn_t)(void);
@@ -269,9 +632,6 @@ static int32_t s_ttl_burst_en = 0; /* 0 = stock TTL per-shot metering, 1 = fast 
 static int32_t s_fn2_en       = 0;
 
 /* Hook handles */
-static S5HookId      s_id_pwr_off    = S5_HOOK_INVALID_ID;
-static pwr_off_fn_t  s_next_pwr_off  = 0;
-
 static S5HookId      s_id_f120_dfd   = S5_HOOK_INVALID_ID;
 static f120_dfd_fn_t s_next_f120_dfd = 0;
 static S5KeyHandle   s_id_f120_afon  = S5_KEY_INVALID_HANDLE;
@@ -293,7 +653,7 @@ static volatile uint8_t s_ttl_hw_fail = 0u; /* 0=OK, 1=G0(mode), 2=G1(ae), 3=TV,
 static volatile uint8_t s_mb_fail     = 0u; /* 0=OK, 1=OFF, 2=RDY0, 3=TTL, 4=HND, 5=CFG0 */
 
 /* ============================================================================
- * Dual-Alias Memory & Thumb-2 Patching Primitives (Zero-FPU, 16-bit Alignment Safe)
+ * Dual-Alias Memory & Thumb-2 Patching Primitives (16-bit Alignment Safe)
  * ============================================================================ */
 
 static inline uint16_t mem_read_u16(uint32_t va) {
@@ -309,25 +669,32 @@ static inline uint32_t mem_read_u32(uint32_t va) {
 }
 
 static void mem_write_u16_dual(uint32_t va, uint16_t val) {
+    /* Patch Bank-0 cached VA ONLY (never double-write Bank-0 + uncached alias over live code!) */
     uint32_t lo = va & 0x7FFFFFFFu;
-    uint32_t hi = va | 0x80000000u;
     *(volatile uint16_t *)(uintptr_t)lo = val;
+    __asm__ volatile("dsb sy" ::: "memory");
     if (s_api) s_api->dcache_clean_inv(lo, 2u);
-    *(volatile uint16_t *)(uintptr_t)hi = val;
     if (s_api) s_api->icache_sync_smp(lo, 2u);
 }
 
-/* Always write 32-bit values via two 16-bit halfwords (strictly alignment-safe on 0x86xxxxxx!) */
+/* Alignment-safe live Thumb-2 32-bit patch: single-copy atomic STR on 4n sites,
+ * IRQ-masked STRH pair on 4n+2 sites, Bank-0 VA only + D/I-cache SMP sync! */
 static void mem_write_u32_dual(uint32_t va, uint32_t val) {
     uint32_t lo = va & 0x7FFFFFFFu;
-    uint32_t hi = va | 0x80000000u;
-    uint16_t hw1 = (uint16_t)(val & 0xFFFFu);
-    uint16_t hw2 = (uint16_t)(val >> 16);
-    *(volatile uint16_t *)(uintptr_t)lo        = hw1;
-    *(volatile uint16_t *)(uintptr_t)(lo + 2u) = hw2;
+    if ((lo & 3u) == 0u) {
+        *(volatile uint32_t *)(uintptr_t)lo = val;
+    } else {
+        uint16_t hw1 = (uint16_t)(val & 0xFFFFu);
+        uint16_t hw2 = (uint16_t)(val >> 16);
+        uint32_t cpsr = 0u;
+        __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+        *(volatile uint16_t *)(uintptr_t)lo        = hw1;
+        *(volatile uint16_t *)(uintptr_t)(lo + 2u) = hw2;
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+        if ((cpsr & 0x80u) == 0u)
+            __asm__ volatile("cpsie i" ::: "memory");
+    }
     if (s_api) s_api->dcache_clean_inv(lo, 4u);
-    *(volatile uint16_t *)(uintptr_t)hi        = hw1;
-    *(volatile uint16_t *)(uintptr_t)(hi + 2u) = hw2;
     if (s_api) s_api->icache_sync_smp(lo, 4u);
 }
 
@@ -471,8 +838,10 @@ static uint32_t ttl_decide_core_c(uint32_t ctx_r4, uint32_t is_out6) {
     s_ttl.last_amb_max = (uint16_t)amb_max;
     s_ttl.last_bright  = (uint8_t)bright_cnt;
 
-    /* 2. Lens focus distance (mm), filter signed < 50 (0, 1..49, 0x80000000..0xFFFFFFFF) */
-    int32_t raw_dist = *(const volatile int32_t *)(uintptr_t)ADDR_FOCUS_DIST;
+    /* 2. Lens focus distance (mm): only valid when electronic L-mount lens is attached (0x090C66D4 != 0).
+     *    Filter signed < 50 (0, 1..49, 0x80000000..0xFFFFFFFF). */
+    uint8_t lens_mounted = *(const volatile uint8_t *)(uintptr_t)0x090C66D4u;
+    int32_t raw_dist = lens_mounted ? *(const volatile int32_t *)(uintptr_t)ADDR_FOCUS_DIST : 0;
     uint32_t dist_mm = (raw_dist < 50) ? 0u : (uint32_t)raw_dist;
     s_ttl.last_dist_mm = (dist_mm > 0xFFFFu) ? 0xFFFFu : (uint16_t)dist_mm;
 
@@ -1941,32 +2310,36 @@ static void flash_restore_all(int is_hot_unload) {
     s_ttl_burst_en = 0;
     s_fn2_en       = 0;
 
+    /* On S5_DEINIT_UNLOAD, Core (s5_plugin_mgr.c) already removed all hooks owned by flash
+     * BEFORE invoking on_deinit; on S5_DEINIT_POWER_OFF, Core runs s5_hook_remove_all_poweroff()
+     * immediately afterwards. Clear local hook IDs so we never call hook_remove() on stale IDs! */
+    s_id_f120_dfd   = S5_HOOK_INVALID_ID;
+    s_next_f120_dfd = 0;
+    s_id_ttl_uart   = S5_HOOK_INVALID_ID;
+    s_next_ttl_uart = 0;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        s_id_mb[i]   = S5_HOOK_INVALID_ID;
+        s_next_mb[i] = 0;
+    }
+    s_id_fn2_phys   = S5_HOOK_INVALID_ID;
+    s_next_fn2_phys = 0;
+    s_id_fn2_disp   = S5_HOOK_INVALID_ID;
+    s_next_fn2_disp = 0;
+
     (void)ttl_apply(TTL_MODE_OFF, 1, 1);
     (void)fps_policy_apply(FPS_MODE_STOCK60);
     (void)burst_hooks_sync();
     (void)fn2_apply(0);
 
     if (is_hot_unload) {
-        if (s_api && s_id_pwr_off != S5_HOOK_INVALID_ID) {
-            (void)s_api->hook_remove(s_id_pwr_off);
-            s_id_pwr_off   = S5_HOOK_INVALID_ID;
-            s_next_pwr_off = 0;
-        }
         /* Allow any in-flight Core 0/1/2 callbacks to drain before Arena zeroing */
         if (s_api && s_api->yield_ms)
             s_api->yield_ms(40u);
     }
 }
 
-static void flash_hook_power_off(void) {
-    pwr_off_fn_t next_fn = s_next_pwr_off;
-    flash_restore_all(0);
-    if (next_fn)
-        next_fn();
-}
-
 /* ============================================================================
- * Luminol UI Callbacks & Telemetry Formatters (Zero-FPU)
+ * Luminol UI Callbacks & Telemetry Formatters
  * ============================================================================ */
 
 static void str_copy(char *dst, const char *src, uint32_t cap) {
@@ -2030,13 +2403,13 @@ static void fl_set_ttl_mode(void *ctx, int32_t v) {
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok) {
-            s_api->ui_toast("TTL 补丁字节校验失败，已中止", 2200u);
+            s_api->ui_toast("fl.toast_ttl_fail", 2200u);
         } else if (v != TTL_MODE_OFF && !s_hss_warned) {
             s_hss_warned = 1;
             static const S5UiDialogSpec dlg = {
-                .title       = "HSS 高速同步安全提示",
-                .message     = "开启 TTL 延迟优化后，若使用 HSS 高速同步闪光，\n请务必先将此项切回「原厂关闭」，\n否则可能导致照片严重过曝。",
-                .btn_left    = "知道了",
+                .title       = "fl.dlg_hss_title",
+                .message     = "fl.dlg_hss_msg",
+                .btn_left    = "fl.btn_ok",
                 .btn_right   = 0,
                 .default_btn = 0u,
                 .on_result   = 0,
@@ -2074,7 +2447,7 @@ static void fl_set_pf_fallback(void *ctx, int32_t v) {
     if (s_ttl_mode == TTL_MODE_SAFE_SINGLE) {
         int ok = ttl_apply(s_ttl_mode, s_ttl_bounce, s_ttl_use_dist);
         if (s_api && s_api->ui_is_open() && !ok)
-            s_api->ui_toast("单闪功率写入失败，已中止", 2000u);
+            s_api->ui_toast("fl.toast_pf_fail", 2000u);
     }
 }
 
@@ -2108,7 +2481,7 @@ static void fl_action_reset_params(void *ctx) {
     if (s_api) {
         s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
-        s_api->ui_toast("TTL 调校参数已恢复默认", 1600u);
+        s_api->ui_toast("fl.toast_tune_reset", 1600u);
     }
 }
 
@@ -2123,7 +2496,7 @@ static void fl_set_fps_mode(void *ctx, int32_t v) {
         if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
     }
     if (s_api && s_api->ui_is_open() && !ok)
-        s_api->ui_toast("帧率钩子校验失败，已回滚", 2200u);
+        s_api->ui_toast("fl.toast_fps_fail", 2200u);
 }
 
 static void fl_set_mburst(void *ctx, int32_t v) {
@@ -2138,9 +2511,9 @@ static void fl_set_mburst(void *ctx, int32_t v) {
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
-            s_api->ui_toast("M档连拍挂钩失败，已回滚", 2200u);
+            s_api->ui_toast("fl.toast_mb_fail", 2200u);
         else if (en)
-            s_api->ui_toast("M档连拍已开启 (TTL/关闪自动透传)", 1800u);
+            s_api->ui_toast("fl.toast_mb_on", 1800u);
     }
 }
 
@@ -2158,9 +2531,9 @@ static void fl_set_ttl_burst(void *ctx, int32_t v) {
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
-            s_api->ui_toast("TTL快速连拍挂钩失败，已回滚", 2200u);
+            s_api->ui_toast("fl.toast_tb_fail", 2200u);
         else if (en)
-            s_api->ui_toast("TTL快速连拍: 首张测光, 后续复用", 1800u);
+            s_api->ui_toast("fl.toast_tb_on", 1800u);
     }
 }
 
@@ -2176,9 +2549,9 @@ static void fl_set_fn2(void *ctx, int32_t v) {
     }
     if (s_api && s_api->ui_is_open()) {
         if (!ok)
-            s_api->ui_toast("Fn2 预览挂钩失败，已回滚", 2200u);
+            s_api->ui_toast("fl.toast_fn2_fail", 2200u);
         else if (en)
-            s_api->ui_toast("需设机身 Fn2=关 且 始终显示预览=开", 2200u);
+            s_api->ui_toast("fl.toast_fn2_on", 2200u);
     }
 }
 
@@ -2200,7 +2573,7 @@ static void fl_action_reset_all(void *ctx) {
     if (s_api) {
         s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
-        s_api->ui_toast(ok ? "全部闪光灯补丁已逐字节回滚原厂" : "部分补丁回滚异常，请检查状态", 2000u);
+        s_api->ui_toast(ok ? "fl.toast_reset_ok" : "fl.toast_reset_err", 2000u);
     }
 }
 
@@ -2209,11 +2582,12 @@ static void fl_fmt_fps(void *ctx, char *buf, uint32_t cap) {
     uint32_t pos = 0u;
     uint32_t fps = *(const volatile uint32_t *)(uintptr_t)ADDR_LIVE_FPS;
     str_append_u32(buf, &pos, cap, fps);
-    str_append(buf, &pos, cap, "fps / 切");
+    str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_fps_sw"));
     str_append_u32(buf, &pos, cap, s_f120.switches);
-    str_append(buf, &pos, cap, "次");
+    if (s5_api_lang(s_api) == S5_LANG_ZH)
+        str_append(buf, &pos, cap, "次");
     if (s_f120.dfd_exits > 0u) {
-        str_append(buf, &pos, cap, " 护");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_fps_dfd"));
         str_append_u32(buf, &pos, cap, s_f120.dfd_exits);
     }
 }
@@ -2221,27 +2595,27 @@ static void fl_fmt_fps(void *ctx, char *buf, uint32_t cap) {
 static void fl_fmt_ttl_stat(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (s_ttl_mode == TTL_MODE_OFF) {
-        str_copy(buf, "原厂关闭", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.ttl_off"), cap);
         return;
     }
     if (s_ttl_mode == TTL_MODE_STOCK_OPT) {
-        str_copy(buf, "双闪提速 P=280", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.st_ttl_dual"), cap);
         return;
     }
     uint32_t pos = 0u;
     if (s_ttl_mode == TTL_MODE_SAFE_SINGLE) {
-        str_append(buf, &pos, cap, "稳妥单闪 P=");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_ttl_safe_pfx"));
         str_append_u32(buf, &pos, cap, (uint32_t)s_pf_fallback);
         return;
     }
-    static const char *const TIER_NAMES[6] = {
-        "亮区", "极速低", "极速中", "极速高", "未稳", "近距"
+    static const char *const TIER_KEYS[6] = {
+        "fl.tier_0", "fl.tier_1", "fl.tier_2", "fl.tier_3", "fl.tier_4", "fl.tier_5"
     };
     static const char *const FAIL_NAMES[5] = {
         "", "(G0)", "(G1)", "(TV)", "(SV)"
     };
     uint8_t t = s_ttl.tier;
-    str_append(buf, &pos, cap, (t < 6u) ? TIER_NAMES[t] : "待机");
+    str_append(buf, &pos, cap, S5_API_TR(s_api, (t < 6u) ? TIER_KEYS[t] : "fl.tier_idle"));
     if (t == 4u && s_ttl_hw_fail < 5u)
         str_append(buf, &pos, cap, FAIL_NAMES[s_ttl_hw_fail]);
     str_append(buf, &pos, cap, " P=");
@@ -2254,13 +2628,14 @@ static void fl_fmt_ttl_dist(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
     uint8_t b = s_ttl.last_bounce;
-    str_append(buf, &pos, cap, (b == 1u) ? "跳闪 " : ((b == 2u) ? "忽略跳闪 " : "直闪 "));
+    str_append(buf, &pos, cap, S5_API_TR(s_api,
+        (b == 1u) ? "fl.st_bounce" : ((b == 2u) ? "fl.st_nobounce" : "fl.st_direct")));
     if (s_ttl.use_focus_dist == 0u) {
-        str_append(buf, &pos, cap, "距已关");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_dist_off"));
     } else if (s_ttl.last_dist_mm == 0u) {
-        str_append(buf, &pos, cap, "距离N/A");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_dist_na"));
     } else if (s_ttl.last_dist_mm == 0xFFFFu) {
-        str_append(buf, &pos, cap, "无穷远");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_dist_inf"));
     } else {
         str_append_u32(buf, &pos, cap, s_ttl.last_dist_mm);
         str_append(buf, &pos, cap, "mm");
@@ -2270,15 +2645,15 @@ static void fl_fmt_ttl_dist(void *ctx, char *buf, uint32_t cap) {
 static void fl_fmt_mb_stat(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (!s_mburst_en) {
-        str_copy(buf, "关闭", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.st_off"), cap);
         return;
     }
-    static const char *const MB_FAIL[6] = {
-        "就绪", "关", "拦RDY0", "拦TTL", "拦HND", "拦CFG0"
+    static const char *const MB_FAIL_KEYS[6] = {
+        "fl.mb_0", "fl.mb_1", "fl.mb_2", "fl.mb_3", "fl.mb_4", "fl.mb_5"
     };
     uint32_t pos = 0u;
     uint8_t f = s_mb_fail;
-    str_append(buf, &pos, cap, (f < 6u) ? MB_FAIL[f] : "?");
+    str_append(buf, &pos, cap, (f < 6u) ? S5_API_TR(s_api, MB_FAIL_KEYS[f]) : "?");
     str_append(buf, &pos, cap, " ");
     str_append_u32(buf, &pos, cap, s_mb.arm_hits);
     str_append(buf, &pos, cap, "/");
@@ -2288,22 +2663,23 @@ static void fl_fmt_mb_stat(void *ctx, char *buf, uint32_t cap) {
 static void fl_fmt_tb_stat(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (!s_ttl_burst_en) {
-        str_copy(buf, "原厂逐张", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.tb_stock"), cap);
         return;
     }
-    static const char *const TB_FAIL[9] = {
-        "就绪", "关", "拦RDY0", "拦M档", "拦HND", "拦单拍", "拦HSS", "拦RC", "拦CFG0"
+    static const char *const TB_FAIL_KEYS[9] = {
+        "fl.mb_0", "fl.mb_1", "fl.mb_2", "fl.tb_3", "fl.mb_4",
+        "fl.tb_5", "fl.tb_6", "fl.tb_7", "fl.mb_5"
     };
     uint8_t f = tb_eval_eligible_code();
     if (f == 0u && s_tb.last_fail == 6u)
         f = 6u;
     uint32_t pos = 0u;
-    str_append(buf, &pos, cap, (f < 9u) ? TB_FAIL[f] : "?");
+    str_append(buf, &pos, cap, (f < 9u) ? S5_API_TR(s_api, TB_FAIL_KEYS[f]) : "?");
     if (s_tb.shot1_locks > 0u) {
         str_append(buf, &pos, cap, " P=");
         str_append_u32(buf, &pos, cap, s_tb.cached_sent_pwr);
     }
-    str_append(buf, &pos, cap, " 复");
+    str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_tb_reuse"));
     str_append_u32(buf, &pos, cap, s_tb.reuse_hits);
 }
 
@@ -2311,11 +2687,12 @@ static void fl_fmt_fn2_stat(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
     if (!s_fn2_en) {
-        str_copy(buf, "未开启", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.st_fn2_off"), cap);
         return;
     }
     uint8_t ph = s_fn2.phase;
-    str_append(buf, &pos, cap, (ph == 2u) ? "预览 " : ((ph == 1u) ? "切 " : "待 "));
+    str_append(buf, &pos, cap, S5_API_TR(s_api,
+        (ph == 2u) ? "fl.st_fn2_prev" : ((ph == 1u) ? "fl.st_fn2_sw" : "fl.st_fn2_idle")));
     str_append(buf, &pos, cap, "T=");
     str_append_u32(buf, &pos, cap, s_fn2.tick_count % 10000u);
     str_append(buf, &pos, cap, " S=");
@@ -2327,10 +2704,10 @@ static void fl_fmt_fn2_stat(void *ctx, char *buf, uint32_t cap) {
 static void fl_fmt_guards(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (s_guard_err_mask == 0u) {
-        str_copy(buf, "全部守卫正常", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.st_guards_ok"), cap);
     } else {
         uint32_t pos = 0u;
-        str_append(buf, &pos, cap, "异常码=");
+        str_append(buf, &pos, cap, S5_API_TR(s_api, "fl.st_guards_err"));
         str_append_u32(buf, &pos, cap, s_guard_err_mask);
     }
 }
@@ -2353,155 +2730,53 @@ typedef struct {
 } FlashHelpPage;
 
 typedef struct {
-    const char *hint;
-    int8_t      first_page;
+    const char *hint_key;
+    uint8_t     first_page;
 } FlashHelpTopic;
 
 static const FlashHelpPage s_help_pages[17] = {
     /* 0..1: TTL模式怎么选 */
-    {
-        "TTL模式怎么选 (1/2)",
-        "自适应v4.5(19-35ms):极速单闪,强光近距回退\n"
-        "稳妥单闪(45-59ms):单闪+原厂-2EV,标定用\n"
-        "双闪提速(80-95ms):原厂双闪+120fps提速",
-        -1, 1,
-    },
-    {
-        "TTL模式怎么选 (2/2)",
-        "HSS高速同步(>1/250s)务必关TTL优化,防过曝\n"
-        "暗室小光圈慢于1/120s会回退未稳(G1),正常\n"
-        "回退约52-67ms,换大光圈稳1/120s可回极速",
-        0, -1,
-    },
+    { "fl.hp0_t",  "fl.hp0_m",  -1,  1 },
+    { "fl.hp1_t",  "fl.hp1_m",   0, -1 },
     /* 2: 跳闪标志识别 */
-    {
-        "跳闪标志识别说明",
-        "读取灯头直/跳闪,跳闪自动置Dv=+512\n"
-        "不向机身汇报跳闪状态的老灯、误判直/跳闪\n"
-        "或离机闪时,请关闭「跳闪标志识别」",
-        -1, -1,
-    },
+    { "fl.hp2_t",  "fl.hp2_m",  -1, -1 },
     /* 3..4: 应用对焦距离 */
-    {
-        "应用对焦距离 (1/2)",
-        "直闪时读镜头焦距算Dv,防近距预闪过曝\n"
-        "离机闪、不报跳闪的灯打跳闪、或转接/\n"
-        "副厂头距离上报不准时,请关闭此项",
-        -1, 4,
-    },
-    {
-        "应用对焦距离 (2/2)",
-        "无触点手动头及<50mm异常值已自动忽略\n"
-        "归零为Dv=0,无触点手动头无需手动关闭\n"
-        "与「跳闪标志识别」解耦,可按需独立开关",
-        3, -1,
-    },
+    { "fl.hp3_t",  "fl.hp3_m",  -1,  4 },
+    { "fl.hp4_t",  "fl.hp4_m",   3, -1 },
     /* 5: 回退锁单闪功率 */
-    {
-        "回退锁单闪功率说明",
-        "触发安全回退(-2EV)时锁定使用单闪功率280\n"
-        "不再随高ISO/近距降档到192或135\n"
-        "适合低功率非线性副厂灯/老灯,防回退偏暗",
-        -1, -1,
-    },
+    { "fl.hp5_t",  "fl.hp5_m",  -1, -1 },
     /* 6..8: 预闪功率P调法 */
-    {
-        "预闪功率P调法 (1/3)",
-        "主要提供自适应档的预闪功率修改指南\n"
-        "单闪/双闪为原厂调教,较保守不易严重过曝\n"
-        "亦提供修改原厂单闪功率(默认280)选项",
-        -1, 7,
-    },
-    {
-        "预闪功率P调法 (2/3)",
-        "低/中/高风险是不同过曝风险下的预闪强度\n"
-        "风险越高数值越低(默认低271/中192/高135)\n"
-        "可根据闪光灯实际响应情况自行调整",
-        6, 8,
-    },
-    {
-        "预闪功率P调法 (3/3)",
-        "照片经常过曝:说明数值较高,调低数值\n"
-        "(注意不同闪光灯的最低有效数值不同)\n"
-        "测光不稳定:预闪太弱信噪比不足,适当调高",
-        7, -1,
-    },
+    { "fl.hp6_t",  "fl.hp6_m",  -1,  7 },
+    { "fl.hp7_t",  "fl.hp7_m",   6,  8 },
+    { "fl.hp8_t",  "fl.hp8_m",   7, -1 },
     /* 9..10: 亮区回退参数 */
-    {
-        "亮区回退参数 (1/2)",
-        "144区亮度≥阈值(38k)计1亮区,满格数(6)回退\n"
-        "回退后走原厂-2EV防高光过曝\n"
-        "窗边/强光过曝:降阈值(32-35k)或减格数(3-4)",
-        -1, 10,
-    },
-    {
-        "亮区回退参数 (2/2)",
-        "画面仅零星小灯就频繁回退导致变慢时:\n"
-        "调高亮区阈值(38k->42k)或增格数(8-10)\n"
-        "强逆光室外补光也可直接切稳妥单闪模式",
-        9, -1,
-    },
+    { "fl.hp9_t",  "fl.hp9_m",  -1, 10 },
+    { "fl.hp10_t", "fl.hp10_m",  9, -1 },
     /* 11: 帧率策略 */
-    {
-        "帧率策略说明",
-        "插灯120(EVF):挂灯120拔灯60,含DFD防卡死\n"
-        "锁120(EVF):全程锁定120fps高刷取景\n"
-        "仅AF时升至120fps:不够稳定,偶尔掉到60fps",
-        -1, -1,
-    },
+    { "fl.hp11_t", "fl.hp11_m", -1, -1 },
     /* 12: M档连拍修复 */
-    {
-        "M档连拍修复说明",
-        "需闪光灯设M档+机械快门H,AF-S可达6.6fps\n"
-        "5重硬件守卫:切回TTL或关灯100%透传原厂\n"
-        "连拍请用低功率(1/16~1/128)防回电漏闪",
-        -1, -1,
-    },
+    { "fl.hp12_t", "fl.hp12_m", -1, -1 },
     /* 13: Fn2实时预览 */
-    {
-        "Fn2实时预览设置",
-        "必配1:自定义>操作>Fn按钮>录制Fn2=关\n"
-        "必配2:监视器>始终显示预览=ON(光圈快门)\n"
-        "按Fn2看环境光,拨轮刷新,半按快门退出",
-        -1, -1,
-    },
+    { "fl.hp13_t", "fl.hp13_m", -1, -1 },
     /* 14..15: 状态码与保存复位 */
-    {
-        "状态码与保存复位 (1/2)",
-        "未稳:G0切频 G1未稳/暗室慢快门 TV快门 SV\n"
-        "M档:就绪=接管 拦TTL=在TTL 拦RDY0=未回电\n"
-        "Fn2:T心跳 S=2已预览 E=前部Fn2按键次数",
-        -1, 15,
-    },
-    {
-        "状态码与保存复位 (2/2)",
-        "改完按Q保存SD卡,下次开机自动恢复\n"
-        "重置数值请用本插件「重置参数默认」\n"
-        "关机自动逐字节还原,拔卡即纯原厂",
-        14, -1,
-    },
+    { "fl.hp14_t", "fl.hp14_m", -1, 15 },
+    { "fl.hp15_t", "fl.hp15_m", 14, -1 },
     /* 16: TTL快速连拍 */
-    {
-        "TTL快速连拍说明",
-        "首张TTL测光,后续直接复用功率免预闪\n"
-        "松开快门即重置,单拍/HSS自动透传\n"
-        "可叠加TTL延迟优化,连拍宜用中低功率",
-        -1, -1,
-    },
+    { "fl.hp16_t", "fl.hp16_m", -1, -1 },
 };
 
 static const FlashHelpTopic s_help_topics[11] = {
-    { "自适应/单闪/双闪",  0 },
-    { "老灯/离机闪关闭",   2 },
-    { "离机/不准时关闭",   3 },
-    { "副厂/老灯保底",     5 },
-    { "自适应档调参指南",  6 },
-    { "阈值38k / 6格",     9 },
-    { "EVF 120fps策略",   11 },
-    { "机械H可达6.6fps",  12 },
-    { "首张测光后续复用",  16 },
-    { "机身必配两项",     13 },
-    { "G0/G1/保存说明",   14 },
+    { "fl.ht0",   0u },
+    { "fl.ht1",   2u },
+    { "fl.ht2",   3u },
+    { "fl.ht3",   5u },
+    { "fl.ht4",   6u },
+    { "fl.ht5",   9u },
+    { "fl.ht6",  11u },
+    { "fl.ht7",  12u },
+    { "fl.ht8",  16u },
+    { "fl.ht9",  13u },
+    { "fl.ht10", 14u },
 };
 
 static void fl_help_show_page(int32_t page_idx);
@@ -2534,15 +2809,15 @@ static void fl_help_show_page(int32_t page_idx) {
     dlg.reserved[1] = 0u;
     dlg.reserved[2] = 0u;
     if (p->next_idx >= 0) {
-        dlg.btn_left    = (p->prev_idx >= 0) ? "上一页" : "关闭";
-        dlg.btn_right   = "下一页";
+        dlg.btn_left    = (p->prev_idx >= 0) ? "fl.btn_prev" : "fl.btn_close";
+        dlg.btn_right   = "fl.btn_next";
         dlg.default_btn = 1u;
     } else if (p->prev_idx >= 0) {
-        dlg.btn_left    = "上一页";
-        dlg.btn_right   = "关闭";
+        dlg.btn_left    = "fl.btn_prev";
+        dlg.btn_right   = "fl.btn_close";
         dlg.default_btn = 1u;
     } else {
-        dlg.btn_left    = "知道了";
+        dlg.btn_left    = "fl.btn_ok";
         dlg.btn_right   = 0;
         dlg.default_btn = 0u;
     }
@@ -2552,9 +2827,9 @@ static void fl_help_show_page(int32_t page_idx) {
 static void fl_fmt_help_hint(void *ctx, char *buf, uint32_t cap) {
     int32_t idx = (int32_t)(intptr_t)ctx;
     if (idx >= 0 && idx < 11)
-        str_copy(buf, s_help_topics[idx].hint, cap);
+        str_copy(buf, S5_API_TR(s_api, s_help_topics[idx].hint_key), cap);
     else
-        str_copy(buf, "查看", cap);
+        str_copy(buf, S5_API_TR(s_api, "fl.ht_view"), cap);
 }
 
 static void fl_action_help(void *ctx) {
@@ -2574,6 +2849,7 @@ static int flash_on_register(const S5PluginCtx *ctx) {
         return -1;
     const S5CoreApi *api = &s_api_store;
     s_api = api;
+    (void)S5_API_REG_TR(api, k_fl_tr);
 
     /* Initialize TTL & lifecycle defaults */
     s_deinited           = 0u;
@@ -2585,85 +2861,85 @@ static int flash_on_register(const S5PluginCtx *ctx) {
     s_ttl.use_focus_dist = 1u;
     s_f120.active        = 0xFFu;
 
-    /* 1. Hook warm-reboot dram_sleep ahead of Core teardown (dual safety with on_deinit!) */
-    if (api->hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)flash_hook_power_off,
-                         &s_id_pwr_off, (void **)&s_next_pwr_off) != S5_HOOK_OK) {
-        api->log_str("[flash] ERR: failed to hook power_off dram_sleep\n");
-        return -2;
-    }
-
-    /* 2. Register Luminol UI Tab: "闪光灯优化" -> "功能开关" / "参数调校" / "运行状态" / "使用帮助" */
-    S5UiHandle l1 = api->ui_add_l1_tab("闪光灯优化", FOURCC_FLSH);
+    /* 1. Register Luminol UI Tab (power-off dram_sleep teardown runs via Core ABI v3 on_deinit) */
+    S5UiHandle l1 = api->ui_add_l1_tab("fl.tab", FOURCC_FLSH);
     if (l1 < 0) return -10;
 
-    S5UiHandle l2_ctl = api->ui_add_l2_tab(l1, "功能开关");
+    S5UiHandle l2_ctl = api->ui_add_l2_tab(l1, "fl.tab_ctl");
     if (l2_ctl < 0) return -11;
 
     static const char *const TTL_LABELS[4] = {
-        "原厂关闭", "自适应 v4.5", "稳妥单闪", "双闪提速",
+        "fl.ttl_off",
+        "fl.ttl_adapt",
+        "fl.ttl_safe",
+        "fl.ttl_dual",
     };
     static const char *const FPS_LABELS[4] = {
-        "原厂 60fps", "插灯120(EVF)", "锁120(EVF)", "仅AF时升至120fps",
+        "fl.fps_stock",
+        "fl.fps_auto",
+        "fl.fps_lock",
+        "fl.fps_af",
     };
     static const char *const TB_LABELS[2] = {
-        "原厂逐张", "快速(首张测光)",
+        "fl.tb_stock",
+        "fl.tb_fast",
     };
 
     static const S5UiItemSpec ctl_items[9] = {
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "TTL延迟优化",
+            .label = "fl.item_ttl",
             .enum_labels = TTL_LABELS, .enum_count = 4u,
             .ctx = &s_ttl_mode, .get_val = fl_get_i32, .set_val = fl_set_ttl_mode,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 9u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "跳闪标志识别",
+            .label = "fl.item_bounce",
             .ctx = &s_ttl_bounce, .get_val = fl_get_i32, .set_val = fl_set_ttl_bounce,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 8u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "应用对焦距离",
+            .label = "fl.item_dist",
             .ctx = &s_ttl_use_dist, .get_val = fl_get_i32, .set_val = fl_set_ttl_use_dist,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 7u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "回退锁单闪功率",
+            .label = "fl.item_fb_lock",
             .ctx = &s_ttl_fb_lock, .get_val = fl_get_i32, .set_val = fl_set_ttl_fb_lock,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 10u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "帧率策略",
+            .label = "fl.item_fps",
             .enum_labels = FPS_LABELS, .enum_count = 4u,
             .ctx = &s_fps_mode, .get_val = fl_get_i32, .set_val = fl_set_fps_mode,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 4u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "M档连拍修复",
+            .label = "fl.item_mburst",
             .ctx = &s_mburst_en, .get_val = fl_get_i32, .set_val = fl_set_mburst,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 11u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "TTL连拍模式",
+            .label = "fl.item_tburst",
             .enum_labels = TB_LABELS, .enum_count = 2u,
             .ctx = &s_ttl_burst_en, .get_val = fl_get_i32, .set_val = fl_set_ttl_burst,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 5u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "Fn2实时预览",
+            .label = "fl.item_fn2",
             .ctx = &s_fn2_en, .get_val = fl_get_i32, .set_val = fl_set_fn2,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 6u, .kind = S5_UI_ACTION,
-            .label = "全部恢复原厂",
+            .label = "fl.item_reset_all",
             .on_action = fl_action_reset_all,
         },
     };
@@ -2672,42 +2948,42 @@ static int flash_on_register(const S5PluginCtx *ctx) {
             return -12;
     }
 
-    S5UiHandle l2_tune = api->ui_add_l2_tab(l1, "参数调校");
+    S5UiHandle l2_tune = api->ui_add_l2_tab(l1, "fl.tab_tune");
     if (l2_tune < 0) return -15;
 
     static const S5UiItemSpec tune_items[7] = {
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 30u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "单闪/回退功率",
+            .label = "fl.item_pf_fb",
             .int_min = 100, .int_max = 450, .int_step = 5, .int_fast_step = 25,
             .ctx = &s_pf_fallback, .get_val = fl_get_i32, .set_val = fl_set_pf_fallback,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 31u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "低风险预闪功率（自适应档）",
+            .label = "fl.item_pf_low",
             .int_min = 100, .int_max = 400, .int_step = 5, .int_fast_step = 25,
             .ctx = &s_pf_low, .get_val = fl_get_i32, .set_val = fl_set_pf_low,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 32u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "中风险预闪功率（自适应档）",
+            .label = "fl.item_pf_mid",
             .int_min = 80, .int_max = 320, .int_step = 5, .int_fast_step = 25,
             .ctx = &s_pf_mid, .get_val = fl_get_i32, .set_val = fl_set_pf_mid,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 33u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "高风险预闪功率（自适应档）",
+            .label = "fl.item_pf_high",
             .int_min = 60, .int_max = 280, .int_step = 5, .int_fast_step = 25,
             .ctx = &s_pf_high, .get_val = fl_get_i32, .set_val = fl_set_pf_high,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 34u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "亮区回退阈值",
+            .label = "fl.item_amb_thr",
             .int_min = 10, .int_max = 60, .int_step = 2, .int_fast_step = 10,
             .int_unit = "k",
             .ctx = &s_amb_thresh_k, .get_val = fl_get_i32, .set_val = fl_set_amb_thresh_k,
@@ -2715,14 +2991,14 @@ static int flash_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 35u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "亮区回退格数",
+            .label = "fl.item_bright_z",
             .int_min = 1, .int_max = 36, .int_step = 1, .int_fast_step = 5,
-            .int_unit = "格",
+            .int_unit = "fl.unit_zone",
             .ctx = &s_bright_min, .get_val = fl_get_i32, .set_val = fl_set_bright_min,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 36u, .kind = S5_UI_ACTION,
-            .label = "重置参数默认",
+            .label = "fl.item_reset_tune",
             .on_action = fl_action_reset_params,
         },
     };
@@ -2731,48 +3007,48 @@ static int flash_on_register(const S5PluginCtx *ctx) {
             return -16;
     }
 
-    S5UiHandle l2_stat = api->ui_add_l2_tab(l1, "运行状态");
+    S5UiHandle l2_stat = api->ui_add_l2_tab(l1, "fl.tab_stat");
     if (l2_stat < 0) return -20;
 
     static const S5UiItemSpec stat_items[8] = {
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 20u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "实时帧率", .format_val = fl_fmt_fps,
+            .label = "fl.item_st_fps", .format_val = fl_fmt_fps,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 21u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "TTL 测光状态", .format_val = fl_fmt_ttl_stat,
+            .label = "fl.item_st_ttl", .format_val = fl_fmt_ttl_stat,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 22u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "灯头与对焦距", .format_val = fl_fmt_ttl_dist,
+            .label = "fl.item_st_dist", .format_val = fl_fmt_ttl_dist,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 23u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "M档连拍统计", .format_val = fl_fmt_mb_stat,
+            .label = "fl.item_st_mb", .format_val = fl_fmt_mb_stat,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 27u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "TTL快速连拍", .format_val = fl_fmt_tb_stat,
+            .label = "fl.item_st_tb", .format_val = fl_fmt_tb_stat,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 24u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 250u,
-            .label = "Fn2 预览状态", .format_val = fl_fmt_fn2_stat,
+            .label = "fl.item_st_fn2", .format_val = fl_fmt_fn2_stat,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 25u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "字节守卫状态", .format_val = fl_fmt_guards,
+            .label = "fl.item_st_guards", .format_val = fl_fmt_guards,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 26u, .kind = S5_UI_INFO,
-            .label = "插件版本", .format_val = fl_fmt_version,
+            .label = "fl.item_ver", .format_val = fl_fmt_version,
         },
     };
     for (uint32_t i = 0u; i < 8u; ++i) {
@@ -2780,63 +3056,63 @@ static int flash_on_register(const S5PluginCtx *ctx) {
             return -21;
     }
 
-    S5UiHandle l2_help = api->ui_add_l2_tab(l1, "使用帮助");
+    S5UiHandle l2_help = api->ui_add_l2_tab(l1, "fl.tab_help");
     if (l2_help < 0) return -25;
 
     static const S5UiItemSpec help_items[11] = {
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 40u, .kind = S5_UI_ACTION,
-            .label = "TTL模式怎么选", .ctx = (void *)(uintptr_t)0u,
+            .label = "fl.help_item_ttl", .ctx = (void *)(uintptr_t)0u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 41u, .kind = S5_UI_ACTION,
-            .label = "跳闪标志识别", .ctx = (void *)(uintptr_t)1u,
+            .label = "fl.item_bounce", .ctx = (void *)(uintptr_t)1u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 42u, .kind = S5_UI_ACTION,
-            .label = "应用对焦距离", .ctx = (void *)(uintptr_t)2u,
+            .label = "fl.help_item_dist", .ctx = (void *)(uintptr_t)2u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 43u, .kind = S5_UI_ACTION,
-            .label = "回退锁单闪功率", .ctx = (void *)(uintptr_t)3u,
+            .label = "fl.help_item_fblock", .ctx = (void *)(uintptr_t)3u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 44u, .kind = S5_UI_ACTION,
-            .label = "预闪功率P调法", .ctx = (void *)(uintptr_t)4u,
+            .label = "fl.help_item_pf", .ctx = (void *)(uintptr_t)4u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 45u, .kind = S5_UI_ACTION,
-            .label = "亮区回退参数", .ctx = (void *)(uintptr_t)5u,
+            .label = "fl.help_item_bright", .ctx = (void *)(uintptr_t)5u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 46u, .kind = S5_UI_ACTION,
-            .label = "帧率策略说明", .ctx = (void *)(uintptr_t)6u,
+            .label = "fl.help_item_fps", .ctx = (void *)(uintptr_t)6u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 47u, .kind = S5_UI_ACTION,
-            .label = "M档连拍修复", .ctx = (void *)(uintptr_t)7u,
+            .label = "fl.item_mburst", .ctx = (void *)(uintptr_t)7u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 50u, .kind = S5_UI_ACTION,
-            .label = "TTL快速连拍", .ctx = (void *)(uintptr_t)8u,
+            .label = "fl.item_st_tb", .ctx = (void *)(uintptr_t)8u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 48u, .kind = S5_UI_ACTION,
-            .label = "Fn2实时预览", .ctx = (void *)(uintptr_t)9u,
+            .label = "fl.item_fn2", .ctx = (void *)(uintptr_t)9u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
         {
             .plugin_fourcc = FOURCC_FLSH, .item_id = 49u, .kind = S5_UI_ACTION,
-            .label = "状态码与复位", .ctx = (void *)(uintptr_t)10u,
+            .label = "fl.help_item_stat", .ctx = (void *)(uintptr_t)10u,
             .format_val = fl_fmt_help_hint, .on_action = fl_action_help,
         },
     };
@@ -2846,7 +3122,7 @@ static int flash_on_register(const S5PluginCtx *ctx) {
     }
 
     api->trace_push('F');
-    api->log_str("[flash] 4-in-1 ready: TTL v4.5 + FLASH120 + MBURST + TTL-FastBurst + Fn2\n");
+    S5_API_LOG(api, "[flash] 4-in-1 ready: TTL v4.5 + FLASH120 + MBURST + TTL-FastBurst + Fn2\n");
     return 0;
 }
 

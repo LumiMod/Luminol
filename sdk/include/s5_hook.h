@@ -18,7 +18,7 @@
  *      hook in a chain atomically restores original stock bytes at T.
  *   3. Works identically for BOTH s5_hook_inline() and s5_hook_bl() (including
  *      cross-domain 07_postboot3.bin via High-VA Trampoline Pool 0x879F7900).
- *   4. 16-Region Hardware Redline Firewall + Thumb-2 PC-relative safety check.
+ *   4. Hardware Redline Firewall (s5_redlines.h) + Thumb-2 PC-relative safety check.
  * ============================================================================ */
 
 #define S5_HOOK_MAX_SITES              128u /* Max distinct hooked firmware sites */
@@ -27,7 +27,7 @@
 
 #define S5_HOOK_OK                     (0)
 #define S5_HOOK_ERR_INVAL              (-1)
-#define S5_HOOK_ERR_PROTECTED          (-2) /* Blocked by 16-region redline firewall */
+#define S5_HOOK_ERR_PROTECTED          (-2) /* Blocked by hardware redline firewall */
 #define S5_HOOK_ERR_NOT_BL             (-3) /* Callsite is not a 32-bit Thumb-2 BL */
 #define S5_HOOK_ERR_RANGE              (-4) /* Outside +-16 MiB reach & no domain pool */
 #define S5_HOOK_ERR_UNSAFE_PROLOGUE    (-5) /* PC-relative / branch / IT insn in prologue */
@@ -64,6 +64,8 @@ int s5_hook_remove(S5HookId id);
 
 /* Remove all active hook nodes across all chains and restore 100% stock firmware bytes. */
 void s5_hook_remove_all(void);
+/* Power-off (dram_sleep) non-blocking variant: bounded try-lock, zero dly_tsk. */
+void s5_hook_remove_all_poweroff(void);
 
 /* Track owning plugin slot (-1 = core/system, 0..15 = plugin slot) for hot-unload cleanup. */
 void     s5_hook_set_loading_owner(int32_t owner_slot);

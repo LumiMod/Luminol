@@ -62,7 +62,31 @@ static inline void s5_mutex_lock(S5TaskMutex *m) {
     }
     s5_sync_dmb();
 #else
-    (void)m;
+    /* Non-recursive mutex self-deadlock detector in host unit tests */
+    if (m) {
+        if (m->locked != 0u)
+            __builtin_trap();
+        m->locked = 1u;
+    }
+#endif
+}
+
+static inline int s5_mutex_trylock_bounded(S5TaskMutex *m, uint32_t max_spins) {
+#ifndef S5_HOST_TEST
+    for (uint32_t i = 0u; i <= max_spins; ++i) {
+        if (__sync_lock_test_and_set(&m->locked, 1u) == 0u) {
+            s5_sync_dmb();
+            return 1;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return 0;
+#else
+    (void)max_spins;
+    if (!m || m->locked != 0u)
+        return 0;
+    m->locked = 1u;
+    return 1;
 #endif
 }
 
@@ -71,7 +95,7 @@ static inline void s5_mutex_unlock(S5TaskMutex *m) {
     s5_sync_dmb();
     __sync_lock_release(&m->locked);
 #else
-    (void)m;
+    if (m) m->locked = 0u;
 #endif
 }
 

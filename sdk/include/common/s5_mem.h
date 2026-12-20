@@ -2,7 +2,7 @@
 #define S5_COMMON_MEM_H
 
 /* Header-only freestanding memory primitives for Luminol Core & .s5p plugins.
- * Zero libc symbols, zero FPU, -mno-unaligned-access safe, --gc-sections friendly. */
+ * Zero libc symbols, -mno-unaligned-access safe, --gc-sections friendly. */
 
 #include <stdint.h>
 

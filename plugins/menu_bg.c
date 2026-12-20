@@ -1,9 +1,8 @@
-/* S5_ALLOW_NEON */
 /* Official Panasonic Menu Wallpaper Plugin: menu_bg.s5p (strict FAT32 8.3)
  *
  * Beautifies ALL OFFICIAL Panasonic Lumix DC-S5 dark menus (NOT Luminol's own menu!)
  * using Core's managed DRAM heap (api->heap_alloc / api->heap_free: 16 MiB Bank-0
- * official DRAM slab on real HW, automatic 4.92 MiB 07_postboot3 cave fallback):
+ * official DRAM slab on real HW, automatic 4.53 MiB 07_postboot3 cave fallback):
  *   - Lazy allocation: 0 B consumed when disabled; 1,228,800 B (1.17 MiB) allocated
  *     on demand when enabled and freed immediately when switched off or hot-unloaded
  *
@@ -43,6 +42,65 @@
 #define BG_MODE_COUNT          10u /* 0=Off, 1=Built-in, 2..9 = 01.S5B..08.S5B */
 #define BG_OPACITY_COUNT       4u
 
+static const S5TrEntry k_menu_bg_tr[] = {
+    TRANSLATION("bg.m_01",       S5_LANG_EN, "Wallpaper 01"),
+    TRANSLATION("bg.m_01",       S5_LANG_ZH, "壁纸 01"),
+    TRANSLATION("bg.m_02",       S5_LANG_EN, "Wallpaper 02"),
+    TRANSLATION("bg.m_02",       S5_LANG_ZH, "壁纸 02"),
+    TRANSLATION("bg.m_03",       S5_LANG_EN, "Wallpaper 03"),
+    TRANSLATION("bg.m_03",       S5_LANG_ZH, "壁纸 03"),
+    TRANSLATION("bg.m_04",       S5_LANG_EN, "Wallpaper 04"),
+    TRANSLATION("bg.m_04",       S5_LANG_ZH, "壁纸 04"),
+    TRANSLATION("bg.m_05",       S5_LANG_EN, "Wallpaper 05"),
+    TRANSLATION("bg.m_05",       S5_LANG_ZH, "壁纸 05"),
+    TRANSLATION("bg.m_06",       S5_LANG_EN, "Wallpaper 06"),
+    TRANSLATION("bg.m_06",       S5_LANG_ZH, "壁纸 06"),
+    TRANSLATION("bg.m_07",       S5_LANG_EN, "Wallpaper 07"),
+    TRANSLATION("bg.m_07",       S5_LANG_ZH, "壁纸 07"),
+    TRANSLATION("bg.m_08",       S5_LANG_EN, "Wallpaper 08"),
+    TRANSLATION("bg.m_08",       S5_LANG_ZH, "壁纸 08"),
+    TRANSLATION("bg.m_builtin",  S5_LANG_EN, "Built-in Pattern"),
+    TRANSLATION("bg.m_builtin",  S5_LANG_ZH, "内置暗纹"),
+    TRANSLATION("bg.m_off",      S5_LANG_EN, "Off (Stock Black)"),
+    TRANSLATION("bg.m_off",      S5_LANG_ZH, "关闭(原厂纯黑)"),
+    TRANSLATION("bg.mem_time",   S5_LANG_EN, "Memory / Blend Time"),
+    TRANSLATION("bg.mem_time",   S5_LANG_ZH, "壁纸内存/耗时"),
+    TRANSLATION("bg.op_15",      S5_LANG_EN, "15% (Subtle)"),
+    TRANSLATION("bg.op_15",      S5_LANG_ZH, "15% (极淡)"),
+    TRANSLATION("bg.op_25",      S5_LANG_EN, "25% (Standard)"),
+    TRANSLATION("bg.op_25",      S5_LANG_ZH, "25% (标准)"),
+    TRANSLATION("bg.op_35",      S5_LANG_EN, "35% (Clear)"),
+    TRANSLATION("bg.op_35",      S5_LANG_ZH, "35% (清晰)"),
+    TRANSLATION("bg.op_50",      S5_LANG_EN, "50% (Vivid)"),
+    TRANSLATION("bg.op_50",      S5_LANG_ZH, "50% (浓郁)"),
+    TRANSLATION("bg.opacity",    S5_LANG_EN, "Wallpaper Opacity"),
+    TRANSLATION("bg.opacity",    S5_LANG_ZH, "壁纸不透明度"),
+    TRANSLATION("bg.reload",     S5_LANG_EN, "Reload Wallpaper"),
+    TRANSLATION("bg.reload",     S5_LANG_ZH, "重新加载当前壁纸"),
+    TRANSLATION("bg.st_off",     S5_LANG_EN, "Off (0KB)"),
+    TRANSLATION("bg.st_off",     S5_LANG_ZH, "未启用 (0KB)"),
+    TRANSLATION("bg.t_apply",    S5_LANG_EN, "Takes effect in stock menu"),
+    TRANSLATION("bg.t_apply",    S5_LANG_ZH, "退出回到官方菜单即生效"),
+    TRANSLATION("bg.t_bad",      S5_LANG_EN, "Invalid format (need 960x640 RGB565)"),
+    TRANSLATION("bg.t_bad",      S5_LANG_ZH, "壁纸格式无效(需960x640 RGB565)"),
+    TRANSLATION("bg.t_fail",     S5_LANG_EN, "Wallpaper load failed"),
+    TRANSLATION("bg.t_fail",     S5_LANG_ZH, "壁纸加载失败"),
+    TRANSLATION("bg.t_nf_file",  S5_LANG_EN, "Wallpaper file not found"),
+    TRANSLATION("bg.t_nf_file",  S5_LANG_ZH, "未找到对应壁纸文件"),
+    TRANSLATION("bg.t_nof",      S5_LANG_EN, "Not found: A:\\BG\\0X.S5B"),
+    TRANSLATION("bg.t_nof",      S5_LANG_ZH, "未找到 A:\\BG\\0X.S5B"),
+    TRANSLATION("bg.t_oom",      S5_LANG_EN, "Low heap memory (need 1.17MB)"),
+    TRANSLATION("bg.t_oom",      S5_LANG_ZH, "动态内存池不足(需1.17MB)"),
+    TRANSLATION("bg.t_reloaded", S5_LANG_EN, "Menu wallpaper reloaded"),
+    TRANSLATION("bg.t_reloaded", S5_LANG_ZH, "官方菜单壁纸已重载"),
+    TRANSLATION("bg.t_stock",    S5_LANG_EN, "Restored stock black menu"),
+    TRANSLATION("bg.t_stock",    S5_LANG_ZH, "已恢复原厂纯黑菜单"),
+    TRANSLATION("bg.tab",        S5_LANG_EN, "Menu Theme"),
+    TRANSLATION("bg.tab",        S5_LANG_ZH, "菜单美化"),
+    TRANSLATION("bg.wallpaper",  S5_LANG_EN, "Menu Wallpaper"),
+    TRANSLATION("bg.wallpaper",  S5_LANG_ZH, "官方菜单壁纸"),
+};
+
 typedef void (*page_compose_fn)(uint32_t page, uint32_t a1, uint32_t a2, uint32_t a3);
 typedef void (*vg_finish_fn)(void);
 
@@ -79,13 +137,16 @@ static uint32_t         s_last_dirty_rows = 0u;
 static const uint8_t OPACITY_ALPHA[BG_OPACITY_COUNT] = { 38u, 64u, 90u, 128u }; /* 15%, 25%, 35%, 50% */
 
 static const char *const BG_MODE_LABELS[BG_MODE_COUNT] = {
-    "关闭(原厂纯黑)", "内置暗纹",
-    "壁纸 01", "壁纸 02", "壁纸 03", "壁纸 04",
-    "壁纸 05", "壁纸 06", "壁纸 07", "壁纸 08",
+    "bg.m_off", "bg.m_builtin",
+    "bg.m_01",  "bg.m_02",
+    "bg.m_03",  "bg.m_04",
+    "bg.m_05",  "bg.m_06",
+    "bg.m_07",  "bg.m_08",
 };
 
 static const char *const BG_OPACITY_LABELS[BG_OPACITY_COUNT] = {
-    "15% (极淡)", "25% (标准)", "35% (清晰)", "50% (浓郁)",
+    "bg.op_15", "bg.op_25",
+    "bg.op_35", "bg.op_50",
 };
 
 static inline int is_dark_page_marker(uint32_t v) {
@@ -130,10 +191,11 @@ static inline uint16_t pack_rgb565(uint32_t r, uint32_t g, uint32_t b) {
 }
 
 static inline void dcache_inv_row(uint32_t addr, uint32_t bytes) {
+    /* Use DCCIMVAC (clean+invalidate) defensively so partial edge lines are never lost */
     uint32_t p = addr & ~63u;
     uint32_t end = (addr + bytes + 63u) & ~63u;
     for (; p < end; p += 64u)
-        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(p) : "memory");
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 }
 
 static inline void dcache_clean_row(uint32_t addr, uint32_t bytes) {
@@ -154,12 +216,20 @@ static int bg_ensure_buf(void) {
     return (s_bg_buf != 0) ? 1 : 0;
 }
 
+static volatile uint32_t s_draw_in_flight = 0u;
+
 static void bg_release_buf(void) {
     s_bg_ready = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    if (s_bg_buf && s_heap && s_heap->free) {
-        s_heap->free(s_bg_buf);
+    for (uint32_t w = 0u; __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) != 0u && w < 200u; ++w) {
+        if (s_sys && s_sys->yield_ms) s_sys->yield_ms(1u);
+    }
+    if (s_bg_buf && __atomic_load_n(&s_draw_in_flight, __ATOMIC_ACQUIRE) == 0u &&
+        s_heap && s_heap->free) {
+        uint16_t *p = s_bg_buf;
         s_bg_buf = 0;
+        __asm__ volatile("dmb sy" ::: "memory");
+        s_heap->free(p);
     }
 }
 
@@ -424,17 +494,27 @@ static void handle_page_compose(uint32_t page, uint32_t a1, uint32_t a2, uint32_
     if (!eligible)
         return;
 
+    (void)__sync_add_and_fetch(&s_draw_in_flight, 1u);
+    __asm__ volatile("dmb sy" ::: "memory");
+    if (!s_bg_ready || !s_bg_buf) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
+        return;
+    }
+
     uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     vg_finish_fn f_finish = (vg_finish_fn)(uintptr_t)(VA_VG_FINISH | 1u);
     f_finish();
     uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
 
     uint32_t fb_nc = 0x80000000u | fb_low;
-    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc))
+    if (!is_fullscreen_opaque_menu((const volatile uint32_t *)(uintptr_t)fb_nc)) {
+        (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
         return; /* Transparent frame (e.g. LiveView), never blend */
+    }
 
     blend_official_menu_fb(fb_low);
     uint32_t t2 = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
+    (void)__sync_sub_and_fetch(&s_draw_in_flight, 1u);
 
     s_last_finish_ms = t1 - t0;
     s_last_blend_ms  = t2 - t1;
@@ -450,9 +530,12 @@ static void hook_page_compose_1(uint32_t page, uint32_t a1, uint32_t a2, uint32_
 
 static void ensure_pb1_hooks(void) {
     if (!s_hook) return;
-    /* Self-heal if 05_postboot1 was reloaded by firmware and overwrote our BL hooks */
-    uint32_t cur0 = *(const volatile uint32_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_0;
-    uint32_t cur1 = *(const volatile uint32_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_1;
+    /* Self-heal if 05_postboot1 was reloaded by firmware and overwrote our BL hooks
+     * (use aligned halfword reads: VA_PB1_PAGE_COMPOSE_1 = 0x0728962E is 4n+2 aligned!) */
+    const volatile uint16_t *p0 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_0;
+    const volatile uint16_t *p1 = (const volatile uint16_t *)(uintptr_t)VA_PB1_PAGE_COMPOSE_1;
+    uint32_t cur0 = (uint32_t)p0[0] | ((uint32_t)p0[1] << 16);
+    uint32_t cur1 = (uint32_t)p1[0] | ((uint32_t)p1[1] << 16);
     if (s_hk_comp0 != S5_HOOK_INVALID_ID && s_stock_comp0_insn != 0u && cur0 == s_stock_comp0_insn) {
         (void)s_hook->hook_remove(s_hk_comp0);
         s_hk_comp0   = S5_HOOK_INVALID_ID;
@@ -512,26 +595,19 @@ static void menubg_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
     s_bg_ready   = 0u;
     s_bg_pending = 0u;
     __asm__ volatile("dmb sy" ::: "memory");
-    int removed = 0;
-    if (s_sched && s_sched->del_timer && s_heal_timer != S5_SCHED_INVALID_HANDLE) {
-        (void)s_sched->del_timer(s_heal_timer);
+    /* Fast power-off path (dram_sleep @ 0x0644F9BE): pure RAM state reset only —
+     * NEVER call hook_remove, del_timer, yield_ms, or s_heap->free()! */
+    if (reason == S5_DEINIT_POWER_OFF) {
         s_heal_timer = S5_SCHED_INVALID_HANDLE;
+        s_hk_comp0   = S5_HOOK_INVALID_ID;
+        s_hk_comp1   = S5_HOOK_INVALID_ID;
+        s_bg_buf     = 0;
+        return;
     }
-    if (s_hook) {
-        if (s_hk_comp0 != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_comp0);
-            s_hk_comp0 = S5_HOOK_INVALID_ID;
-            removed = 1;
-        }
-        if (s_hk_comp1 != S5_HOOK_INVALID_ID) {
-            (void)s_hook->hook_remove(s_hk_comp1);
-            s_hk_comp1 = S5_HOOK_INVALID_ID;
-            removed = 1;
-        }
-    }
-    /* Fast power-off path: skip 40 ms sleep during dram_sleep teardown! */
-    if (removed && reason == S5_DEINIT_UNLOAD && s_sys && s_sys->yield_ms)
-        s_sys->yield_ms(40u);
+    /* On S5_DEINIT_UNLOAD, Core already removed timers & hooks owned by menu_bg! */
+    s_heal_timer = S5_SCHED_INVALID_HANDLE;
+    s_hk_comp0   = S5_HOOK_INVALID_ID;
+    s_hk_comp1   = S5_HOOK_INVALID_ID;
     bg_release_buf();
 }
 
@@ -573,10 +649,10 @@ static void bg_set_mode(void *ctx, int32_t v) {
     }
     if (s_ui && s_ui->is_open && s_ui->is_open()) {
         s_ui->invalidate();
-        if (rc == 0 && v > 0) s_ui->toast("退出回到官方菜单即生效", 1500u);
-        else if (rc == -10)   s_ui->toast("未找到 A:\\BG\\0X.S5B", 1500u);
-        else if (rc == -11)   s_ui->toast("动态内存池不足(需1.17MB)", 1600u);
-        else if (rc != 0)     s_ui->toast("壁纸格式无效(需960x640 RGB565)", 1500u);
+        if (rc == 0 && v > 0) s_ui->toast("bg.t_apply", 1500u);
+        else if (rc == -10)   s_ui->toast("bg.t_nof", 1500u);
+        else if (rc == -11)   s_ui->toast("bg.t_oom", 1600u);
+        else if (rc != 0)     s_ui->toast("bg.t_bad", 1500u);
     }
 }
 
@@ -592,9 +668,9 @@ static void bg_act_reload(void *ctx) {
     int rc = bg_apply_current();
     if (s_ui) {
         s_ui->invalidate();
-        if (rc == 0) s_ui->toast(s_bg_ready ? "官方菜单壁纸已重载" : "已恢复原厂纯黑菜单", 1500u);
-        else if (rc == -10) s_ui->toast("未找到对应壁纸文件", 1500u);
-        else s_ui->toast("壁纸加载失败", 1500u);
+        if (rc == 0) s_ui->toast(s_bg_ready ? "bg.t_reloaded" : "bg.t_stock", 1500u);
+        else if (rc == -10) s_ui->toast("bg.t_nf_file", 1500u);
+        else s_ui->toast("bg.t_fail", 1500u);
     }
 }
 
@@ -604,7 +680,7 @@ static void bg_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (cap < 8u) return;
     buf[0] = '\0';
     if (!s_bg_ready || !s_bg_buf) {
-        str_append(buf, &pos, cap, "未启用 (0KB)");
+        str_append(buf, &pos, cap, S5_UI_TR(s_ui, "bg.st_off"));
         return;
     }
     if (s_heap && s_heap->get_stats) {
@@ -628,29 +704,28 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
     s_fs    = (const S5FsSvc    *)ctx->query_service(S5_SVC_FS,    1u);
     s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
     s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
-    if (!s_sys || !s_hook || !s_heap || !s_fs || !s_ui)
+    if (!s_sys || !s_hook || !s_heap || !s_fs || !s_ui ||
+        s_ui->struct_size < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close)))
         return -1;
 
-    ensure_pb1_hooks();
-    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
-    if (s_sched && s_sched->add_timer)
-        s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
+    (void)S5_UI_REG_TR(s_ui, k_menu_bg_tr);
 
-    S5UiHandle l1 = s_ui->add_l1_tab("菜单美化", FOURCC_MNBG);
+    /* Register UI BEFORE installing hooks/timers so UI failure never leaks live hooks! */
+    S5UiHandle l1 = s_ui->add_l1_tab("bg.tab", FOURCC_MNBG);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[4] = {
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "官方菜单壁纸",
+            .label = "bg.wallpaper",
             .enum_labels = BG_MODE_LABELS, .enum_count = BG_MODE_COUNT,
             .ctx = &s_bg_mode, .get_val = bg_get_i32, .set_val = bg_set_mode,
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "壁纸不透明度",
+            .label = "bg.opacity",
             .enum_labels = BG_OPACITY_LABELS, .enum_count = BG_OPACITY_COUNT,
             .ctx = &s_opacity_idx, .get_val = bg_get_i32, .set_val = bg_set_opacity,
         },
@@ -658,12 +733,12 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "壁纸内存/耗时",
+            .label = "bg.mem_time",
             .format_val = bg_fmt_status,
         },
         {
             .plugin_fourcc = FOURCC_MNBG, .item_id = 6u, .kind = S5_UI_ACTION,
-            .label = "重新加载当前壁纸",
+            .label = "bg.reload",
             .on_action = bg_act_reload,
         },
     };
@@ -672,8 +747,13 @@ static int menubg_on_register(const S5PluginCtx *ctx) {
             return -11;
     }
 
+    ensure_pb1_hooks();
+    /* Use Core unified scheduler timer (ZERO direct 0x06475E62 heartbeat hook!) */
+    if (s_sched && s_sched->add_timer)
+        s_heal_timer = s_sched->add_timer(1000u, bg_heal_timer_cb, 0);
+
     s_sys->trace_push('B');
-    s_sys->log_str("[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");
+    S5_SYS_LOG(s_sys, "[menu_bg] NEON cached official dark-menu wallpaper ready (Native ABI v3)\n");
     return 0;
 }
 
@@ -688,7 +768,7 @@ static const S5PluginDesc g_menubg_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
     .name            = "menu_bg",
-    .flags           = S5_PLG_FLAG_ALLOW_NEON,
+    .flags           = S5_PLG_FLAG_NONE,
     .on_register     = menubg_on_register,
     .on_config_ready = menubg_on_config_ready,
     .on_deinit       = menubg_on_deinit,

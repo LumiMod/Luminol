@@ -118,6 +118,15 @@ static void k_strncpy(char *dst, const char *src, uint32_t cap) {
     dst[i] = '\0';
 }
 
+static int k_streq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
 static inline void dmb_sy(void) {
     __asm__ volatile("dmb sy" ::: "memory");
 }
@@ -472,7 +481,9 @@ static void set_tcp_keepalive(int fd) {
     int idle = 15;
     int intvl = 5;
     int cnt = 3;
-    int uto = 20000;
+    /* Strictly shorter than RTOS 15s Plan-B DMA watchdog so CPU3 never accesses
+     * a freed/reused RTOS physical buffer after RTOS watchdog expiration! */
+    int uto = 9000;
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     (void)sys_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     (void)sys_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
@@ -778,7 +789,10 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
                 k_memset(&sa, 0, sizeof(sa));
                 sa.sin_family = AF_INET;
                 sa.sin_port = htons16(req.port);
-                sa.sin_addr = 0u; /* INADDR_ANY */
+                uint32_t bind_ip = 0u; /* INADDR_ANY unless optional trailing bind_ipv4_be provided */
+                if (fh->len >= sizeof(S5NetListenReq) + 4u)
+                    k_memcpy(&bind_ip, payload + sizeof(S5NetListenReq), 4u);
+                sa.sin_addr = bind_ip;
                 if (sys_bind(fd, &sa, sizeof(sa)) == 0 &&
                     sys_listen(fd, req.backlog ? req.backlog : 4) == 0) {
                     s_listeners[lid].fd = fd;
@@ -1034,13 +1048,14 @@ static void write_sysctl(const char *path, const char *val) {
 }
 
 static void tune_tcp_sysctls(void) {
-    /* Bounded for 47 MiB CPU3 Linux RAM (prevent OOM across 8 concurrent HTTPS sockets) */
-    write_sysctl("/proc/sys/net/core/wmem_max", "1048576\n");
-    write_sysctl("/proc/sys/net/core/rmem_max", "1048576\n");
-    write_sysctl("/proc/sys/net/core/wmem_default", "131072\n");
-    write_sysctl("/proc/sys/net/core/netdev_max_backlog", "1024\n");
-    write_sysctl("/proc/sys/net/ipv4/tcp_wmem", "4096 131072 1048576\n");
-    write_sysctl("/proc/sys/net/ipv4/tcp_rmem", "4096 131072 1048576\n");
+    /* Conservatively bounded for CPU3's 47 MiB exclusive Linux RAM (prevent OOM across
+     * concurrent HTTPS/SSH sockets + hostapd_sae + wlan_gen3.ko + stock daemons). */
+    write_sysctl("/proc/sys/net/core/wmem_max", "524288\n");
+    write_sysctl("/proc/sys/net/core/rmem_max", "524288\n");
+    write_sysctl("/proc/sys/net/core/wmem_default", "65536\n");
+    write_sysctl("/proc/sys/net/core/netdev_max_backlog", "512\n");
+    write_sysctl("/proc/sys/net/ipv4/tcp_wmem", "4096 65536 524288\n");
+    write_sysctl("/proc/sys/net/ipv4/tcp_rmem", "4096 65536 524288\n");
     write_sysctl("/proc/sys/net/ipv4/tcp_window_scaling", "1\n");
     write_sysctl("/proc/sys/net/ipv4/tcp_low_latency", "1\n");
 }
@@ -1241,7 +1256,7 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                     if (free_cid < 0) {
                         (void)sys_close(cfd);
                     } else {
-                        int sndbuf = 262144; /* 256 KiB -> 512 KiB kernel; safe across 8 conns on 47 MiB CPU3 */
+                        int sndbuf = 131072; /* 128 KiB -> 256 KiB kernel; OOM-safe across 8 conns on 47 MiB CPU3 */
                         set_tcp_keepalive(cfd);
                         apply_tcp_quickack(cfd);
                         (void)sys_setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -1448,7 +1463,11 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     if (s_proc_dma_fd >= 0) { (void)sys_close(s_proc_dma_fd); s_proc_dma_fd = -1; }
     if (s_dma_cache_buf)    { (void)sys_munmap(s_dma_cache_buf, S5_DMA_CACHE_BUF_CAP); s_dma_cache_buf = 0; }
     s_dma_buf_busy = 0u;
-    wifi_unload_sae_module();
+    if (wifi_unload_sae_module() != 0) {
+        s5netd_bump_teardown_ticks();
+        sys_sleep_ms(60u);
+        (void)wifi_unload_sae_module();
+    }
     wifi_wmt_full_teardown();
     s_teardown_hdr = 0;
     hdr->linux_ready = 0u;
@@ -1496,8 +1515,24 @@ static void publish_boot_marker(void) {
     (void)sys_close(fd);
 }
 
-void _start(void) __attribute__((noreturn));
-void _start(void) {
+static void __attribute__((noreturn, used)) s5netd_main(const uint32_t *sp_args) {
+    /* Fast-exit helper mode for S99-s5netd stop polling when /usr/pvc/bin/myMsleep is absent:
+     * `s5netd --msleep <ms>` sleeps via ARM EABI sys_nanosleep (bounded 1..5000 ms) and exits. */
+    uint32_t argc = sp_args ? sp_args[0] : 0u;
+    if (argc >= 3u) {
+        const char *arg1 = (const char *)(uintptr_t)sp_args[2];
+        const char *arg2 = (const char *)(uintptr_t)sp_args[3];
+        if (k_streq(arg1, "--msleep") && arg2) {
+            uint32_t ms = 0u;
+            for (const char *p = arg2; *p >= '0' && *p <= '9'; ++p) {
+                ms = ms * 10u + (uint32_t)(*p - '0');
+                if (ms >= 5000u) { ms = 5000u; break; }
+            }
+            if (ms > 0u) sys_sleep_ms(ms);
+            sys_exit(0);
+        }
+    }
+
     struct linux_sigaction sa;
     k_memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigterm;
@@ -1540,4 +1575,12 @@ void _start(void) {
     }
     if (icc_fd >= 0) (void)sys_close(icc_fd);
     sys_exit(0);
+}
+
+void __attribute__((naked, noreturn)) _start(void) {
+    __asm__ volatile(
+        "mov r0, sp\n\t"
+        "bic sp, sp, #7\n\t"
+        "bl  s5netd_main\n\t"
+    );
 }

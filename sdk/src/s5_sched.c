@@ -118,6 +118,23 @@ void s5_sched_shutdown(void) {
     s5_mutex_unlock(&s_sched_lock);
 }
 
+void s5_sched_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_sched_lock, 1024u);
+    for (uint32_t i = 0u; i < S5_SCHED_MAX_TIMERS; ++i) {
+        s_timers[i].used    = 0u;
+        s_timers[i].enabled = 0u;
+        s_timers[i].cb      = 0;
+    }
+    for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS; ++i) {
+        s_jobs[i].used = 0u;
+        s_jobs[i].cb   = 0;
+    }
+    s_stats.active_timers = 0u;
+    s_stats.pending_jobs  = 0u;
+    if (got_lock)
+        s5_mutex_unlock(&s_sched_lock);
+}
+
 void s5_sched_set_loading_owner(int32_t owner_slot) {
     s5_mutex_lock(&s_sched_lock);
     s_loading_owner = owner_slot;

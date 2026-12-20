@@ -48,7 +48,7 @@ static void bt_push_status(volatile uint8_t *shm) {
     (void)shm_push_rx(shm, S5_NET_MSG_BT_STATUS, 0, &s_bt.st, (uint16_t)sizeof(s_bt.st));
 }
 
-static void bt_run_helper(const char *path, char *const argv[], int allow_abort) {
+static int bt_run_helper(const char *path, char *const argv[], int allow_abort) {
     int32_t pid = sys_fork();
     if (pid == 0) {
         /* Defense-in-depth: never leak /dev/mem, /dev/stpbt, /proc/s5_dma, /dev/icc2 or sockets */
@@ -59,21 +59,25 @@ static void bt_run_helper(const char *path, char *const argv[], int allow_abort)
         (void)sys_execve(path, argv, envp);
         sys_exit(127);
     } else if (pid > 0) {
-        int32_t st = 0;
+        int32_t st = -1;
         uint32_t t0 = sys_mono_ms();
         uint32_t timeout_ms = allow_abort ? 8000u : 3500u;
         for (;;) {
             int32_t r = sys_wait4(pid, &st, WNOHANG, 0);
-            if (r == pid || (r < 0 && r != -EINTR)) break;
+            if (r == pid)
+                return ((st & 0x7Fu) == 0 && ((st >> 8) & 0xFFu) == 0) ? 0 : -1;
+            if (r < 0 && r != -EINTR)
+                return -1;
             if ((sys_mono_ms() - t0) >= timeout_ms || (allow_abort && s5netd_should_stop())) {
                 (void)sys_kill(pid, SIGKILL);
                 (void)sys_wait4(pid, &st, 0, 0);
-                break;
+                return -1;
             }
             s5netd_bump_teardown_ticks();
             sys_sleep_ms(20u);
         }
     }
+    return -1;
 }
 
 static int bt_write_hci(const uint8_t *pkt, uint32_t len) {

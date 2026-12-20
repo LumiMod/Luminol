@@ -28,6 +28,7 @@
 | [`photo-pipeline.md`](guides/photo-pipeline.md) | Still DAG 串行化、CDU 8 槽 LRU、Live View LUT 与 3 核 SMP 照片插件 SDK |
 | [`devlink-debugging.md`](guides/devlink-debugging.md) | USB-C PTP（`04DA:2382`）免拔卡热加载、截屏与 `s5_dev.py` 调试手册 |
 | [`testing-and-qemu.md`](guides/testing-and-qemu.md) · [`qemu/README.md`](../qemu/README.md) | L0–L3 验证金字塔、16 套 L2 QEMU 套件与 L3 `pvc03v` 全启动链模型 |
+| [`ai-code-review.md`](guides/ai-code-review.md) | 全代码提交与新增模块的强制 AI Code Review 流程、ABI v3 安全清单、零容忍准入标准与 Review Prompt |
 
 ## 三、权威规范与参考（`docs/reference/`）
 
@@ -45,6 +46,7 @@
 | :--- | :--- |
 | [`v3-architecture-rfc.md`](design/v3-architecture-rfc.md) | Luminol v3 运行时重构 RFC 与 M0–M5 实机启动加速基准（`1,258 ms → 106 ms`） |
 | [`vpatch-pitfalls.md`](design/vpatch-pitfalls.md) | 6K Open Gate 与 400M ALL-I 视频解锁实机踩坑复盘 |
+| [`sd-driver-speed-analysis.md`](design/sd-driver-speed-analysis.md) | DC-S5 原生 SDD 驱动深度逆向、UHS-I 200 mA 限流 Bug 与加速方案研究 |
 
 ## 五、AI Agent 局部规则与贡献指南
 

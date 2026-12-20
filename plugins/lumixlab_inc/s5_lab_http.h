@@ -374,7 +374,7 @@ static void lht_dma_finish(LabHttpServer *h, uint32_t idx) {
         h->api->file_close(s->fd);
         s->fd_open = 0u;
     }
-    if (h->api && h->api->log_str && h->dma_bytes > 0u) {
+    if (S5_API_LOG_ENABLED(h->api) && h->api->log_str && h->dma_bytes > 0u) {
         uint32_t dt = lht_now_ms() - h->dma_t0_ms;
         if (dt == 0u) dt = 1u;
         uint32_t kb = h->dma_bytes >> 10;
@@ -703,7 +703,7 @@ static void lht_handle_gallery_info(LabHttpServer *h, uint32_t idx, const char *
 }
 
 static void lht_log_kv(LabHttpServer *h, const char *tag, uint32_t v1, uint32_t v2, const char *s1) {
-    if (!h || !h->api || !h->api->log_str) return;
+    if (!h || !S5_API_LOG_ENABLED(h->api) || !h->api->log_str) return;
     uint8_t buf[96];
     uint32_t p = 0u;
     lht_append(buf, &p, sizeof(buf) - 2u, tag);
@@ -1342,7 +1342,7 @@ static void lht_on_accept(void *ctx, int32_t listener_id, int32_t conn_id,
         }
     }
     if (free_i < 0) {
-        if (h->api && h->api->log_str) h->api->log_str("[H] !full\n");
+        S5_API_LOG(h->api, "[H] !full\n");
         if (h->api && h->api->net_tcp_close) (void)h->api->net_tcp_close(conn_id);
         return;
     }
@@ -1395,14 +1395,15 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
         /* 15s Plan B DMA watchdog safety net (prevents permanent dma_inflight wedge) */
         if (h->dma_inflight && h->dma_owner == (int8_t)idx && now != 0u &&
             h->dma_submit_ms != 0u && (now - h->dma_submit_ms) >= 15000u) {
-            if (h->api && h->api->log_str) h->api->log_str("[DMA] timeout!\n");
+            S5_API_LOG(h->api, "[DMA] timeout!\n");
             h->dma_inflight = 0u;
             lht_close_slot(h, (uint32_t)idx, 1);
             return;
         }
-        /* Expire idle keep-alive sockets after 30s so stale iOS connections never pile up */
-        if (s->tx_mode == LAB_HTTP_TX_IDLE && !s->tls.tx_pending && s->rx_len == 0u &&
-            now != 0u && s->last_active_ms != 0u && (now - s->last_active_ms) >= 30000u &&
+        /* Expire idle keep-alive AND Slow-Loris stalled sockets after 30s of inactivity
+         * (covers partial HTTP headers/bodies, stalled TLS handshakes, and stalled TX). */
+        if (now != 0u && s->last_active_ms != 0u && (now - s->last_active_ms) >= 30000u &&
+            !(h->dma_inflight && h->dma_owner == (int8_t)idx) &&
             (!h->lut_rx_active || h->lut_rx_slot != (int8_t)idx)) {
             lht_close_slot(h, (uint32_t)idx, 1);
             return;
@@ -1466,16 +1467,38 @@ static LabHttpServer *lab_http_start(const S5CoreApi *api, LabGalState *gal, Lab
     }
     h->listener_id = lid;
     h->running     = 1u;
-    if (api->log_str) api->log_str("[lab] HTTPS :443 listening\n");
+    S5_API_LOG(api, "[lab] HTTPS :443 listening\n");
     return h;
 }
 
-static void lab_http_stop(LabHttpServer **ph) {
+static void lab_http_stop_ex(LabHttpServer **ph, int allow_wait) {
     if (!ph || !*ph) return;
     LabHttpServer *h = *ph;
     *ph = 0;
     h->running = 0u;
     lab_tls_sess_cache_clear();
+    if (!allow_wait) {
+        /* Strictly pure-RAM non-blocking teardown during S5_DEINIT_POWER_OFF (dram_sleep):
+         * SD is already unmounted, CPU3/ICC may be down, and Core reclaims the heap slab
+         * immediately in s5_heap_shutdown_poweroff(). ZERO FS/TCP/ICC/heap calls! */
+        h->dma_owner        = -1;
+        h->dma_inflight     = 0u;
+        h->dma_len[0]       = 0u;
+        h->dma_len[1]       = 0u;
+        h->dma_fill_done[0] = 0u;
+        h->dma_fill_done[1] = 0u;
+        h->lut_rx_active    = 0u;
+        h->lut_rx_slot      = -1;
+        h->listener_id      = -1;
+        for (uint32_t i = 0u; i < LAB_HTTP_MAX_CONNS; ++i) {
+            h->slots[i].active    = 0u;
+            h->slots[i].fd_open   = 0u;
+            h->slots[i].tx_mode   = LAB_HTTP_TX_IDLE;
+            h->slots[i].conn_id   = -1;
+            h->slots[i].tls.state = LAB_TLS_ST_CLOSED;
+        }
+        return;
+    }
     for (uint32_t i = 0u; i < LAB_HTTP_MAX_CONNS; ++i)
         lht_close_slot(h, i, 1);
     if (h->lut_rx_active) {
@@ -1483,7 +1506,7 @@ static void lab_http_stop(LabHttpServer **ph) {
         h->lut_rx_active = 0u;
         h->lut_rx_slot   = -1;
     }
-    /* Fence any in-flight CPU3 SEND_PHYS DMA before freeing dma_buf[] (up to 1.5s for slow 2.4G)! */
+    /* Fence any in-flight CPU3 SEND_PHYS DMA before freeing dma_buf[] (up to 1.5s for slow 2.4G). */
     if (h->dma_inflight && h->api && h->api->net_poll) {
         for (uint32_t w = 0u; w < 300u && h->dma_inflight; ++w) {
             (void)h->api->net_poll();
@@ -1509,6 +1532,10 @@ static void lab_http_stop(LabHttpServer **ph) {
     }
     if (!h->dma_inflight && h->api && h->api->heap_free)
         h->api->heap_free(h);
+}
+
+static void lab_http_stop(LabHttpServer **ph) {
+    lab_http_stop_ex(ph, 1);
 }
 
 #endif /* S5_LAB_HTTP_H */

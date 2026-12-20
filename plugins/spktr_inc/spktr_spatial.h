@@ -99,10 +99,11 @@ typedef struct __attribute__((aligned(64))) {
 
 static inline void spk_dcache_clean_inv_span(uint32_t addr, uint32_t span) {
 #if defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
-    uint32_t p = addr & ~31u;
-    uint32_t end = (addr + span + 31u) & ~31u;
-    for (; p + 128u <= end; p += 128u) {
-        uint32_t p1 = p + 32u, p2 = p + 64u, p3 = p + 96u;
+    /* Cortex-A7 L1 data cache line size is 64 bytes (CTR.DminLine = 4 => 64 B) */
+    uint32_t p = addr & ~63u;
+    uint32_t end = (addr + span + 63u) & ~63u;
+    for (; p + 256u <= end; p += 256u) {
+        uint32_t p1 = p + 64u, p2 = p + 128u, p3 = p + 192u;
         __asm__ volatile(
             "mcr p15, 0, %0, c7, c14, 1\n\t"
             "mcr p15, 0, %1, c7, c14, 1\n\t"
@@ -110,7 +111,7 @@ static inline void spk_dcache_clean_inv_span(uint32_t addr, uint32_t span) {
             "mcr p15, 0, %3, c7, c14, 1"
             :: "r"(p), "r"(p1), "r"(p2), "r"(p3) : "memory");
     }
-    for (; p < end; p += 32u)
+    for (; p < end; p += 64u)
         __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(p) : "memory");
 #else
     (void)addr; (void)span;

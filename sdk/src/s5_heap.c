@@ -54,6 +54,8 @@ static uint8_t           s_host_heap_mem[262144] __attribute__((aligned(64)));
 static S5HeapSpan        s_free_spans[S5_HEAP_MAX_FREE];
 static S5HeapAllocRec    s_allocs[S5_HEAP_MAX_ALLOCS];
 static S5HeapStats       s_stats;
+static const char       *s_heap_pool_msg      = 0;
+static uint8_t           s_heap_init_logged   = 0u;
 static int32_t           s_heap_loading_owner = -1;
 static S5TaskMutex       s_heap_lock = S5_TASK_MUTEX_INIT;
 
@@ -209,7 +211,11 @@ static int heap_ensure_backend_unlocked(void) {
                 s_stats.official_handle = snap.handle;
                 s_stats.warm_reclaims++;
                 heap_reset_tables_unlocked(snap.base_va, snap.size);
-                s5_log_str("[heap] reclaimed warm-reboot 16M Bank0 slab\n");
+                s_heap_pool_msg = "[heap] reclaimed warm-reboot 16M Bank0 slab\n";
+                if (S5_LOG_ENABLED()) {
+                    s5_log_str(s_heap_pool_msg);
+                    s_heap_init_logged = 1u;
+                }
                 return 1;
             }
             heap_persist_clear();
@@ -229,7 +235,11 @@ static int heap_ensure_backend_unlocked(void) {
                 s_stats.official_handle = h;
                 heap_persist_write(h, pa, want);
                 heap_reset_tables_unlocked(pa, want);
-                s5_log_str("[heap] acquired official Bank0 Cached DRAM slab\n");
+                s_heap_pool_msg = "[heap] acquired official Bank0 Cached DRAM slab\n";
+                if (S5_LOG_ENABLED()) {
+                    s5_log_str(s_heap_pool_msg);
+                    s_heap_init_logged = 1u;
+                }
                 return 1;
             }
             /* Strictly reject Bank-1 Uncached or malformed addresses and return handle immediately */
@@ -242,7 +252,11 @@ static int heap_ensure_backend_unlocked(void) {
         s_stats.backend         = S5_HEAP_BACKEND_PB3_CAVE;
         s_stats.official_handle = 0u;
         heap_reset_tables_unlocked(S5_PB3_FALLBACK_ADDR, S5_PB3_FALLBACK_SIZE);
-        s5_log_str("[heap] using 4.53M PB3 cave fallback pool\n");
+        s_heap_pool_msg = "[heap] using 4.53M PB3 cave fallback pool\n";
+        if (S5_LOG_ENABLED()) {
+            s5_log_str(s_heap_pool_msg);
+            s_heap_init_logged = 1u;
+        }
         return 1;
     }
 
@@ -383,9 +397,21 @@ static void *heap_alloc_unlocked(uint32_t size, uint32_t align, int32_t owner_sl
 void s5_heap_init(void) {
     s5_mutex_init(&s_heap_lock);
     s_heap_loading_owner = -1;
+    s_heap_pool_msg      = 0;
+    s_heap_init_logged   = 0u;
     uint8_t *p = (uint8_t *)&s_stats;
     for (uint32_t i = 0u; i < sizeof(s_stats); ++i) p[i] = 0u;
     heap_reset_tables_unlocked(0u, 0u);
+}
+
+void s5_heap_log_init_status(void) {
+    if (!S5_LOG_ENABLED()) return;
+    heap_lock_acquire();
+    if (!s_heap_init_logged && s_heap_pool_msg) {
+        s5_log_str(s_heap_pool_msg);
+        s_heap_init_logged = 1u;
+    }
+    heap_lock_release();
 }
 
 void s5_heap_shutdown(void) {
@@ -394,6 +420,8 @@ void s5_heap_shutdown(void) {
     uint32_t backend = s_stats.backend;
     s_stats.backend         = S5_HEAP_BACKEND_NONE;
     s_stats.official_handle = 0u;
+    s_heap_pool_msg         = 0;
+    s_heap_init_logged      = 0u;
     heap_reset_tables_unlocked(0u, 0u);
     if (backend == S5_HEAP_BACKEND_OFFICIAL && heap_is_valid_handle(h)) {
 #ifndef S5_HOST_TEST
@@ -402,6 +430,25 @@ void s5_heap_shutdown(void) {
 #endif
     }
     heap_lock_release();
+}
+
+void s5_heap_shutdown_poweroff(void) {
+    int got_lock = s5_mutex_trylock_bounded(&s_heap_lock, 1024u);
+    uint32_t h = s_stats.official_handle;
+    uint32_t backend = s_stats.backend;
+    s_stats.backend         = S5_HEAP_BACKEND_NONE;
+    s_stats.official_handle = 0u;
+    s_heap_pool_msg         = 0;
+    s_heap_init_logged      = 0u;
+    heap_reset_tables_unlocked(0u, 0u);
+    if (backend == S5_HEAP_BACKEND_OFFICIAL && heap_is_valid_handle(h)) {
+#ifndef S5_HOST_TEST
+        heap_persist_clear();
+        (void)s5_fw_dram_free(h);
+#endif
+    }
+    if (got_lock)
+        heap_lock_release();
 }
 
 void s5_heap_set_loading_owner(int32_t owner_slot) {
@@ -422,8 +469,15 @@ void *s5_heap_alloc(uint32_t size, uint32_t align) {
 #ifndef S5_HOST_TEST
     uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     owner = s5_plugin_find_owner_by_pc(caller_pc);
-    if (owner < 0)
-        owner = s_heap_loading_owner;
+    /* Core runtime code (MOD_CODE) ALWAYS owns its own allocations (-1), so concurrent
+     * DevLink hot-load on the USB PTP task can never hijack Core heap ownership!
+     * External/synthetic callers (e.g. QEMU harness) fall back to s_heap_loading_owner. */
+    if (owner < 0) {
+        if (caller_pc >= S5_MOD_LOAD_ADDR && caller_pc < S5_MOD_LOAD_ADDR + S5_MOD_MAX_SIZE)
+            owner = -1;
+        else
+            owner = s_heap_loading_owner;
+    }
 #else
     owner = s_heap_loading_owner;
 #endif

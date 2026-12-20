@@ -741,15 +741,19 @@ static void dbg_handle_watch_del(SshServer *srv, const char *arg, int from_shell
 /* ========================= LIVE RPC / BOOTGUARD / MEM_MAP ================ */
 
 static int dbg_call_is_blocked(uint32_t addr) {
-    static const uint32_t BLOCKED[] = {
-        0x06878F74u, /* hw_reboot (use `reboot`) */
-        0x066806D8u, /* hw_reset_ctrl */
-        0x0644F9BEu, /* power_off_dram_sleep */
-        0x0686749Eu, /* nand_updater_engine */
-        0x068096DAu, /* nand_erase_all */
+    /* Range-based RPC blocklist so mid-function entry (addr + 2) cannot bypass entry checks */
+    static const struct { uint32_t lo; uint32_t hi; } BLOCKED_RANGES[] = {
+        { 0x06878F74u, 0x06879000u }, /* hw_reboot (use `reboot`) */
+        { 0x066806D8u, 0x06680780u }, /* hw_reset_ctrl */
+        { 0x0644F9BEu, 0x0644FB00u }, /* power_off_dram_sleep */
+        { 0x0686749Eu, 0x06867B00u }, /* nand_updater_engine */
+        { 0x068096DAu, 0x068097A0u }, /* nand_erase_all */
+        { 0x065C6CD2u, 0x065C6D00u }, /* vfs_unlink */
+        { 0x06839C02u, 0x06839DA0u }, /* poff_save / NAND EEPROM flush */
+        { 0x068323E6u, 0x06832500u }, /* eep_flush async NAND commit */
     };
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED) / sizeof(BLOCKED[0])); ++i)
-        if (addr == BLOCKED[i]) return 1;
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED_RANGES) / sizeof(BLOCKED_RANGES[0])); ++i)
+        if (addr >= BLOCKED_RANGES[i].lo && addr < BLOCKED_RANGES[i].hi) return 1;
     return 0;
 }
 
@@ -823,6 +827,24 @@ static void dbg_handle_bootguard(const S5CoreApi *api, SshServer *srv, const cha
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), bg->total_boots);
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " last_crc=0x");
     sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), bg->last_crc32);
+#ifndef S5_HOST_TEST
+    {
+        uint32_t sctlr = 0u, par1 = 0u, par2 = 0u;
+        __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+        if ((sctlr & 1u) != 0u) {
+            __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0"
+                             : "=r"(par1) : "r"(0x7C0151F4u) : "memory");
+            __asm__ volatile("mcr p15, 0, %1, c7, c8, 0\n\tisb\n\tmrc p15, 0, %0, c7, c4, 0"
+                             : "=r"(par2) : "r"(0x7C015200u) : "memory");
+        }
+        if (((par1 | par2) & 1u) == 0u) {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rst=0x");
+            sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), *(const volatile uint32_t *)(uintptr_t)0x7C0151F4u);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " fpc=0x");
+            sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), *(const volatile uint32_t *)(uintptr_t)0x7C015200u);
+        }
+    }
+#endif
     sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
     ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);

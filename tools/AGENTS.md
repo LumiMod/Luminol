@@ -11,7 +11,7 @@ Applies when editing build, deployment, verification, or QEMU harness scripts un
 2. **Compiler & Static Audit Gates (`build_devkit.py`)**:
    - Always keep `-fno-optimize-sibling-calls`, `-mno-unaligned-access`, `-Wall -Wextra -Werror`, `-fstack-usage`, and `MAX_FUNC_STACK = 1024`.
    - Use `_require()` (never bare `assert`) for safety gates so `python3 -O` cannot strip checks.
-   - Enforce FAT32 8.3 plugin stems, Zero-FPU (unless `/* S5_ALLOW_NEON */`), Zero-ARM-BLX, and relocation whitelist (`R_ARM_ABS32` / `R_ARM_TARGET1` + PC-relative only).
+   - Enforce FAT32 8.3 plugin stems, SoftFP-ABI (`EF_ARM_ABI_FLOAT_HARD == 0` / `TAG_ABI_VFP_ARGS == 0`, with Zero-FPU + `TAG_FP_ARCH == 0` reserved for `s5_devkit_loader` & CPU3 `s5_sae.ko`), Zero-ARM-BLX, and relocation whitelist (`R_ARM_ABS32` / `R_ARM_TARGET1` + PC-relative only).
 3. **Deployment Safety (`deploy_sd.py` / `s5_usb_deploy.py`)**:
    - Strictly reject `MC801e.upd` everywhere.
    - `sync-mods` MUST preserve user KV (`S5_UD_A/B.BIN`), `LUT/`, `SFX/`, `DCIM/`, and custom `LIST.TXT`, and MUST account for retained on-card `.s5p` plugins during arena preflight before copying.

@@ -1,9 +1,17 @@
 #include "s5_sdk.h"
+#include "s5_heap_abi.h"
+#include "s5_kv_abi.h"
 
 /* 64-byte aligned (Cortex-A7 L1 D-Cache line) 16 KiB DMA bounce buffer for fast FAT32/exFAT hardware DMA */
 static uint8_t       s_dma_buf[16384] __attribute__((aligned(64)));
 static S5TaskMutex   s_fs_io_lock = S5_TASK_MUTEX_INIT;
 static S5IrqSpinlock s_log_lock   = S5_IRQ_SPINLOCK_INIT;
+static S5TryLock     s_log_flush_lock = S5_TRYLOCK_INIT;
+static volatile uint32_t s_log_enabled    = 0u; /* Default OFF: 0 RAM/SD/USB/Net log writes until enabled */
+static volatile uint32_t s_log_sd_disabled = 0u; /* Set to 1 on shutdown / dram_sleep poweroff to block SD flushes */
+static volatile uint32_t s_log_boot_drive = 0u; /* 0 = A:\, 1 = B:\ */
+static s5_log_section_fn s_log_hdr_cb     = 0;
+static s5_log_section_fn s_log_ui_cb      = 0;
 
 /* Fast 16-entry nibble IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-loop) */
 static const uint32_t s_crc32_nib[16] = {
@@ -627,6 +635,75 @@ int s5_dir_list(const char *dir_path, s5_dir_cb cb, void *ctx) {
     return br.count;
 }
 
+static int validate_dir_path_83(const char *dir_path) {
+    if (!dir_path) return S5_ERR_INVAL;
+    if (!((dir_path[0] == 'A' || dir_path[0] == 'B') && dir_path[1] == ':' && dir_path[2] == '\\'))
+        return S5_ERR_INVAL;
+    uint32_t len = 3u;
+    const char *p = dir_path + 3;
+    while (*p) {
+        uint32_t seg = 0u;
+        while (*p && *p != '\\') {
+            if (!is_fat83_char(*p) || ++seg > 8u || ++len >= 63u)
+                return S5_ERR_INVAL;
+            p++;
+        }
+        if (seg == 0u) return S5_ERR_INVAL;
+        if (*p == '\\') {
+            if (++len >= 63u) return S5_ERR_INVAL;
+            p++;
+        }
+    }
+    return S5_OK;
+}
+
+int s5_file_unlink(const char *path) {
+    if (s5_file_validate_83(path) != S5_OK)
+        return S5_ERR_INVAL;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_unlink(path);
+    fs_io_unlock();
+    return (rc == 0) ? S5_OK : S5_ERR_IO;
+}
+
+int s5_file_exists(const char *path) {
+    if (s5_file_validate_83(path) != S5_OK)
+        return 0;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_file_exists(path);
+    fs_io_unlock();
+    return (rc != 0) ? 1 : 0;
+}
+
+int s5_dir_exists(const char *dir_path) {
+    if (validate_dir_path_83(dir_path) != S5_OK)
+        return 0;
+    fs_io_lock();
+    int32_t rc = s5_fw_fs_dir_exists(dir_path);
+    fs_io_unlock();
+    return (rc != 0) ? 1 : 0;
+}
+
+static uint8_t s_fstat_buf[0x240] __attribute__((aligned(8)));
+
+int s5_file_size64(uint32_t fd, uint64_t *out_size) {
+    if (!out_size) return S5_ERR_INVAL;
+    fs_io_lock();
+    /* Call raw FAT/exFAT fstat (0x063EBA6E) directly on the 0x067DC0D4 fd;
+     * 64-bit file size is populated at stat_buf + 0x208 for both FAT32 & exFAT. */
+    uint32_t rc = s5_fw_fs_fstat_raw(fd, s_fstat_buf);
+    uint64_t sz = 0u;
+    if (rc == 0u) {
+        uint32_t lo = *(const uint32_t *)(const void *)(s_fstat_buf + 0x208u);
+        uint32_t hi = *(const uint32_t *)(const void *)(s_fstat_buf + 0x20Cu);
+        sz = ((uint64_t)hi << 32) | (uint64_t)lo;
+    }
+    fs_io_unlock();
+    if (rc != 0u) return S5_ERR_IO;
+    *out_size = sz;
+    return S5_OK;
+}
+
 /* Verified 1 ms monotonic RTOS wall-clock tick (0x08AB6394, incremented by Core-0 timer ISR). */
 #define S5_RTOS_SYSTIM_MS_VA 0x08AB6394u
 
@@ -641,7 +718,7 @@ uint32_t s5_sys_tick_ms(void) {
 void s5_fmt_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
     if (!buf || !pos || cap == 0u) return;
     if (s) {
-        while (*s && *pos + 1u < cap) buf[(*pos)++] = *s++;
+        while (*s && *pos < cap - 1u) buf[(*pos)++] = *s++;
     }
     if (*pos < cap) buf[*pos] = '\0';
 }
@@ -654,7 +731,7 @@ void s5_fmt_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     } while (v != 0u && n < sizeof(tmp));
-    while (n > 0u && *pos + 1u < cap)
+    while (n > 0u && *pos < cap - 1u)
         buf[(*pos)++] = tmp[--n];
     if (*pos < cap) buf[*pos] = '\0';
 }
@@ -670,13 +747,52 @@ typedef struct {
 #define S5_RING_LOG_MAGIC   0x474C3553u /* "S5LG" */
 #define S5_RING_LOG_CAP     4096u
 #define S5_RING_LOG_MAX_MSG 256u        /* Bound IRQ spinlock hold time (< 20 us) */
+#define S5_LOG_SD_BUF_CAP   8192u       /* Unified A:\S5_DK.LOG scratch buffer (Core + UI + 4K Ring) */
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
 #endif
 
+int s5_log_is_enabled(void) {
+    return (__atomic_load_n(&s_log_enabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+void s5_log_set_enabled(int enabled) {
+    __atomic_store_n(&s_log_enabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void s5_log_load_cfg(void) {
+    if (g_kv_state.entry_count == 0u) {
+        s5_log_set_enabled(0);
+        return;
+    }
+    int32_t v = 0;
+    S5KvHandle h = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (h != S5_KV_INVALID_HANDLE && s5_kv_get_i32(h, S5_KV_KEY_DEBUG_LOG, &v) == S5_KV_OK)
+        s5_log_set_enabled(v ? 1 : 0);
+    else
+        s5_log_set_enabled(0);
+}
+
+void s5_log_set_boot_drive(uint32_t drive_idx) {
+    __atomic_store_n(&s_log_sd_disabled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_log_boot_drive, (drive_idx != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t s5_log_get_boot_drive(void) {
+    return __atomic_load_n(&s_log_boot_drive, __ATOMIC_ACQUIRE);
+}
+
+void s5_log_register_header_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_hdr_cb, fn, __ATOMIC_RELEASE);
+}
+
+void s5_log_register_ui_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_ui_cb, fn, __ATOMIC_RELEASE);
+}
+
 void s5_log_str(const char *msg) {
-    if (!msg) return;
+    if (!msg || !s5_log_is_enabled()) return;
     uint32_t irq_flags = log_lock_acquire();
 #ifdef S5_HOST_TEST
     volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
@@ -752,4 +868,100 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
     }
     log_lock_release(irq_flags);
     return n;
+}
+
+int s5_log_flush_sd(void) {
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u)
+        return S5_OK;
+    if (!s5_trylock_acquire(&s_log_flush_lock))
+        return S5_ERR_BUSY;
+    /* Post-lock Dekker re-check: pairs with s5_log_disable_sd()/s5_log_shutdown() + s5_sync_dmb() */
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_OK;
+    }
+
+    char *buf = (char *)s5_heap_alloc_for_owner(S5_LOG_SD_BUF_CAP, 64u, -1);
+    if (!buf) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_ERR_IO;
+    }
+
+    uint32_t pos = 0u;
+    const uint32_t cap = S5_LOG_SD_BUF_CAP;
+    buf[0] = '\0';
+
+    s5_log_section_fn hdr_cb = __atomic_load_n(&s_log_hdr_cb, __ATOMIC_ACQUIRE);
+    if (hdr_cb) {
+        hdr_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    s5_log_section_fn ui_cb = __atomic_load_n(&s_log_ui_cb, __ATOMIC_ACQUIRE);
+    if (ui_cb && pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        ui_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    if (pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        s5_fmt_str(buf, &pos, cap, "=== S5_RING_LOG ===\n");
+        uint32_t avail = (pos < cap && (cap - pos) > 2u) ? (cap - pos - 2u) : 0u;
+        if (avail > 0u) {
+            uint32_t seq = 0u;
+            uint32_t got = s5_log_read_linear(buf + pos, avail, &seq);
+            pos += got;
+            if (pos >= cap) pos = cap - 1u;
+            buf[pos] = '\0';
+            if (got > 0u && buf[pos - 1u] != '\n' && (cap - pos) > 1u) {
+                buf[pos++] = '\n';
+                buf[pos] = '\0';
+            }
+        }
+    }
+
+    uint32_t drv = s5_log_get_boot_drive();
+    const char *primary  = (drv != 0u) ? "B:\\S5_DK.LOG" : "A:\\S5_DK.LOG";
+    const char *fallback = (drv != 0u) ? "A:\\S5_DK.LOG" : "B:\\S5_DK.LOG";
+    int rc = s5_file_write_all(primary, buf, pos);
+    if (rc != S5_OK)
+        rc = s5_file_write_all(fallback, buf, pos);
+
+    s5_heap_free(buf);
+    s5_trylock_release(&s_log_flush_lock);
+    return rc;
+}
+
+void s5_log_disable_sd(void) {
+    __atomic_store_n(&s_log_sd_disabled, 1u, __ATOMIC_RELEASE);
+    s5_sync_dmb();
+}
+
+void s5_log_drain_flushes(void) {
+    /* Full StoreLoad barrier pairs with s5_trylock_acquire(&s_log_flush_lock) + post-lock re-check */
+    s5_sync_dmb();
+    for (uint32_t w = 0u; __atomic_load_n(&s_log_flush_lock.busy, __ATOMIC_ACQUIRE) != 0u && w < 250u; ++w)
+        s5_yield_ms(2u);
+}
+
+void s5_log_shutdown(void) {
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
+    /* Drain any active s5_log_flush_sd() BEFORE s5_heap_shutdown() frees the Bank-0 slab */
+    s5_log_drain_flushes();
+}
+
+void s5_log_shutdown_poweroff(void) {
+    /* Pure-RAM dram_sleep teardown: 0 sleeps, 0 locks */
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
 }

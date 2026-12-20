@@ -2,7 +2,7 @@
 #define S5_LAB_TLS_H
 
 /* ============================================================================
- * s5_lab_tls.h — Zero-Heap, Zero-FPU TLS 1.2 Server for LUMIX Lab Route C
+ * s5_lab_tls.h — Zero-Heap TLS 1.2 Server for LUMIX Lab Route C
  *
  * Cipher Suite : TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 (0xCCA9, RFC 7905)
  * Key Exchange : X25519 (named_curve 0x001D, RFC 7748)

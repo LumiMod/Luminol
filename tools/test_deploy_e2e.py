@@ -380,6 +380,16 @@ def run_live_pvc03v_svc_tests(fw_path: Path, qemu_bin: Path, require_pvc03v: boo
                 f"(body={pre_probe['body_ver_0']}, menu_insn={pre_probe['fields']['menu_default_insn']['raw']})"
             )
 
+            # B1b: Read-only `diag` subcommand over live pvc03v SVC socket
+            r_diag = _run_py(usb_script, "--qemu-svc", str(svc_sock), "--json", "diag", timeout=15)
+            if r_diag.returncode != 0:
+                raise AssertionError(f"diag failed:\n{r_diag.stdout}\n{r_diag.stderr}")
+            diag_res = json.loads(r_diag.stdout)
+            assert diag_res.get("ok") is True and any("0x0290" in s.get("detail", "") for s in diag_res.get("steps", [])), (
+                f"unexpected diag output: {diag_res}"
+            )
+            print(f"[PASS] B1b: Live pvc03v SVC diag OK ({diag_res['steps'][0]['detail']})")
+
             # B2: unlock-flash MUST refuse without a valid EEPROM backup
             empty_bak = tmp_path / "empty_bak"
             empty_bak.mkdir()

@@ -2,7 +2,7 @@
 #define S5_COMMON_STR_H
 
 /* Header-only freestanding string & integer-formatting helpers for Luminol Core & .s5p plugins.
- * Zero libc symbols, zero FPU, zero .rodata LUT relocations, --gc-sections friendly. */
+ * Zero libc symbols, zero .rodata LUT relocations, --gc-sections friendly. */
 
 #include <stdint.h>
 
@@ -36,7 +36,7 @@ static inline uint32_t s5_strcpy_lim(char *dst, const char *src, uint32_t cap) {
     uint32_t i = 0u;
     if (!dst || cap == 0u) return 0u;
     if (src) {
-        while (src[i] && i + 1u < cap) {
+        while (src[i] && i < cap - 1u) {
             dst[i] = src[i];
             i++;
         }
@@ -47,7 +47,7 @@ static inline uint32_t s5_strcpy_lim(char *dst, const char *src, uint32_t cap) {
 
 static inline void s5_str_append_ch(char *dst, uint32_t *pos, uint32_t cap, char c) {
     if (!dst || !pos || cap == 0u) return;
-    if (*pos + 1u < cap)
+    if (*pos < cap - 1u)
         dst[(*pos)++] = c;
     if (*pos < cap)
         dst[*pos] = '\0';
@@ -56,7 +56,7 @@ static inline void s5_str_append_ch(char *dst, uint32_t *pos, uint32_t cap, char
 static inline void s5_str_append(char *dst, uint32_t *pos, uint32_t cap, const char *s) {
     if (!dst || !pos || cap == 0u) return;
     if (s) {
-        while (*s && *pos + 1u < cap)
+        while (*s && *pos < cap - 1u)
             dst[(*pos)++] = *s++;
     }
     if (*pos < cap)
@@ -75,7 +75,7 @@ static inline void s5_str_append_u32(char *dst, uint32_t *pos, uint32_t cap, uin
         tmp[n++] = (char)('0' + (v % 10u));
         v /= 10u;
     }
-    while (n > 0u && *pos + 1u < cap)
+    while (n > 0u && *pos < cap - 1u)
         dst[(*pos)++] = tmp[--n];
     if (*pos < cap)
         dst[*pos] = '\0';
@@ -96,7 +96,7 @@ static inline void s5_str_append_hex(char *dst, uint32_t *pos, uint32_t cap,
                                      uint32_t v, uint32_t digits) {
     if (!dst || !pos || cap == 0u || digits == 0u) return;
     if (digits > 8u) digits = 8u;
-    for (int sh = (int)((digits - 1u) * 4u); sh >= 0 && *pos + 1u < cap; sh -= 4) {
+    for (int sh = (int)((digits - 1u) * 4u); sh >= 0 && *pos < cap - 1u; sh -= 4) {
         uint32_t nib = (v >> (uint32_t)sh) & 0xFu;
         dst[(*pos)++] = (char)((nib < 10u) ? ('0' + nib) : ('A' + (nib - 10u)));
     }

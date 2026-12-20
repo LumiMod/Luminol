@@ -35,7 +35,7 @@
 #define S5_SVC_NET         0x3354454Eu /* "NET3" */
 #define S5_SVC_BT          0x20335442u /* "BT3 " */
 
-/* --- 1. System / Cache / Clock / Logging / Crypto --- */
+/* --- 1. System / Cache / Clock / Logging / Crypto (v2 adds unified debug-log control) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -48,6 +48,10 @@ typedef struct {
     void     (*trace_push)(char tag);
     void     (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
     void     (*hw_cold_reboot)(void);
+    /* v2 extensions (backward-compatible via struct_size) */
+    int      (*log_is_enabled)(void);
+    /* Task-context ONLY (performs heap alloc & SD I/O): NEVER call from ISR or S5_DEINIT_POWER_OFF! */
+    int      (*log_flush)(void);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */
@@ -80,7 +84,7 @@ typedef struct {
     void     (*get_stats)(S5HeapStats *out_stats);
 } S5HeapSvc;
 
-/* --- 5. Filesystem & Directory Enumeration --- */
+/* --- 5. Filesystem & Directory Enumeration (v2 adds unlink / exists / dir_exists / size64) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -93,6 +97,11 @@ typedef struct {
     void     (*close)(uint32_t fd);
     int      (*dir_list)(const char *dir_path, s5_dir_cb cb, void *ctx);
     int      (*validate_83)(const char *path);
+    /* v2 extensions (backward-compatible via struct_size) */
+    int      (*unlink)(const char *path);
+    int      (*file_exists)(const char *path);
+    int      (*dir_exists)(const char *dir_path);
+    int      (*size64)(uint32_t fd, uint64_t *out_size);
 } S5FsSvc;
 
 /* --- 6. Scoped Persistent A/B Key-Value Store --- */
@@ -117,7 +126,7 @@ typedef struct {
     int         (*flush)(void);
 } S5KvSvc;
 
-/* --- 7. Declarative UI Framework & OpenVG Primitives --- */
+/* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n language API) --- */
 typedef struct {
     uint32_t   version;
     uint32_t   struct_size;
@@ -143,6 +152,12 @@ typedef struct {
     int        (*is_open)(void);
     void       (*open)(S5UiHandle page);
     void       (*close)(int save_cfg);
+    /* v2 extensions (i18n translation table — backward-compatible via struct_size) */
+    uint8_t     (*get_lang)(void);
+    uint8_t     (*get_lang_mode)(void);
+    int         (*set_lang_mode)(uint8_t mode);
+    int         (*register_translations)(const S5TrEntry *entries, uint32_t count);
+    const char *(*tr)(const char *key);
 } S5UiSvc;
 
 /* --- 8. Physical Key Interception & Rebindable Action Registry --- */
@@ -228,6 +243,7 @@ typedef struct {
 /* Core-internal Service Registry API */
 void        s5_service_init(void);
 void        s5_service_shutdown(void);
+void        s5_service_shutdown_poweroff(void);
 void        s5_service_set_loading_owner(int32_t owner_slot);
 int         s5_service_try_release_owner(int32_t owner_slot);
 uint32_t    s5_service_release_owner(int32_t owner_slot);

@@ -35,7 +35,7 @@ Hardware Addresses (verified against MC801 V2.90 03_program.bin disassembly):
     0xBF/0xFF, NOT sector 0xC0 where 0x1801A/0x1801C live, so NAND stays clean):
       0x8631801A u16 = 0x0001  (skip ECDSA check during first flash)
       0x8631801C u16 = 0x0001  (official 0x0681E99E menu version gate override ->
-                                lets stock V2.90 accept Ver 2.0 `S5___V20.BIN`)
+                                paired with Ver 3.0 shell `S5___V30.BIN` -> Ver 2.0 body)
       7 firmware-update menu grey-out flags (`0x066924F2..0x06692554`):
         0x88AA0DE4[7:0]  -> 0x00 (0x06475082 USB/service-mode lock)
         0x88CC0DCC[7:0]  -> 0x00 (0x06692508)
@@ -101,7 +101,7 @@ EEPROM_REGIONS = (
 # All addresses are strictly 2-byte aligned; untouched bits outside `bit_mask` are preserved!
 UNLOCK_OPS: tuple[tuple[str, int, int, int, str], ...] = (
     ("sig_skip_switch",   0x8631801A, 0xFFFF, 0x0001, "Volatile RAM ECDSA bypass (first flash only)"),
-    ("ver_skip_switch",   0x8631801C, 0xFFFF, 0x0001, "Official 0x0681E99E menu version override (accepts Ver 2.0)"),
+    ("ver_skip_switch",   0x8631801C, 0xFFFF, 0x0001, "Official 0x0681E99E menu version override (paired with S5___V30.BIN)"),
     ("gate1_usb_service", 0x88AA0DE4, 0x00FF, 0x0000, "Gate 1 (0x06475082): USB/service-mode lock byte"),
     ("gate2_flag_2c",     0x88CC0DCC, 0x00FF, 0x0000, "Gate 2 (0x06692508): 0x08CC0DA0+0x2C byte"),
     ("gate3_flag_2b",     0x88CC0DCA, 0xFF00, 0x0000, "Gate 3 (0x06692510): 0x08CC0DA0+0x2B (high byte of 0x88CC0DCA)"),
@@ -375,6 +375,15 @@ class UsbServiceTransport(BaseServiceTransport):
         if len(devs) != 1:
             raise RuntimeError(f"Expected 1 camera (04DA:2370), found {len(devs)}; pass --serial to select one")
         dev = devs[0]
+        speed = getattr(dev, "speed", None)
+        bcd_usb = getattr(dev, "bcdUSB", 0) or 0
+        if (isinstance(speed, int) and speed >= 4) or bcd_usb >= 0x0300:
+            print(
+                "[WARN] USB 3.0 SuperSpeed detected (speed=%r, bcdUSB=0x%04X). "
+                "DC-S5 service mode (04DA:2370) frequently resets on SuperSpeed; "
+                "switch to a USB 2.0 cable or USB 2.0 port/hub if transfers fail." % (speed, bcd_usb),
+                file=sys.stderr,
+            )
         try:
             cfg = dev.get_active_configuration()
         except self._usb_core.USBError:
@@ -414,18 +423,25 @@ class UsbServiceTransport(BaseServiceTransport):
         if self.dev is None:
             raise RuntimeError("USB service device is not open")
         kind, size = _validate_request(frame, allow_write)
-        self._prepare(0)
-        written = self.dev.write(EP_OUT, frame, timeout=self.timeout_ms)
-        if written != len(frame):
-            raise RuntimeError(f"short USB bulk OUT: {written}/{len(frame)}")
-        if self.settle > 0:
-            time.sleep(self.settle)
-        self._prepare(1)
-        resp_type = bytes(self.dev.read(EP_IN, 1, timeout=self.timeout_ms))
-        if resp_type != bytes([kind]):
-            raise RuntimeError(f"unexpected USB response type {resp_type.hex()} (expected {kind:02x})")
-        self._prepare(1)
-        reply = bytes(self.dev.read(EP_IN, size, timeout=self.timeout_ms))
+        try:
+            self._prepare(0)
+            written = self.dev.write(EP_OUT, frame, timeout=self.timeout_ms)
+            if written != len(frame):
+                raise RuntimeError(f"short USB bulk OUT: {written}/{len(frame)}")
+            if self.settle > 0:
+                time.sleep(self.settle)
+            self._prepare(1)
+            resp_type = bytes(self.dev.read(EP_IN, 1, timeout=self.timeout_ms))
+            if resp_type != bytes([kind]):
+                raise RuntimeError(f"unexpected USB response type {resp_type.hex()} (expected {kind:02x})")
+            self._prepare(1)
+            reply = bytes(self.dev.read(EP_IN, size, timeout=self.timeout_ms))
+        except self._usb_core.USBError as exc:
+            raise RuntimeError(
+                f"USB service transfer failed: {exc}\n"
+                "Tip: Connect via a USB 2.0 cable/port (USB 3.0 SuperSpeed resets 04DA:2370), "
+                "and verify camera has not auto-powered off (4-7 min idle limit)."
+            ) from exc
         _validate_reply(reply, kind, size)
         return reply
 
@@ -610,6 +626,106 @@ def cmd_list(args: argparse.Namespace) -> int:
         for it in items:
             print(f"{it['vid']}:{it['pid']} bus={it['bus']} addr={it['address']} serial={it['serial']!r}")
     return 0 if items else 1
+
+
+def cmd_diag(args: argparse.Namespace) -> int:
+    """Read-only step-by-step 04DA:2370 enumeration & 0x9B handshake diagnostic."""
+    qemu_sock = args.qemu_svc or os.environ.get("S5_QEMU_SVC")
+    steps: list[dict[str, Any]] = []
+    if qemu_sock:
+        with QemuSvcTransport(sock_path=qemu_sock, connect_timeout=args.timeout) as svc:
+            ver0 = svc.read_halfword(ADDR_BODY_VER_0)
+            steps.append({"step": "qemu_svc_0x9b", "ok": True, "detail": f"0x{ADDR_BODY_VER_0:08X}=0x{ver0:04X}"})
+        out = {"ok": True, "transport": f"qemu-svc:{qemu_sock}", "steps": steps}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"[PASS] QEMU SVC diag ({qemu_sock}): 0x{ADDR_BODY_VER_0:08X}=0x{ver0:04X}")
+        return 0
+
+    usb_core, usb_util = _import_pyusb()
+    devs = list(usb_core.find(find_all=True, idVendor=VID, idProduct=PID) or [])
+    if args.serial:
+        devs = [d for d in devs if getattr(d, "serial_number", None) == args.serial]
+    if not devs:
+        msg = (
+            f"No 04DA:2370 camera matching serial {args.serial!r}"
+            if args.serial
+            else "No 04DA:2370 device found. Check Single dial + AF-ON + PLAY + Power ON and use a USB 2.0 cable/port."
+        )
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "steps": steps}, indent=2))
+        else:
+            print(f"[FAIL] {msg}")
+        return 1
+    if len(devs) != 1:
+        msg = f"Expected 1 camera (04DA:2370), found {len(devs)}; pass --serial to select one"
+        if args.json:
+            print(json.dumps({"ok": False, "error": msg, "steps": steps}, indent=2))
+        else:
+            print(f"[FAIL] {msg}")
+        return 1
+    dev = devs[0]
+    speed = getattr(dev, "speed", None)
+    bcd_usb = getattr(dev, "bcdUSB", 0) or 0
+    is_ss = (isinstance(speed, int) and speed >= 4) or bcd_usb >= 0x0300
+    steps.append({
+        "step": "enumerate",
+        "ok": True,
+        "detail": f"bus={dev.bus} addr={dev.address} bcdUSB=0x{bcd_usb:04X} speed={speed} superspeed={is_ss}",
+    })
+    req = build_0x9b(ADDR_BODY_VER_0)
+    ok = False
+    try:
+        try:
+            cfg = dev.get_active_configuration()
+        except usb_core.USBError:
+            dev.set_configuration(1)
+            cfg = dev.get_active_configuration()
+        intf = cfg[(0, 0)]
+        try:
+            if dev.is_kernel_driver_active(intf.bInterfaceNumber):
+                dev.detach_kernel_driver(intf.bInterfaceNumber)
+        except (NotImplementedError, usb_core.USBError):
+            pass
+        usb_util.claim_interface(dev, intf.bInterfaceNumber)
+        try:
+            dev.ctrl_transfer(0x40, 0, 0, 0, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_0", "ok": True})
+            w = dev.write(EP_OUT, req, timeout=1500)
+            steps.append({"step": "bulk_out_0x9b", "ok": w == 16, "detail": f"wrote {w}/16 B"})
+            time.sleep(max(args.settle, 0.002))
+            dev.ctrl_transfer(0x40, 0, 0, 1, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_1a", "ok": True})
+            r1 = bytes(dev.read(EP_IN, 1, timeout=1500))
+            steps.append({"step": "bulk_in_kind", "ok": r1 == b"\x08", "detail": r1.hex()})
+            dev.ctrl_transfer(0x40, 0, 0, 1, b"", timeout=1500)
+            steps.append({"step": "ctrl_prepare_1b", "ok": True})
+            r16 = bytes(dev.read(EP_IN, 16, timeout=1500))
+            _validate_reply(r16, 0x08, 16)
+            val = struct.unpack_from("<H", r16, 4)[0]
+            steps.append({"step": "bulk_in_reply16", "ok": r16[3] == 0x36, "detail": f"0x{ADDR_BODY_VER_0:08X}=0x{val:04X}"})
+            ok = r16[3] == 0x36
+        finally:
+            try:
+                usb_util.release_interface(dev, intf.bInterfaceNumber)
+            except usb_core.USBError:
+                pass
+            usb_util.dispose_resources(dev)
+    except Exception as exc:
+        steps.append({"step": "error", "ok": False, "detail": str(exc)})
+
+    out = {"ok": ok, "superspeed_warning": is_ss, "steps": steps}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        for st in steps:
+            tag = "PASS" if st["ok"] else "FAIL"
+            det = f" ({st['detail']})" if st.get("detail") else ""
+            print(f"  [{tag}] {st['step']}{det}")
+        if is_ss:
+            print("  [WARN] USB 3.0 SuperSpeed active — use a USB 2.0 cable/port for reliable 04DA:2370 transfers!")
+    return 0 if ok else 1
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
@@ -889,6 +1005,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="Detect connected USB 04DA:2370 cameras")
+    sub.add_parser("diag", help="Read-only 6-step USB 04DA:2370 handshake & SuperSpeed diagnostic")
     sub.add_parser("probe", help="Read-only probe of body version and unlock gate flags")
 
     p_bak = sub.add_parser("backup-eeprom", help="Dump 512 KiB live EEPROM + 4 KiB eep_act and write SHA-256 manifest")
@@ -912,6 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "list":
         return cmd_list(args)
+    if args.cmd == "diag":
+        return cmd_diag(args)
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "backup-eeprom":

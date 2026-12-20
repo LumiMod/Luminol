@@ -5,7 +5,7 @@ Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + wfm.s5p against real stock
 MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
 
   1. Boot wfm.s5p & Default Stock Passthrough:
-     - Verifies compact arena (< 4 KiB), trace='W', 0x0727BEC2 BL hook installed
+     - Verifies compact arena (< 8 KiB), trace='W', 0x0727BEC2 BL hook installed
        (0 raw SMC patches to 0x0733E5C8), and mode=OFF forwards cleanly to stock
        0x0733E5C8 with zero AVIO_SetWfm overrides.
   2. Luminol UI Waveform Mode + Real AVIO_SetWfm + Exterior OpenVG Graticule:
@@ -234,7 +234,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "W", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 6144, f"wfm arena too large: {arena_sz} B"
+            assert arena_sz < 8192, f"wfm arena too large: {arena_sz} B"
             assert g.rmem(VA_PB1_WFM_CALLSITE, 4) != stock_wfm_bl, "0x0727BEC2 BL hook not installed!"
             assert g.rmem(VA_PB1_WFM_STUB, 4) == stock_wfm_stub, "0x0733E5C8 must NOT be raw-SMC patched!"
 
@@ -515,7 +515,13 @@ def main() -> None:
             g.wmem(VA_PB1_WFM_STUB,     stock_wfm_stub)
             g.wmem(VA_PB1_WFM_DISPATCH, stock_wfm_disp)
 
-            # Next passive render frame MUST self-heal 0x0727BEC2 hook, yet STILL draw 0 px while s_hw_active==0!
+            # Next uiTSK heartbeat tick MUST self-heal 0x0727BEC2 hook (outside OpenVG render pass!),
+            # and render_hud() MUST STILL draw 0 px while s_hw_active==0!
+            g.bp(0x06475E66)
+            g.wmem(0x08AB6394, struct.pack("<I", 2000))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            g.wmem(0x08AB6394, struct.pack("<I", 2300))
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             render_hud()
             assert g.rmem(VA_PB1_WFM_CALLSITE, 4) != stock_wfm_bl, "PB1 lazy-load self-heal did NOT hook 0x0727BEC2!"
             assert canvas.path_draws == 0, f"Empty cyan box leaked while s_hw_active==0! draws={canvas.path_draws}"

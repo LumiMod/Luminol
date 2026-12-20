@@ -1,4 +1,4 @@
-/* Lumix DC-S5 (V2.9) DevKit Unified Core Physical Key Hook & Global Action Service (Zero-FPU)
+/* Lumix DC-S5 (V2.9) DevKit Unified Core Physical Key Hook & Global Action Service
  *
  * Centralizes:
  *   1. Full hardware-verified catalog of 97 DC-S5 physical buttons, dials, joysticks,
@@ -127,108 +127,114 @@ static uint32_t key_now_ms(int advance_fallback) {
 #endif
 }
 
+#define S5_KEY_DESC_TABLE(X) \
+    X(S5_KEY_ID_SHUTTER_FULL,    S5_KEY_BANK_B0,    S5_UI_KEY_SHUTTER_FULL, 0u, 0x00000200u, S5_VA_KEY_SHUTTER_FULL, "KEY_SHUTTER_FULL",    "全按快门",     "Full Shutter") \
+    X(S5_KEY_ID_SHUTTER_HALF,    S5_KEY_BANK_B0,    S5_UI_KEY_SHUTTER_HALF, 0u, 0x00000100u, S5_VA_KEY_SHUTTER_HALF, "KEY_SHUTTER_HALF",    "半按快门",     "Half Shutter") \
+    X(S5_KEY_ID_UP,              S5_KEY_BANK_B0,    S5_UI_KEY_UP,           0u, 0x00000004u, S5_VA_KEY_UP,           "KEY_UP",              "方向上",       "Up") \
+    X(S5_KEY_ID_DOWN,            S5_KEY_BANK_B0,    S5_UI_KEY_DOWN,         0u, 0x00000008u, S5_VA_KEY_DOWN,         "KEY_DOWN",            "方向下",       "Down") \
+    X(S5_KEY_ID_LEFT,            S5_KEY_BANK_B0,    S5_UI_KEY_LEFT,         0u, 0x00000001u, S5_VA_KEY_LEFT,         "KEY_LEFT",            "方向左",       "Left") \
+    X(S5_KEY_ID_RIGHT,           S5_KEY_BANK_B0,    S5_UI_KEY_RIGHT,        0u, 0x00000002u, S5_VA_KEY_RIGHT,        "KEY_RIGHT",           "方向右",       "Right") \
+    X(S5_KEY_ID_CENTER,          S5_KEY_BANK_B0,    S5_UI_KEY_CENTER,       0u, 0x00000010u, S5_VA_KEY_CENTER,       "KEY_CENTER",          "MENU/SET",     "MENU/SET") \
+    X(S5_KEY_ID_PLAY,            S5_KEY_BANK_B0,    S5_UI_KEY_PLAY,         0u, 0x00000020u, S5_VA_KEY_PLAY,         "KEY_PLAY",            "回放键",       "Play") \
+    X(S5_KEY_ID_DISP,            S5_KEY_BANK_B0,    S5_UI_KEY_DISP,         0u, 0x00000040u, S5_VA_KEY_DISP,         "KEY_DISPLAY",         "DISP键",       "DISP") \
+    X(S5_KEY_ID_DELETE,          S5_KEY_BANK_B0,    S5_UI_KEY_DELETE,       0u, 0x00000080u, S5_VA_KEY_DELETE,       "KEY_DELETE",          "Fn1/删除返回", "Fn1/Back") \
+    X(S5_KEY_ID_DELETE_LONG,     S5_KEY_BANK_B1,    S5_UI_KEY_DELETE_LONG,  0u, 0x00001000u, 0u,                     "KEY_DELETE_LONG",     "长按删除返回", "Hold Back") \
+    X(S5_KEY_ID_BACK_ALT,        S5_KEY_BANK_B1,    S5_UI_KEY_DELETE,       0u, 0x00004000u, S5_VA_KEY_BACK_ALT,     "KEY_BACK_ALT",        "备用返回",     "Back Alt") \
+    X(S5_KEY_ID_TOUCH_BACK,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000840u, 0u,                     "TOUCH_BACK",          "触屏返回",     "Touch Back") \
+    X(S5_KEY_ID_AF_ON,           S5_KEY_BANK_B0,    S5_UI_KEY_AF_ON,        0u, 0x00000400u, S5_VA_KEY_AF_ON,        "KEY_AF_AE_LOCK",      "AF ON",        "AF ON") \
+    X(S5_KEY_ID_MOVIE,           S5_KEY_BANK_B0,    S5_UI_KEY_MOVIE,        0u, 0x00000800u, S5_VA_KEY_MOVIE,        "KEY_MOVIE",           "录像键",       "REC") \
+    X(S5_KEY_ID_Q_MENU,          S5_KEY_BANK_B0,    S5_UI_KEY_Q_MENU,       0u, 0x00002000u, S5_VA_KEY_Q_MENU,       "KEY_Q_MENU",          "Q菜单",        "Q.Menu") \
+    X(S5_KEY_ID_LVF,             S5_KEY_BANK_B0,    S5_UI_KEY_LVF,          0u, 0x00004000u, S5_VA_KEY_LVF,          "KEY_LCD_EVF",         "LVF切换",      "LVF") \
+    X(S5_KEY_ID_AF_MODE,         S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00200000u, S5_VA_KEY_AF_MODE,      "KEY_FUNCTION_3",      "对焦点键",     "AF Mode") \
+    X(S5_KEY_ID_FN1,             S5_KEY_BANK_B0,    S5_UI_KEY_FN1,          0u, 0x00080000u, S5_VA_KEY_FN1,          "KEY_FUNCTION_1",      "虚拟Fn1",      "Virtual Fn1") \
+    X(S5_KEY_ID_FN2,             S5_KEY_BANK_B0,    S5_UI_KEY_FN2,          0u, 0x00100000u, S5_VA_KEY_FN2,          "KEY_FUNCTION_2",      "前Fn2键",      "Front Fn2") \
+    X(S5_KEY_ID_FN3,             S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00200000u, S5_VA_KEY_FN3,          "KEY_FUNCTION_3",      "对焦点/Fn3",   "AF/Fn3") \
+    X(S5_KEY_ID_AF_MF,           S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00020000u, S5_VA_KEY_AF_MF,        "KEY_AF_MF",           "AF/MF(旧位)",  "AF/MF(Old)") \
+    X(S5_KEY_ID_ISO,             S5_KEY_BANK_B0,    S5_UI_KEY_ISO,          0u, 0x00800000u, S5_VA_KEY_ISO,          "KEY_ISO",             "ISO键",        "ISO") \
+    X(S5_KEY_ID_WB,              S5_KEY_BANK_B0,    S5_UI_KEY_WB,           0u, 0x01000000u, S5_VA_KEY_WB,           "KEY_WB",              "WB键",         "WB") \
+    X(S5_KEY_ID_EXPOSE,          S5_KEY_BANK_B0,    S5_UI_KEY_EXPOSE,       0u, 0x02000000u, S5_VA_KEY_EXPOSE,       "KEY_EXPOSE",          "曝光补偿",     "Exp Comp") \
+    X(S5_KEY_ID_CTRL_DIAL_L,     S5_KEY_BANK_B0,    S5_UI_KEY_UP,           0u, 0x04000000u, S5_VA_KEY_CTRL_DIAL,    "CONTROL_DIAL_LEFT",   "后控制轮左",   "Ctrl Dial L") \
+    X(S5_KEY_ID_CTRL_DIAL_R,     S5_KEY_BANK_B0,    S5_UI_KEY_DOWN,         0u, 0x08000000u, S5_VA_KEY_CTRL_DIAL,    "CONTROL_DIAL_RIGHT",  "后控制轮右",   "Ctrl Dial R") \
+    X(S5_KEY_ID_ZOOM_WIDE,       S5_KEY_BANK_B0,    0u,                     0u, 0x10000000u, S5_VA_KEY_ZOOM_LEVER,   "ZOOM_LEVER_WIDE",     "变焦W",        "Zoom W") \
+    X(S5_KEY_ID_ZOOM_TELE,       S5_KEY_BANK_B0,    0u,                     0u, 0x20000000u, S5_VA_KEY_ZOOM_LEVER,   "ZOOM_LEVER_TELE",     "变焦T",        "Zoom T") \
+    X(S5_KEY_ID_FRONT_DIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000001u, S5_VA_KEY_FRONT_DIAL,   "FRONT_DIAL_LEFT",     "前波轮左",     "Front Dial L") \
+    X(S5_KEY_ID_FRONT_DIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000002u, S5_VA_KEY_FRONT_DIAL,   "FRONT_DIAL_RIGHT",    "前波轮右",     "Front Dial R") \
+    X(S5_KEY_ID_REAR_DIAL_L,     S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000004u, S5_VA_KEY_REAR_DIAL,    "REAR_DIAL_LEFT",      "后波轮左",     "Rear Dial L") \
+    X(S5_KEY_ID_REAR_DIAL_R,     S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000008u, S5_VA_KEY_REAR_DIAL,    "REAR_DIAL_RIGHT",     "后波轮右",     "Rear Dial R") \
+    X(S5_KEY_ID_GRIP_FDIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000010u, 0u,                     "GRIP_FDIAL_LEFT",     "手柄前轮左",   "Grip FDial L") \
+    X(S5_KEY_ID_GRIP_FDIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000020u, 0u,                     "GRIP_FDIAL_RIGHT",    "手柄前轮右",   "Grip FDial R") \
+    X(S5_KEY_ID_GRIP_RDIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000040u, 0u,                     "GRIP_RDIAL_LEFT",     "手柄后轮左",   "Grip RDial L") \
+    X(S5_KEY_ID_GRIP_RDIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000080u, 0u,                     "GRIP_RDIAL_RIGHT",    "手柄后轮右",   "Grip RDial R") \
+    X(S5_KEY_ID_FN_LEVER_L,      S5_KEY_BANK_B1,    0u,                     0u, 0x00000100u, S5_VA_KEY_FN_LEVER,     "FN_LEVER_LEFT",       "Fn拨杆1",      "Fn Lever 1") \
+    X(S5_KEY_ID_FN_LEVER_R,      S5_KEY_BANK_B1,    0u,                     0u, 0x00000200u, S5_VA_KEY_FN_LEVER,     "FN_LEVER_RIGHT",      "Fn拨杆2",      "Fn Lever 2") \
+    X(S5_KEY_ID_GRIP_FN,         S5_KEY_BANK_B1,    0u,                     0u, 0x00000400u, S5_VA_KEY_GRIP_FN,      "GRIP_FUNCTION",       "手柄Fn",       "Grip Fn") \
+    X(S5_KEY_ID_WIFI,            S5_KEY_BANK_B1,    0u,                     0u, 0x00000800u, S5_VA_KEY_WIFI,         "KEY_WIFI",            "Wi-Fi键",      "Wi-Fi") \
+    X(S5_KEY_ID_LENS_FN,         S5_KEY_BANK_B1,    0u,                     0u, 0x00008000u, S5_VA_KEY_LENS_FN,      "KEY_LENS_FN",         "镜头Fn",       "Lens Fn") \
+    X(S5_KEY_ID_SET_ALT,         S5_KEY_BANK_B1,    S5_UI_KEY_CENTER,       0u, 0x00200000u, S5_VA_KEY_SET_ALT,      "KEY_SET_ALT",         "SET键",        "SET Alt") \
+    X(S5_KEY_ID_JOY_LEFT,        S5_KEY_BANK_B2,    S5_UI_KEY_LEFT,         0u, 0x00000001u, S5_VA_KEY_JOY_LEFT,     "JOYSTICK_LEFT",       "摇杆左",       "Joy Left") \
+    X(S5_KEY_ID_JOY_RIGHT,       S5_KEY_BANK_B2,    S5_UI_KEY_RIGHT,        0u, 0x00000002u, S5_VA_KEY_JOY_RIGHT,    "JOYSTICK_RIGHT",      "摇杆右",       "Joy Right") \
+    X(S5_KEY_ID_JOY_UP,          S5_KEY_BANK_B2,    S5_UI_KEY_UP,           0u, 0x00000004u, S5_VA_KEY_JOY_UP,       "JOYSTICK_UP",         "摇杆上",       "Joy Up") \
+    X(S5_KEY_ID_JOY_DOWN,        S5_KEY_BANK_B2,    S5_UI_KEY_DOWN,         0u, 0x00000008u, S5_VA_KEY_JOY_DOWN,     "JOYSTICK_DOWN",       "摇杆下",       "Joy Down") \
+    X(S5_KEY_ID_JOY_CENTER,      S5_KEY_BANK_B2,    S5_UI_KEY_CENTER,       0u, 0x00000010u, S5_VA_KEY_JOY_CENTER,   "JOYSTICK_CENTER",     "摇杆按",       "Joy Push") \
+    X(S5_KEY_ID_JOY_UL,          S5_KEY_BANK_B2,    0u,                     0u, 0x00000400u, 0x0664779Eu,            "JOYSTICK_UL",         "摇杆左上",     "Joy UL") \
+    X(S5_KEY_ID_JOY_UR,          S5_KEY_BANK_B2,    0u,                     0u, 0x00000800u, 0x06647A1Au,            "JOYSTICK_UR",         "摇杆右上",     "Joy UR") \
+    X(S5_KEY_ID_JOY_DL,          S5_KEY_BANK_B2,    0u,                     0u, 0x00001000u, 0x066478E6u,            "JOYSTICK_DL",         "摇杆左下",     "Joy DL") \
+    X(S5_KEY_ID_JOY_DR,          S5_KEY_BANK_B2,    0u,                     0u, 0x00002000u, 0x06647B54u,            "JOYSTICK_DR",         "摇杆右下",     "Joy DR") \
+    X(S5_KEY_ID_GRIP_JOY_LEFT,   S5_KEY_BANK_B2,    S5_UI_KEY_LEFT,         0u, 0x00000020u, S5_VA_KEY_GRIP_JOY_L,   "GRIP_JOY_LEFT",       "手柄杆左",     "Grip Joy L") \
+    X(S5_KEY_ID_GRIP_JOY_RIGHT,  S5_KEY_BANK_B2,    S5_UI_KEY_RIGHT,        0u, 0x00000040u, S5_VA_KEY_GRIP_JOY_R,   "GRIP_JOY_RIGHT",      "手柄杆右",     "Grip Joy R") \
+    X(S5_KEY_ID_GRIP_JOY_UP,     S5_KEY_BANK_B2,    S5_UI_KEY_UP,           0u, 0x00000080u, S5_VA_KEY_GRIP_JOY_U,   "GRIP_JOY_UP",         "手柄杆上",     "Grip Joy U") \
+    X(S5_KEY_ID_GRIP_JOY_DOWN,   S5_KEY_BANK_B2,    S5_UI_KEY_DOWN,         0u, 0x00000100u, S5_VA_KEY_GRIP_JOY_D,   "GRIP_JOY_DOWN",       "手柄杆下",     "Grip Joy D") \
+    X(S5_KEY_ID_GRIP_JOY_CENTER, S5_KEY_BANK_B2,    S5_UI_KEY_CENTER,       0u, 0x00000200u, 0u,                     "GRIP_JOY_CENTER",     "手柄杆按",     "Grip Joy Push") \
+    X(S5_KEY_ID_KURU_PON,        S5_KEY_BANK_B0,    0u,                     0u, 0x00001000u, S5_VA_KEY_KURU_PON,     "KEY_KURU_PON",        "翻转屏切换",   "Flip LCD") \
+    X(S5_KEY_ID_FILM,            S5_KEY_BANK_B0,    0u,                     0u, 0x00008000u, S5_VA_KEY_FILM,         "KEY_FILM",            "照片格调",     "Photo Style") \
+    X(S5_KEY_ID_LPSW,            S5_KEY_BANK_B0,    0u,                     0u, 0x00010000u, 0u,                     "KEY_LPSW",            "省电开关",     "Power Save") \
+    X(S5_KEY_ID_IA,              S5_KEY_BANK_B0,    0u,                     0u, 0x00040000u, 0u,                     "KEY_IA",              "iA模式键",     "iA Mode") \
+    X(S5_KEY_ID_FN4,             S5_KEY_BANK_B0,    0u,                     0u, 0x00400000u, 0u,                     "KEY_FUNCTION_4",      "Fn4键",        "Fn4") \
+    X(S5_KEY_ID_STROBO_POPUP,    S5_KEY_BANK_B0,    0u,                     0u, 0x40000000u, 0u,                     "KEY_STROBO_POP_UP",   "闪灯弹出",     "Flash Pop") \
+    X(S5_KEY_ID_FN5,             S5_KEY_BANK_B0,    0u,                     0u, 0x80000000u, 0u,                     "KEY_FUNCTION_5",      "Fn5键",        "Fn5") \
+    X(S5_KEY_ID_OIS,             S5_KEY_BANK_B1,    0u,                     0u, 0x00002000u, 0u,                     "KEY_OIS",             "防抖开关",     "OIS Switch") \
+    X(S5_KEY_ID_REMOCON_WIDE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00010000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_WIDE",   "遥控变焦W",    "Rem Zoom W") \
+    X(S5_KEY_ID_REMOCON_TELE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00020000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_TELE",   "遥控变焦T",    "Rem Zoom T") \
+    X(S5_KEY_ID_MODE_BTN,        S5_KEY_BANK_B1,    0u,                     0u, 0x00040000u, 0u,                     "KEY_MODE",            "模式按钮",     "Mode Btn") \
+    X(S5_KEY_ID_CREATIVE,        S5_KEY_BANK_B1,    0u,                     0u, 0x00080000u, S5_VA_KEY_CREATIVE,     "KEY_CREATIVE_CTRL",   "创意控制",     "Creative") \
+    X(S5_KEY_ID_RESET,           S5_KEY_BANK_B1,    0u,                     0u, 0x00100000u, S5_VA_KEY_RESET,        "KEY_RESET",           "重置键",       "Reset") \
+    X(S5_KEY_ID_TRIELMAR,        S5_KEY_BANK_B1,    0u,                     0u, 0x00400000u, S5_VA_KEY_TRIELMAR,     "KEY_TRIELMAR",        "镜头拨杆",     "Lens Lever") \
+    X(S5_KEY_ID_4K_PHOTO,        S5_KEY_BANK_B1,    0u,                     0u, 0x00800000u, 0u,                     "KEY_4K_PHOTO",        "4K连拍",       "4K Photo") \
+    X(S5_KEY_ID_B1_BIT24,        S5_KEY_BANK_B1,    0u,                     0u, 0x01000000u, S5_VA_KEY_B1_BIT24,     "KEY_B1_BIT24",        "B1扩24",       "B1 Bit24") \
+    X(S5_KEY_ID_B1_BIT31,        S5_KEY_BANK_B1,    0u,                     0u, 0x80000000u, S5_VA_KEY_B1_BIT31,     "KEY_B1_BIT31",        "B1扩31",       "B1 Bit31") \
+    X(S5_KEY_ID_GRIP_JOY_UL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00004000u, S5_VA_KEY_GRIP_JOY_UL,  "GRIP_JOY_UL",         "手柄杆左上",   "Grip Joy UL") \
+    X(S5_KEY_ID_GRIP_JOY_UR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00008000u, S5_VA_KEY_GRIP_JOY_UR,  "GRIP_JOY_UR",         "手柄杆右上",   "Grip Joy UR") \
+    X(S5_KEY_ID_GRIP_JOY_DL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00010000u, S5_VA_KEY_GRIP_JOY_DL,  "GRIP_JOY_DL",         "手柄杆左下",   "Grip Joy DL") \
+    X(S5_KEY_ID_GRIP_JOY_DR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00020000u, S5_VA_KEY_GRIP_JOY_DR,  "GRIP_JOY_DR",         "手柄杆右下",   "Grip Joy DR") \
+    X(S5_KEY_ID_B2_BIT21,        S5_KEY_BANK_B2,    0u,                     0u, 0x00200000u, S5_VA_KEY_B2_BIT21,     "KEY_B2_BIT21",        "B2扩21",       "B2 Bit21") \
+    X(S5_KEY_ID_TOUCH_LEFT,      S5_KEY_BANK_TOUCH, S5_UI_KEY_LEFT,         0u, 0x00000001u, 0u,                     "TOUCH_LEFT",          "触屏左",       "Touch L") \
+    X(S5_KEY_ID_TOUCH_RIGHT,     S5_KEY_BANK_TOUCH, S5_UI_KEY_RIGHT,        0u, 0x00000002u, 0u,                     "TOUCH_RIGHT",         "触屏右",       "Touch R") \
+    X(S5_KEY_ID_TOUCH_UP,        S5_KEY_BANK_TOUCH, S5_UI_KEY_UP,           0u, 0x00000004u, 0u,                     "TOUCH_UP",            "触屏上",       "Touch U") \
+    X(S5_KEY_ID_TOUCH_DOWN,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DOWN,         0u, 0x00000008u, 0u,                     "TOUCH_DOWN",          "触屏下",       "Touch D") \
+    X(S5_KEY_ID_TOUCH_SET,       S5_KEY_BANK_TOUCH, S5_UI_KEY_CENTER,       0u, 0x00000010u, 0u,                     "TOUCH_SET",           "触屏确认",     "Touch SET") \
+    X(S5_KEY_ID_TOUCH_DISP,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DISP,         0u, 0x00000020u, 0u,                     "TOUCH_DISP",          "触屏DISP",     "Touch DISP") \
+    X(S5_KEY_ID_TOUCH_BACK1,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000040u, 0u,                     "TOUCH_BACK1",         "触屏返回1",    "Touch Back1") \
+    X(S5_KEY_ID_TOUCH_DIAL_L,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_L,       0u, 0x00000100u, 0u,                     "TOUCH_DIAL_L",        "触屏左拨",     "Touch Dial L") \
+    X(S5_KEY_ID_TOUCH_ALT,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00000200u, 0u,                     "TOUCH_ALT",           "触屏切换",     "Touch Alt") \
+    X(S5_KEY_ID_TOUCH_DIAL_R,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_R,       0u, 0x00000400u, 0u,                     "TOUCH_DIAL_R",        "触屏右拨",     "Touch Dial R") \
+    X(S5_KEY_ID_TOUCH_BACK2,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000800u, 0u,                     "TOUCH_BACK2",         "触屏返回2",    "Touch Back2") \
+    X(S5_KEY_ID_TOUCH_FN1,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00001000u, 0u,                     "TOUCH_FN1",           "触屏软Fn1",    "Touch Fn1") \
+    X(S5_KEY_ID_TOUCH_FN2,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00002000u, 0u,                     "TOUCH_FN2",           "触屏软Fn2",    "Touch Fn2") \
+    X(S5_KEY_ID_TOUCH_FN3,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00004000u, 0u,                     "TOUCH_FN3",           "触屏软Fn3",    "Touch Fn3") \
+    X(S5_KEY_ID_TOUCH_FN4,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00008000u, 0u,                     "TOUCH_FN4",           "触屏软Fn4",    "Touch Fn4") \
+    X(S5_KEY_ID_TOUCH_FN5,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00010000u, 0u,                     "TOUCH_FN5",           "触屏软Fn5",    "Touch Fn5") \
+    X(S5_KEY_ID_TOUCH_FN6,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00020000u, 0u,                     "TOUCH_FN6",           "触屏软Fn6",    "Touch Fn6") \
+    X(S5_KEY_ID_TOUCH_FN7,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00040000u, 0u,                     "TOUCH_FN7",           "触屏软Fn7",    "Touch Fn7")
+
+#define S5_KEY_ROW_ZH(id, bank, uik, pad, mask, va, nm, zh, en) { id, bank, uik, pad, mask, va, nm, zh },
+#define S5_KEY_ROW_EN(id, bank, uik, pad, mask, va, nm, zh, en) { id, bank, uik, pad, mask, va, nm, en },
+
 static const S5KeyDesc k_descs[] = {
-    { S5_KEY_ID_SHUTTER_FULL,    S5_KEY_BANK_B0,    S5_UI_KEY_SHUTTER_FULL, 0u, 0x00000200u, S5_VA_KEY_SHUTTER_FULL, "KEY_SHUTTER_FULL",    "全按快门" },
-    { S5_KEY_ID_SHUTTER_HALF,    S5_KEY_BANK_B0,    S5_UI_KEY_SHUTTER_HALF, 0u, 0x00000100u, S5_VA_KEY_SHUTTER_HALF, "KEY_SHUTTER_HALF",    "半按快门" },
-    { S5_KEY_ID_UP,              S5_KEY_BANK_B0,    S5_UI_KEY_UP,           0u, 0x00000004u, S5_VA_KEY_UP,           "KEY_UP",              "方向上" },
-    { S5_KEY_ID_DOWN,            S5_KEY_BANK_B0,    S5_UI_KEY_DOWN,         0u, 0x00000008u, S5_VA_KEY_DOWN,         "KEY_DOWN",            "方向下" },
-    { S5_KEY_ID_LEFT,            S5_KEY_BANK_B0,    S5_UI_KEY_LEFT,         0u, 0x00000001u, S5_VA_KEY_LEFT,         "KEY_LEFT",            "方向左" },
-    { S5_KEY_ID_RIGHT,           S5_KEY_BANK_B0,    S5_UI_KEY_RIGHT,        0u, 0x00000002u, S5_VA_KEY_RIGHT,        "KEY_RIGHT",           "方向右" },
-    { S5_KEY_ID_CENTER,          S5_KEY_BANK_B0,    S5_UI_KEY_CENTER,       0u, 0x00000010u, S5_VA_KEY_CENTER,       "KEY_CENTER",          "MENU/SET" },
-    { S5_KEY_ID_PLAY,            S5_KEY_BANK_B0,    S5_UI_KEY_PLAY,         0u, 0x00000020u, S5_VA_KEY_PLAY,         "KEY_PLAY",            "回放键" },
-    { S5_KEY_ID_DISP,            S5_KEY_BANK_B0,    S5_UI_KEY_DISP,         0u, 0x00000040u, S5_VA_KEY_DISP,         "KEY_DISPLAY",         "DISP键" },
-    { S5_KEY_ID_DELETE,          S5_KEY_BANK_B0,    S5_UI_KEY_DELETE,       0u, 0x00000080u, S5_VA_KEY_DELETE,       "KEY_DELETE",          "Fn1/删除返回" },
-    { S5_KEY_ID_DELETE_LONG,     S5_KEY_BANK_B1,    S5_UI_KEY_DELETE_LONG,  0u, 0x00001000u, 0u,                     "KEY_DELETE_LONG",     "长按删除返回" },
-    { S5_KEY_ID_BACK_ALT,        S5_KEY_BANK_B1,    S5_UI_KEY_DELETE,       0u, 0x00004000u, S5_VA_KEY_BACK_ALT,     "KEY_BACK_ALT",        "备用返回" },
-    { S5_KEY_ID_TOUCH_BACK,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000840u, 0u,                     "TOUCH_BACK",          "触屏返回" },
-    { S5_KEY_ID_AF_ON,           S5_KEY_BANK_B0,    S5_UI_KEY_AF_ON,        0u, 0x00000400u, S5_VA_KEY_AF_ON,        "KEY_AF_AE_LOCK",      "AF ON" },
-    { S5_KEY_ID_MOVIE,           S5_KEY_BANK_B0,    S5_UI_KEY_MOVIE,        0u, 0x00000800u, S5_VA_KEY_MOVIE,        "KEY_MOVIE",           "录像键" },
-    { S5_KEY_ID_Q_MENU,          S5_KEY_BANK_B0,    S5_UI_KEY_Q_MENU,       0u, 0x00002000u, S5_VA_KEY_Q_MENU,       "KEY_Q_MENU",          "Q菜单" },
-    { S5_KEY_ID_LVF,             S5_KEY_BANK_B0,    S5_UI_KEY_LVF,          0u, 0x00004000u, S5_VA_KEY_LVF,          "KEY_LCD_EVF",         "LVF切换" },
-    { S5_KEY_ID_AF_MODE,         S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00200000u, S5_VA_KEY_AF_MODE,      "KEY_FUNCTION_3",      "对焦点键" },
-    { S5_KEY_ID_FN1,             S5_KEY_BANK_B0,    S5_UI_KEY_FN1,          0u, 0x00080000u, S5_VA_KEY_FN1,          "KEY_FUNCTION_1",      "虚拟Fn1" },
-    { S5_KEY_ID_FN2,             S5_KEY_BANK_B0,    S5_UI_KEY_FN2,          0u, 0x00100000u, S5_VA_KEY_FN2,          "KEY_FUNCTION_2",      "前Fn2键" },
-    { S5_KEY_ID_FN3,             S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00200000u, S5_VA_KEY_FN3,          "KEY_FUNCTION_3",      "对焦点/Fn3" },
-    { S5_KEY_ID_AF_MF,           S5_KEY_BANK_B0,    S5_UI_KEY_AF_MODE,      0u, 0x00020000u, S5_VA_KEY_AF_MF,        "KEY_AF_MF",           "AF/MF(旧位)" },
-    { S5_KEY_ID_ISO,             S5_KEY_BANK_B0,    S5_UI_KEY_ISO,          0u, 0x00800000u, S5_VA_KEY_ISO,          "KEY_ISO",             "ISO键" },
-    { S5_KEY_ID_WB,              S5_KEY_BANK_B0,    S5_UI_KEY_WB,           0u, 0x01000000u, S5_VA_KEY_WB,           "KEY_WB",              "WB键" },
-    { S5_KEY_ID_EXPOSE,          S5_KEY_BANK_B0,    S5_UI_KEY_EXPOSE,       0u, 0x02000000u, S5_VA_KEY_EXPOSE,       "KEY_EXPOSE",          "曝光补偿" },
-    { S5_KEY_ID_CTRL_DIAL_L,     S5_KEY_BANK_B0,    S5_UI_KEY_UP,           0u, 0x04000000u, S5_VA_KEY_CTRL_DIAL,    "CONTROL_DIAL_LEFT",   "后控制轮左" },
-    { S5_KEY_ID_CTRL_DIAL_R,     S5_KEY_BANK_B0,    S5_UI_KEY_DOWN,         0u, 0x08000000u, S5_VA_KEY_CTRL_DIAL,    "CONTROL_DIAL_RIGHT",  "后控制轮右" },
-    { S5_KEY_ID_ZOOM_WIDE,       S5_KEY_BANK_B0,    0u,                     0u, 0x10000000u, S5_VA_KEY_ZOOM_LEVER,   "ZOOM_LEVER_WIDE",     "变焦W" },
-    { S5_KEY_ID_ZOOM_TELE,       S5_KEY_BANK_B0,    0u,                     0u, 0x20000000u, S5_VA_KEY_ZOOM_LEVER,   "ZOOM_LEVER_TELE",     "变焦T" },
-    { S5_KEY_ID_FRONT_DIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000001u, S5_VA_KEY_FRONT_DIAL,   "FRONT_DIAL_LEFT",     "前波轮左" },
-    { S5_KEY_ID_FRONT_DIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000002u, S5_VA_KEY_FRONT_DIAL,   "FRONT_DIAL_RIGHT",    "前波轮右" },
-    { S5_KEY_ID_REAR_DIAL_L,     S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000004u, S5_VA_KEY_REAR_DIAL,    "REAR_DIAL_LEFT",      "后波轮左" },
-    { S5_KEY_ID_REAR_DIAL_R,     S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000008u, S5_VA_KEY_REAR_DIAL,    "REAR_DIAL_RIGHT",     "后波轮右" },
-    { S5_KEY_ID_GRIP_FDIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000010u, 0u,                     "GRIP_FDIAL_LEFT",     "手柄前轮左" },
-    { S5_KEY_ID_GRIP_FDIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000020u, 0u,                     "GRIP_FDIAL_RIGHT",    "手柄前轮右" },
-    { S5_KEY_ID_GRIP_RDIAL_L,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_L,       0u, 0x00000040u, 0u,                     "GRIP_RDIAL_LEFT",     "手柄后轮左" },
-    { S5_KEY_ID_GRIP_RDIAL_R,    S5_KEY_BANK_B1,    S5_UI_KEY_DIAL_R,       0u, 0x00000080u, 0u,                     "GRIP_RDIAL_RIGHT",    "手柄后轮右" },
-    { S5_KEY_ID_FN_LEVER_L,      S5_KEY_BANK_B1,    0u,                     0u, 0x00000100u, S5_VA_KEY_FN_LEVER,     "FN_LEVER_LEFT",       "Fn拨杆1" },
-    { S5_KEY_ID_FN_LEVER_R,      S5_KEY_BANK_B1,    0u,                     0u, 0x00000200u, S5_VA_KEY_FN_LEVER,     "FN_LEVER_RIGHT",      "Fn拨杆2" },
-    { S5_KEY_ID_GRIP_FN,         S5_KEY_BANK_B1,    0u,                     0u, 0x00000400u, S5_VA_KEY_GRIP_FN,      "GRIP_FUNCTION",       "手柄Fn" },
-    { S5_KEY_ID_WIFI,            S5_KEY_BANK_B1,    0u,                     0u, 0x00000800u, S5_VA_KEY_WIFI,         "KEY_WIFI",            "Wi-Fi键" },
-    { S5_KEY_ID_LENS_FN,         S5_KEY_BANK_B1,    0u,                     0u, 0x00008000u, S5_VA_KEY_LENS_FN,      "KEY_LENS_FN",         "镜头Fn" },
-    { S5_KEY_ID_SET_ALT,         S5_KEY_BANK_B1,    S5_UI_KEY_CENTER,       0u, 0x00200000u, S5_VA_KEY_SET_ALT,      "KEY_SET_ALT",         "SET键" },
-    { S5_KEY_ID_JOY_LEFT,        S5_KEY_BANK_B2,    S5_UI_KEY_LEFT,         0u, 0x00000001u, S5_VA_KEY_JOY_LEFT,     "JOYSTICK_LEFT",       "摇杆左" },
-    { S5_KEY_ID_JOY_RIGHT,       S5_KEY_BANK_B2,    S5_UI_KEY_RIGHT,        0u, 0x00000002u, S5_VA_KEY_JOY_RIGHT,    "JOYSTICK_RIGHT",      "摇杆右" },
-    { S5_KEY_ID_JOY_UP,          S5_KEY_BANK_B2,    S5_UI_KEY_UP,           0u, 0x00000004u, S5_VA_KEY_JOY_UP,       "JOYSTICK_UP",         "摇杆上" },
-    { S5_KEY_ID_JOY_DOWN,        S5_KEY_BANK_B2,    S5_UI_KEY_DOWN,         0u, 0x00000008u, S5_VA_KEY_JOY_DOWN,     "JOYSTICK_DOWN",       "摇杆下" },
-    { S5_KEY_ID_JOY_CENTER,      S5_KEY_BANK_B2,    S5_UI_KEY_CENTER,       0u, 0x00000010u, S5_VA_KEY_JOY_CENTER,   "JOYSTICK_CENTER",     "摇杆按" },
-    { S5_KEY_ID_JOY_UL,          S5_KEY_BANK_B2,    0u,                     0u, 0x00000400u, 0x0664779Eu,            "JOYSTICK_UL",         "摇杆左上" },
-    { S5_KEY_ID_JOY_UR,          S5_KEY_BANK_B2,    0u,                     0u, 0x00000800u, 0x06647A1Au,            "JOYSTICK_UR",         "摇杆右上" },
-    { S5_KEY_ID_JOY_DL,          S5_KEY_BANK_B2,    0u,                     0u, 0x00001000u, 0x066478E6u,            "JOYSTICK_DL",         "摇杆左下" },
-    { S5_KEY_ID_JOY_DR,          S5_KEY_BANK_B2,    0u,                     0u, 0x00002000u, 0x06647B54u,            "JOYSTICK_DR",         "摇杆右下" },
-    { S5_KEY_ID_GRIP_JOY_LEFT,   S5_KEY_BANK_B2,    S5_UI_KEY_LEFT,         0u, 0x00000020u, S5_VA_KEY_GRIP_JOY_L,   "GRIP_JOY_LEFT",       "手柄杆左" },
-    { S5_KEY_ID_GRIP_JOY_RIGHT,  S5_KEY_BANK_B2,    S5_UI_KEY_RIGHT,        0u, 0x00000040u, S5_VA_KEY_GRIP_JOY_R,   "GRIP_JOY_RIGHT",      "手柄杆右" },
-    { S5_KEY_ID_GRIP_JOY_UP,     S5_KEY_BANK_B2,    S5_UI_KEY_UP,           0u, 0x00000080u, S5_VA_KEY_GRIP_JOY_U,   "GRIP_JOY_UP",         "手柄杆上" },
-    { S5_KEY_ID_GRIP_JOY_DOWN,   S5_KEY_BANK_B2,    S5_UI_KEY_DOWN,         0u, 0x00000100u, S5_VA_KEY_GRIP_JOY_D,   "GRIP_JOY_DOWN",       "手柄杆下" },
-    { S5_KEY_ID_GRIP_JOY_CENTER, S5_KEY_BANK_B2,    S5_UI_KEY_CENTER,       0u, 0x00000200u, 0u,                     "GRIP_JOY_CENTER",     "手柄杆按" },
-    /* Extended B0 (7) */
-    { S5_KEY_ID_KURU_PON,        S5_KEY_BANK_B0,    0u,                     0u, 0x00001000u, S5_VA_KEY_KURU_PON,     "KEY_KURU_PON",        "翻转屏切换" },
-    { S5_KEY_ID_FILM,            S5_KEY_BANK_B0,    0u,                     0u, 0x00008000u, S5_VA_KEY_FILM,         "KEY_FILM",            "照片格调" },
-    { S5_KEY_ID_LPSW,            S5_KEY_BANK_B0,    0u,                     0u, 0x00010000u, 0u,                     "KEY_LPSW",            "省电开关" },
-    { S5_KEY_ID_IA,              S5_KEY_BANK_B0,    0u,                     0u, 0x00040000u, 0u,                     "KEY_IA",              "iA模式键" },
-    { S5_KEY_ID_FN4,             S5_KEY_BANK_B0,    0u,                     0u, 0x00400000u, 0u,                     "KEY_FUNCTION_4",      "Fn4键" },
-    { S5_KEY_ID_STROBO_POPUP,    S5_KEY_BANK_B0,    0u,                     0u, 0x40000000u, 0u,                     "KEY_STROBO_POP_UP",   "闪灯弹出" },
-    { S5_KEY_ID_FN5,             S5_KEY_BANK_B0,    0u,                     0u, 0x80000000u, 0u,                     "KEY_FUNCTION_5",      "Fn5键" },
-    /* Extended B1 (10) */
-    { S5_KEY_ID_OIS,             S5_KEY_BANK_B1,    0u,                     0u, 0x00002000u, 0u,                     "KEY_OIS",             "防抖开关" },
-    { S5_KEY_ID_REMOCON_WIDE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00010000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_WIDE",   "遥控变焦W" },
-    { S5_KEY_ID_REMOCON_TELE,    S5_KEY_BANK_B1,    0u,                     0u, 0x00020000u, S5_VA_KEY_REMOCON_ZOOM, "REMOCON_ZOOM_TELE",   "遥控变焦T" },
-    { S5_KEY_ID_MODE_BTN,        S5_KEY_BANK_B1,    0u,                     0u, 0x00040000u, 0u,                     "KEY_MODE",            "模式按钮" },
-    { S5_KEY_ID_CREATIVE,        S5_KEY_BANK_B1,    0u,                     0u, 0x00080000u, S5_VA_KEY_CREATIVE,     "KEY_CREATIVE_CTRL",   "创意控制" },
-    { S5_KEY_ID_RESET,           S5_KEY_BANK_B1,    0u,                     0u, 0x00100000u, S5_VA_KEY_RESET,        "KEY_RESET",           "重置键" },
-    { S5_KEY_ID_TRIELMAR,        S5_KEY_BANK_B1,    0u,                     0u, 0x00400000u, S5_VA_KEY_TRIELMAR,     "KEY_TRIELMAR",        "镜头拨杆" },
-    { S5_KEY_ID_4K_PHOTO,        S5_KEY_BANK_B1,    0u,                     0u, 0x00800000u, 0u,                     "KEY_4K_PHOTO",        "4K连拍" },
-    { S5_KEY_ID_B1_BIT24,        S5_KEY_BANK_B1,    0u,                     0u, 0x01000000u, S5_VA_KEY_B1_BIT24,     "KEY_B1_BIT24",        "B1扩24" },
-    { S5_KEY_ID_B1_BIT31,        S5_KEY_BANK_B1,    0u,                     0u, 0x80000000u, S5_VA_KEY_B1_BIT31,     "KEY_B1_BIT31",        "B1扩31" },
-    /* Extended B2 (5) */
-    { S5_KEY_ID_GRIP_JOY_UL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00004000u, S5_VA_KEY_GRIP_JOY_UL,  "GRIP_JOY_UL",         "手柄杆左上" },
-    { S5_KEY_ID_GRIP_JOY_UR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00008000u, S5_VA_KEY_GRIP_JOY_UR,  "GRIP_JOY_UR",         "手柄杆右上" },
-    { S5_KEY_ID_GRIP_JOY_DL,     S5_KEY_BANK_B2,    0u,                     0u, 0x00010000u, S5_VA_KEY_GRIP_JOY_DL,  "GRIP_JOY_DL",         "手柄杆左下" },
-    { S5_KEY_ID_GRIP_JOY_DR,     S5_KEY_BANK_B2,    0u,                     0u, 0x00020000u, S5_VA_KEY_GRIP_JOY_DR,  "GRIP_JOY_DR",         "手柄杆右下" },
-    { S5_KEY_ID_B2_BIT21,        S5_KEY_BANK_B2,    0u,                     0u, 0x00200000u, S5_VA_KEY_B2_BIT21,     "KEY_B2_BIT21",        "B2扩21" },
-    /* Touch & Remote Softkeys (18 entries from 0x06F0FD8C) */
-    { S5_KEY_ID_TOUCH_LEFT,      S5_KEY_BANK_TOUCH, S5_UI_KEY_LEFT,         0u, 0x00000001u, 0u,                     "TOUCH_LEFT",          "触屏左" },
-    { S5_KEY_ID_TOUCH_RIGHT,     S5_KEY_BANK_TOUCH, S5_UI_KEY_RIGHT,        0u, 0x00000002u, 0u,                     "TOUCH_RIGHT",         "触屏右" },
-    { S5_KEY_ID_TOUCH_UP,        S5_KEY_BANK_TOUCH, S5_UI_KEY_UP,           0u, 0x00000004u, 0u,                     "TOUCH_UP",            "触屏上" },
-    { S5_KEY_ID_TOUCH_DOWN,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DOWN,         0u, 0x00000008u, 0u,                     "TOUCH_DOWN",          "触屏下" },
-    { S5_KEY_ID_TOUCH_SET,       S5_KEY_BANK_TOUCH, S5_UI_KEY_CENTER,       0u, 0x00000010u, 0u,                     "TOUCH_SET",           "触屏确认" },
-    { S5_KEY_ID_TOUCH_DISP,      S5_KEY_BANK_TOUCH, S5_UI_KEY_DISP,         0u, 0x00000020u, 0u,                     "TOUCH_DISP",          "触屏DISP" },
-    { S5_KEY_ID_TOUCH_BACK1,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000040u, 0u,                     "TOUCH_BACK1",         "触屏返回1" },
-    { S5_KEY_ID_TOUCH_DIAL_L,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_L,       0u, 0x00000100u, 0u,                     "TOUCH_DIAL_L",        "触屏左拨" },
-    { S5_KEY_ID_TOUCH_ALT,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00000200u, 0u,                     "TOUCH_ALT",           "触屏切换" },
-    { S5_KEY_ID_TOUCH_DIAL_R,    S5_KEY_BANK_TOUCH, S5_UI_KEY_DIAL_R,       0u, 0x00000400u, 0u,                     "TOUCH_DIAL_R",        "触屏右拨" },
-    { S5_KEY_ID_TOUCH_BACK2,     S5_KEY_BANK_TOUCH, S5_UI_KEY_DELETE,       0u, 0x00000800u, 0u,                     "TOUCH_BACK2",         "触屏返回2" },
-    { S5_KEY_ID_TOUCH_FN1,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00001000u, 0u,                     "TOUCH_FN1",           "触屏软Fn1" },
-    { S5_KEY_ID_TOUCH_FN2,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00002000u, 0u,                     "TOUCH_FN2",           "触屏软Fn2" },
-    { S5_KEY_ID_TOUCH_FN3,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00004000u, 0u,                     "TOUCH_FN3",           "触屏软Fn3" },
-    { S5_KEY_ID_TOUCH_FN4,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00008000u, 0u,                     "TOUCH_FN4",           "触屏软Fn4" },
-    { S5_KEY_ID_TOUCH_FN5,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00010000u, 0u,                     "TOUCH_FN5",           "触屏软Fn5" },
-    { S5_KEY_ID_TOUCH_FN6,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00020000u, 0u,                     "TOUCH_FN6",           "触屏软Fn6" },
-    { S5_KEY_ID_TOUCH_FN7,       S5_KEY_BANK_TOUCH, 0u,                     0u, 0x00040000u, 0u,                     "TOUCH_FN7",           "触屏软Fn7" },
+    S5_KEY_DESC_TABLE(S5_KEY_ROW_ZH)
+};
+
+static const S5KeyDesc k_descs_en[] = {
+    S5_KEY_DESC_TABLE(S5_KEY_ROW_EN)
 };
 
 #define K_DESC_COUNT ((uint32_t)(sizeof(k_descs) / sizeof(k_descs[0])))
@@ -355,9 +361,10 @@ void s5_key_release_owner(int32_t owner_slot) {
 }
 
 const S5KeyDesc *s5_key_get_desc(uint32_t key_id) {
+    const S5KeyDesc *tbl = (s5_ui_get_lang() == S5_LANG_ZH) ? k_descs : k_descs_en;
     for (uint32_t i = 0u; i < K_DESC_COUNT; ++i) {
-        if (k_descs[i].id == key_id)
-            return &k_descs[i];
+        if (tbl[i].id == key_id)
+            return &tbl[i];
     }
     return 0;
 }
@@ -456,9 +463,10 @@ uint32_t s5_key_get_screen_state(S5ScreenState *out_state) {
     uint32_t scope;
     if (is_live) {
         scope = S5_KEY_SCOPE_LIVEVIEW;
-    } else if (disp_mode == 2u || rec == 2u || (screen_id & 0xF000u) == 0x3000u) {
+    } else if (disp_mode == 2u || rec == 2u || (screen_id & 0xF000u) == 0x3000u || screen_id == 0x5004u) {
         scope = S5_KEY_SCOPE_PLAYBACK;
-    } else if ((screen_id & 0xF000u) == 0x5000u || (screen_id & 0xF000u) == 0x7000u || busy != 0u) {
+    } else if ((screen_id & 0xF000u) == 0x7000u || busy != 0u) {
+        /* 0x7000..0x7FFF = Setup/Main Menu; 0x5000..0x5FFF = USB/HDMI/Tether (OTHER unless busy!=0) */
         scope = S5_KEY_SCOPE_MENU;
     } else {
         scope = S5_KEY_SCOPE_OTHER;

@@ -31,10 +31,10 @@ Luminol/
 1. **FAT32 Strict 8.3 Filenames**: Camera FAT32 parser (`0x06678908`) rejects LFN with `0xA402` on `<= 32 GB` SDHC cards. Core MUST stay `S5_DK.BIN`; all `plugins/<stem>.c` and SD paths MUST be ASCII `<= 8.3`.
 2. **Never Create `MC801e.upd`**: Triggers factory mode and skips Phase C calibration preservation. Channel-4 rescue uses `MC801.upd` only.
 3. **Never Touch Protected Regions or `20_osdover`**: Do not patch/hook any runtime redline in `s5_redlines.h` (including Safe-Updater v2.1 `@ 0x070F8000` and Stage-1 `@ 0x070FA000`), and never write `0x0F000000..0x0F9FFFFF`.
-4. **Zero-FPU Default & Tight Stack**: Core and default plugins compile with `-mcpu=cortex-a7+nofp -mthumb -mfloat-abi=soft -fno-optimize-sibling-calls` and `max_stack <= 1,024 B` (no VLA, no ARM `BLX`). Heavy DSP plugins opt in via `/* S5_ALLOW_NEON */` (`softfp`, never `hard`).
+4. **Default Hardware FPU/NEON (`softfp`) & Tight Stack**: Core and all plugins compile by default with `-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mthumb -mfloat-abi=softfp -fno-optimize-sibling-calls` and `max_stack <= 1,024 B` (no VLA, no ARM `BLX`, **never `-mfloat-abi=hard`**, no `libm` calls). Only Stage-1 Loader (`0x070FA000`) and CPU3 Linux kernel modules (`s5_sae.ko`) stay Zero-FPU (`+nofp -mfloat-abi=soft`).
 5. **Native FDL Vector Font Only**: Core UI uses official `05_postboot1` FDL vector fonts (0 external TTF/bitmap font generators).
 6. **File Open Flags**: Raw Panasonic `s5_fw_fs_open()` MUST use `0x0001` (`S5_FS_MODE_READ`, never `0x0401`). SDK `s5_file_open` / `S5FsSvc::open` translates `S5_FOPEN_READ=0` / `S5_FOPEN_WRITE=1` automatically.
-7. **Git & Live Hardware Discipline**: Never `git push` unless explicitly requested. Never touch host Wi-Fi interfaces or wipe live camera `A:\S5_UD_A/B.BIN`.
+7. **Git, AI CR & Live Hardware Discipline**: Never `git push` unless explicitly requested. Never touch host Wi-Fi interfaces or wipe live camera `A:\S5_UD_A/B.BIN`. Every code commit/PR MUST undergo AI Code Review per [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) and resolve all non-"by design" findings before merge.
 
 ---
 
@@ -51,7 +51,7 @@ python3 tools/build_devkit.py --mod-only --sanitize-host
 python3 tools/doctor.py
 python3 tools/check_docs.py
 
-# 4. Full QEMU regression matrix (L2 16 suites + L3 pvc03v + deploy E2E)
+# 4. Full QEMU regression matrix (L2 20 suites + L3 pvc03v + deploy E2E)
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 
@@ -74,6 +74,7 @@ python3 tools/build_devkit.py --mod-only --all-tests
 | **Guides** | Building photo CDU / Still-DAG / Live View LUT / 3-core SMP effects | [`docs/guides/photo-pipeline.md`](docs/guides/photo-pipeline.md) |
 | **Guides** | Live USB-C PTP hot-loading, screen grab, or remote debugging (`s5_dev.py`) | [`docs/guides/devlink-debugging.md`](docs/guides/devlink-debugging.md) |
 | **Guides** | Adding/debugging L0–L3 QEMU tests or `pvc03v` snapshots | [`docs/guides/testing-and-qemu.md`](docs/guides/testing-and-qemu.md) |
+| **Guides** | Performing AI Code Review on new plugins/modules or PRs (ABI v3 safety checklist & prompt) | [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) |
 | **User** | Installing on a new DC-S5, hot-updating SD, or Ch4 rescue | [`docs/user/install-and-rescue.md`](docs/user/install-and-rescue.md) |
 | **User** | Using built-in plugins (`lut17`, `v_patch`, `lumixlab`, `sfx`, `wfm`, etc.) | [`docs/user/plugins.md`](docs/user/plugins.md) · [`docs/user/flash-guide.md`](docs/user/flash-guide.md) |
-| **Design** | Reading **historical** v3 RFC / benchmarks or `v_patch` pitfalls *(not live spec)* | [`docs/design/v3-architecture-rfc.md`](docs/design/v3-architecture-rfc.md) · [`docs/design/vpatch-pitfalls.md`](docs/design/vpatch-pitfalls.md) |
+| **Design** | Reading **historical** v3 RFC / benchmarks, `v_patch` pitfalls, or SD driver RE *(not live spec)* | [`docs/design/v3-architecture-rfc.md`](docs/design/v3-architecture-rfc.md) · [`docs/design/vpatch-pitfalls.md`](docs/design/vpatch-pitfalls.md) · [`docs/design/sd-driver-speed-analysis.md`](docs/design/sd-driver-speed-analysis.md) |

@@ -19,7 +19,7 @@
  *        - Auto-hides in Luminol Panel, Stock Menu, Q-Menu, Dialogs, Blackout, Playback,
  *          and (by default, configurable) in Photo standby (0x0B397588 bit 2 == 0).
  *
- * ZERO FPU/VFP, ZERO libc/heap, ZERO OpenVG handle leaks, stack <= 512 B.
+ * ZERO libc/heap, ZERO OpenVG handle leaks, stack <= 512 B.
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
@@ -41,7 +41,9 @@
 #define VA_LUT_SLOT_U8              0x08CC576Au
 #define VA_VA_LCD_EN_U8             0x08CC576Bu
 
-#define VA_BATT_ADC_U16             0x062A9200u /* u16: 10 mV / count */
+#define VA_BATT_ADC_U16             0x062A9200u /* u16: raw 10-bit SAR ADC (0..1023) body battery */
+#define VA_AC_DC_ADC_U16            0x062A9218u /* u16: raw 10-bit SAR ADC (>963 => AC/DC coupler) */
+#define VA_GRIP_BATT_ADC_U16        0x062A922Cu /* u16: raw 10-bit SAR ADC (0..1023) grip battery */
 #define VA_TEMP_MAIN_K_U16          0x062A9222u /* u16: Main/CMOS Kelvin fallback */
 #define VA_TEMP_BATT_K_U16          0x062A9226u /* u16: Body battery Kelvin */
 #define VA_TEMP_GRIP_K_U16          0x062A9230u /* u16: Grip battery Kelvin */
@@ -85,6 +87,47 @@
 #define RGBA_DOT_AMBER              0xF0AD14FFu
 #define RGBA_DOT_RED                0xF53B3BFFu
 #define RGBA_DOT_MUTED              0x8A919CFFu
+
+static const S5TrEntry k_ch_tr[] = {
+    TRANSLATION("ch.asp_169",    S5_LANG_EN, "16:9 Frame"),
+    TRANSLATION("ch.asp_169",    S5_LANG_ZH, "16:9 标框"),
+    TRANSLATION("ch.asp_239",    S5_LANG_EN, "2.39:1 Scope"),
+    TRANSLATION("ch.asp_239",    S5_LANG_ZH, "2.39:1 宽银幕"),
+    TRANSLATION("ch.asp_45",     S5_LANG_EN, "4:5 Social"),
+    TRANSLATION("ch.asp_45",     S5_LANG_ZH, "4:5 社媒"),
+    TRANSLATION("ch.asp_916",    S5_LANG_EN, "9:16 Vertical"),
+    TRANSLATION("ch.asp_916",    S5_LANG_ZH, "9:16 竖屏"),
+    TRANSLATION("ch.aspect",     S5_LANG_EN, "Aspect Guides"),
+    TRANSLATION("ch.aspect",     S5_LANG_ZH, "电影画幅辅助线"),
+    TRANSLATION("ch.gate",       S5_LANG_EN, "HUD Visibility"),
+    TRANSLATION("ch.gate",       S5_LANG_ZH, "HUD生效场景"),
+    TRANSLATION("ch.gate_all",   S5_LANG_EN, "Photo + Video"),
+    TRANSLATION("ch.gate_all",   S5_LANG_ZH, "拍照+视频常显"),
+    TRANSLATION("ch.gate_vid",   S5_LANG_EN, "Video / REC Only"),
+    TRANSLATION("ch.gate_vid",   S5_LANG_ZH, "仅视频/录影"),
+    TRANSLATION("ch.heat_hot",   S5_LANG_EN, "Overheat (HOT)"),
+    TRANSLATION("ch.heat_hot",   S5_LANG_ZH, "高温预警 (HOT)"),
+    TRANSLATION("ch.heat_ok",    S5_LANG_EN, "Normal"),
+    TRANSLATION("ch.heat_ok",    S5_LANG_ZH, "温度正常"),
+    TRANSLATION("ch.heat_warm",  S5_LANG_EN, "Warm (Watch Temp)"),
+    TRANSLATION("ch.heat_warm",  S5_LANG_ZH, "偏热 (注意散热)"),
+    TRANSLATION("ch.off",        S5_LANG_EN, "Off"),
+    TRANSLATION("ch.off",        S5_LANG_ZH, "关闭"),
+    TRANSLATION("ch.power_temp", S5_LANG_EN, "Power & Temps"),
+    TRANSLATION("ch.power_temp", S5_LANG_ZH, "实时电压与温度"),
+    TRANSLATION("ch.rec_frame",  S5_LANG_EN, "REC Red Frame"),
+    TRANSLATION("ch.rec_frame",  S5_LANG_ZH, "录制红框警示"),
+    TRANSLATION("ch.tab",        S5_LANG_EN, "Cinema HUD"),
+    TRANSLATION("ch.tab",        S5_LANG_ZH, "录制HUD"),
+    TRANSLATION("ch.telem",      S5_LANG_EN, "Telemetry Bar"),
+    TRANSLATION("ch.telem",      S5_LANG_ZH, "遥测状态栏"),
+    TRANSLATION("ch.telem_bot",  S5_LANG_EN, "Bottom"),
+    TRANSLATION("ch.telem_bot",  S5_LANG_ZH, "底部"),
+    TRANSLATION("ch.telem_top",  S5_LANG_EN, "Top (Recommended)"),
+    TRANSLATION("ch.telem_top",  S5_LANG_ZH, "顶部 (推荐)"),
+    TRANSLATION("ch.thermal",    S5_LANG_EN, "Thermal Status"),
+    TRANSLATION("ch.thermal",    S5_LANG_ZH, "过热监控状态"),
+};
 
 typedef struct {
     uint16_t lo;
@@ -131,13 +174,21 @@ static uint32_t         s_rec_t0_ms   = 0u;
 static uint32_t         s_last_hb_ms  = 0u;
 
 static const char *const ASPECT_LABELS[ASPECT_COUNT] = {
-    "关闭", "2.39:1 宽银幕", "9:16 竖屏", "2.39 + 9:16", "16:9 标框", "4:5 社媒",
+    "ch.off",
+    "ch.asp_239",
+    "ch.asp_916",
+    "2.39 + 9:16",
+    "ch.asp_169",
+    "ch.asp_45",
 };
 static const char *const TELEM_LABELS[TELEM_COUNT] = {
-    "关闭", "顶部 (推荐)", "底部",
+    "ch.off",
+    "ch.telem_top",
+    "ch.telem_bot",
 };
 static const char *const GATE_LABELS[GATE_COUNT] = {
-    "仅视频/录影", "拍照+视频常显",
+    "ch.gate_vid",
+    "ch.gate_all",
 };
 
 static inline uint8_t ch_rd8(uint32_t va) {
@@ -426,12 +477,22 @@ static void ch_render_aspect_guides(int32_t vw, int32_t vh, int32_t mode, int is
 static __attribute__((noinline)) void ch_render_telemetry_bar(int32_t vw, int32_t vh, int is_vid, int is_rec) {
     if (vw < 64 || vh < 64)
         return;
-    /* 1. Battery voltage (10 mV/count @ 0x062A9200) */
-    uint16_t batt_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    /* 1. Power source: AC/DC coupler (0x062A9218 > 963), else max(body, grip) 10-bit SAR ADC (0..1023) */
+    uint16_t ac_raw   = s5_mmio_rd16(VA_AC_DC_ADC_U16);
+    uint16_t body_raw = s5_mmio_rd16(VA_BATT_ADC_U16);
+    uint16_t grip_raw = s5_mmio_rd16(VA_GRIP_BATT_ADC_U16);
+    uint16_t batt_raw = body_raw;
+    if (grip_raw >= 400u && grip_raw <= 1023u &&
+        (batt_raw < 400u || batt_raw > 1023u || grip_raw > batt_raw))
+        batt_raw = grip_raw;
     char batt_str[8];
     uint8_t  batt_cid = S5_UI_COL_MUTED;
     uint32_t batt_dot = RGBA_DOT_MUTED;
-    if (batt_raw >= 400u && batt_raw <= 1200u) {
+    if (ac_raw > 963u && ac_raw <= 1023u) {
+        batt_str[0] = 'A'; batt_str[1] = 'C'; batt_str[2] = '\0';
+        batt_cid = S5_UI_COL_GREEN;
+        batt_dot = RGBA_DOT_GREEN;
+    } else if (batt_raw >= 400u && batt_raw <= 1023u) {
         uint32_t volts = batt_raw / 100u;
         uint32_t cvolts = batt_raw % 100u;
         uint32_t p = 0u;
@@ -801,11 +862,11 @@ static void ch_fmt_heat_state(void *ctx, char *buf, uint32_t cap) {
                  (th.main_ok && th.main_c >= 75) ||
                  (th.body_ok && th.body_c >= 55);
     if (is_hot) {
-        s5_str_append(buf, &pos, cap, "高温预警 (HOT)");
+        s5_str_append(buf, &pos, cap, S5_UI_TR(s_ui, "ch.heat_hot"));
     } else if ((th.main_ok && th.main_c >= 62) || (th.body_ok && th.body_c >= 46)) {
-        s5_str_append(buf, &pos, cap, "偏热 (注意散热)");
+        s5_str_append(buf, &pos, cap, S5_UI_TR(s_ui, "ch.heat_warm"));
     } else {
-        s5_str_append(buf, &pos, cap, "温度正常");
+        s5_str_append(buf, &pos, cap, S5_UI_TR(s_ui, "ch.heat_ok"));
     }
 }
 
@@ -815,7 +876,8 @@ static int ch_on_register(const S5PluginCtx *ctx) {
     s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
     s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
     s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
-    if (!s_sys || !s_ui)
+    if (!s_sys || !s_ui ||
+        s_ui->struct_size < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close)))
         return -1;
     s_rec_frame   = 1;
     s_aspect      = ASPECT_OFF;
@@ -828,6 +890,8 @@ static int ch_on_register(const S5PluginCtx *ctx) {
     s_last_hb_ms  = 0u;
     s_hb_timer    = S5_SCHED_INVALID_HANDLE;
     s_hud_handle  = S5_UI_INVALID_HANDLE;
+
+    (void)S5_UI_REG_TR(s_ui, k_ch_tr);
 
     /* Unified s5_sched periodic timer (0 firmware hooks of our own!) */
     if (s_sched && s_sched->add_timer)
@@ -848,7 +912,7 @@ static int ch_on_register(const S5PluginCtx *ctx) {
         (void)s_ui->set_hud_visible(s_hud_handle, want);
     }
 
-    S5UiHandle l1 = s_ui->add_l1_tab("录制HUD", FOURCC_CHUD);
+    S5UiHandle l1 = s_ui->add_l1_tab("ch.tab", FOURCC_CHUD);
     if (l1 < 0) {
         ch_on_deinit();
         return -10;
@@ -858,27 +922,27 @@ static int ch_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "录制红框警示",
+            .label = "ch.rec_frame",
             .ctx = &s_rec_frame, .get_val = ch_get_i32, .set_val = ch_set_toggle,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "电影画幅辅助线",
+            .label = "ch.aspect",
             .enum_labels = ASPECT_LABELS, .enum_count = ASPECT_COUNT,
             .ctx = &s_aspect, .get_val = ch_get_i32, .set_val = ch_set_aspect,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 3u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "遥测状态栏",
+            .label = "ch.telem",
             .enum_labels = TELEM_LABELS, .enum_count = TELEM_COUNT,
             .ctx = &s_telem_pos, .get_val = ch_get_i32, .set_val = ch_set_telem,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 4u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "HUD生效场景",
+            .label = "ch.gate",
             .enum_labels = GATE_LABELS, .enum_count = GATE_COUNT,
             .ctx = &s_gate, .get_val = ch_get_i32, .set_val = ch_set_gate,
         },
@@ -886,14 +950,14 @@ static int ch_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "实时电压与温度",
+            .label = "ch.power_temp",
             .format_val = ch_fmt_live_sensors,
         },
         {
             .plugin_fourcc = FOURCC_CHUD, .item_id = 6u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "过热监控状态",
+            .label = "ch.thermal",
             .format_val = ch_fmt_heat_state,
         },
     };
@@ -905,7 +969,7 @@ static int ch_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('H');
-    s_sys->log_str("[cinhud] recording HUD + telemetry status bar plugin ready\n");
+    S5_SYS_LOG(s_sys, "[cinhud] recording HUD + telemetry status bar plugin ready\n");
     return 0;
 }
 

@@ -5,7 +5,7 @@ Tests the REAL compiled ARMv7 Thumb-2 S5_DK.BIN + flash.s5p against real stock
 MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
 
   1. Boot flash.s5p via LIST.TXT:
-     - Verifies compact arena (< 16 KiB), trace='F', 0x0644F9BE dram_sleep hook
+     - Verifies compact arena (< 32 KiB), trace='F', 0x0644F9BE dram_sleep hook
        installed, and all 4 module patch sites remain stock by default (OFF).
   2. Enable all 4 modules via real Luminol UI navigation:
      - Row 0: TTL延迟优化 -> 自适应 v4.5 (dismisses HSS modal safety dialog)
@@ -430,7 +430,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "F", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 24576, f"flash.s5p arena too large: {arena_sz} B"
+            assert arena_sz < 32768, f"flash.s5p arena too large: {arena_sz} B"
             assert g.rmem(VA_POWER_OFF, 4) != stock_power_off, "0x0644F9BE hook not installed!"
             assert_all_stock(g, prog_bytes, "Boot default OFF")
             print(f"[PASS] QEMU Test 1 (Boot flash.s5p): trace='F', arena={arena_sz} B, all modules default OFF")

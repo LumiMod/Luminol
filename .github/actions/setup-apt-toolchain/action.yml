@@ -1,5 +1,5 @@
 name: Setup ARMv7 Toolchain & QEMU (Cached)
-description: Install gcc, gcc-arm-none-eabi, qemu-system-arm, and zip with offline dpkg cache restore and apt retry/timeout fallback.
+description: Install gcc, gcc-arm-none-eabi, qemu-system-arm, squashfs-tools, and zip with offline dpkg cache restore and apt retry/timeout fallback.
 
 runs:
   using: composite
@@ -10,7 +10,7 @@ runs:
       run: |
         set -euo pipefail
         . /etc/os-release
-        PKGS="gcc gcc-arm-none-eabi qemu-system-arm zip"
+        PKGS="gcc gcc-arm-none-eabi qemu-system-arm squashfs-tools zip"
         PKGS_HASH="$(printf '%s' "$PKGS" | sha256sum | cut -c1-12)"
         echo "version=${VERSION_ID:-unknown}" >> "$GITHUB_OUTPUT"
         echo "image=${ImageVersion:-default}" >> "$GITHUB_OUTPUT"
@@ -42,6 +42,8 @@ runs:
           arm-none-eabi-nm
           gcc
           qemu-system-arm
+          unsquashfs
+          mksquashfs
           zip
         )
         APT_OPTS=(

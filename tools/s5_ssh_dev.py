@@ -395,8 +395,8 @@ def main() -> int:
     p_sh = sub.add_parser("shell", help="Persistent interactive debug shell over 1 TCP connection")
     p_sh.set_defaults(fn=cmd_shell)
 
-    p_lg = sub.add_parser("logs", help="Dump persistent ring log or SD log file")
-    p_lg.add_argument("--file", choices=["dk", "ui", "lut", "neon"], help="Read SD log file instead of ring log")
+    p_lg = sub.add_parser("logs", help="Dump persistent ring log or unified S5_DK.LOG (requires Global Debug Log ON)")
+    p_lg.add_argument("--file", choices=["dk"], help="Read unified A:\\/B:\\ S5_DK.LOG instead of ring log")
     p_lg.add_argument("--tail", type=int, help="Last N bytes of ring log")
     p_lg.set_defaults(fn=cmd_logs)
 

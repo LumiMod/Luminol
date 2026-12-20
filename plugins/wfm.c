@@ -89,6 +89,71 @@
 #define COL_SCOPE_BD              0xBFD9E6A6u /* Cool cyan-white 65% 1px perimeter & minor ticks */
 #define COL_IRE_50                0xF2BF33CCu /* Warm amber 80% 50% IRE mid-gray edge ticks */
 
+static const S5TrEntry k_wfm_tr[] = {
+    TRANSLATION("wfm.g_all",     S5_LANG_EN, "Photo + Video"),
+    TRANSLATION("wfm.g_all",     S5_LANG_ZH, "拍照+视频常显"),
+    TRANSLATION("wfm.g_vid",     S5_LANG_EN, "Video / Rec Only"),
+    TRANSLATION("wfm.g_vid",     S5_LANG_ZH, "仅视频/录影"),
+    TRANSLATION("wfm.gate",      S5_LANG_EN, "Active Modes"),
+    TRANSLATION("wfm.gate",      S5_LANG_ZH, "生效场景"),
+    TRANSLATION("wfm.graticule", S5_LANG_EN, "Outer Graticule"),
+    TRANSLATION("wfm.graticule", S5_LANG_ZH, "外部刻度边框"),
+    TRANSLATION("wfm.m_off",     S5_LANG_EN, "Off"),
+    TRANSLATION("wfm.m_off",     S5_LANG_ZH, "关闭"),
+    TRANSLATION("wfm.m_vsc",     S5_LANG_EN, "Vectorscope"),
+    TRANSLATION("wfm.m_vsc",     S5_LANG_ZH, "矢量示波器"),
+    TRANSLATION("wfm.m_wfm",     S5_LANG_EN, "Waveform"),
+    TRANSLATION("wfm.m_wfm",     S5_LANG_ZH, "亮度波形图"),
+    TRANSLATION("wfm.mode",      S5_LANG_EN, "Scope Mode"),
+    TRANSLATION("wfm.mode",      S5_LANG_ZH, "示波器模式"),
+    TRANSLATION("wfm.op_100",    S5_LANG_EN, "100% (Solid)"),
+    TRANSLATION("wfm.op_100",    S5_LANG_ZH, "100% (实心)"),
+    TRANSLATION("wfm.op_50",     S5_LANG_EN, "50% (Semi)"),
+    TRANSLATION("wfm.op_50",     S5_LANG_ZH, "50% (半透)"),
+    TRANSLATION("wfm.op_75",     S5_LANG_EN, "75% (Stock)"),
+    TRANSLATION("wfm.op_75",     S5_LANG_ZH, "75% (原厂)"),
+    TRANSLATION("wfm.opacity",   S5_LANG_EN, "HW Opacity"),
+    TRANSLATION("wfm.opacity",   S5_LANG_ZH, "硬件透明度"),
+    TRANSLATION("wfm.pos",       S5_LANG_EN, "Position"),
+    TRANSLATION("wfm.pos",       S5_LANG_ZH, "显示位置"),
+    TRANSLATION("wfm.pos_bl",    S5_LANG_EN, "Bottom Left"),
+    TRANSLATION("wfm.pos_bl",    S5_LANG_ZH, "左下角"),
+    TRANSLATION("wfm.pos_br",    S5_LANG_EN, "Bottom Right"),
+    TRANSLATION("wfm.pos_br",    S5_LANG_ZH, "右下角"),
+    TRANSLATION("wfm.pos_tl",    S5_LANG_EN, "Top Left"),
+    TRANSLATION("wfm.pos_tl",    S5_LANG_ZH, "左上角"),
+    TRANSLATION("wfm.pos_tr",    S5_LANG_EN, "Top Right"),
+    TRANSLATION("wfm.pos_tr",    S5_LANG_ZH, "右上角"),
+    TRANSLATION("wfm.size",      S5_LANG_EN, "Scope Size"),
+    TRANSLATION("wfm.size",      S5_LANG_ZH, "显示尺寸"),
+    TRANSLATION("wfm.st_idle",   S5_LANG_EN, "Standby (Hooked)"),
+    TRANSLATION("wfm.st_idle",   S5_LANG_ZH, "待机 (已挂接)"),
+    TRANSLATION("wfm.st_wait",   S5_LANG_EN, "Wait PB1("),
+    TRANSLATION("wfm.st_wait",   S5_LANG_ZH, "等待PB1("),
+    TRANSLATION("wfm.status",    S5_LANG_EN, "HW Status"),
+    TRANSLATION("wfm.status",    S5_LANG_ZH, "硬件状态"),
+    TRANSLATION("wfm.sync",      S5_LANG_EN, "Sync Hardware"),
+    TRANSLATION("wfm.sync",      S5_LANG_ZH, "刷新硬件同步"),
+    TRANSLATION("wfm.sz_l",      S5_LANG_EN, "Large"),
+    TRANSLATION("wfm.sz_l",      S5_LANG_ZH, "大"),
+    TRANSLATION("wfm.sz_m",      S5_LANG_EN, "Medium (Rec.)"),
+    TRANSLATION("wfm.sz_m",      S5_LANG_ZH, "中 (推荐)"),
+    TRANSLATION("wfm.sz_s",      S5_LANG_EN, "Small"),
+    TRANSLATION("wfm.sz_s",      S5_LANG_ZH, "小"),
+    TRANSLATION("wfm.t_off",     S5_LANG_EN, "HW Waveform is Off"),
+    TRANSLATION("wfm.t_off",     S5_LANG_ZH, "硬件波形图已关闭"),
+    TRANSLATION("wfm.t_photo",   S5_LANG_EN, "Synced (Photo mode; switch to Video)"),
+    TRANSLATION("wfm.t_photo",   S5_LANG_ZH, "已同步(当前拍照模式，切视频显示)"),
+    TRANSLATION("wfm.t_sync",    S5_LANG_EN, "Synced; exit menu to view scope"),
+    TRANSLATION("wfm.t_sync",    S5_LANG_ZH, "已同步，退出菜单即显示波形图"),
+    TRANSLATION("wfm.t_wait",    S5_LANG_EN, "Waiting for 05_postboot1"),
+    TRANSLATION("wfm.t_wait",    S5_LANG_ZH, "等待 05_postboot1 就绪"),
+    TRANSLATION("wfm.tab",       S5_LANG_EN, "Waveform"),
+    TRANSLATION("wfm.tab",       S5_LANG_ZH, "波形图"),
+    TRANSLATION("wfm.top_clear", S5_LANG_EN, "Avoid Top Bar"),
+    TRANSLATION("wfm.top_clear", S5_LANG_ZH, "顶部避让状态栏"),
+};
+
 typedef void (*pb1_wfm_upd_fn)(void);
 typedef void (*avio_set_wfm_fn)(uint32_t type, uint32_t h_pos, uint32_t v_pos, uint32_t h_size, uint32_t v_size);
 typedef uint32_t (*avio_set_cfg_fn)(uint32_t ch, uint8_t *cfg);
@@ -96,9 +161,11 @@ typedef uint32_t (*avio_set_cfg_fn)(uint32_t ch, uint8_t *cfg);
 /* ============================================================================
  * Compact Relocatable Plugin State (.bss < 160 B — zero heap, zero libc)
  * ============================================================================ */
-static const S5SysSvc  *s_sys          = 0;
-static const S5HookSvc *s_hook         = 0;
-static const S5UiSvc   *s_ui           = 0;
+static const S5SysSvc   *s_sys          = 0;
+static const S5HookSvc  *s_hook         = 0;
+static const S5UiSvc    *s_ui           = 0;
+static const S5SchedSvc *s_sched        = 0;
+static S5SchedHandle     s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
 static S5HookId         s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
 static pb1_wfm_upd_fn   s_next_wfm_upd = 0;
 static S5HookId         s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
@@ -131,25 +198,26 @@ static uint32_t         s_last_vsize   = 0u;
 static uint32_t         s_apply_hits   = 0u;
 
 static const char *const WFM_MODE_LABELS[WFM_MODE_COUNT] = {
-    "关闭", "亮度波形图", "矢量示波器",
+    "wfm.m_off", "wfm.m_wfm", "wfm.m_vsc",
 };
 
 static const char *const WFM_SIZE_LABELS[WFM_SZ_COUNT] = {
-    "小", "中 (推荐)", "大",
+    "wfm.sz_s", "wfm.sz_m", "wfm.sz_l",
 };
 
 static const char *const WFM_POS_LABELS[WFM_POS_COUNT] = {
-    "右下角", "左下角", "右上角", "左上角",
+    "wfm.pos_br", "wfm.pos_bl",
+    "wfm.pos_tr", "wfm.pos_tl",
 };
 
 static const char *const WFM_GATE_LABELS[WFM_GATE_COUNT] = {
-    "仅视频/录影", "拍照+视频常显",
+    "wfm.g_vid", "wfm.g_all",
 };
 
 /* Hardware opacity levels (real-HW verified: reg val 0 / <50% blanks the HW scope completely,
  * leaving only the OpenVG exterior frame; 50%/75%/100% are the 3 visible hardware levels). */
 static const char *const WFM_OPA_LABELS[WFM_OPA_COUNT] = {
-    "50% (半透)", "75% (原厂)", "100% (实心)",
+    "wfm.op_50", "wfm.op_75", "wfm.op_100",
 };
 
 static const uint8_t WFM_OPA_PCT[WFM_OPA_COUNT] = { 50u, 75u, 100u };
@@ -367,9 +435,16 @@ static void wfm_ensure_pb1_hook(void) {
                             &s_hk_wfm_upd, (void **)&s_next_wfm_upd) == S5_HOOK_OK) {
             s_pb1_hooked = 1u;
             s_last_valid = 0u;
-            if (s_sys) s_sys->log_str("[wfm] 05_postboot1 WFM hook active @ 0x0727BEC2\n");
+            S5_SYS_LOG(s_sys, "[wfm] 05_postboot1 WFM hook active @ 0x0727BEC2\n");
         }
     }
+}
+
+static void wfm_pb1_timer_cb(void *ctx, uint32_t now_ms) {
+    (void)ctx; (void)now_ms;
+    if (s_deinited) return;
+    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
+        wfm_ensure_pb1_hook();
 }
 
 /* ============================================================================
@@ -381,11 +456,8 @@ static void wfm_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
     if (!s_ui || s_deinited)
         return;
 
-    /* PB1 lazy-load / DMA-reload automatic self-heal (zero extra wakeups: refresh_ms == 0) */
-    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
-        wfm_ensure_pb1_hook();
-
-    /* Never draw an empty cyan border box when PB1 isn't hooked or HW scope isn't active */
+    /* Pure read-only OpenVG render pass (PB1 lazy-load / DMA-reload self-heal runs on
+     * uiTSK via s_pb1_timer, never patching I-cache inside eglSwapBuffers!). */
     if (!s_pb1_hooked || !s_hw_active || !s_graticule || !s_ui->gfx_fill_rrect)
         return;
     if (!wfm_should_show())
@@ -455,8 +527,9 @@ static uint32_t wfm_bl_set_vsc_cfg(uint32_t ch, uint8_t *cfg) {
 
 static void wfm_on_deinit(int allow_yield) {
     /* Pure-RAM idempotent teardown: ZERO RTOS IPC / SD I/O (safe inside dram_sleep!).
-     * Core automatically clears HUDs on shutdown/unload, and restoring 0x0727BEC2 to
-     * stock BL 0x0733E5C8 returns full hardware WFM ownership to Panasonic firmware. */
+     * On S5_DEINIT_UNLOAD, Core already removed all plugin hooks BEFORE on_deinit;
+     * on S5_DEINIT_POWER_OFF, Core runs s5_hook_remove_all_poweroff() right afterwards.
+     * Clear local hook IDs only so we never remove reallocated hook IDs! */
     s_deinited   = 1u;
     s_wfm_mode   = WFM_MODE_OFF;
     s_hw_active  = 0u;
@@ -465,27 +538,15 @@ static void wfm_on_deinit(int allow_yield) {
     s_last_type  = 0u;
     s5_dmb_sy();
 
-    int removed = 0;
-    if (s_hook && s_hk_wfm_upd != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_upd);
-        s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
-        s_next_wfm_upd = 0;
-        s_pb1_hooked   = 0u;
-        removed = 1;
-    }
-    if (s_hook && s_hk_wfm_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_wfm_cfg);
-        s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
-        s_next_wfm_cfg = 0;
-        removed = 1;
-    }
-    if (s_hook && s_hk_vsc_cfg != S5_HOOK_INVALID_ID) {
-        (void)s_hook->hook_remove(s_hk_vsc_cfg);
-        s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
-        s_next_vsc_cfg = 0;
-        removed = 1;
-    }
-    if (allow_yield && removed && s_sys && s_sys->yield_ms)
+    s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
+    s_hk_wfm_upd   = S5_HOOK_INVALID_ID;
+    s_next_wfm_upd = 0;
+    s_pb1_hooked   = 0u;
+    s_hk_wfm_cfg   = S5_HOOK_INVALID_ID;
+    s_next_wfm_cfg = 0;
+    s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
+    s_next_vsc_cfg = 0;
+    if (allow_yield && s_sys && s_sys->yield_ms)
         s_sys->yield_ms(40u);
 }
 
@@ -563,18 +624,15 @@ static void wfm_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (!buf || cap < 8u) return;
     buf[0] = '\0';
 
-    if (!s_pb1_hooked || wfm_rd32_hw2(VA_PB1_WFM_CALLSITE) == PB1_WFM_CALLSITE_STOCK)
-        wfm_ensure_pb1_hook();
-
     if (!s_pb1_hooked) {
-        s5_str_append(buf, &pos, cap, "等待PB1(");
+        s5_str_append(buf, &pos, cap, S5_UI_TR(s_ui, "wfm.st_wait"));
         s5_str_append_u32(buf, &pos, cap, s_anchors_ok);
         s5_str_append(buf, &pos, cap, "/4)");
         return;
     }
 
     if (s_wfm_mode == WFM_MODE_OFF) {
-        s5_str_append(buf, &pos, cap, "待机 (已挂接)");
+        s5_str_append(buf, &pos, cap, S5_UI_TR(s_ui, "wfm.st_idle"));
         return;
     }
 
@@ -598,15 +656,15 @@ static void wfm_act_refresh(void *ctx) {
     wfm_sync_ui_and_commit();
     if (!s_ui || !s_ui->toast) return;
     if (!s_pb1_hooked)
-        s_ui->toast("等待 05_postboot1 就绪", 1500u);
+        s_ui->toast("wfm.t_wait", 1500u);
     else if (s_wfm_mode == WFM_MODE_OFF)
-        s_ui->toast("硬件波形图已关闭", 1500u);
+        s_ui->toast("wfm.t_off", 1500u);
     else if (s_scope_gate == WFM_GATE_VIDEO_ONLY &&
              (wfm_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) == 0u &&
              wfm_rd8(VA_OSD_MOVIE_REC) != 1u)
-        s_ui->toast("已同步(当前拍照模式，切视频显示)", 1800u);
+        s_ui->toast("wfm.t_photo", 1800u);
     else
-        s_ui->toast("已同步，退出菜单即显示波形图", 1500u);
+        s_ui->toast("wfm.t_sync", 1500u);
 }
 
 /* ============================================================================
@@ -616,11 +674,16 @@ static void wfm_act_refresh(void *ctx) {
 static int wfm_on_register(const S5PluginCtx *ctx) {
     if (!ctx || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
         return -1;
-    s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
-    s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
-    s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
-    if (!s_sys || !s_hook || !s_ui)
+    s_sys   = (const S5SysSvc   *)ctx->query_service(S5_SVC_SYS,   1u);
+    s_hook  = (const S5HookSvc  *)ctx->query_service(S5_SVC_HOOK,  1u);
+    s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
+    s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
+    if (!s_sys || !s_hook || !s_ui ||
+        s_ui->struct_size < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close)))
         return -1;
+
+    (void)S5_UI_REG_TR(s_ui, k_wfm_tr);
+    s_pb1_timer    = S5_SCHED_INVALID_HANDLE;
     s_wfm_mode     = WFM_MODE_OFF;
     s_wfm_size     = WFM_SZ_MED;
     s_wfm_pos      = WFM_POS_BR;
@@ -647,6 +710,8 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
     wfm_ensure_pb1_hook();
     (void)s_hook->hook_bl(VA_AVIO_WFM_CFG_BL, (void *)wfm_bl_set_wfm_cfg, &s_hk_wfm_cfg, (void **)&s_next_wfm_cfg);
     (void)s_hook->hook_bl(VA_AVIO_VSC_CFG_BL, (void *)wfm_bl_set_vsc_cfg, &s_hk_vsc_cfg, (void **)&s_next_vsc_cfg);
+    if (s_sched && s_sched->add_timer)
+        s_pb1_timer = s_sched->add_timer(250u, wfm_pb1_timer_cb, 0);
 
     /* 2. Register passive OpenVG exterior graticule HUD (0% idle wakeups). */
     static const S5UiHudSpec hud_spec = {
@@ -662,8 +727,13 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
         (void)s_ui->set_hud_visible(s_hud_handle, 1);
 
     /* 3. Register Luminol L1 tab ("波形图", 9 items; rows 0..4 match baseline order) */
-    S5UiHandle l1 = s_ui->add_l1_tab("波形图", FOURCC_WFM);
+    S5UiHandle l1 = s_ui->add_l1_tab("wfm.tab", FOURCC_WFM);
     if (l1 < 0) {
+        if (s_pb1_timer != S5_SCHED_INVALID_HANDLE && s_sched && s_sched->del_timer)
+            (void)s_sched->del_timer(s_pb1_timer);
+        if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_upd);
+        if (s_hk_wfm_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_cfg);
+        if (s_hk_vsc_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_vsc_cfg);
         wfm_on_deinit(1);
         return -10;
     }
@@ -672,73 +742,78 @@ static int wfm_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "示波器模式",
+            .label = "wfm.mode",
             .enum_labels = WFM_MODE_LABELS, .enum_count = WFM_MODE_COUNT,
             .ctx = &s_wfm_mode, .get_val = wfm_get_i32, .set_val = wfm_set_mode,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 2u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "显示尺寸",
+            .label = "wfm.size",
             .enum_labels = WFM_SIZE_LABELS, .enum_count = WFM_SZ_COUNT,
             .ctx = &s_wfm_size, .get_val = wfm_get_i32, .set_val = wfm_set_size,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 3u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "显示位置",
+            .label = "wfm.pos",
             .enum_labels = WFM_POS_LABELS, .enum_count = WFM_POS_COUNT,
             .ctx = &s_wfm_pos, .get_val = wfm_get_i32, .set_val = wfm_set_pos,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 4u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "生效场景",
+            .label = "wfm.gate",
             .enum_labels = WFM_GATE_LABELS, .enum_count = WFM_GATE_COUNT,
             .ctx = &s_scope_gate, .get_val = wfm_get_i32, .set_val = wfm_set_gate,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 5u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "外部刻度边框",
+            .label = "wfm.graticule",
             .ctx = &s_graticule, .get_val = wfm_get_i32, .set_val = wfm_set_graticule,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 8u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "硬件透明度",
+            .label = "wfm.opacity",
             .enum_labels = WFM_OPA_LABELS, .enum_count = WFM_OPA_COUNT,
             .ctx = &s_opacity, .get_val = wfm_get_i32, .set_val = wfm_set_opacity,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 9u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST,
-            .label = "顶部避让状态栏",
+            .label = "wfm.top_clear",
             .ctx = &s_top_clear, .get_val = wfm_get_i32, .set_val = wfm_set_top_clear,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 6u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 500u,
-            .label = "硬件状态",
+            .label = "wfm.status",
             .format_val = wfm_fmt_status,
         },
         {
             .plugin_fourcc = FOURCC_WFM, .item_id = 7u, .kind = S5_UI_ACTION,
-            .label = "刷新硬件同步",
+            .label = "wfm.sync",
             .on_action = wfm_act_refresh,
         },
     };
 
     for (uint32_t i = 0u; i < 9u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0) {
+            if (s_pb1_timer != S5_SCHED_INVALID_HANDLE && s_sched && s_sched->del_timer)
+                (void)s_sched->del_timer(s_pb1_timer);
+            if (s_hk_wfm_upd != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_upd);
+            if (s_hk_wfm_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_wfm_cfg);
+            if (s_hk_vsc_cfg != S5_HOOK_INVALID_ID) (void)s_hook->hook_remove(s_hk_vsc_cfg);
             wfm_on_deinit(1);
             return -11;
         }
     }
 
     s_sys->trace_push('W');
-    s_sys->log_str("[wfm] Hardware Waveform & Vectorscope plugin ready (0x0727BEC2 -> AVIO_SetWfm)\n");
+    S5_SYS_LOG(s_sys, "[wfm] Hardware Waveform & Vectorscope plugin ready (0x0727BEC2 -> AVIO_SetWfm)\n");
     return 0;
 }
 

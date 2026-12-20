@@ -4,7 +4,7 @@
  * BL hook. Non-DevLink PTP opcodes are forwarded untouched to stock 0x07F81578.
  *
  * Safety invariants:
- *   - Zero FPU instructions, Zero ARM BLX, max_stack <= 1024 B
+ *   - SoftFP-ABI, Zero ARM BLX, max_stack <= 1024 B
  *   - MEM_READ strictly whitelisted to safe mapped DRAM (rejects MMIO / unmapped)
  *   - FILE_WRITE blocks firmware updater filenames (MC801e.upd / *.upd)
  *   - PUSH_PLUGIN validates S5P3 header + CRC32 BEFORE unloading any live plugin
@@ -258,8 +258,10 @@ static void dl_exec_ping(void) {
     (void)tr_stage_buf(&stage_cap);
 
     uint32_t log_seq = 0u;
-    char tmp_ch = 0;
-    (void)s5_log_read_linear(&tmp_ch, 1u, &log_seq);
+    if (S5_LOG_ENABLED()) {
+        char tmp_ch = 0;
+        (void)s5_log_read_linear(&tmp_ch, 1u, &log_seq);
+    }
 
     info.magic            = S5_DEVLINK_MAGIC;
     info.version          = S5_DEVLINK_VERSION;
@@ -286,6 +288,11 @@ static void dl_exec_ledger(void) {
 }
 
 static void dl_exec_log_read(uint32_t src_id) {
+    if (!S5_LOG_ENABLED()) {
+        dl_reply_now(S5_PTP_RC_ACCESS_DENIED, 0, 0u);
+        return;
+    }
+
     uint32_t cap = 0u;
     uint8_t *buf = tr_stage_buf(&cap);
     if (!buf || cap < 4096u) {
@@ -301,21 +308,17 @@ static void dl_exec_log_read(uint32_t src_id) {
         return;
     }
 
-    static const char *const LOG_NAMES[3] = {
-        "S5_DK.LOG",
-        "S5_UI.LOG",
-        "CAVE.LOG",
-    };
-    if (src_id > 3u) {
+    /* Unified SD log file: src_id 1 (and legacy alias 2) read A:\S5_DK.LOG (fallback B:\S5_DK.LOG) */
+    if (src_id != 1u && src_id != 2u) {
         dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
         return;
     }
     char log_path[24];
-    log_path[0] = (g_plugin_ledger.list_drive == 1u) ? 'B' : 'A';
+    log_path[0] = (s5_log_get_boot_drive() != 0u) ? 'B' : 'A';
     log_path[1] = ':';
     log_path[2] = '\\';
     dl_copy_zstr(log_path + 3u, (uint32_t)sizeof(log_path) - 3u,
-                 (const uint8_t *)LOG_NAMES[src_id - 1u], 16u);
+                 (const uint8_t *)"S5_DK.LOG", 16u);
     uint32_t read_len = 0u;
     uint32_t max_r = (cap > 65536u) ? 65536u : cap;
     if (s5_file_read_all(log_path, buf, max_r, &read_len) != S5_OK) {
@@ -429,10 +432,10 @@ static void dl_finish_data_out(void) {
         }
 
         if (st == (int)S5_PLG_OK) {
-            s5_log_str("[devlink] hot_load OK\n");
-            s5_ui_toast("DevLink: 插件已热加载", 1500u);
+            S5_LOG("[devlink] hot_load OK\n");
+            s5_ui_toast("CORE.devlink.loaded", 1500u);
         } else {
-            s5_log_str("[devlink] hot_load FAIL\n");
+            S5_LOG("[devlink] hot_load FAIL\n");
         }
 
         uint32_t pars[5] = {
@@ -451,8 +454,8 @@ static void dl_finish_data_out(void) {
         dl_copy_zstr(name, sizeof(name), buf, (s_rx_off < 32u) ? s_rx_off : 32u);
         int rc = s5_plugin_unload(name);
         if (rc == S5_OK) {
-            s5_log_str("[devlink] unload OK\n");
-            s5_ui_toast("DevLink: 插件已卸载", 1500u);
+            S5_LOG("[devlink] unload OK\n");
+            s5_ui_toast("CORE.devlink.unloaded", 1500u);
         }
         uint32_t pars[1] = { (uint32_t)((rc == S5_OK) ? 0u : 1u) };
         dl_reply_now((rc == S5_OK) ? S5_PTP_RC_OK : S5_PTP_RC_OBJ_NOT_FOUND, pars, 1u);
@@ -699,8 +702,10 @@ void s5_devlink_poll_heal(void) {
     if (s_custom_tr) return;
     /* 09_postboot5.bin (0x07F07000) is loaded asynchronously by TID 254.
      * Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
-     * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE. */
-    uint32_t w = *(const volatile uint32_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
+     * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE.
+     * Use two aligned uint16_t reads (0x07F6943E is 4n+2 halfword-aligned). */
+    const volatile uint16_t *pw = (const volatile uint16_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
+    uint32_t w = (uint32_t)pw[0] | ((uint32_t)pw[1] << 16);
     if (w == S5_PTP_MSG_CALLSITE_STOCK ||
         (s_hk_ptp == S5_HOOK_INVALID_ID && (w & 0xD000F800u) == 0xD000F000u)) {
         int was_hooked = (s_hk_ptp != S5_HOOK_INVALID_ID);
@@ -712,7 +717,7 @@ void s5_devlink_poll_heal(void) {
         if (s5_hook_bl(S5_VA_PTP_MSG_CALLSITE, (void *)devlink_hook_ptp_msg,
                        &s_hk_ptp, (void **)&s_next_ptp_msg) == S5_HOOK_OK) {
             s_ptp_heals++;
-            s5_log_str("[devlink] usb ptp hook active\n");
+            S5_LOG("[devlink] usb ptp hook active\n");
         }
     }
 #endif
@@ -738,12 +743,28 @@ void s5_devlink_init(void) {
     s5_devlink_poll_heal();
 }
 
+void s5_devlink_flush_pre_poweroff(void) {
+    /* Called BEFORE SD unmount (pre-EEPROM flush): safely close active FILE_WRITE stream */
+    dl_close_wr_stream();
+}
+
 void s5_devlink_shutdown(void) {
     dl_close_wr_stream();
     if (s_hk_ptp != S5_HOOK_INVALID_ID) {
         (void)s5_hook_remove(s_hk_ptp);
         s_hk_ptp = S5_HOOK_INVALID_ID;
     }
+    s_next_ptp_msg = 0;
+    s_active_op    = 0u;
+    s_phase        = DL_PHASE_IDLE;
+}
+
+void s5_devlink_shutdown_poweroff(void) {
+    /* dram_sleep runs AFTER SD unmount: NEVER call s5_fw_fs_close() here!
+     * Core's s5_hook_remove_all_poweroff() restores s_hk_ptp cleanly. */
+    s_wr_open      = 0u;
+    s_wr_fd        = 0u;
+    s_hk_ptp       = S5_HOOK_INVALID_ID;
     s_next_ptp_msg = 0;
     s_active_op    = 0u;
     s_phase        = DL_PHASE_IDLE;

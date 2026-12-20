@@ -32,7 +32,7 @@ from bake_s5l import read_verified_s5l
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
 
-DEFAULT_FIRMWARE = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_BASE.bin"
+DEFAULT_FIRMWARE = DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin"
 DEFAULT_MOD_BIN = DEVKIT_ROOT / "out" / "S5_DK.BIN"
 DEFAULT_MODS_DIR = DEVKIT_ROOT / "out" / "mods"
 SAFE_UPDATER_VERIFY = DEVKIT_ROOT / "safe-updater" / "tools" / "verify_s5_v29_flash_safety.mjs"
@@ -296,7 +296,6 @@ def parse_list_txt(text: str) -> list[str]:
 def build_list_txt(
     available_plugins: list[str],
     enable_sfx: bool,
-    enable_neon: bool,
     enable_wfm: bool = False,
 ) -> str:
     avail_map = {p.lower(): p for p in available_plugins}
@@ -309,8 +308,6 @@ def build_list_txt(
         preferred_enabled.append("sfx.s5p")
     if enable_wfm:
         preferred_enabled.append("wfm.s5p")
-    if enable_neon:
-        preferred_enabled.append("neontst.s5p")
 
     emitted: set[str] = set()
     for want in preferred_enabled:
@@ -363,7 +360,6 @@ def _stage_mods_tree(
     mods_dir: Path,
     write_list: bool,
     enable_sfx: bool,
-    enable_neon: bool,
     enable_wfm: bool = False,
 ) -> dict[str, Any]:
     dk_info = verify_s5_dk_bin(mod_bin)
@@ -385,7 +381,6 @@ def _stage_mods_tree(
         list_text = build_list_txt(
             [p.name for p in s5ps],
             enable_sfx=enable_sfx,
-            enable_neon=enable_neon,
             enable_wfm=enable_wfm,
         )
         enabled = parse_list_txt(list_text)
@@ -481,7 +476,6 @@ def cmd_stage_first_flash(args: argparse.Namespace) -> int:
             mods_dir=Path(args.mods_dir).resolve(),
             write_list=True,
             enable_sfx=args.enable_sfx,
-            enable_neon=args.enable_neon,
             enable_wfm=args.enable_wfm,
         )
     else:
@@ -538,14 +532,13 @@ def cmd_sync_mods(args: argparse.Namespace) -> int:
     if danger:
         raise SystemExit(f"REFUSED: Dangerous `MC801e.upd` detected on {target}; remove it first!")
 
-    write_list = bool(args.update_list or args.enable_sfx or args.enable_neon or args.enable_wfm)
+    write_list = bool(args.update_list or args.enable_sfx or args.enable_wfm)
     mods_res = _stage_mods_tree(
         target=target,
         mod_bin=Path(args.mod_bin).resolve(),
         mods_dir=Path(args.mods_dir).resolve(),
         write_list=write_list,
         enable_sfx=args.enable_sfx,
-        enable_neon=args.enable_neon,
         enable_wfm=args.enable_wfm,
     )
     audit_res = run_audit(target)
@@ -772,8 +765,8 @@ def run_audit(target: Path) -> dict[str, Any]:
             else:
                 add(f"LUT/{path.name}", "PASS", f"{grid}^3 S5L header and CRC32 verified")
 
-    # 6. Camera diagnostic logs summary (read-only)
-    for log_name in ("S5_DK.LOG", "S5_UI.LOG"):
+    # 6. Camera unified diagnostic log summary (read-only; only present when Debug Log is ON)
+    for log_name in ("S5_DK.LOG",):
         lp = target / log_name
         if lp.is_file():
             lines = [ln.strip() for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
@@ -808,17 +801,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_first = sub.add_parser("stage-first-flash", help="Stage verified base firmware (8.3) + S5_DK.BIN + MODS/ for first flash")
+    p_first = sub.add_parser("stage-first-flash", help="Stage verified Luminol base firmware (8.3) + S5_DK.BIN + MODS/ for first flash")
     p_first.add_argument("--target", required=True, help="Mounted SD card root directory")
-    p_first.add_argument("--firmware", default=str(DEFAULT_FIRMWARE), help="DevKit base UPD firmware path")
+    p_first.add_argument("--firmware", default=str(DEFAULT_FIRMWARE), help="Luminol base UPD firmware path (default: out/S5___V29_DEVKIT_NET.bin)")
     p_first.add_argument("--fw-name", default="auto", help="8.3 filename on SD root (default: auto -> S5___V30.BIN)")
-    p_first.add_argument("--net-firmware", action="store_true", help="Allow CPU3 Linux rootfs1 modification (for S5___V29_DEVKIT_NET.bin)")
+    p_first.add_argument("--net-firmware", action="store_true", help="Compatibility alias (auto-enabled for S5___V29_DEVKIT_NET.bin)")
     p_first.add_argument("--allow-partition", action="append", default=[], help="Pass --allow-partition <name> to Safe-Updater --strict (repeatable)")
     p_first.add_argument("--mod-bin", default=str(DEFAULT_MOD_BIN), help="Path to S5_DK.BIN")
     p_first.add_argument("--mods-dir", default=str(DEFAULT_MODS_DIR), help="Directory containing *.s5p plugins")
     p_first.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p in MODS/LIST.TXT")
     p_first.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (Hardware Waveform & Vectorscope) in MODS/LIST.TXT")
-    p_first.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p in MODS/LIST.TXT")
     p_first.add_argument("--only-firmware", action="store_true", help="Stage only the base firmware UPD without S5_DK.BIN/MODS")
 
     p_sync = sub.add_parser("sync-mods", help="Hot-update S5_DK.BIN and MODS/*.s5p without touching KV/LUT/SFX/DCIM")
@@ -828,7 +820,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--update-list", action="store_true", help="Regenerate MODS/LIST.TXT (default: preserve existing)")
     p_sync.add_argument("--enable-sfx", action="store_true", help="Enable sfx.s5p (implies --update-list)")
     p_sync.add_argument("--enable-wfm", action="store_true", help="Enable wfm.s5p (implies --update-list)")
-    p_sync.add_argument("--enable-neon", action="store_true", help="Enable neontst.s5p (implies --update-list)")
 
     p_res = sub.add_parser("make-rescue", help="Build Channel 4 emergency recovery SD card (MC801.upd)")
     p_res.add_argument("--official", required=True, help="Official stock Panasonic S5___V29.bin")

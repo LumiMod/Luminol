@@ -2,7 +2,7 @@
 #define S5_BLE_GATT_H
 
 /* ============================================================================
- * s5_ble_gatt.h — Reusable Zero-Heap, Zero-FPU BLE L2CAP + ATT/GATT Server
+ * s5_ble_gatt.h — Reusable Zero-Heap BLE L2CAP + ATT/GATT Server
  *
  * Runs directly on top of Luminol's MT6630 raw HCI H4 bridge (`s5_bt_hci_send`
  * + `S5_BT_EV_HCI_RX`) without touching Panasonic's closed-source `mtkbt`.
