@@ -104,6 +104,14 @@ S5_DK_HDR_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI_MAJOR = 3
 S5_PLG_HDR_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI_MAJOR = 3
+S5_BUNDLE_MAGIC = 0x44423553   # "S5BD"
+S5_BUNDLE_VERSION = 1
+S5_BUNDLE_MAX_ENTRIES = 8
+S5_BD_TYPE_C3_STAGE2 = 1
+S5_BD_TYPE_C3_ASSET = 2
+S5_BD_FLAG_ONDEMAND = 0
+S5_BD_FLAG_AUTOSTART = 1
+S5_DK_DEVLINK_MAX_BYTES = 256 * 1024  # Single DevLink USB-C staging slot (0x071C0000..0x071FFFFF)
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -128,6 +136,68 @@ def _require(cond: bool, msg: str) -> None:
     """Safety gate that CANNOT be stripped by `python3 -O` / `PYTHONOPTIMIZE=1`."""
     if not cond:
         raise RuntimeError(msg)
+
+
+def build_s5bd_trailer(entries: list[tuple[str, int, int, int, bytes]]) -> bytes:
+    """Build v4 S5BD trailing bundle container: S5BundleHeader(24B) + S5BundleEntry[N](36B*N) + 16B-aligned payloads."""
+    _require(1 <= len(entries) <= S5_BUNDLE_MAX_ENTRIES, f"S5BD entry count {len(entries)} out of range 1..{S5_BUNDLE_MAX_ENTRIES}")
+    hdr_size = 24
+    ent_size = 36
+    table_end = hdr_size + len(entries) * ent_size
+    first_data_off = (table_end + 15) & ~15
+
+    seen_names: set[str] = set()
+    packed_entries = bytearray()
+    payload_blob = bytearray(b"\x00" * (first_data_off - table_end))
+    cur_off = first_data_off
+    meta: list[tuple[str, int, int, int]] = []
+
+    for name, etype, flags, version, data in entries:
+        _require(
+            1 <= len(name) <= 15 and all(c in "abcdefghijklmnopqrstuvwxyz0123456789._-" for c in name),
+            f"S5BD entry name {name!r} must be 1..15 ASCII chars in [a-z0-9._-]",
+        )
+        _require(name not in seen_names, f"Duplicate S5BD entry name {name!r}")
+        _require(len(data) > 0, f"S5BD entry {name!r} has empty payload")
+        seen_names.add(name)
+
+        data_off = cur_off
+        _require((data_off & 15) == 0, f"S5BD entry {name!r} data_off 0x{data_off:X} not 16B aligned")
+        data_crc = zlib.crc32(data) & 0xFFFFFFFF
+        name_raw = name.encode("ascii").ljust(16, b"\x00")
+        packed_entries += struct.pack(
+            "<16sHHIIII",
+            name_raw, etype, flags, data_off, len(data), data_crc, version,
+        )
+        payload_blob += data
+        pad_len = (-len(data)) & 15
+        if pad_len:
+            payload_blob += b"\x00" * pad_len
+        cur_off = data_off + len(data) + pad_len
+        meta.append((name, data_off, len(data), data_crc))
+
+    total_size = cur_off
+    hdr_zero = struct.pack(
+        "<IHHIIII",
+        S5_BUNDLE_MAGIC, S5_BUNDLE_VERSION, len(entries), total_size, 0, 0, 0,
+    )
+    _require(len(hdr_zero) == hdr_size and len(packed_entries) == len(entries) * ent_size, "S5BD struct packing drift")
+    hdr_crc = zlib.crc32(hdr_zero + bytes(packed_entries)) & 0xFFFFFFFF
+    hdr_final = struct.pack(
+        "<IHHIIII",
+        S5_BUNDLE_MAGIC, S5_BUNDLE_VERSION, len(entries), total_size, hdr_crc, 0, 0,
+    )
+    trailer = hdr_final + bytes(packed_entries) + bytes(payload_blob)
+
+    # Self-verify binary layout, header CRC32, and every entry offset/size/CRC32
+    _require(len(trailer) == total_size, f"S5BD total_size mismatch: {total_size} != {len(trailer)}")
+    check_hdr_crc = zlib.crc32(trailer[:12] + b"\x00\x00\x00\x00" + trailer[16:table_end]) & 0xFFFFFFFF
+    _require(check_hdr_crc == hdr_crc, f"S5BD hdr_crc32 self-check failed: 0x{check_hdr_crc:08X} != 0x{hdr_crc:08X}")
+    for name, off, sz, crc in meta:
+        _require(off >= table_end and (off & 15) == 0 and off + sz <= total_size, f"S5BD entry {name!r} bounds invalid")
+        got_crc = zlib.crc32(trailer[off : off + sz]) & 0xFFFFFFFF
+        _require(got_crc == crc, f"S5BD entry {name!r} CRC32 self-check failed")
+    return trailer
 
 
 def make_bl(pc: int, target: int) -> bytes:
@@ -507,10 +577,12 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_key.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_cpu3.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_net.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
     ]
@@ -630,11 +702,13 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_photo.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_key.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_cpu3.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_net.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_sched.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_service.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
@@ -665,10 +739,30 @@ def main() -> None:
                 f"(< {MOD_CODE_WARN_FREE} B threshold)."
             )
 
+        _require((len(mod_payload) & 3) == 0, f"Core payload length {len(mod_payload)} is not 4-byte aligned")
         mod_entry = mod_syms["s5_devkit_main"] | 1
         mod_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
         mod_hdr = struct.pack("<8I", S5_DK_HDR_MAGIC, S5_DK_ABI_MAJOR, MOD_LOAD_VA, mod_entry, len(mod_payload), mod_bss, mod_crc, 0)
-        out_mod.write_bytes(mod_hdr + mod_payload)
+
+        # Pack CPU3 Stage-2 (s5netd) + companion LKM (s5_sae.ko) into trailing S5BD bundle
+        from build_net_firmware import compile_s5netd, compile_s5_sae_ko  # noqa: E402
+        s5netd_bytes = compile_s5netd(args.arm_bin, build_dir / "s5netd")
+        s5_sae_bytes = compile_s5_sae_ko(args.arm_bin, build_dir / "s5_sae.ko")
+        s5bd_trailer = build_s5bd_trailer([
+            ("s5netd",    S5_BD_TYPE_C3_STAGE2, S5_BD_FLAG_ONDEMAND, 0x00010000, s5netd_bytes),
+            ("s5_sae.ko", S5_BD_TYPE_C3_ASSET,  S5_BD_FLAG_ONDEMAND, 0x00010000, s5_sae_bytes),
+        ])
+        s5_dk_bin = mod_hdr + mod_payload + s5bd_trailer
+        _require(
+            len(s5_dk_bin) <= S5_DK_DEVLINK_MAX_BYTES,
+            f"S5_DK.BIN ({len(s5_dk_bin):,} B) exceeds {S5_DK_DEVLINK_MAX_BYTES:,} B DevLink USB-C staging buffer (0x071C0000)!",
+        )
+        out_mod.write_bytes(s5_dk_bin)
+        print(
+            f"[PASS] Gate 3 [S5_DK.BIN unified bundle]: core={len(mod_hdr) + len(mod_payload):,} B "
+            f"+ S5BD={len(s5bd_trailer):,} B (s5netd={len(s5netd_bytes):,} B, s5_sae.ko={len(s5_sae_bytes):,} B) "
+            f"= {len(s5_dk_bin):,}/{S5_DK_DEVLINK_MAX_BYTES:,} B"
+        )
 
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)
         plugin_srcs = sorted((DEVKIT_ROOT / "plugins").glob("*.c"))
@@ -712,14 +806,32 @@ def main() -> None:
 
         mod_manifest = {
             "mod_file": str(out_mod),
-            "total_bytes": len(mod_hdr) + len(mod_payload),
+            "total_bytes": len(s5_dk_bin),
+            "core_bytes": len(mod_hdr) + len(mod_payload),
+            "bundle_bytes": len(s5bd_trailer),
+            "bundle_entries": [
+                {
+                    "name": "s5netd",
+                    "type": S5_BD_TYPE_C3_STAGE2,
+                    "flags": S5_BD_FLAG_ONDEMAND,
+                    "size_bytes": len(s5netd_bytes),
+                    "crc32": f"0x{zlib.crc32(s5netd_bytes) & 0xFFFFFFFF:08X}",
+                },
+                {
+                    "name": "s5_sae.ko",
+                    "type": S5_BD_TYPE_C3_ASSET,
+                    "flags": S5_BD_FLAG_ONDEMAND,
+                    "size_bytes": len(s5_sae_bytes),
+                    "crc32": f"0x{zlib.crc32(s5_sae_bytes) & 0xFFFFFFFF:08X}",
+                },
+            ],
             "payload_bytes": len(mod_payload),
             "bss_bytes": mod_bss,
             "mod_code_limit_bytes": MOD_CODE_LIMIT,
             "mod_code_free_bytes": MOD_CODE_LIMIT - (len(mod_payload) + mod_bss),
             "entry_addr": f"0x{mod_entry:08X}",
             "crc32": f"0x{mod_crc:08X}",
-            "sha256": hashlib.sha256(mod_hdr + mod_payload).hexdigest(),
+            "sha256": hashlib.sha256(s5_dk_bin).hexdigest(),
             "max_func_stack_bytes": mod_stk,
             "exported_symbols": {
                 k: f"0x{mod_syms[k]:08X}"
@@ -743,7 +855,7 @@ def main() -> None:
             ldr_payload, ldr_bss, ldr_syms, ldr_stk, _ = compile_and_link(
                 args.arm_bin, [DEVKIT_ROOT / "loader" / "s5_devkit_loader.c"],
                 syms_obj, gen_dir / "s5_loader.ld", build_dir, "s5_devkit_loader",
-                extra_ld=["-Wl,-u,ldr_phys_key_boot"],
+                extra_ld=["-Wl,-u,ldr_phys_key_boot", "-Wl,-u,ldr_ui_heartbeat_boot"],
                 allow_fpu=False,
             )
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
@@ -755,6 +867,7 @@ def main() -> None:
                 prog = bytearray((base_dec / "03_program.bin").read_bytes())
                 for va, exp, repl in [
                     (0x064759C6, make_bl(0x064759C6, 0x06643680), make_bl(0x064759C6, ldr_syms["ldr_soft_key_boot"])),
+                    (0x06475E62, make_bl(0x06475E62, 0x06832C1C), make_bl(0x06475E62, ldr_syms["ldr_ui_heartbeat_boot"])),
                     (0x06642F5C, make_bl(0x06642F5C, 0x066BFD22), make_bl(0x06642F5C, ldr_syms["ldr_phys_key_boot"])),
                 ]:
                     off = va - PROG_BASE_LOW

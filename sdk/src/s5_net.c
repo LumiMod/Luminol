@@ -1,7 +1,8 @@
 /* Lumix DC-S5 (MC801 V2.9) General-Purpose Cross-CPU Network Layer (RTOS Core)
  *
  * Ultra-lean (~2.5 KB .text, ~400 B .bss) transport over:
- *   - Control doorbell : Panasonic ICC Ch2 (0xC002 -> CPU3 /dev/icc2 via SGI14)
+ *   - Control doorbell : Panasonic ICC Ch3 (0xC003 -> CPU3 /dev/icc3 via SGI14;
+ *                        ICC Ch2 0xC002 is reserved for CPU3 Stage-1 s5ldr)
  *   - Data plane       : 384 KiB shared-memory dual ring + ZC pools @ 0x87A00000
  *
  * Strict Zero-Overhead Guarantee when disabled:
@@ -12,6 +13,8 @@
 #include "s5_bt_abi.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_heap_abi.h"
+#include "s5_cpu3.h"
 #include "s5_sdk.h"
 
 typedef struct {
@@ -57,15 +60,22 @@ typedef struct {
     uint8_t       fast_shutdown;
     uint8_t       bt_refcnt;
     uint8_t       no_daemon;
-    uint8_t       pad0;
+    uint8_t       cpu3_launched;
+    uint8_t       cpu3_seen_running;
+    uint8_t       pure_shm_compat;
+    uint32_t      launch_tick_ms;
+    void         *sae_stage_buf;
     volatile uint32_t poll_busy;
     S5TaskMutex   tx_lock;
+    S5TaskMutex   ctrl_lock;
     uint64_t      zc_rx_retained_mask;
     S5NetListener listeners[S5_NET_MAX_LISTENERS];
     S5NetConn     conns[S5_NET_MAX_CONNS];
     S5NetUdp      udps[S5_NET_MAX_UDP];
     S5BtListener  bt_listeners[S5_BT_MAX_LISTENERS];
     S5BtStatus    bt_status;
+    s5_net_wifi_scan_cb wifi_scan_cb;
+    void               *wifi_scan_ctx;
 } S5NetCoreState;
 
 #define S5_NET_ENABLE_RETRY_TICKS 100u /* ~1.0s between cold-boot ICC_ENABLE retries */
@@ -320,6 +330,8 @@ void s5_net_init(void) {
     /* Starts strictly DISABLED (0 overhead until explicitly enabled) */
     uint8_t *p = (uint8_t *)&s_net;
     for (uint32_t i = 0u; i < sizeof(s_net); ++i) p[i] = 0u;
+    s5_mutex_init(&s_net.tx_lock);
+    s5_mutex_init(&s_net.ctrl_lock);
     for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i)
         s_net.bt_listeners[i].owner_slot = -1;
 }
@@ -330,7 +342,42 @@ static int net_has_boot_marker(const volatile uint8_t *shm) {
     return (*(const volatile uint32_t *)(const volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) == S5_NET_BOOT_MARKER_MAGIC) ? 1 : 0;
 }
 
-int s5_net_set_enabled(int enable) {
+static void net_clear_sae_hdr(S5NetShmHdr *hdr) {
+    if (!hdr) return;
+    hdr->asset_sae_phys  = 0u;
+    hdr->asset_sae_size  = 0u;
+    hdr->asset_sae_crc32 = 0u;
+    net_dmb();
+}
+
+static void net_log_launch_err(const char *prefix, int lrc) {
+    S5_LOG_BLOCK({
+        char line[64];
+        uint32_t p = 0u;
+        s5_fmt_str(line, &p, sizeof(line), prefix);
+        if (lrc < 0) {
+            s5_fmt_str(line, &p, sizeof(line), "-");
+            s5_fmt_u32(line, &p, sizeof(line), (uint32_t)(0 - lrc));
+        } else {
+            s5_fmt_u32(line, &p, sizeof(line), (uint32_t)lrc);
+        }
+        s5_fmt_str(line, &p, sizeof(line), "\n");
+        s5_log_str(line);
+    });
+}
+
+static void net_free_sae_buf(void) {
+    void *buf = __sync_lock_test_and_set(&s_net.sae_stage_buf, (void *)0);
+    if (buf)
+        s5_heap_free(buf);
+}
+
+static void net_free_staged_assets(void) {
+    net_free_sae_buf();
+    s5_cpu3_release_stage2_buf();
+}
+
+static int net_set_enabled_locked(int enable) {
     int want = enable ? 1 : 0;
     if (want) {
         if (s_net.enable_refcnt < 255u) s_net.enable_refcnt++;
@@ -349,116 +396,246 @@ int s5_net_set_enabled(int enable) {
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
 
     if (want) {
+        int has_c3ldr  = s5_cpu3_is_loader_present();
         int has_marker = net_has_boot_marker(shm);
+
+        /* Strict v4 no-fallback guard: NEVER talk to legacy DEVKIT_NET s5netd on /dev/icc2
+         * when CPU3 Stage-1 s5ldr ("C3LD" @ 0x879FFFFC) is absent! */
+        if (!has_c3ldr && has_marker) {
+            if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+            s_net.no_daemon = 1u;
+            S5_LOG("[net] REFUSED: legacy DEVKIT_NET detected (flash s5ldr base)\n");
+            return S5_NET_ERR_NO_DAEMON;
+        }
+
         if (s_net.no_daemon) {
-            /* Once confirmed absent on plain DEVKIT_BASE, fast-refuse unless s5netd appeared */
+            /* Once confirmed absent on plain DEVKIT_BASE, fast-refuse unless s5ldr appeared */
             net_dmb();
-            if (!has_marker && hdr->linux_ready == 0u) {
+            if (!has_c3ldr && hdr->linux_ready == 0u) {
                 if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                 return S5_NET_ERR_NO_DAEMON;
             }
             s_net.no_daemon = 0u;
         }
+
+        int pure_shm_compat = 0;
 #ifndef S5_HOST_TEST
+        /* Sample live 1 ms clock once cleanly when s5ldr is absent:
+         *   - t1 != t0 && t0 >= 8000ms -> refuse immediately (plain DEVKIT_BASE)
+         *   - t1 != t0 && t0 <  8000ms -> early cold boot (let s5_net_poll() hot-load once C3LD appears)
+         *   - t1 == t0                 -> frozen clock (L2 QEMU -M none pure-SHM compatibility) */
+        if (!has_c3ldr) {
+            uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+            (void)s5_fw_rtos_dly_tsk(20u);
+            uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+            int clock_advancing = (t1 != t0) ? 1 : 0;
+            has_c3ldr = s5_cpu3_is_loader_present();
+            if (!has_c3ldr) {
+                if (clock_advancing && t0 >= 8000u) {
+                    if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                    s_net.no_daemon = 1u;
+                    S5_LOG("[net] REFUSED: CPU3 s5ldr absent (flash s5ldr base)\n");
+                    return S5_NET_ERR_NO_DAEMON;
+                }
+                if (!clock_advancing)
+                    pure_shm_compat = 1;
+            }
+        }
+
         /* Never zero active SHM while CPU3 is still tearing down a previous session.
-         * However, across dram_sleep (auto-sleep) DRAM can retain stale linux_ready=1
-         * with frozen linux_ticks after CPU3 suspended/restarted; recover cleanly after
-         * the 2s wait if rtos_enabled==0, linux_ticks never moved, and stock netmw is off. */
+         * If s5ldr guarantees no Stage-2 process is alive (status != RUNNING), clear stale
+         * linux_ready immediately instead of stalling 2s / returning BUSY. */
         net_dmb();
         if (hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready != 0u) {
-            uint32_t ticks0 = hdr->linux_ticks;
-            int stale_sleep_candidate = (hdr->rtos_enabled == 0u &&
-                                         s_net.mt6630_hw_on == 0u &&
-                                         *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) ? 1 : 0;
-            uint32_t max_w = stale_sleep_candidate ? 4u : 100u; /* 80 ms if frozen after dram_sleep, else 2000 ms */
-            for (uint32_t w = 0u; w < max_w && hdr->linux_ready != 0u; ++w) {
+            if (has_c3ldr && s5_cpu3_get_status() != S5_C3_ST_RUNNING) {
+                S5_LOG("[net] clearing stale linux_ready (s5ldr not RUNNING)\n");
+                hdr->linux_ready = 0u;
+                net_dmb();
+            } else {
+                uint32_t ticks0 = hdr->linux_ticks;
+                int stale_sleep_candidate = (hdr->rtos_enabled == 0u &&
+                                             s_net.mt6630_hw_on == 0u &&
+                                             *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) ? 1 : 0;
+                uint32_t max_w = stale_sleep_candidate ? 4u : 100u; /* 80 ms if frozen after dram_sleep, else 2000 ms */
+                for (uint32_t w = 0u; w < max_w && hdr->linux_ready != 0u; ++w) {
+                    if (has_c3ldr && s5_cpu3_get_status() != S5_C3_ST_RUNNING) {
+                        hdr->linux_ready = 0u;
+                        net_dmb();
+                        break;
+                    }
+                    (void)s5_fw_rtos_dly_tsk(20u);
+                    net_dmb();
+                    if (stale_sleep_candidate && hdr->linux_ticks != ticks0) {
+                        /* CPU3 daemon is actively running teardown -> allow full 2s graceful drain */
+                        stale_sleep_candidate = 0;
+                        max_w = 100u;
+                    }
+                }
+                if (hdr->linux_ready != 0u) {
+                    if (hdr->rtos_enabled == 0u && hdr->linux_ticks == ticks0 &&
+                        s_net.mt6630_hw_on == 0u &&
+                        *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
+                        S5_LOG("[net] recovering stale linux_ready after sleep\n");
+                        hdr->linux_ready = 0u;
+                        net_dmb();
+                    } else {
+                        if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                        S5_LOG("[net] enable busy: CPU3 still tearing down\n");
+                        return S5_NET_ERR_BUSY;
+                    }
+                }
+            }
+        }
+        /* If s5ldr is still reaping a prior exiting Stage-2 process (status == RUNNING
+         * while linux_ready == 0) — and it was NOT legitimately pre-launched by AUTOSTART —
+         * wait up to 800 ms for clean waitpid completion; if STILL RUNNING without
+         * linux_ready afterward, refuse with S5_NET_ERR_BUSY rather than zeroing live SHM! */
+        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING &&
+            !s5_cpu3_was_autostart_launched()) {
+            for (uint32_t w = 0u; w < 40u && s5_cpu3_get_status() == S5_C3_ST_RUNNING; ++w) {
                 (void)s5_fw_rtos_dly_tsk(20u);
                 net_dmb();
-                if (stale_sleep_candidate && hdr->linux_ticks != ticks0) {
-                    /* CPU3 daemon is actively running teardown -> allow full 2s graceful drain */
-                    stale_sleep_candidate = 0;
-                    max_w = 100u;
-                }
             }
-            if (hdr->linux_ready != 0u) {
-                if (hdr->rtos_enabled == 0u && hdr->linux_ticks == ticks0 &&
-                    s_net.mt6630_hw_on == 0u &&
-                    *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
-                    S5_LOG("[net] recovering stale linux_ready after sleep\n");
-                    hdr->linux_ready = 0u;
-                    net_dmb();
-                } else {
-                    if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
-                    S5_LOG("[net] enable busy: CPU3 still tearing down\n");
-                    return S5_NET_ERR_BUSY;
-                }
+            if (s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
+                if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                S5_LOG("[net] enable busy: s5ldr still RUNNING prior stage2\n");
+                return S5_NET_ERR_BUSY;
             }
+        }
+#else
+        if (!has_c3ldr && !s5_cpu3_host_has_state())
+            pure_shm_compat = 1;
+        if (has_c3ldr && hdr->magic == S5_NET_SHM_MAGIC && hdr->linux_ready != 0u &&
+            s5_cpu3_get_status() != S5_C3_ST_RUNNING) {
+            hdr->linux_ready = 0u;
+            net_dmb();
+        }
+        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING &&
+            !s5_cpu3_was_autostart_launched()) {
+            if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+            return S5_NET_ERR_BUSY;
         }
 #endif
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) s_net.listeners[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i)     s_net.conns[i].used = 0u;
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i)       s_net.udps[i].used = 0u;
-        s_net.bt_refcnt = 0u;
+        s_net.bt_refcnt         = 0u;
+        s_net.cpu3_launched     = 0u;
+        s_net.cpu3_seen_running = 0u;
+        s_net.pure_shm_compat   = (uint8_t)pure_shm_compat;
+
+        /* Stage optional s5_sae.ko companion LKM from S5BD bundle before publishing SHM.
+         * Never call s5_cpu3_release_stage2_buf() here: an AUTOSTART launch may be in-flight! */
+        uint32_t sae_phys = 0u, sae_size = 0u, sae_crc = 0u;
+        net_clear_sae_hdr(hdr);
+        net_free_sae_buf();
+        if (has_c3ldr) {
+            void *sae_buf = 0;
+            if (s5_cpu3_read_entry_dram("s5_sae.ko", S5_BD_TYPE_C3_ASSET,
+                                        &sae_phys, &sae_size, &sae_crc, &sae_buf) == S5_CPU3_OK) {
+                s_net.sae_stage_buf = sae_buf;
+            } else {
+                sae_phys = 0u;
+                sae_size = 0u;
+                sae_crc  = 0u;
+            }
+        }
 
 #ifndef S5_HOST_TEST
         /* Defensive D-Cache clean+invalidate on the cached low-VA alias (0x07A00000)
-         * before writing via the uncached high-VA alias (0x87A00000); preserve boot marker. */
+         * before writing via the uncached high-VA alias (0x87A00000). */
         s5_dcache_clean_inv(S5_NET_SHM_PHYS_ADDR - 0x80000000u, S5_NET_SHM_SIZE);
-        if (has_marker) {
-            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
-            net_dmb();
-        }
 #endif
 
         /* Initialize shared-memory control block cleanly; publish magic & enabled LAST */
         volatile uint8_t *hb = shm;
         for (uint32_t i = 0u; i < sizeof(S5NetShmHdr); ++i) hb[i] = 0u;
-        hdr->tx_cap       = S5_NET_TX_RING_CAP;
-        hdr->rx_cap       = S5_NET_RX_RING_CAP;
-        hdr->version      = S5_NET_SHM_VERSION;
+        hdr->tx_cap          = S5_NET_TX_RING_CAP;
+        hdr->rx_cap          = S5_NET_RX_RING_CAP;
+        hdr->version         = S5_NET_SHM_VERSION;
+        hdr->asset_sae_phys  = sae_phys;
+        hdr->asset_sae_size  = sae_size;
+        hdr->asset_sae_crc32 = sae_crc;
         net_dmb();
-        hdr->magic        = S5_NET_SHM_MAGIC;
-        hdr->rtos_enabled = 1u;
+        hdr->magic           = S5_NET_SHM_MAGIC;
+        hdr->rtos_enabled    = 1u;
         net_dmb();
 
-        s_net.enabled = 1u;
-        s_net.zc_tx_cursor = 0u;
+        if (has_c3ldr) {
+            int lrc = s5_cpu3_launch_stage2("s5netd");
+            if (lrc != S5_CPU3_OK) {
+                hdr->rtos_enabled = 0u;
+                net_clear_sae_hdr(hdr);
+                net_free_staged_assets();
+                if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                s_net.enabled = 0u;
+                net_log_launch_err("[net] REFUSED: CPU3 s5netd hotload failed lrc=", lrc);
+                return S5_NET_ERR_IO;
+            }
+            s_net.cpu3_launched     = 1u;
+            s_net.cpu3_seen_running = (s5_cpu3_get_status() == S5_C3_ST_RUNNING) ? 1u : 0u;
+            s_net.launch_tick_ms    = s5_sys_tick_ms();
+        }
+
+        s_net.enabled             = 1u;
+        s_net.zc_tx_cursor        = 0u;
         s_net.zc_rx_retained_mask = 0u;
-        s_net.enable_retry_ticks = 0u;
-        s_net.enable_retry_count = 0u;
-        s_net.last_linux_ready = 0u;
-        net_icc_kick(S5_NET_ICC_ENABLE);
+        s_net.enable_retry_ticks  = 0u;
+        s_net.enable_retry_count  = 0u;
+        s_net.last_linux_ready    = 0u;
+
+        /* Only kick 0xC003 ICC_ENABLE once s5netd is launched (or frozen-clock pure-SHM compat).
+         * During early cold boot before "C3LD" appears, defer kicking to s5_net_poll(). */
+        if (s_net.cpu3_launched || s_net.pure_shm_compat) {
+            net_icc_kick(S5_NET_ICC_ENABLE);
+        }
 #ifndef S5_HOST_TEST
-        /* Foolproof guard against plain DEVKIT_BASE (no CPU3 s5netd):
-         * On real RTOS hardware (verified by live 1 ms clock 0x08AB6394 advancing across dly_tsk),
-         * once camera uptime >= 8s (CPU3 Linux boot finished), wait briefly for s5netd to set
-         * linux_ready=1 (<50 ms on DEVKIT_NET). If absent, refuse immediately with S5_NET_ERR_NO_DAEMON
-         * so MT6630 is never powered on and UI toggles roll back cleanly! */
+        /* Wait on real RTOS hardware ONLY when s5netd was actually launched (has_c3ldr != 0);
+         * during early cold boot before "C3LD" appears, return immediately without stalling 600ms. */
         net_dmb();
-        if (hdr->linux_ready == 0u) {
+        if (has_c3ldr && hdr->linux_ready == 0u) {
             uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
             (void)s5_fw_rtos_dly_tsk(20u);
             uint32_t t1 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
             net_dmb();
-            if (hdr->linux_ready == 0u && t1 != t0 && t0 >= 8000u) {
-                uint32_t max_steps = has_marker ? 75u : 30u; /* 1500 ms if marker seen, else 600 ms */
-                for (uint32_t w = 1u; w < max_steps && hdr->linux_ready == 0u; ++w) {
-                    if (w == 15u) net_icc_kick(S5_NET_ICC_ENABLE);
+            if (hdr->linux_ready == 0u && t1 != t0) {
+                for (uint32_t w = 1u; w < 100u && hdr->linux_ready == 0u; ++w) {
+                    int32_t c3st = s5_cpu3_get_status();
+                    if (c3st == S5_C3_ST_RUNNING)
+                        s_net.cpu3_seen_running = 1u;
+                    if (c3st < 0) break;
+                    if (w == 15u || w == 50u) net_icc_kick(S5_NET_ICC_ENABLE);
                     (void)s5_fw_rtos_dly_tsk(20u);
                     net_dmb();
                 }
                 if (hdr->linux_ready == 0u) {
                     hdr->rtos_enabled = 0u;
-                    net_dmb();
-                    s_net.enabled = 0u;
+                    net_clear_sae_hdr(hdr);
+                    if (s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
+                        for (uint32_t rw = 0u; rw < 25u && s5_cpu3_get_status() == S5_C3_ST_RUNNING; ++rw)
+                            (void)s5_fw_rtos_dly_tsk(20u);
+                    }
+                    net_free_staged_assets();
+                    s_net.enabled           = 0u;
+                    s_net.cpu3_launched     = 0u;
+                    s_net.cpu3_seen_running = 0u;
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
-                    s_net.no_daemon = 1u;
-                    S5_LOG("[net] REFUSED: CPU3 s5netd absent (requires DEVKIT_NET base)\n");
-                    return S5_NET_ERR_NO_DAEMON;
+                    S5_LOG("[net] REFUSED: CPU3 s5netd failed to become ready\n");
+                    return S5_NET_ERR_IO;
                 }
             }
         }
 #endif
+        net_dmb();
+        if (hdr->linux_ready != 0u) {
+            if (s_net.cpu3_launched) {
+                if (s5_cpu3_get_status() == S5_C3_ST_RUNNING)
+                    s_net.cpu3_seen_running = 1u;
+                s5_cpu3_mark_healthy();
+            }
+            net_clear_sae_hdr(hdr);
+            net_free_staged_assets();
+        }
         S5_LOG("[net] enabled\n");
     } else {
         /* Set disabled BEFORE sending ICC_DISABLE / waiting so ui_hook_heartbeat
@@ -497,24 +674,58 @@ int s5_net_set_enabled(int enable) {
         s_net.bt_refcnt = 0u;
         uint8_t *bp = (uint8_t *)&s_net.bt_status;
         for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
-        uint32_t was_linux_ready = hdr->linux_ready;
+        uint32_t was_linux_ready   = hdr->linux_ready;
+        int      was_cpu3_launched = (s_net.cpu3_launched != 0u) ? 1 : 0;
         hdr->rtos_enabled = 0u;
-        net_dmb();
+        net_clear_sae_hdr(hdr);
         /* Only send ICC_DISABLE when Linux was actually active (avoid filling global
          * icc_localbuf[8] if s5netd was never running on a non-NET base). */
         if (was_linux_ready != 0u)
             net_icc_kick(S5_NET_ICC_DISABLE);
 #ifndef S5_HOST_TEST
         /* Always wait (bounded) for CPU3 s5netd to finish teardown and clear linux_ready
-         * before cutting MT6630 power rail or allowing a subsequent enable() to zero SHM! */
+         * before cutting MT6630 power rail or allowing a subsequent enable() to zero SHM!
+         * Break immediately if s5ldr reports s5netd already crashed/exited. */
         if (was_linux_ready != 0u) {
             uint32_t max_steps = s_net.fast_shutdown ? 25u : (s_net.mt6630_hw_on ? 150u : 25u);
             for (uint32_t w = 0u; w < max_steps; ++w) {
                 net_dmb();
                 if (hdr->linux_ready == 0u) break;
+                if (was_cpu3_launched && s5_cpu3_is_loader_present()) {
+                    int32_t c3st = s5_cpu3_get_status();
+                    if (c3st < 0 || (s_net.cpu3_seen_running && c3st == S5_C3_ST_IDLE)) {
+                        hdr->linux_ready = 0u;
+                        net_dmb();
+                        break;
+                    }
+                }
                 (void)s5_fw_rtos_dly_tsk(20u);
             }
         }
+        /* Wait for s5ldr to finish reading/reaping Stage-2 BEFORE freeing staged DRAM buffers! */
+        if (!s_net.fast_shutdown && s5_cpu3_is_loader_present()) {
+            if (was_cpu3_launched && !was_linux_ready && s5_cpu3_has_stage2_buf() &&
+                s5_cpu3_get_status() == S5_C3_ST_IDLE) {
+                for (uint32_t w = 0u; w < 10u && s5_cpu3_get_status() == S5_C3_ST_IDLE; ++w) {
+                    (void)s5_fw_rtos_dly_tsk(20u);
+                }
+            }
+            if (s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
+                for (uint32_t w = 0u; w < 25u && s5_cpu3_get_status() == S5_C3_ST_RUNNING; ++w) {
+                    (void)s5_fw_rtos_dly_tsk(20u);
+                }
+            }
+        }
+#endif
+        if (was_cpu3_launched) {
+            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+            net_dmb();
+        }
+        net_free_staged_assets();
+        s_net.cpu3_launched     = 0u;
+        s_net.cpu3_seen_running = 0u;
+        s_net.pure_shm_compat   = 0u;
+#ifndef S5_HOST_TEST
         /* CRITICAL (Issue #76): NEVER cut MT6630 power rail if CPU3 still reports linux_ready != 0!
          * Cutting power mid-SDIO/WMT teardown leaves CPU3 Linux stuck in D-state blocking power-off. */
         net_dmb();
@@ -533,24 +744,38 @@ int s5_net_set_enabled(int enable) {
     return S5_NET_OK;
 }
 
+int s5_net_set_enabled(int enable) {
+    s5_mutex_lock(&s_net.ctrl_lock);
+    int rc = net_set_enabled_locked(enable);
+    s5_mutex_unlock(&s_net.ctrl_lock);
+    return rc;
+}
+
 void s5_net_prepare_shutdown(void) {
     s_net.fast_shutdown = 1u;
 }
 
 void s5_net_shutdown(void) {
+    s5_mutex_lock(&s_net.ctrl_lock);
     s_net.enable_refcnt = 0u;
     s_net.fast_shutdown = 1u;
-    if (s_net.enabled) (void)s5_net_set_enabled(0);
+    if (s_net.enabled) (void)net_set_enabled_locked(0);
     s_net.fast_shutdown = 0u;
+    s5_mutex_unlock(&s_net.ctrl_lock);
 }
 
 /* Strictly pure-RAM non-blocking teardown for dram_sleep (0x0644F9BE):
- * ZERO dly_tsk(), ZERO ICC kick, ZERO PMIC SPI IPC (CPU3 & PMIC teardown already ran in
- * core_pre_power_off_flush() while RTOS/Linux were live). */
+ * ZERO mutex locks, ZERO dly_tsk(), ZERO ICC kick, ZERO PMIC SPI IPC (CPU3 & PMIC teardown
+ * already ran in core_pre_power_off_flush() while RTOS/Linux were live). */
 void s5_net_shutdown_poweroff(void) {
-    s_net.enable_refcnt = 0u;
-    s_net.enabled       = 0u;
-    s_net.fast_shutdown = 0u;
+    int clear_marker = (s_net.cpu3_launched || s5_cpu3_is_loader_present()) ? 1 : 0;
+    s_net.enable_refcnt     = 0u;
+    s_net.enabled           = 0u;
+    s_net.fast_shutdown     = 0u;
+    s_net.cpu3_launched     = 0u;
+    s_net.cpu3_seen_running = 0u;
+    s_net.pure_shm_compat   = 0u;
+    s_net.sae_stage_buf     = 0;
     net_dmb();
     for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
         s_net.listeners[i].used      = 0u;
@@ -583,9 +808,15 @@ void s5_net_shutdown_poweroff(void) {
     if (shm) {
         S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
         if (hdr->magic == S5_NET_SHM_MAGIC) {
-            hdr->rtos_enabled = 0u;
-            net_dmb();
+            hdr->rtos_enabled    = 0u;
+            hdr->asset_sae_phys  = 0u;
+            hdr->asset_sae_size  = 0u;
+            hdr->asset_sae_crc32 = 0u;
         }
+        if (clear_marker) {
+            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+        }
+        net_dmb();
     }
 }
 
@@ -619,6 +850,34 @@ int s5_net_get_status(S5NetStatus *out) {
         if (s_net.conns[i].used) active++;
     out->active_conns = active;
     return S5_NET_OK;
+}
+
+int s5_net_get_sta_info(S5NetStaInfo *out) {
+    if (!out) return S5_NET_ERR_INVAL;
+    uint8_t *p = (uint8_t *)out;
+    for (uint32_t i = 0u; i < sizeof(*out); ++i) p[i] = 0u;
+    if (!s_net.enabled) return s_net.no_daemon ? S5_NET_ERR_NO_DAEMON : S5_NET_OK;
+
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return S5_NET_ERR_IO;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    net_dmb();
+    out->sta_state     = hdr->sta_state;
+    out->sta_err       = hdr->sta_err;
+    out->sta_rssi      = hdr->sta_rssi;
+    out->sta_band      = hdr->sta_band;
+    out->sta_freq_mhz  = hdr->sta_freq_mhz;
+    out->sta_link_mbps = hdr->sta_link_mbps;
+    for (uint32_t i = 0u; i < sizeof(out->sta_ssid) - 1u; ++i) {
+        out->sta_ssid[i] = hdr->sta_ssid[i];
+        if (!hdr->sta_ssid[i]) break;
+    }
+    return S5_NET_OK;
+}
+
+void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx) {
+    s_net.wifi_scan_cb  = cb;
+    s_net.wifi_scan_ctx = ctx;
 }
 
 int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx) {
@@ -812,8 +1071,10 @@ uint16_t s5_net_udp_get_port(int32_t udp_id) {
 
 int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
-    if (!req || req->mode > S5_NET_WIFI_MODE_AP) return S5_NET_ERR_INVAL;
-    if (req->mode == S5_NET_WIFI_MODE_AP) {
+    if (!req || req->mode > S5_NET_WIFI_MODE_SCAN) return S5_NET_ERR_INVAL;
+    if (req->mode == S5_NET_WIFI_MODE_AP ||
+        req->mode == S5_NET_WIFI_MODE_STA ||
+        req->mode == S5_NET_WIFI_MODE_SCAN) {
 #ifndef S5_HOST_TEST
         /* Do not trample active stock Panasonic Wi-Fi/BT if stock netmw already holds MT6630 */
         if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u)
@@ -1249,6 +1510,48 @@ int s5_bt_adv_stop(void) {
     return net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &cfg, (uint16_t)sizeof(cfg));
 }
 
+static void net_notify_and_clear_slots(int8_t bt_err, int clear_bt_listeners) {
+    uint8_t *bp = (uint8_t *)&s_net.bt_status;
+    for (uint32_t i = 0u; i < sizeof(s_net.bt_status); ++i) bp[i] = 0u;
+    s_net.bt_status.last_err = bt_err;
+
+    for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
+        if (s_net.listeners[i].used) {
+            s5_net_event_cb cb = s_net.listeners[i].on_event;
+            void *ctx = s_net.listeners[i].ctx;
+            s_net.listeners[i].used = 0u;
+            s_net.listeners[i].on_accept = 0;
+            s_net.listeners[i].on_event = 0;
+            s_net.listeners[i].ctx = 0;
+            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        if (s_net.conns[i].used) {
+            s5_net_event_cb cb = s_net.conns[i].on_event;
+            void *ctx = s_net.conns[i].ctx;
+            s_net.conns[i].used = 0u;
+            s_net.conns[i].on_event = 0;
+            s_net.conns[i].ctx = 0;
+            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u);
+        }
+    }
+    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
+        s_net.udps[i].used = 0u;
+        s_net.udps[i].on_event = 0;
+        s_net.udps[i].ctx = 0;
+    }
+    bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
+    if (clear_bt_listeners) {
+        for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
+            s_net.bt_listeners[i].used       = 0u;
+            s_net.bt_listeners[i].owner_slot = -1;
+            s_net.bt_listeners[i].on_event   = 0;
+            s_net.bt_listeners[i].ctx        = 0;
+        }
+    }
+}
+
 int s5_net_poll(void) {
     /* Strict zero-overhead early exit when disabled */
     if (!s_net.enabled) return 0;
@@ -1261,70 +1564,163 @@ int s5_net_poll(void) {
     }
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
 
-    /* Cold-boot resilience (Issue #68/#76) + plain DEVKIT_BASE auto-fuse:
-     * Cap S5_NET_ICC_ENABLE retries strictly to S5_NET_ENABLE_RETRY_MAX (2 retries @ ~1s = 3 total
-     * packets << 8-slot global icc_localbuf). If CPU3 s5netd still hasn't responded after retries
-     * + 1 grace interval (and real uptime >= 10s), trip no_daemon fuse cleanly to 0-overhead OFF! */
+    /* Cold-boot handoff & bounded retry / crash recovery:
+     *   - Before "C3LD" appears: NEVER send premature 0xC003 ICC_ENABLE kicks.
+     *   - Once "C3LD" appears: stage s5_sae.ko & launch s5netd once (fail closed on error, 0 SD thrash).
+     *   - Once launched: cap retries, wait >= 3000 ms grace window (unless s5ldr status < 0).
+     *   - While linux_ready == 1: detect mid-session s5netd crash/exit via s5ldr status! */
     if (hdr->linux_ready == 0u) {
         s_net.last_linux_ready = 0u;
-        if (++s_net.enable_retry_ticks >= S5_NET_ENABLE_RETRY_TICKS) {
-            s_net.enable_retry_ticks = 0u;
-            if (s_net.enable_retry_count < S5_NET_ENABLE_RETRY_MAX) {
-                s_net.enable_retry_count++;
-                net_icc_kick(S5_NET_ICC_ENABLE);
+        if (!s_net.cpu3_launched && !s_net.pure_shm_compat) {
+            if (s5_cpu3_is_loader_present()) {
+                if (s5_mutex_trylock_bounded(&s_net.ctrl_lock, 0)) {
+                    if (!s_net.enabled || s_net.cpu3_launched) {
+                        int still_enabled = (s_net.enabled != 0u) ? 1 : 0;
+                        s5_mutex_unlock(&s_net.ctrl_lock);
+                        if (!still_enabled) {
+                            __sync_lock_release(&s_net.poll_busy);
+                            return 0;
+                        }
+                    } else {
+                        int launch_failed = 0;
+                        uint32_t sae_phys = 0u, sae_size = 0u, sae_crc = 0u;
+                        void *sae_buf = 0;
+                        net_clear_sae_hdr(hdr);
+                        net_free_sae_buf();
+                        if (s5_cpu3_read_entry_dram("s5_sae.ko", S5_BD_TYPE_C3_ASSET,
+                                                    &sae_phys, &sae_size, &sae_crc, &sae_buf) == S5_CPU3_OK) {
+                            s_net.sae_stage_buf  = sae_buf;
+                            hdr->asset_sae_phys  = sae_phys;
+                            hdr->asset_sae_size  = sae_size;
+                            hdr->asset_sae_crc32 = sae_crc;
+                            net_dmb();
+                        }
+                        int lrc = s5_cpu3_launch_stage2("s5netd");
+                        if (lrc == S5_CPU3_OK) {
+                            s_net.cpu3_launched      = 1u;
+                            s_net.cpu3_seen_running  = (s5_cpu3_get_status() == S5_C3_ST_RUNNING) ? 1u : 0u;
+                            s_net.enable_retry_ticks = 0u;
+                            s_net.enable_retry_count = 0u;
+                            s_net.launch_tick_ms     = s5_sys_tick_ms();
+                            net_icc_kick(S5_NET_ICC_ENABLE);
+                        } else {
+                            hdr->rtos_enabled = 0u;
+                            net_clear_sae_hdr(hdr);
+                            net_free_staged_assets();
+                            s_net.enabled             = 0u;
+                            s_net.enable_refcnt       = 0u;
+                            s_net.bt_refcnt           = 0u;
+                            s_net.cpu3_launched       = 0u;
+                            s_net.cpu3_seen_running   = 0u;
+                            s_net.last_linux_ready    = 0u;
+                            s_net.zc_rx_retained_mask = 0u;
+                            net_mt6630_hw_power_off();
+                            launch_failed = 1;
+                        }
+                        s5_mutex_unlock(&s_net.ctrl_lock);
+                        if (launch_failed) {
+                            net_log_launch_err("[net] cold-boot s5netd hotload failed lrc=", lrc);
+                            net_notify_and_clear_slots(S5_BT_ERR_NO_DAEMON, 1);
+                            __sync_lock_release(&s_net.poll_busy);
+                            return 0;
+                        }
+                    }
+                }
             } else {
-                int should_trip = 1;
+                /* Still waiting for "C3LD": do NOT kick 0xC003 or bump enable_retry_count */
 #ifndef S5_HOST_TEST
                 uint32_t t_now = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-                /* Require real live clock >= 10s so slow NET cold-boot & -M none QEMU never false-trip */
-                if (t_now < 10000u) should_trip = 0;
-#endif
-                if (should_trip) {
-                    s_net.no_daemon = 1u;
-                    s_net.enabled = 0u;
-                    s_net.enable_refcnt = 0u;
-                    s_net.bt_refcnt = 0u;
-                    s_net.last_linux_ready = 0u;
-                    hdr->rtos_enabled = 0u;
-                    net_dmb();
+                if (t_now >= 10000u) {
+                    s_net.no_daemon           = 1u;
+                    s_net.enabled             = 0u;
+                    s_net.enable_refcnt       = 0u;
+                    s_net.bt_refcnt           = 0u;
+                    s_net.cpu3_launched       = 0u;
+                    s_net.cpu3_seen_running   = 0u;
+                    s_net.last_linux_ready    = 0u;
+                    s_net.zc_rx_retained_mask = 0u;
+                    hdr->rtos_enabled         = 0u;
+                    net_clear_sae_hdr(hdr);
+                    net_free_staged_assets();
                     net_mt6630_hw_power_off();
-                    s_net.bt_status.enabled = 0u;
-                    s_net.bt_status.ready = 0u;
-                    s_net.bt_status.advertising = 0u;
-                    s_net.bt_status.scanning = 0u;
-                    s_net.bt_status.last_err = S5_BT_ERR_NO_DAEMON;
-                    S5_LOG("[net] auto-disabled: CPU3 s5netd absent (requires DEVKIT_NET)\n");
-                    /* Notify active listeners/conns & BT callbacks before clearing slots */
-                    for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
-                        if (s_net.listeners[i].used) {
-                            s5_net_event_cb cb = s_net.listeners[i].on_event;
-                            void *ctx = s_net.listeners[i].ctx;
-                            s_net.listeners[i].used = 0u;
-                            s_net.listeners[i].on_accept = 0;
-                            s_net.listeners[i].on_event = 0;
-                            s_net.listeners[i].ctx = 0;
-                            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u);
-                        }
-                    }
-                    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-                        if (s_net.conns[i].used) {
-                            s5_net_event_cb cb = s_net.conns[i].on_event;
-                            void *ctx = s_net.conns[i].ctx;
-                            s_net.conns[i].used = 0u;
-                            s_net.conns[i].on_event = 0;
-                            s_net.conns[i].ctx = 0;
-                            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u);
-                        }
-                    }
-                    for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
-                        s_net.udps[i].used = 0u;
-                        s_net.udps[i].on_event = 0;
-                        s_net.udps[i].ctx = 0;
-                    }
-                    bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
+                    S5_LOG("[net] auto-disabled: CPU3 s5ldr absent (requires DEVKIT_NET)\n");
+                    net_notify_and_clear_slots(S5_BT_ERR_NO_DAEMON, 1);
                     s5_ui_toast("CORE.net.need_base", 2600u);
                     __sync_lock_release(&s_net.poll_busy);
                     return 0;
+                }
+#endif
+            }
+        } else {
+            if (s_net.cpu3_launched && s5_cpu3_is_loader_present()) {
+                int32_t c3st = s5_cpu3_get_status();
+                if (c3st == S5_C3_ST_RUNNING) {
+                    s_net.cpu3_seen_running = 1u;
+                } else if (c3st < 0) {
+                    /* Stage-2 explicitly rejected/crashed during startup -> clean up immediately */
+                    hdr->rtos_enabled = 0u;
+                    net_clear_sae_hdr(hdr);
+                    *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+                    net_dmb();
+                    s_net.enabled             = 0u;
+                    s_net.enable_refcnt       = 0u;
+                    s_net.bt_refcnt           = 0u;
+                    s_net.cpu3_launched       = 0u;
+                    s_net.cpu3_seen_running   = 0u;
+                    s_net.last_linux_ready    = 0u;
+                    s_net.zc_rx_retained_mask = 0u;
+                    net_free_staged_assets();
+                    net_mt6630_hw_power_off();
+                    S5_LOG("[net] CPU3 s5netd crashed during startup; cleaned up\n");
+                    net_notify_and_clear_slots(S5_BT_ERR_NO_DAEMON, 1);
+                    __sync_lock_release(&s_net.poll_busy);
+                    return 0;
+                }
+            }
+            if (++s_net.enable_retry_ticks >= S5_NET_ENABLE_RETRY_TICKS) {
+                s_net.enable_retry_ticks = 0u;
+                if (s_net.enable_retry_count < S5_NET_ENABLE_RETRY_MAX) {
+                    s_net.enable_retry_count++;
+                    net_icc_kick(S5_NET_ICC_ENABLE);
+                } else {
+                    int should_trip = 1;
+#ifndef S5_HOST_TEST
+                    uint32_t t_now = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+                    if (s_net.cpu3_launched) {
+                        if (t_now == 0u || (t_now - s_net.launch_tick_ms) < 3000u)
+                            should_trip = 0;
+                    } else {
+                        /* Require real live clock >= 10s so slow NET cold-boot & -M none QEMU never false-trip */
+                        if (t_now < 10000u) should_trip = 0;
+                    }
+#endif
+                    if (should_trip) {
+                        int was_launched = (s_net.cpu3_launched != 0u) ? 1 : 0;
+                        if (!was_launched)
+                            s_net.no_daemon = 1u;
+                        s_net.enabled             = 0u;
+                        s_net.enable_refcnt       = 0u;
+                        s_net.bt_refcnt           = 0u;
+                        s_net.cpu3_launched       = 0u;
+                        s_net.cpu3_seen_running   = 0u;
+                        s_net.pure_shm_compat     = 0u;
+                        s_net.last_linux_ready    = 0u;
+                        s_net.zc_rx_retained_mask = 0u;
+                        hdr->rtos_enabled         = 0u;
+                        net_clear_sae_hdr(hdr);
+                        if (was_launched) {
+                            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+                            net_dmb();
+                        }
+                        net_free_staged_assets();
+                        net_mt6630_hw_power_off();
+                        S5_LOG("[net] auto-disabled: CPU3 s5netd absent (requires DEVKIT_NET)\n");
+                        net_notify_and_clear_slots(S5_BT_ERR_NO_DAEMON, 1);
+                        if (s_net.no_daemon)
+                            s5_ui_toast("CORE.net.need_base", 2600u);
+                        __sync_lock_release(&s_net.poll_busy);
+                        return 0;
+                    }
                 }
             }
         }
@@ -1332,8 +1728,45 @@ int s5_net_poll(void) {
         s_net.no_daemon = 0u;
         s_net.enable_retry_ticks = 0u;
         s_net.enable_retry_count = 0u;
+        if (s_net.cpu3_launched && s5_cpu3_is_loader_present()) {
+            int32_t c3st = s5_cpu3_get_status();
+            if (c3st == S5_C3_ST_RUNNING)
+                s_net.cpu3_seen_running = 1u;
+            if (c3st < 0 || (s_net.cpu3_seen_running && c3st == S5_C3_ST_IDLE)) {
+                /* s5netd crashed or exited unexpectedly mid-session: recover cleanly */
+                hdr->linux_ready  = 0u;
+                hdr->rtos_enabled = 0u;
+                hdr->wifi_up      = 0u;
+                net_clear_sae_hdr(hdr);
+                *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+                net_dmb();
+                s_net.enabled             = 0u;
+                s_net.enable_refcnt       = 0u;
+                s_net.bt_refcnt           = 0u;
+                s_net.cpu3_launched       = 0u;
+                s_net.cpu3_seen_running   = 0u;
+                s_net.pure_shm_compat     = 0u;
+                s_net.last_linux_ready    = 0u;
+                s_net.zc_rx_retained_mask = 0u;
+                net_free_staged_assets();
+                net_mt6630_hw_power_off();
+                S5_LOG("[net] CPU3 s5netd exited unexpectedly; cleaned up\n");
+                net_notify_and_clear_slots(0, 1);
+                __sync_lock_release(&s_net.poll_busy);
+                return 0;
+            }
+        }
+        if (s_net.sae_stage_buf || s5_cpu3_has_stage2_buf()) {
+            net_clear_sae_hdr(hdr);
+            net_free_staged_assets();
+        }
         if (s_net.last_linux_ready == 0u) {
             s_net.last_linux_ready = 1u;
+            if (s_net.cpu3_launched) {
+                s5_cpu3_mark_healthy();
+                net_clear_sae_hdr(hdr);
+                net_free_staged_assets();
+            }
             net_dmb();
             /* Kick once if setup frames (listen/BT/AP) were queued while linux_ready was 0 */
             if (hdr->tx_head != hdr->tx_tail)
@@ -1345,7 +1778,7 @@ int s5_net_poll(void) {
 
     int processed = 0;
     S5NetFrameHdr fh;
-    while (processed < 32 && s_net.enabled && net_rx_pop(&fh, rx_tmp)) {
+    while (processed < 128 && s_net.enabled && net_rx_pop(&fh, rx_tmp)) {
         processed++;
         if (fh.type == S5_NET_MSG_LISTEN_ACK) {
             int32_t lid = fh.handle;
@@ -1525,6 +1958,11 @@ int s5_net_poll(void) {
             bt_dispatch_event(S5_BT_EV_ADV_REPORT, rx_tmp, (uint32_t)sizeof(S5BtAdvReport));
         } else if (fh.type == S5_NET_MSG_BT_HCI_RX && fh.len > 0u) {
             bt_dispatch_event(S5_BT_EV_HCI_RX, rx_tmp, (uint32_t)fh.len);
+        } else if (fh.type == S5_NET_MSG_WIFI_SCAN_RES && fh.len >= sizeof(S5NetWifiScanResult)) {
+            if (s_net.wifi_scan_cb) {
+                s_net.wifi_scan_cb(s_net.wifi_scan_ctx,
+                                   (const S5NetWifiScanResult *)(const void *)rx_tmp);
+            }
         }
     }
     /* Deliver periodic tick ONLY to currently active TCP/UDP sockets (0 overhead when idle;
