@@ -306,6 +306,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  cam_set <param> <val>        - Set photo_style|lut_slot|va_lcd|va_hdmi|sys_freq\n"
         "  toast <msg>                  - Display golden toast banner on camera LCD\n"
         "  ui <open|close|status>       - Inspect or toggle Luminol Control Center UI\n"
+        "  bench <on|off|status>        - Start/stop Wi-Fi throughput benchmark server (:2224)\n"
         "  beep [0..27]                 - Play native camera sound ID (default 1)\n"
         "  kv_flush                     - Flush DevKit A/B KV store to SD card\n"
         " [Memory Inspection & Firewall-Guarded Live Patching]\n"
@@ -1180,6 +1181,45 @@ static void cmd_handle_ui(const S5CoreApi *api, SshServer *srv, const char *arg,
 }
 
 __attribute__((noinline))
+static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!api || !api->net_bench_set_enabled || !api->net_bench_is_enabled) {
+        ssh_send_chan_str(srv, "ERR bench control requires newer S5_DK.BIN\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    char sub[16];
+    const char *ap = arg;
+    if (!cmd_next_tok(&ap, sub, sizeof(sub)) || cmd_streq(sub, "status")) {
+        int on = api->net_bench_is_enabled();
+        ssh_send_chan_str(srv, on ? "bench: on (port 2224)\n" : "bench: off\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
+    if (cmd_streq(sub, "on") || cmd_streq(sub, "1")) {
+        int rc = api->net_bench_set_enabled(1);
+        if (rc == 0) {
+            ssh_send_chan_str(srv, "OK bench enabled (port 2224)\n", 0);
+            cmd_finish(srv, from_shell, 0u);
+        } else {
+            uint32_t p = 0u;
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR bench enable failed rc=");
+            if (rc < 0) { sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '-'); rc = -rc; }
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)rc);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 1);
+            cmd_finish(srv, from_shell, 1u);
+        }
+    } else if (cmd_streq(sub, "off") || cmd_streq(sub, "0")) {
+        (void)api->net_bench_set_enabled(0);
+        ssh_send_chan_str(srv, "OK bench disabled\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+    } else {
+        ssh_send_chan_str(srv, "ERR usage: bench <on|off|status>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+    }
+}
+
+__attribute__((noinline))
 static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
     char tok[16];
     const char *ap = arg;
@@ -1233,6 +1273,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "stat"))       { cmd_handle_stat(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "toast"))      { cmd_handle_toast(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "ui"))         { cmd_handle_ui(api, srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "bench"))      { cmd_handle_bench(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "kv_flush"))   {
         int rc = api->kv_flush();
         ssh_send_chan_str(srv, (rc == 0) ? "OK kv flushed\n" : "ERR kv_flush failed\n", rc != 0);

@@ -28,9 +28,12 @@ import time
 
 S5_BENCH_REQ_MAGIC = 0x4D423553  # "S5BM"
 S5_BENCH_RSP_MAGIC = 0x52423553  # "S5BR"
-MODE_RX = 1  # PC -> Camera
-MODE_TX = 2  # Camera -> PC
+MODE_RX = 1  # PC -> Camera (RTOS end-to-end)
+MODE_TX = 2  # Camera -> PC (RTOS end-to-end)
 MODE_PING = 3
+MODE_CPU3_RX = 11  # PC -> CPU3 Linux only (bypasses RTOS SHM/poll)
+MODE_CPU3_TX = 12  # CPU3 Linux -> PC only (bypasses RTOS SHM/poll)
+MODE_CPU3_PING = 13
 
 
 def parse_size(s: str) -> int:
@@ -78,10 +81,12 @@ def fmt_speed(nbytes: int, sec: float) -> str:
     return f"{mbs:6.2f} MiB/s ({mbps:6.1f} Mbps)"
 
 
-def run_ping(host: str, port: int, count: int, timeout: float) -> None:
+def run_ping(host: str, port: int, count: int, timeout: float, cpu3: bool = False) -> float:
     rtts: list[float] = []
+    mode = MODE_CPU3_PING if cpu3 else MODE_PING
+    tag = "[CPU3 RTT]" if cpu3 else "[RTT]     "
     with connect_cam(host, port, timeout) as s:
-        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_PING, 0, 0, count * 16)
+        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, mode, 0, 0, count * 16)
         s.sendall(hdr)
         for i in range(count):
             payload = struct.pack("<QQ", i, time.perf_counter_ns())
@@ -92,17 +97,24 @@ def run_ping(host: str, port: int, count: int, timeout: float) -> None:
             if echo != payload:
                 raise RuntimeError(f"Ping #{i} payload mismatch (got {len(echo)} B)")
             rtts.append((t1 - t0) * 1000.0)
+    avg = sum(rtts) / len(rtts)
     print(
-        f"[RTT]  {len(rtts)} probes: "
-        f"min={min(rtts):.2f} ms  avg={sum(rtts)/len(rtts):.2f} ms  max={max(rtts):.2f} ms"
+        f"{tag} {len(rtts)} probes: "
+        f"min={min(rtts):.2f} ms  avg={avg:.2f} ms  max={max(rtts):.2f} ms"
     )
+    return avg
 
 
-def run_upload(host: str, port: int, total_bytes: int, chunk_size: int, timeout: float) -> None:
-    """Measure PC -> Camera upload throughput (ZC RX sink on RTOS)."""
+def run_upload(host: str, port: int, total_bytes: int, chunk_size: int, timeout: float, cpu3: bool = False) -> float:
+    """Measure PC -> Camera upload throughput (RTOS ZC RX or pure CPU3 Linux sink)."""
     chunk = bytes((i & 0xFF) for i in range(chunk_size))
+    mode = MODE_CPU3_RX if cpu3 else MODE_RX
+    lbl = "PC->CPU3" if cpu3 else "PC->Cam"
+    up_tag = "[CPU3 UP]  " if cpu3 else "[UP]       "
+    cam_tag = "Camera CPU3   " if cpu3 else "Camera RTOS   "
+    pkt_lbl = "reads" if cpu3 else "ZC RX pkts"
     with connect_cam(host, port, timeout) as s:
-        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_RX, 0, 0, total_bytes)
+        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, mode, 0, 0, total_bytes)
         t0 = time.perf_counter()
         s.sendall(hdr)
 
@@ -116,7 +128,7 @@ def run_upload(host: str, port: int, total_bytes: int, chunk_size: int, timeout:
             if now - last_print >= 0.35 or sent == total_bytes:
                 pct = sent * 100.0 / total_bytes
                 sys.stdout.write(
-                    f"\r[PC->Cam] {pct:5.1f}%  {sent/(1024*1024):6.2f}/{total_bytes/(1024*1024):.2f} MiB  "
+                    f"\r[{lbl}] {pct:5.1f}%  {sent/(1024*1024):6.2f}/{total_bytes/(1024*1024):.2f} MiB  "
                     f"{fmt_speed(sent, now - t0)}"
                 )
                 sys.stdout.flush()
@@ -127,23 +139,27 @@ def run_upload(host: str, port: int, total_bytes: int, chunk_size: int, timeout:
         sys.stdout.write("\n")
 
     pc_dt = t1 - t0
-    print(f"[UP]   PC wall-clock : {fmt_speed(total_bytes, pc_dt)}  ({total_bytes:,} B in {pc_dt:.3f} s)")
+    print(f"{up_tag} PC wall-clock : {fmt_speed(total_bytes, pc_dt)}  ({total_bytes:,} B in {pc_dt:.3f} s)")
     if len(rsp) == 16:
         magic, cam_bytes, cam_ms, zc_pkts = struct.unpack("<IIII", rsp)
         if magic == S5_BENCH_RSP_MAGIC:
             cam_dt = max(cam_ms, 1) / 1000.0
             print(
-                f"[UP]   Camera RTOS   : {fmt_speed(cam_bytes, cam_dt)}  "
-                f"({cam_bytes:,} B in {cam_ms} ms, {zc_pkts:,} ZC RX pkts)"
+                f"{up_tag} {cam_tag}: {fmt_speed(cam_bytes, cam_dt)}  "
+                f"({cam_bytes:,} B in {cam_ms} ms, {zc_pkts:,} {pkt_lbl})"
             )
             if cam_bytes != total_bytes:
                 print(f"[WARN] Camera received {cam_bytes:,} B != {total_bytes:,} B sent")
+    return total_bytes / (1024.0 * 1024.0) / max(pc_dt, 1e-6)
 
 
-def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeout: float) -> None:
-    """Measure Camera -> PC download throughput (ZC TX blast from RTOS)."""
+def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeout: float, cpu3: bool = False) -> float:
+    """Measure Camera -> PC download throughput (RTOS SEND_PHYS/ZC TX or pure CPU3 Linux blast)."""
+    mode = MODE_CPU3_TX if cpu3 else MODE_TX
+    lbl = "CPU3->PC" if cpu3 else "Cam->PC"
+    dn_tag = "[CPU3 DOWN]" if cpu3 else "[DOWN]     "
     with connect_cam(host, port, timeout) as s:
-        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_TX, 0, 0, total_bytes)
+        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, mode, 0, 0, total_bytes)
         t0 = time.perf_counter()
         s.sendall(hdr)
 
@@ -158,7 +174,7 @@ def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeou
             if now - last_print >= 0.35 or got == total_bytes:
                 pct = got * 100.0 / total_bytes
                 sys.stdout.write(
-                    f"\r[Cam->PC] {pct:5.1f}%  {got/(1024*1024):6.2f}/{total_bytes/(1024*1024):.2f} MiB  "
+                    f"\r[{lbl}] {pct:5.1f}%  {got/(1024*1024):6.2f}/{total_bytes/(1024*1024):.2f} MiB  "
                     f"{fmt_speed(got, now - t0)}"
                 )
                 sys.stdout.flush()
@@ -167,9 +183,10 @@ def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeou
         sys.stdout.write("\n")
 
     dt = t1 - t0
-    print(f"[DOWN] PC wall-clock : {fmt_speed(got, dt)}  ({got:,} B in {dt:.3f} s)")
+    print(f"{dn_tag} PC wall-clock : {fmt_speed(got, dt)}  ({got:,} B in {dt:.3f} s)")
     if got != total_bytes:
         print(f"[WARN] Received {got:,} B < requested {total_bytes:,} B")
+    return got / (1024.0 * 1024.0) / max(dt, 1e-6)
 
 
 def main() -> int:
@@ -181,28 +198,77 @@ def main() -> int:
     ap.add_argument("--ping", type=int, default=10, help="Number of RTT ping probes (0 to skip, default: 10)")
     ap.add_argument("--download", action="store_true", help="Run Camera -> PC download benchmark only")
     ap.add_argument("--both", action="store_true", help="Run both PC -> Camera upload and Camera -> PC download")
+    ap.add_argument("--cpu3", action="store_true", help="Run pure CPU3 Linux benchmark (bypasses RTOS SHM/poll)")
+    ap.add_argument("--compare", action="store_true", help="Run both RTOS end-to-end and pure CPU3 Linux back-to-back")
     ap.add_argument("--repeat", type=int, default=1, help="Number of benchmark iterations (default: 1)")
     ap.add_argument("--timeout", type=float, default=30.0, help="Socket timeout in seconds (default: 30)")
+    ap.add_argument("--ssh-auto", action="store_true", help="Auto-start/stop camera bench server via SSH Wire v2.0 (:2222)")
+    ap.add_argument("--ssh-port", type=int, default=2222, help="SSH Wire v2.0 port for --ssh-auto (default: 2222)")
+    ap.add_argument("--ssh-pass", default="lumixs5", help="SSH Wire v2.0 password for --ssh-auto (default: lumixs5)")
     args = ap.parse_args()
 
     do_up = (not args.download) or args.both
     do_down = args.download or args.both
 
-    print(f"Luminol Wi-Fi Benchmark -> {args.host}:{args.port} (size={args.size/(1024*1024):.2f} MiB)")
+    ssh_started_bench = False
+    if args.ssh_auto:
+        try:
+            from s5_ssh_dev import S5WireClient  # type: ignore
+            with S5WireClient(args.host, args.ssh_port, args.ssh_pass, timeout=10.0) as cli:
+                rc_st, out_st, _ = cli.exec_cmd("bench status")
+                was_on = (rc_st == 0 and b"bench: on" in out_st)
+                if not was_on:
+                    rc_on, out_on, err_on = cli.exec_cmd("bench on")
+                    if rc_on != 0:
+                        msg = (err_on or out_on).decode("utf-8", errors="replace").strip()
+                        print(f"[ERROR] SSH 'bench on' failed: {msg}", file=sys.stderr)
+                        return 1
+                    ssh_started_bench = True
+                    time.sleep(0.25)
+        except Exception as exc:
+            print(f"[ERROR] --ssh-auto failed via {args.host}:{args.ssh_port}: {exc}", file=sys.stderr)
+            return 1
+
+    mode_str = "compare (RTOS + CPU3)" if args.compare else ("CPU3 Linux only" if args.cpu3 else "RTOS end-to-end")
+    print(f"Luminol Wi-Fi Benchmark -> {args.host}:{args.port} (size={args.size/(1024*1024):.2f} MiB, mode={mode_str})")
     try:
-        if args.ping > 0:
-            run_ping(args.host, args.port, args.ping, args.timeout)
-        for r in range(1, args.repeat + 1):
-            if args.repeat > 1:
-                print(f"--- Run {r}/{args.repeat} ---")
-            if do_up:
-                run_upload(args.host, args.port, args.size, args.chunk, args.timeout)
-            if do_down:
-                run_download(args.host, args.port, args.size, args.chunk, args.timeout)
+        phases = [False, True] if args.compare else [args.cpu3]
+        summary: dict[bool, dict[str, float]] = {}
+        for is_cpu3 in phases:
+            if args.compare:
+                print(f"\n=== {'Pure CPU3 Linux (no RTOS SHM)' if is_cpu3 else 'RTOS End-to-End (SHM + 60Hz poll)'} ===")
+            res: dict[str, float] = {}
+            if args.ping > 0:
+                res["rtt"] = run_ping(args.host, args.port, args.ping, args.timeout, cpu3=is_cpu3)
+            for r in range(1, args.repeat + 1):
+                if args.repeat > 1:
+                    print(f"--- Run {r}/{args.repeat} ---")
+                if do_up:
+                    res["up"] = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=is_cpu3)
+                if do_down:
+                    res["down"] = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=is_cpu3)
+            summary[is_cpu3] = res
+        if args.compare and False in summary and True in summary:
+            rt, c3 = summary[False], summary[True]
+            print("\n=== Summary (RTOS vs Pure CPU3 Linux) ===")
+            if "rtt" in rt and "rtt" in c3:
+                print(f"  RTT  : RTOS={rt['rtt']:.2f} ms   vs  CPU3={c3['rtt']:.2f} ms")
+            if "up" in rt and "up" in c3:
+                print(f"  UP   : RTOS={rt['up']:.2f} MiB/s vs  CPU3={c3['up']:.2f} MiB/s")
+            if "down" in rt and "down" in c3:
+                print(f"  DOWN : RTOS={rt['down']:.2f} MiB/s vs  CPU3={c3['down']:.2f} MiB/s")
     except OSError as exc:
         print(f"[ERROR] Connection failed to {args.host}:{args.port}: {exc}", file=sys.stderr)
-        print("        Ensure camera is connected to Wi-Fi and 'Network -> Benchmark -> Bench Server' is ON.", file=sys.stderr)
+        print("        Ensure camera is connected to Wi-Fi and 'Network -> Benchmark -> Bench Server' is ON (or pass --ssh-auto).", file=sys.stderr)
         return 1
+    finally:
+        if ssh_started_bench:
+            try:
+                from s5_ssh_dev import S5WireClient  # type: ignore
+                with S5WireClient(args.host, args.ssh_port, args.ssh_pass, timeout=5.0) as cli:
+                    cli.exec_cmd("bench off")
+            except Exception:
+                pass
     return 0
 
 

@@ -103,15 +103,17 @@ void *memcpy(void *dst, const void *src, unsigned int n) {
 static const S5CoreApi *s_api = 0;
 static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
 
-static int32_t   s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
-static int32_t   s_ssh_enable   = 1; /* Auto-listen when net layer enabled */
-static int32_t   s_ssh_port     = SSH_DEFAULT_PORT;
-static int32_t   s_listener_id  = -1;
-static uint8_t   s_net_held     = 0u; /* Tracks this plugin's refcount hold on s5_net */
-static uint8_t   s_srv_inited   = 0u;
-static uint8_t   s_custom_pass  = 0u;
-static char       s_cfg_pass[32];
-static SshServer *s_ssh_srv     = 0; /* Lazily allocated via Core s5_heap only when enabled (0 B when OFF!) */
+static int32_t       s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
+static int32_t       s_ssh_enable   = 1; /* Auto-listen when net layer / Wi-Fi is active */
+static int32_t       s_ssh_port     = SSH_DEFAULT_PORT;
+static int32_t       s_listener_id  = -1;
+static uint8_t       s_net_held     = 0u; /* Tracks this plugin's refcount hold on s5_net */
+static uint8_t       s_srv_inited   = 0u;
+static uint8_t       s_custom_pass  = 0u;
+static uint8_t       s_retry_left   = 0u; /* Bounded cold-boot retry budget when s_net_enable=1 */
+static S5SchedHandle s_sync_timer   = S5_SCHED_INVALID_HANDLE;
+static char          s_cfg_pass[32];
+static SshServer    *s_ssh_srv      = 0; /* Lazily allocated via Core s5_heap only when listening (0 B when OFF!) */
 
 /* ============================================================================
  * Helpers (Zero-libc, stack-bounded)
@@ -253,11 +255,16 @@ static void netssh_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *
     if (ev == S5_NET_EV_DATA) {
         if (s_ssh_srv) ssh_server_on_data(s_ssh_srv, cid, data, len);
     } else if (ev == S5_NET_EV_CLOSED) {
+        int was_sess = (s_ssh_srv && s_ssh_srv->sess.active && s_ssh_srv->sess.conn_id == cid) ? 1 : 0;
         if (s_ssh_srv) ssh_server_on_close(s_ssh_srv, cid);
-        if (s_net_enable && s_api && s_api->net_is_enabled && !s_api->net_is_enabled()) {
-            /* Core s5_net auto-fuse tripped on plain DEVKIT_BASE: cleanly revert local state */
+        if (!was_sess && cid == s_listener_id) {
+            /* Listener failed (e.g. LISTEN_ACK error) or torn down -> allow sync timer to re-bind */
+            s_listener_id = -1;
+        }
+        if (s_api && s_api->net_is_enabled && !s_api->net_is_enabled()) {
+            /* Core s5_net stopped (e.g. Wi-Fi turned off or auto-fuse tripped): cleanly revert local state */
             s5_ssh_bt_deinit(s_api);
-            s_net_enable  = 0;
+            if (s_net_held) s_net_enable = 0;
             s_net_held    = 0u;
             s_listener_id = -1;
         }
@@ -290,17 +297,7 @@ static void netssh_free_srv(void) {
     s_srv_inited = 0u;
 }
 
-static int netssh_apply_state(void) {
-    if (!s_net_enable) {
-        s5_ssh_debug_cleanup(s_api);
-        netssh_stop_listener();
-        netssh_free_srv(); /* Release ~16.6 KiB heap & reload A:\SSH.CFG cleanly on next enable */
-        if (s_net_held) {
-            s_net_held = 0u;
-            (void)s_api->net_set_enabled(0);
-        }
-        return S5_NET_OK;
-    }
+static int netssh_ensure_srv(void) {
     if (!s_ssh_srv) {
         if (!s_api || !s_api->heap_alloc)
             return -1;
@@ -319,6 +316,41 @@ static int netssh_apply_state(void) {
         ssh_server_init(s_ssh_srv, &be, s_cfg_pass);
         s_srv_inited = 1u;
     }
+    return 0;
+}
+
+static int netssh_apply_state(void) {
+    if (!s_net_enable) {
+        s_retry_left = 0u;
+        s5_ssh_bt_deinit(s_api);
+        if (s_net_held) {
+            /* Stop our listener before dropping our own s5_net hold so refcnt=0 tears down cleanly */
+            s5_ssh_debug_cleanup(s_api);
+            netssh_stop_listener();
+            netssh_free_srv();
+            s_net_held = 0u;
+            (void)s_api->net_set_enabled(0);
+        }
+        /* Passive Wi-Fi auto-attach: if Core Wi-Fi (or another plugin) already has s5_net UP
+         * and the user has Debug Server (s_ssh_enable) ON, bind port 2222 automatically without
+         * taking an extra s5_net refcount (0 overhead when Wi-Fi is OFF!). */
+        if (s_ssh_enable && s_api && s_api->net_is_enabled && s_api->net_is_enabled()) {
+            S5NetStatus st;
+            if (s_api->net_get_status(&st) == S5_NET_OK && st.linux_ready && st.wifi_up && st.ipv4_be != 0u) {
+                if (s_listener_id < 0 && netssh_ensure_srv() == 0) {
+                    s_listener_id = s_api->net_tcp_listen((uint16_t)s_ssh_port,
+                                                          netssh_on_accept, netssh_on_event, 0);
+                }
+            }
+        } else {
+            s5_ssh_debug_cleanup(s_api);
+            netssh_stop_listener();
+            netssh_free_srv();
+        }
+        return S5_NET_OK;
+    }
+    if (netssh_ensure_srv() != 0)
+        return -1;
     if (!s_net_held) {
         int nrc = s_api->net_set_enabled(1);
         if (nrc != S5_NET_OK) {
@@ -326,6 +358,7 @@ static int netssh_apply_state(void) {
             return nrc;
         }
         s_net_held = 1u;
+        s_retry_left = 0u;
     }
     if (s_net_held) {
         s5_ssh_bt_init(s_api);
@@ -339,6 +372,66 @@ static int netssh_apply_state(void) {
         netssh_stop_listener();
     }
     return S5_NET_OK;
+}
+
+static void netssh_sync_timer_cb(void *ctx, uint32_t elapsed_ms) {
+    (void)ctx;
+    (void)elapsed_ms;
+    if (!s_api || !s_api->net_is_enabled) return;
+
+    int net_up = s_api->net_is_enabled();
+    if (!net_up) {
+        /* Network bridge is OFF: release any passive listener/heap state cleanly */
+        if (s_listener_id >= 0 || s_ssh_srv != 0 || s_net_held) {
+            s5_ssh_debug_cleanup(s_api);
+            s5_ssh_bt_deinit(s_api);
+            if (s_ssh_srv && s_ssh_srv->sess.active) ssh_abort_session(s_ssh_srv);
+            s_listener_id = -1;
+            s_net_held    = 0u;
+            netssh_free_srv();
+            s_api->ui_invalidate();
+        }
+        if (s_net_enable && s_retry_left > 0u) {
+            s_retry_left--;
+            int rc = netssh_apply_state();
+            if (rc == S5_NET_ERR_NO_DAEMON) {
+                s_retry_left = 0u;
+                s_net_enable = 0;
+            }
+        }
+        return;
+    }
+
+    /* Network bridge is UP: auto-retry active hold or passively attach SSH when Wi-Fi is up */
+    if (s_net_enable) {
+        if (!s_net_held && s_retry_left > 0u) {
+            s_retry_left--;
+            int rc = netssh_apply_state();
+            if (rc == S5_NET_ERR_NO_DAEMON) {
+                s_retry_left = 0u;
+                s_net_enable = 0;
+            }
+            return;
+        }
+        if (s_net_held && s_ssh_enable && s_listener_id < 0 && netssh_ensure_srv() == 0) {
+            s_listener_id = s_api->net_tcp_listen((uint16_t)s_ssh_port,
+                                                  netssh_on_accept, netssh_on_event, 0);
+            if (s_listener_id >= 0) s_api->ui_invalidate();
+        }
+        return;
+    }
+
+    /* s_net_enable == 0: passively bind SSH as soon as Wi-Fi connects (when s_ssh_enable == 1) */
+    if (s_ssh_enable && s_listener_id < 0) {
+        S5NetStatus st;
+        if (s_api->net_get_status(&st) == S5_NET_OK && st.linux_ready && st.wifi_up && st.ipv4_be != 0u) {
+            if (netssh_ensure_srv() == 0) {
+                s_listener_id = s_api->net_tcp_listen((uint16_t)s_ssh_port,
+                                                      netssh_on_accept, netssh_on_event, 0);
+                if (s_listener_id >= 0) s_api->ui_invalidate();
+            }
+        }
+    }
 }
 
 /* ============================================================================
@@ -409,7 +502,7 @@ static void    ui_set_port(void *ctx, int32_t v) {
     if (v > 9999) v = 9999;
     if (v != s_ssh_port) {
         s_ssh_port = v;
-        if (s_net_enable && s_ssh_enable) {
+        if (s_ssh_enable && (s_net_enable || s_listener_id >= 0)) {
             netssh_stop_listener();
             netssh_apply_state();
         }
@@ -429,6 +522,13 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
         return;
     }
     if (!s_net_enable) {
+        if (s_ssh_enable && s_listener_id >= 0 && st_rc == S5_NET_OK && st.linux_ready &&
+            st.wifi_up && st.ipv4_be != 0u) {
+            netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
+            netssh_append_str(buf, &pos, cap, ":");
+            netssh_append_u32(buf, &pos, cap, (uint32_t)s_ssh_port);
+            return;
+        }
         if (s_api->net_is_enabled && s_api->net_is_enabled())
             netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.held"));
         else
@@ -492,6 +592,10 @@ static void ui_action_reboot(void *ctx) {
 
 static void netssh_deinit(void) {
     if (!s_api) return;
+    if (s_sync_timer != S5_SCHED_INVALID_HANDLE && s_api->sched_del_timer) {
+        (void)s_api->sched_del_timer(s_sync_timer);
+        s_sync_timer = S5_SCHED_INVALID_HANDLE;
+    }
     (void)cmd_undo_all_patches(s_api);
     s5_ssh_debug_cleanup(s_api);
     netssh_stop_listener();
@@ -576,8 +680,14 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
         (void)api->ui_register_item(tab, &it_reb);
     }
 
-    /* Strictly zero overhead on boot when s_net_enable == 0 (BT listener attached only when enabled)! */
-    if (s_net_enable) netssh_apply_state();
+    /* Strictly zero overhead on boot when s_net_enable == 0 (BT listener attached only when enabled);
+     * 500 ms sync timer passively attaches SSH once Core Wi-Fi connects (if s_ssh_enable == 1) and
+     * retries transient cold-boot failures when s_net_enable == 1. */
+    s_retry_left = s_net_enable ? 6u : 0u;
+    if (s_net_enable) (void)netssh_apply_state();
+    if (api->sched_add_timer) {
+        s_sync_timer = api->sched_add_timer(500u, netssh_sync_timer_cb, 0);
+    }
 
     api->trace_push('N');
     S5_API_LOG(api, "[netssh] init ok\n");
