@@ -59,8 +59,14 @@ RET_TRAP        = 0x0A003F00
 VA_ICC_WRITE    = 0x068DA728
 VA_HW_REBOOT    = 0x06878F74
 VA_WARM_FLAG    = 0x70029CF4
+VA_C3_STATUS    = 0x879FFFF8
+VA_C3_MARKER    = 0x879FFFFC
+C3_MAGIC        = 0x444C3343  # "C3LD"
+C3_ICC_CH       = 0xC002      # S5_C3_ICC_CH (/dev/icc2)
+NET_ICC_CH      = 0xC003      # S5_NET_ICC_CH_LINUX (/dev/icc3)
 VA_SHM          = 0x87A00000
 SHM_SIZE        = 0x00060000
+ASSET_SAE_OFF   = 324         # S5NetShmHdr.asset_sae_phys/size/crc32
 TX_RING_OFF     = 0x00002000
 TX_RING_CAP     = 56 * 1024
 RX_RING_OFF     = 0x00010000
@@ -317,6 +323,8 @@ def main() -> None:
             # Seed AON crash telemetry registers (0x7C0151F4 flags/DFSR, 0x7C015200 Fault PC)
             g.wmem(0x7C0151F4, struct.pack("<I", 0x00001234))
             g.wmem(0x7C015200, struct.pack("<I", 0x0655AA00))
+            # Seed CPU3 Stage-1 s5ldr ready state (0x879FFFF8=0 IDLE, 0x879FFFFC="C3LD")
+            g.wmem(VA_C3_STATUS, struct.pack("<iI", 0, C3_MAGIC))
             # Pre-fill 0x87A00000 SHM header with sentinel 0xA5 to prove 0 touches when disabled!
             g.wmem(VA_SHM, b"\xA5" * 256)
 
@@ -324,19 +332,73 @@ def main() -> None:
             h, _c, canvas = vq.make_hle(sd, vg)
 
             icc_ops: list[tuple[int, int, int]] = []
+            c3_boots: list[tuple[int, int, int]] = []
+            sae_verified: list[tuple[int, int, int]] = []
             reboot_hits = [0]
             mt6630_ops: list[tuple] = []
             g.wmem(0x0C11BC5C, struct.pack("<I", 0))
             g.wmem(0x7C30A610, struct.pack("<I", 0xFF))
             g.wmem(0x7C30AB44, struct.pack("<II", 0, 0))
 
+            def _phys_to_qemu_va(pa: int) -> int:
+                return (pa - 0x80000000) if (0x80000000 <= pa < 0xC0000000) else pa
+
+            def _is_safe_c3_dram(pa: int, sz: int) -> bool:
+                if sz == 0 or (pa & 3) != 0:
+                    return False
+                end = pa + sz
+                if end <= pa or end > 0x100000000:
+                    return False
+                return (
+                    (0x87A00000 <= pa and end <= 0x87EE7000)
+                    or (0x88A67000 <= pa and end <= 0xC0000000)
+                    or (0xC0000000 <= pa and end <= 0xFFFE0000)
+                )
+
+            def _check_staged_sae(g_in: vq.GDB) -> None:
+                sae_phys, sae_sz, sae_crc = struct.unpack("<III", g_in.rmem(VA_SHM + ASSET_SAE_OFF, 12))
+                if sae_sz == 0:
+                    return
+                assert _is_safe_c3_dram(sae_phys, sae_sz), f"Unsafe s5_sae.ko phys=0x{sae_phys:08X} sz={sae_sz}"
+                sae_raw = g_in.rmem(_phys_to_qemu_va(sae_phys), sae_sz)
+                assert sae_raw[:4] == b"\x7fELF", "Staged s5_sae.ko missing ELF magic!"
+                got_crc = zlib.crc32(sae_raw) & 0xFFFFFFFF
+                assert got_crc == sae_crc, f"Staged s5_sae.ko CRC32 mismatch: 0x{got_crc:08X} != 0x{sae_crc:08X}"
+                sae_verified.append((sae_phys, sae_sz, sae_crc))
+
             def hle_icc_write(g_in: vq.GDB) -> None:
                 ch = g_in.rreg(0)
                 buf_va = g_in.rreg(1)
                 blen = g_in.rreg(2)
                 raw = g_in.rmem(buf_va, min(blen, 32))
+                if ch == C3_ICC_CH:
+                    assert blen == 16, f"Expected 16B S5Cpu3BootMsg on 0xC002, got {blen}B"
+                    magic, phys_addr, size, crc32 = struct.unpack("<IIII", raw[:16])
+                    assert magic == C3_MAGIC, f"Bad S5Cpu3BootMsg magic 0x{magic:08X}"
+                    assert 52 <= size <= 2 * 1024 * 1024 and _is_safe_c3_dram(phys_addr, size), (
+                        f"S5Cpu3BootMsg unsafe DRAM range: phys=0x{phys_addr:08X} size={size}"
+                    )
+                    elf_raw = g_in.rmem(_phys_to_qemu_va(phys_addr), size)
+                    assert elf_raw[:4] == b"\x7fELF" and elf_raw[4:6] == b"\x01\x01", "CPU3 Stage-2 payload not ELF32 LE!"
+                    assert struct.unpack_from("<HH", elf_raw, 16) == (2, 40), "CPU3 Stage-2 not ET_EXEC EM_ARM!"
+                    assert struct.unpack_from("<I", elf_raw, 36)[0] == 0x05000200, "CPU3 Stage-2 bad ARM e_flags!"
+                    got_crc = zlib.crc32(elf_raw) & 0xFFFFFFFF
+                    assert got_crc == crc32, f"CPU3 Stage-2 CRC32 mismatch: 0x{got_crc:08X} != 0x{crc32:08X}"
+                    g_in.wmem(VA_C3_STATUS, struct.pack("<i", 1))  # S5_C3_ST_RUNNING
+                    c3_boots.append((phys_addr, size, crc32))
+                    _check_staged_sae(g_in)
+                    g_in.wreg(0, blen)
+                    return
+                assert ch == NET_ICC_CH, f"Unexpected ICC channel 0x{ch:04X} (expected 0xC002 or 0xC003)"
+                magic = struct.unpack_from("<I", raw, 0)[0] if len(raw) >= 4 else 0
                 op = struct.unpack_from("<I", raw, 4)[0] if len(raw) >= 8 else 0
                 icc_ops.append((ch, op, blen))
+                if magic == SHM_MAGIC and op == ICC_ENABLE and not sae_verified:
+                    _check_staged_sae(g_in)
+                elif magic == SHM_MAGIC and op == ICC_DISABLE:
+                    # Simulate s5netd graceful exit -> s5ldr reaps child & resets status to IDLE (0)
+                    g_in.wmem(VA_SHM + 12, struct.pack("<I", 0))
+                    g_in.wmem(VA_C3_STATUS, struct.pack("<i", 0))
                 g_in.wreg(0, blen)
 
             def hle_hw_reboot(g_in: vq.GDB) -> None:
@@ -382,7 +444,7 @@ def main() -> None:
 
             for _ in range(10):
                 pump_tick()
-            assert len(icc_ops) == 0, f"Expected 0 ICC writes while disabled, got {icc_ops}"
+            assert len(icc_ops) == 0 and len(c3_boots) == 0, f"Expected 0 ICC writes while disabled, got icc={icc_ops} c3={c3_boots}"
             assert g.rmem(VA_SHM, 256) == b"\xA5" * 256, "SHM 0x87A00000 was touched while disabled!"
 
             # Open Luminol UI -> render OFF screenshot
@@ -398,7 +460,12 @@ def main() -> None:
             # ------------------------------------------------------------------
             key(0)      # release open guard
             key(K_SET)  # Row 0 ("网络层总开关") -> ON!
-            assert any(ch == 0xC002 and op == ICC_ENABLE for ch, op, _ in icc_ops), f"Missing ICC_ENABLE: {icc_ops}"
+            assert len(c3_boots) >= 1, f"Missing CPU3 Stage-2 launch doorbell on 0xC002: c3_boots={c3_boots}"
+            assert struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0] == 1, "Expected s5ldr status=1 (RUNNING) after 0xC002 boot!"
+            if not sae_verified:
+                _check_staged_sae(g)
+            assert len(sae_verified) >= 1, "Expected S5NetShmHdr.asset_sae_size > 0 & valid s5_sae.ko in DRAM!"
+            assert any(ch == NET_ICC_CH and op == ICC_ENABLE for ch, op, _ in icc_ops), f"Missing ICC_ENABLE on 0xC003: {icc_ops}"
 
             # Drain LISTEN_REQ(port=2222) from TX ring & simulate Linux s5netd online on 192.168.54.1
             tx_frames = shm_pop_tx(g)
@@ -687,7 +754,8 @@ def main() -> None:
             rc4, out4, err4 = run_ssh_with_qemu_bridge(g, pump_tick, ["reboot"], ssh_env, cid=2)
             assert rc4 == 0 and b"OK rebooting" in out4, f"reboot failed: rc={rc4} out={out4!r} err={err4!r}"
             assert reboot_hits[0] == 1, f"Expected s5_fw_hw_reboot (0x06878F74) hit once, got {reboot_hits[0]}"
-            assert any(ch == 0xC002 and op == ICC_DISABLE for ch, op, _ in icc_ops), "Missing S5_NET_ICC_DISABLE before reboot!"
+            assert any(ch == NET_ICC_CH and op == ICC_DISABLE for ch, op, _ in icc_ops), "Missing S5_NET_ICC_DISABLE on 0xC003 before reboot!"
+            assert struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0] == 0, "Expected s5ldr status=0 (IDLE) after s5netd exit!"
             assert g.rmem(VA_WARM_FLAG, 1) == b"\x00", "SRAM warm-boot flag 0x70029CF4 not cleared before cold reboot!"
             print("[PASS] QEMU Test 5 (Live Wire v2.0 -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
 

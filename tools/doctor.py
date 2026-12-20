@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import struct
@@ -45,6 +46,7 @@ S5_PLG_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000
+S5_DK_DEVLINK_MAX_BYTES = 256 * 1024
 MOD_CODE_WARN_FREE = 16384
 PLUGIN_BSS_WARN_BYTES = 64 * 1024
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
@@ -67,8 +69,18 @@ def _check_env(qemu_override: Path | None) -> list[dict]:
     def add(name: str, status: str, detail: str) -> None:
         results.append({"name": name, "status": status, "detail": detail})
 
-    # 1. ARM toolchain
+    # 1. ARM toolchain (PATH or build_devkit.find_default_arm_bin() fallback)
     arm_gcc = shutil.which("arm-none-eabi-gcc")
+    if not arm_gcc:
+        try:
+            from build_devkit import find_default_arm_bin
+            arm_bin = find_default_arm_bin()
+            if arm_bin is not None:
+                cand = arm_bin / ("arm-none-eabi-gcc.exe" if os.name == "nt" else "arm-none-eabi-gcc")
+                if cand.is_file():
+                    arm_gcc = str(cand)
+        except Exception:
+            pass
     if arm_gcc:
         ver = _cmd_line([arm_gcc, "--version"]) or arm_gcc
         add("env.arm_toolchain", "PASS", ver)
@@ -157,7 +169,7 @@ def _check_artifacts() -> list[dict]:
     else:
         add("artifacts.devkit_base", "SKIP", "out/S5___V29_DEVKIT_NET.bin not built yet")
 
-    # 3. Stage-2 Core S5_DK.BIN + MOD_CODE headroom
+    # 3. Stage-2 Core S5_DK.BIN (+ optional S5BD CPU3 trailer) & MOD_CODE headroom
     mod_path = DEVKIT_ROOT / "out" / "S5_DK.BIN"
     if not mod_path.is_file():
         add("artifacts.s5_dk_bin", "SKIP", "out/S5_DK.BIN not built yet")
@@ -165,22 +177,73 @@ def _check_artifacts() -> list[dict]:
         raw = mod_path.read_bytes()
         if len(raw) < 32:
             add("artifacts.s5_dk_bin", "FAIL", f"truncated S5_DK.BIN ({len(raw)} B)")
+        elif len(raw) > S5_DK_DEVLINK_MAX_BYTES:
+            add(
+                "artifacts.s5_dk_bin",
+                "FAIL",
+                f"S5_DK.BIN file size {len(raw):,} B exceeds 256 KiB DevLink staging cap ({S5_DK_DEVLINK_MAX_BYTES:,} B)",
+            )
         else:
             magic, abi, load_va, _entry, pay_sz, bss_sz, crc, _flags = struct.unpack_from("<8I", raw, 0)
-            payload = raw[32:]
-            calc_crc = zlib.crc32(payload) & 0xFFFFFFFF
+            core_end = 32 + pay_sz
             used = pay_sz + bss_sz
             free = MOD_CODE_LIMIT - used
             if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:
                 add("artifacts.s5_dk_bin", "FAIL", f"bad header magic={magic:#x} abi={abi} load_va={load_va:#x}")
-            elif len(payload) != pay_sz or calc_crc != crc:
-                add("artifacts.s5_dk_bin", "FAIL", f"payload/CRC mismatch (len={len(payload)}/{pay_sz}, crc={calc_crc:#x}/{crc:#x})")
-            elif free < 0:
-                add("artifacts.s5_dk_bin", "FAIL", f"MOD_CODE overflow by {-free} B")
-            elif free < MOD_CODE_WARN_FREE:
-                add("artifacts.s5_dk_bin", "WARN", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B (tight headroom: {free:,} B free)")
+            elif len(raw) < core_end:
+                add("artifacts.s5_dk_bin", "FAIL", f"truncated payload (len={len(raw) - 32}/{pay_sz})")
             else:
-                add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free)")
+                payload = raw[32:core_end]
+                calc_crc = zlib.crc32(payload) & 0xFFFFFFFF
+                bd_err: str | None = None
+                bd_note = ""
+                if len(raw) > core_end:
+                    b_off = (core_end + 3) & ~3
+                    trailer = raw[b_off:]
+                    if len(trailer) < 24:
+                        bd_err = f"truncated S5BD trailer ({len(trailer)} B)"
+                    else:
+                        b_magic, b_ver, b_cnt, b_tot, b_hcrc, _r0, _r1 = struct.unpack_from("<IHHIIII", trailer, 0)
+                        dir_end = 24 + b_cnt * 36
+                        if b_magic != 0x44423553 or b_ver != 1 or not (1 <= b_cnt <= 8):
+                            bd_err = f"bad S5BD header magic={b_magic:#x} ver={b_ver} cnt={b_cnt}"
+                        elif b_tot != len(trailer) or dir_end > b_tot:
+                            bd_err = f"S5BD size mismatch (hdr={b_tot}, actual={len(trailer)})"
+                        else:
+                            zero_hdr = struct.pack("<IHHIIII", b_magic, b_ver, b_cnt, b_tot, 0, _r0, _r1)
+                            calc_hcrc = zlib.crc32(zero_hdr + trailer[24:dir_end]) & 0xFFFFFFFF
+                            if calc_hcrc != b_hcrc:
+                                bd_err = f"S5BD header CRC mismatch ({calc_hcrc:#x}/{b_hcrc:#x})"
+                            else:
+                                spans: list[tuple[int, int]] = []
+                                for ei in range(b_cnt):
+                                    ename_b, _et, _ef, eoff, esz, ecrc, _ev = struct.unpack_from("<16sHHIIII", trailer, 24 + ei * 36)
+                                    if ename_b[0] == 0 or ename_b[15] != 0:
+                                        bd_err = f"S5BD entry #{ei} name empty or not NUL-terminated"
+                                        break
+                                    ename = ename_b.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                                    if (eoff & 15) != 0 or eoff < dir_end or esz == 0 or eoff + esz > b_tot:
+                                        bd_err = f"S5BD entry '{ename}' bad bounds off={eoff} sz={esz}"
+                                        break
+                                    if any(not (eoff + esz <= s0 or eoff >= s1) for s0, s1 in spans):
+                                        bd_err = f"S5BD entry '{ename}' overlaps another entry"
+                                        break
+                                    spans.append((eoff, eoff + esz))
+                                    if (zlib.crc32(trailer[eoff:eoff + esz]) & 0xFFFFFFFF) != ecrc:
+                                        bd_err = f"S5BD entry '{ename}' CRC mismatch"
+                                        break
+                                if bd_err is None:
+                                    bd_note = f", S5BD={b_cnt} entries ({b_tot:,} B)"
+                if calc_crc != crc:
+                    add("artifacts.s5_dk_bin", "FAIL", f"payload CRC mismatch (crc={calc_crc:#x}/{crc:#x})")
+                elif bd_err is not None:
+                    add("artifacts.s5_dk_bin", "FAIL", bd_err)
+                elif free < 0:
+                    add("artifacts.s5_dk_bin", "FAIL", f"MOD_CODE overflow by {-free} B")
+                elif free < MOD_CODE_WARN_FREE:
+                    add("artifacts.s5_dk_bin", "WARN", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B (tight headroom: {free:,} B free){bd_note}")
+                else:
+                    add("artifacts.s5_dk_bin", "PASS", f"CRC={crc:#010x} OK, total={used:,}/{MOD_CODE_LIMIT:,} B ({free:,} B free){bd_note}")
 
     # 4. Built .s5p plugins + LIST.TXT consistency (case-insensitive for FAT32 .S5P)
     mods_dir = DEVKIT_ROOT / "out" / "mods"

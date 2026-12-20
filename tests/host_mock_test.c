@@ -10,6 +10,7 @@
 #include "s5_sdk.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
+#include "s5_wifi_ui.h"
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
@@ -315,8 +316,16 @@ void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { (void)d; (void)l;
 void     s5_fw_hw_reboot(void) {}
 static uint32_t v_icc_kicks = 0u;
 static uint32_t v_icc_last_op = 0u;
+static uint32_t v_c3_kicks = 0u;
+static S5Cpu3BootMsg v_c3_last_msg;
 int32_t  s5_fw_icc_write(uint16_t ch, const void *buf, uint32_t len, int32_t timeout) {
     (void)timeout;
+    if (ch == S5_C3_ICC_CH) {
+        assert(len == sizeof(S5Cpu3BootMsg));
+        memcpy(&v_c3_last_msg, buf, sizeof(v_c3_last_msg));
+        v_c3_kicks++;
+        return (int32_t)len;
+    }
     assert(ch == S5_NET_ICC_CH_LINUX);
     if (len >= sizeof(S5NetIccDoorbell)) {
         S5NetIccDoorbell db;
@@ -633,7 +642,7 @@ static void test_ui_framework(void) {
     S5UiRailView rv;
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* LIST -> L1 ("插件功能", no L2) */
     s5_ui_get_rail_view(&rv);
-    assert(rv.focus_zone == S5_UI_FOCUS_L1 && rv.l1_count == 2u && rv.has_l2 == 0u);
+    assert(rv.focus_zone == S5_UI_FOCUS_L1 && rv.l1_count == 3u && rv.has_l2 == 0u);
     assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);  /* L1 -> "全局设置" (has L2!) */
     s5_ui_get_rail_view(&rv);
     assert(rv.l1_sel == 1u && rv.has_l2 == 1u && rv.l2_count == 3u);
@@ -995,13 +1004,15 @@ static void test_net_and_stream_fs(void) {
     assert(memcmp(rbuf, "HELLO_NET", 9u) == 0);
 
     /* 2. s5_net strict zero-overhead disabled check */
+    s5_cpu3_host_reset();
     memset(s_mock_net_shm, 0xA5, sizeof(s_mock_net_shm));
     v_icc_kicks = 0u;
+    v_c3_kicks = 0u;
     s5_net_host_set_shm(s_mock_net_shm);
     s5_net_init();
     assert(s5_net_is_enabled() == 0);
     assert(s5_net_poll() == 0);
-    assert(v_icc_kicks == 0u);
+    assert(v_icc_kicks == 0u && v_c3_kicks == 0u);
     assert(s_mock_net_shm[0] == 0xA5u); /* SHM completely untouched when disabled! */
     assert(s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0) == S5_NET_ERR_DISABLED);
     assert(s5_net_udp_open(2223u, 0u, net_test_udp_cb, 0) == S5_NET_ERR_DISABLED);
@@ -1011,7 +1022,7 @@ static void test_net_and_stream_fs(void) {
     /* 2B. Issue #68/#76 regression: cap ICC_ENABLE retries when linux_ready == 0
      *     so a non-NET base NEVER exhausts cpu_iccdrv's 8-slot global icc_localbuf! */
     assert(s5_net_set_enabled(1) == S5_NET_OK);
-    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE && v_c3_kicks == 0u);
     S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u && hdr->linux_ready == 0u);
     for (int i = 0; i < 500; ++i) (void)s5_net_poll();
@@ -1023,15 +1034,15 @@ static void test_net_and_stream_fs(void) {
     /* Disabling while already auto-disabled must NOT push an orphaned ICC_DISABLE */
     assert(s5_net_set_enabled(0) == S5_NET_OK);
     assert(v_icc_kicks == 3u);
-    /* Subsequent enable attempts fast-refuse with 0 ICC kicks until s5netd is present */
+    /* Subsequent enable attempts fast-refuse with 0 ICC kicks until s5ldr is present */
     assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
     assert(v_icc_kicks == 3u);
 
-    /* 3. Simulate DEVKIT_NET boot marker -> Enable -> ICC ENABLE kick, listen -> TX frame */
-    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    /* 3. Pure SHM ring / TCP / UDP / BT / ZC / SEND_PHYS tests (reset clean state) */
+    s5_net_init();
     v_icc_kicks = 0u;
     assert(s5_net_set_enabled(1) == S5_NET_OK);
-    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE && v_c3_kicks == 0u);
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
     /* Queuing a frame before linux_ready == 1 must not kick ICC; transitioning 0->1 kicks once! */
     int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
@@ -1275,7 +1286,8 @@ static void test_net_and_stream_fs(void) {
     s5_net_shutdown();
     assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
 
-    /* 5. Plain DEVKIT_BASE foolproof guard: clearing boot marker + polling without s5netd re-trips fuse */
+    /* 5. Plain DEVKIT_BASE foolproof guard: polling without s5netd re-trips fuse;
+     *    legacy LXNT marker without C3LD MUST still be refused with 0 ICC kicks! */
     *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
     assert(s5_net_set_enabled(1) == S5_NET_OK);
     hdr->linux_ready = 0u;
@@ -1291,9 +1303,10 @@ static void test_net_and_stream_fs(void) {
     uint32_t kicks_locked = v_icc_kicks;
     assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
     assert(v_icc_kicks == kicks_locked);
+    /* Legacy DEVKIT_NET LXNT marker without C3LD MUST be refused (no fallback!) */
     *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
-    assert(s5_net_set_enabled(1) == S5_NET_OK);
-    s5_net_shutdown();
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_icc_kicks == kicks_locked && v_c3_kicks == 0u);
     *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
 }
 
@@ -4886,12 +4899,863 @@ static void test_i18n(void) {
     s5_var_osd_ready_flag_mock = 1u;
 }
 
+static int  s_osk_test_ok = -1;
+static char s_osk_test_out[64];
+
+static void test_osk_cb(void *ctx, int32_t ok, const char *text) {
+    (void)ctx;
+    s_osk_test_ok = ok;
+    snprintf(s_osk_test_out, sizeof(s_osk_test_out), "%s", text ? text : "");
+}
+
+static void mock_shm_push_rx_frame(uint8_t *shm, uint16_t type, int32_t handle,
+                                   const void *payload, uint16_t len) {
+    S5NetShmHdr *hdr = (S5NetShmHdr *)shm;
+    uint8_t *rx_buf = shm + S5_NET_RX_RING_OFF;
+    uint32_t cap = hdr->rx_cap;
+    S5NetFrameHdr fh = { type, len, handle };
+    uint32_t pos = hdr->rx_head;
+    for (uint32_t i = 0u; i < sizeof(fh); ++i) {
+        rx_buf[pos] = ((const uint8_t *)&fh)[i];
+        pos = (pos + 1u) % cap;
+    }
+    for (uint32_t i = 0u; i < len; ++i) {
+        rx_buf[pos] = ((const uint8_t *)payload)[i];
+        pos = (pos + 1u) % cap;
+    }
+    uint32_t pad = ((len + 3u) & ~3u) - len;
+    for (uint32_t i = 0u; i < pad; ++i) {
+        rx_buf[pos] = 0u;
+        pos = (pos + 1u) % cap;
+    }
+    hdr->rx_head = pos;
+}
+
+static int mock_shm_pop_tx_frame(uint8_t *shm, S5NetFrameHdr *out_fh, uint8_t *out_pay, uint32_t pay_cap) {
+    S5NetShmHdr *hdr = (S5NetShmHdr *)shm;
+    uint8_t *tx_buf = shm + S5_NET_TX_RING_OFF;
+    uint32_t cap = hdr->tx_cap;
+    if (hdr->tx_head == hdr->tx_tail) return 0;
+    uint32_t pos = hdr->tx_tail;
+    for (uint32_t i = 0u; i < sizeof(*out_fh); ++i) {
+        ((uint8_t *)out_fh)[i] = tx_buf[pos];
+        pos = (pos + 1u) % cap;
+    }
+    for (uint32_t i = 0u; i < out_fh->len; ++i) {
+        uint8_t b = tx_buf[pos];
+        if (out_pay && i < pay_cap) out_pay[i] = b;
+        pos = (pos + 1u) % cap;
+    }
+    uint32_t pad = ((out_fh->len + 3u) & ~3u) - out_fh->len;
+    pos = (pos + pad) % cap;
+    hdr->tx_tail = pos;
+    return 1;
+}
+
+static void test_wifi_ui_osk_and_bench(void) {
+    vsd_reset();
+    s5_cpu3_host_reset();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_net_init();
+    s5_kv_init(0u);
+    s5_ui_init();
+    s5_ui_finalize_boot();
+
+    /* 1. Virtual Keyboard (OSK): navigation, page cycling, backspace, min_len guard, confirm & cancel */
+    s_osk_test_ok = -1;
+    s_osk_test_out[0] = '\0';
+    S5UiOskSpec osk;
+    memset(&osk, 0, sizeof(osk));
+    osk.title = "CORE.net.enter_pass";
+    osk.initial_text = "pass";
+    osk.min_len = 6u;
+    osk.max_len = 16u;
+    osk.on_result = test_osk_cb;
+    assert(s5_ui_show_osk(&osk) == 0);
+    assert(s5_ui_is_osk_open() == 1);
+    assert(s5_ui_is_dialog_open() == 1);
+
+    /* Initial focus is row=1 col=0 ('q'). Press SET -> "passq" (len 5 < min_len 6) */
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);
+    /* Backspace via DELETE -> "pass" */
+    assert(s5_ui_handle_key(S5_UI_KEY_DELETE) == 1);
+    /* Switch page abc -> ABC via DISP, move UP to row 0 ('1'), type '1', '2' -> "pass12" */
+    assert(s5_ui_handle_key(S5_UI_KEY_DISP) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1); /* '1' */
+    /* Attempt confirm too early: move UP -> row 4, col 0 -> move RIGHT x4 to OK (col 4), press SET */
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* row 0 -> row 4, col 0 */
+    assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);  /* wrap col 0 -> col 4 (OK) */
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* len 5 < min_len 6 -> MUST stay open! */
+    assert(s5_ui_is_osk_open() == 1 && s_osk_test_ok == -1);
+    /* Move DOWN to row 0 (col 8 -> '9'), press SET -> "pass19" (len 6 == min_len 6) */
+    assert(s5_ui_handle_key(S5_UI_KEY_DOWN) == 1);
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);   /* '9' */
+    /* Confirm via row 4 col 4 */
+    assert(s5_ui_handle_key(S5_UI_KEY_UP) == 1);    /* row 0 -> row 4, col = 8/2 = 4 (OK) */
+    assert(s5_ui_handle_key(S5_UI_KEY_SET) == 1);
+    assert(s5_ui_is_osk_open() == 0 && s_osk_test_ok == 1);
+    assert(strcmp(s_osk_test_out, "pass19") == 0);
+
+    /* Cancel via Q_MENU */
+    s_osk_test_ok = -1;
+    assert(s5_ui_show_osk(&osk) == 0);
+    assert(s5_ui_handle_key(S5_UI_KEY_Q_MENU) == 1);
+    assert(s5_ui_is_osk_open() == 0 && s_osk_test_ok == 0);
+
+    /* 2. KV Wi-Fi Profile Persistence + Eviction + Reboot Reload */
+    assert(s5_wifi_ui_saved_count() == 0u);
+    assert(s5_wifi_ui_save_profile("Cafe_2G", "cafepass88", S5_NET_WIFI_SEC_WPA2) >= 0);
+    assert(s5_wifi_ui_save_profile("Home_5G", "homepass99", S5_NET_WIFI_SEC_WPA2) >= 0);
+    assert(s5_wifi_ui_saved_count() == 2u);
+    assert(s5_wifi_ui_set_auto_connect(1) == 0);
+    assert(s5_kv_flush() == S5_KV_OK);
+
+    /* Simulate reboot: re-init KV + UI -> profiles & auto_connect MUST survive! */
+    s5_ui_shutdown();
+    s5_net_shutdown();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    s5_kv_init(0u);
+    s5_ui_init();
+    s5_ui_finalize_boot();
+    assert(s5_wifi_ui_saved_count() == 2u);
+    assert(s5_wifi_ui_find_profile("Home_5G") >= 0);
+    assert(s5_wifi_ui_find_profile("Cafe_2G") >= 0);
+    assert(s5_wifi_ui_get_auto_connect() == 1);
+
+    /* 3. Deferred Boot Auto-Connect: waits 1500 ms -> SCAN -> prefers 5 GHz saved AP -> STA connect */
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    s5_wifi_ui_on_poll_tick(500u);
+    assert(s5_net_is_enabled() == 0); /* Still waiting for 1500 ms boot settle */
+    s5_wifi_ui_on_poll_tick(1100u);
+    assert(s5_net_is_enabled() == 1); /* Auto-connect activated s5_net! */
+    hdr->linux_ready = 1u;
+    s5_wifi_ui_on_poll_tick(50u);
+
+    S5NetFrameHdr fh;
+    uint8_t pay[256];
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_WIFI_CTRL && fh.len == sizeof(S5NetWifiCtrlReq));
+    S5NetWifiCtrlReq wreq;
+    memcpy(&wreq, pay, sizeof(wreq));
+    assert(wreq.mode == S5_NET_WIFI_MODE_SCAN);
+
+    /* Deliver scan results: Cafe_2G (-50 dBm 2.4G) vs Home_5G (-54 dBm 5G) -> Home_5G wins (+10 5G bonus)! */
+    S5NetWifiScanResult sres;
+    memset(&sres, 0, sizeof(sres));
+    sres.count = 3u;
+    strcpy(sres.entries[0].ssid, "Random_Strong"); sres.entries[0].rssi = -40; sres.entries[0].band = 5u;
+    strcpy(sres.entries[1].ssid, "Cafe_2G");       sres.entries[1].rssi = -50; sres.entries[1].band = 2u;
+    strcpy(sres.entries[2].ssid, "Home_5G");       sres.entries[2].rssi = -54; sres.entries[2].band = 5u;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_WIFI_SCAN_RES, 0, &sres, (uint16_t)sizeof(sres));
+    assert(s5_net_poll() > 0);
+
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_WIFI_CTRL && fh.len == sizeof(S5NetWifiCtrlReq));
+    memcpy(&wreq, pay, sizeof(wreq));
+    assert(wreq.mode == S5_NET_WIFI_MODE_STA);
+    assert(strcmp(wreq.ssid, "Home_5G") == 0);
+    assert(strcmp(wreq.psk, "homepass99") == 0);
+
+    /* Simulate STA connected telemetry */
+    hdr->sta_state = S5_NET_STA_CONNECTED;
+    hdr->sta_band  = 5u;
+    hdr->sta_rssi  = -52;
+    strcpy(hdr->sta_ssid, "Home_5G");
+    S5NetStaInfo si;
+    assert(s5_net_get_sta_info(&si) == S5_NET_OK);
+    assert(si.sta_state == S5_NET_STA_CONNECTED && si.sta_band == 5u && si.sta_rssi == -52);
+    assert(strcmp(si.sta_ssid, "Home_5G") == 0);
+
+    /* 4. Built-in Benchmark Server (port 2224): PC->Cam ZC RX & Cam->PC ZC TX */
+    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_LISTEN_REQ);
+    S5NetListenReq lreq;
+    memcpy(&lreq, pay, sizeof(lreq));
+    assert(lreq.port == S5_WIFI_BENCH_PORT);
+    int32_t bench_lid = fh.handle;
+
+    /* Accept connection cid=0 and send RX benchmark request (4096 B) + 2 x 2048 B ZC RX slots */
+    S5NetAcceptEv aev = { bench_lid, 0x0A01A8C0u, 51234u, 0u };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
+    S5WifiBenchReq breq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_RX, 0u, 0u, 4096u };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &breq, (uint16_t)sizeof(breq));
+    for (uint16_t sl = 0u; sl < 2u; ++sl) {
+        hdr->zc_rx_owner[sl] = S5_NET_ZC_INFLIGHT;
+        S5NetZcDesc zd = { sl, 2048u, S5_NET_ZC_PROTO_TCP, 0u, 0u, 0u, 0u };
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ZC_RX, 0, &zd, (uint16_t)sizeof(zd));
+    }
+    assert(s5_net_poll() > 0);
+    assert(hdr->zc_rx_owner[0] == S5_NET_ZC_FREE && hdr->zc_rx_owner[1] == S5_NET_ZC_FREE);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_SEND_DATA && fh.len == sizeof(S5WifiBenchResp));
+    S5WifiBenchResp brsp;
+    memcpy(&brsp, pay, sizeof(brsp));
+    assert(brsp.magic == S5_WIFI_BENCH_RSP_MAGIC && brsp.bytes_done == 4096u && brsp.zc_pkts == 2u);
+    assert(s5_wifi_ui_get_last_rx_kibs() > 0u);
+
+    /* TX benchmark request (4096 B Cam -> PC via ZC TX) */
+    S5WifiBenchReq treq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_TX, 0u, 0u, 4096u };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &treq, (uint16_t)sizeof(treq));
+    assert(s5_net_poll() > 0);
+    uint32_t tx_total = 0u;
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {
+        if (fh.type == S5_NET_MSG_ZC_TX && fh.len >= sizeof(S5NetZcDesc)) {
+            S5NetZcDesc zd;
+            memcpy(&zd, pay, sizeof(zd));
+            tx_total += zd.len;
+            hdr->zc_tx_owner[zd.slot_id] = S5_NET_ZC_FREE;
+        }
+    }
+    assert(tx_total == 4096u && s5_wifi_ui_get_last_tx_kibs() > 0u);
+
+    /* Delete profile & verify decoupled Wi-Fi switch state (switch ON stays ON with 0 saved APs) */
+    assert(s5_wifi_ui_delete_profile("Cafe_2G") == 0);
+    assert(s5_wifi_ui_delete_profile("Home_5G") == 0);
+    assert(s5_wifi_ui_saved_count() == 0u && s5_wifi_ui_find_profile("Cafe_2G") < 0);
+    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
+    assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
+    assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
+
+    /* Turn Wi-Fi switch ON with zero saved profiles: switch MUST stay ON before & after scan */
+    assert(s5_wifi_ui_set_enabled(1) == S5_NET_OK);
+    assert(s5_wifi_ui_is_enabled() == 1 && s5_net_is_enabled() == 1);
+    hdr->linux_ready = 1u;
+    s5_wifi_ui_on_poll_tick(50u);
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
+    memset(&sres, 0, sizeof(sres));
+    sres.count = 0u;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_WIFI_SCAN_RES, 0, &sres, (uint16_t)sizeof(sres));
+    assert(s5_net_poll() > 0);
+    s5_wifi_ui_on_poll_tick(50u);
+    assert(s5_wifi_ui_is_enabled() == 1 && s5_net_is_enabled() == 1); /* Switch stays ON even with 0 APs */
+    assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
+    assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
+
+    s5_ui_shutdown();
+    s5_net_shutdown();
+}
+
+static uint32_t build_test_s5bd(uint8_t *out, uint32_t cap,
+                                const uint8_t *e0_data, uint32_t e0_len, uint16_t e0_flags,
+                                const uint8_t *e1_data, uint32_t e1_len) {
+    uint16_t cnt = (e1_data && e1_len > 0u) ? 2u : 1u;
+    uint32_t dir_sz = (uint32_t)sizeof(S5BundleHeader) + (uint32_t)cnt * (uint32_t)sizeof(S5BundleEntry);
+    uint32_t off0 = (dir_sz + 15u) & ~15u;
+    uint32_t off1 = (off0 + e0_len + 15u) & ~15u;
+    uint32_t total = (cnt == 2u) ? (off1 + e1_len) : (off0 + e0_len);
+    assert(total <= cap);
+    memset(out, 0, total);
+
+    S5BundleHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic       = S5_BUNDLE_MAGIC;
+    hdr.version     = S5_BUNDLE_VERSION;
+    hdr.entry_count = cnt;
+    hdr.total_size  = total;
+    hdr.hdr_crc32   = 0u;
+
+    S5BundleEntry ent[2];
+    memset(ent, 0, sizeof(ent));
+    strncpy(ent[0].name, "s5netd", sizeof(ent[0].name) - 1u);
+    ent[0].type      = S5_BD_TYPE_C3_STAGE2;
+    ent[0].flags     = e0_flags;
+    ent[0].data_off  = off0;
+    ent[0].data_size = e0_len;
+    ent[0].crc32     = s5_crc32_fast(e0_data, e0_len);
+    ent[0].version   = 0x00010000u;
+
+    if (cnt == 2u) {
+        strncpy(ent[1].name, "s5_sae.ko", sizeof(ent[1].name) - 1u);
+        ent[1].type      = S5_BD_TYPE_C3_ASSET;
+        ent[1].flags     = S5_BD_FLAG_ONDEMAND;
+        ent[1].data_off  = off1;
+        ent[1].data_size = e1_len;
+        ent[1].crc32     = s5_crc32_fast(e1_data, e1_len);
+        ent[1].version   = 0x00010000u;
+    }
+
+    uint32_t hc = 0xFFFFFFFFu;
+    hc = s5_crc32_update(hc, (const uint8_t *)&hdr, (uint32_t)sizeof(hdr));
+    hc = s5_crc32_update(hc, (const uint8_t *)ent, (uint32_t)cnt * (uint32_t)sizeof(S5BundleEntry));
+    hdr.hdr_crc32 = ~hc;
+
+    memcpy(out, &hdr, sizeof(hdr));
+    memcpy(out + sizeof(hdr), ent, (uint32_t)cnt * (uint32_t)sizeof(S5BundleEntry));
+    memcpy(out + off0, e0_data, e0_len);
+    if (cnt == 2u)
+        memcpy(out + off1, e1_data, e1_len);
+    return total;
+}
+
+static void test_cpu3_bundle_and_hotload(void) {
+    assert(S5_C3_ICC_CH == 0xC002u);
+    assert(S5_NET_ICC_CH_LINUX == 0xC003u);
+
+    vsd_reset();
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_net_init();
+
+    uint8_t fake_s5netd[256];
+    uint8_t fake_sae[192];
+    for (uint32_t i = 0u; i < sizeof(fake_s5netd); ++i) fake_s5netd[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+    for (uint32_t i = 0u; i < sizeof(fake_sae); ++i)    fake_sae[i]    = (uint8_t)((i * 53u + 29u) & 0xFFu);
+    uint32_t crc_s5netd = s5_crc32_fast(fake_s5netd, (uint32_t)sizeof(fake_s5netd));
+    uint32_t crc_sae    = s5_crc32_fast(fake_sae, (uint32_t)sizeof(fake_sae));
+
+    uint8_t bundle[2048];
+    uint32_t bundle_sz = build_test_s5bd(bundle, (uint32_t)sizeof(bundle),
+                                         fake_s5netd, (uint32_t)sizeof(fake_s5netd), S5_BD_FLAG_ONDEMAND,
+                                         fake_sae, (uint32_t)sizeof(fake_sae));
+
+    /* Write synthetic A:\S5_DK.BIN = [S5DevKitHeader (32 B)][128 B Core payload][S5BD trailer] */
+    uint8_t dk_file[4096];
+    memset(dk_file, 0, sizeof(dk_file));
+    S5DevKitHeader dk_hdr;
+    memset(&dk_hdr, 0, sizeof(dk_hdr));
+    dk_hdr.magic        = S5_DK_HDR_MAGIC;
+    dk_hdr.abi_major    = S5_DK_ABI_MAJOR;
+    dk_hdr.load_addr    = S5_MOD_LOAD_ADDR;
+    dk_hdr.entry_addr   = S5_MOD_LOAD_ADDR | 1u;
+    dk_hdr.payload_size = 128u;
+    memcpy(dk_file, &dk_hdr, sizeof(dk_hdr));
+    uint32_t bundle_off = ((uint32_t)sizeof(S5DevKitHeader) + dk_hdr.payload_size + 3u) & ~3u;
+    memcpy(dk_file + bundle_off, bundle, bundle_sz);
+    assert(s5_file_write_all("A:\\S5_DK.BIN", dk_file, bundle_off + bundle_sz) == S5_OK);
+
+    S5BootstrapEnv env;
+    memset(&env, 0, sizeof(env));
+    env.magic       = S5_DK_ENV_MAGIC;
+    env.abi_major   = S5_DK_ABI_MAJOR;
+    env.abi_minor   = S5_DK_ABI_MINOR;
+    env.struct_size = (uint32_t)sizeof(env);
+    env.drive_idx   = 0u;
+    env.mod_size    = dk_hdr.payload_size;
+    s5_cpu3_init(&env);
+
+    /* Run deferred probe once -> no AUTOSTART entry, so 0 timers registered & 0 ICC writes */
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    (void)s5_sched_tick(10u);
+    S5SchedStats sstats;
+    s5_sched_get_stats(&sstats);
+    assert(sstats.active_timers == 0u && v_c3_kicks == 0u && v_icc_kicks == 0u);
+
+    /* 1. Valid S5BD trailer read from virtual SD A:\S5_DK.BIN + S5Cpu3BootMsg dispatch to 0xC002 */
+    volatile uint32_t c3_state[2] = { (uint32_t)S5_C3_ST_IDLE, S5_C3_MAGIC };
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_mock_phys(0x8FC01000u);
+    assert(s5_cpu3_is_loader_present() == 1);
+    assert(s5_cpu3_get_status() == S5_C3_ST_IDLE);
+
+    uint32_t pa = 0u, sz = 0u, crc = 0u;
+    void *alloc = 0;
+    assert(s5_cpu3_read_entry_dram("s5_sae.ko", S5_BD_TYPE_C3_ASSET, &pa, &sz, &crc, &alloc) == S5_CPU3_OK);
+    assert(pa == 0x8FC01000u && sz == sizeof(fake_sae) && crc == crc_sae && alloc != NULL);
+    assert(memcmp(alloc, fake_sae, sizeof(fake_sae)) == 0);
+    s5_heap_free(alloc);
+
+    /* Wrong expected_type must not match */
+    assert(s5_cpu3_read_entry_dram("s5_sae.ko", S5_BD_TYPE_C3_STAGE2, &pa, &sz, &crc, &alloc) == S5_CPU3_ERR_NOT_FOUND);
+
+    /* Launch Stage-2 s5netd -> verify 16B S5Cpu3BootMsg sent to 0xC002 */
+    memset(&v_c3_last_msg, 0, sizeof(v_c3_last_msg));
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK);
+    assert(v_c3_kicks == 1u);
+    assert(v_c3_last_msg.magic == S5_C3_MAGIC);
+    assert(v_c3_last_msg.phys_addr == 0x8FC01000u);
+    assert(v_c3_last_msg.size == sizeof(fake_s5netd));
+    assert(v_c3_last_msg.crc32 == crc_s5netd);
+    assert(s5_cpu3_has_stage2_buf() == 1);
+    s5_cpu3_release_stage2_buf();
+    assert(s5_cpu3_has_stage2_buf() == 0);
+
+    /* 2. Corrupted S5BundleHeader CRC & corrupted Entry payload CRC -> 0 doorbells sent */
+    uint8_t bad_bundle[2048];
+    memcpy(bad_bundle, bundle, bundle_sz);
+    bad_bundle[12] ^= 0x01u; /* flip bit in hdr_crc32 */
+    s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+    assert(v_c3_kicks == 1u);
+
+    memcpy(bad_bundle, bundle, bundle_sz);
+    S5BundleEntry *be0 = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+    bad_bundle[be0->data_off + 10u] ^= 0x80u; /* flip 1 bit in s5netd payload */
+    s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+    assert(v_c3_kicks == 1u);
+
+    /* 3. Out-of-bounds, overlapping, unaligned data_off, & bad phys -> rejected fail-closed */
+    /* 3a. Out-of-bounds data_off + data_size > total_size */
+    {
+        memcpy(bad_bundle, bundle, bundle_sz);
+        S5BundleHeader *bh = (S5BundleHeader *)bad_bundle;
+        S5BundleEntry  *be = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+        be[0].data_size = bh->total_size + 16u;
+        bh->hdr_crc32 = 0u;
+        uint32_t hc = s5_crc32_update(0xFFFFFFFFu, (const uint8_t *)bh, sizeof(*bh));
+        hc = s5_crc32_update(hc, (const uint8_t *)be, bh->entry_count * sizeof(*be));
+        bh->hdr_crc32 = ~hc;
+        s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+        assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+        assert(v_c3_kicks == 1u);
+    }
+    /* 3b. Overlapping entry 1 into entry 0 */
+    {
+        memcpy(bad_bundle, bundle, bundle_sz);
+        S5BundleHeader *bh = (S5BundleHeader *)bad_bundle;
+        S5BundleEntry  *be = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+        be[1].data_off = be[0].data_off + 16u; /* 16B aligned but overlaps entry 0! */
+        bh->hdr_crc32 = 0u;
+        uint32_t hc = s5_crc32_update(0xFFFFFFFFu, (const uint8_t *)bh, sizeof(*bh));
+        hc = s5_crc32_update(hc, (const uint8_t *)be, bh->entry_count * sizeof(*be));
+        bh->hdr_crc32 = ~hc;
+        s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+        assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+        assert(v_c3_kicks == 1u);
+    }
+    /* 3c. Unaligned data_off (not 16B aligned) */
+    {
+        memcpy(bad_bundle, bundle, bundle_sz);
+        S5BundleHeader *bh = (S5BundleHeader *)bad_bundle;
+        S5BundleEntry  *be = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+        be[0].data_off += 4u;
+        bh->hdr_crc32 = 0u;
+        uint32_t hc = s5_crc32_update(0xFFFFFFFFu, (const uint8_t *)bh, sizeof(*bh));
+        hc = s5_crc32_update(hc, (const uint8_t *)be, bh->entry_count * sizeof(*be));
+        bh->hdr_crc32 = ~hc;
+        s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+        assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+        assert(v_c3_kicks == 1u);
+    }
+    /* 3c2. Non-NUL-terminated entry name (name[15] != '\0') -> rejected fail-closed */
+    {
+        memcpy(bad_bundle, bundle, bundle_sz);
+        S5BundleHeader *bh = (S5BundleHeader *)bad_bundle;
+        S5BundleEntry  *be = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+        memset(be[0].name, 'A', sizeof(be[0].name));
+        bh->hdr_crc32 = 0u;
+        uint32_t hc = s5_crc32_update(0xFFFFFFFFu, (const uint8_t *)bh, sizeof(*bh));
+        hc = s5_crc32_update(hc, (const uint8_t *)be, bh->entry_count * sizeof(*be));
+        bh->hdr_crc32 = ~hc;
+        s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+        assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_BUNDLE);
+        assert(v_c3_kicks == 1u);
+    }
+    /* 3d. Forbidden phys range (e.g. Linux 47 MiB RAM 0x80200000 or MMIO 0x70000000) */
+    s5_cpu3_host_set_bundle(bundle, bundle_sz);
+    s5_cpu3_host_set_mock_phys(0x80200000u);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BAD_PHYS);
+    assert(v_c3_kicks == 1u);
+    s5_cpu3_host_set_mock_phys(0x8FC01000u);
+
+    /* 4. Missing "C3LD" marker (including legacy "LXNT" present without "C3LD")
+     *    -> MUST refuse with S5_NET_ERR_NO_DAEMON and 0 writes to 0xC002 or 0xC003! */
+    c3_state[1] = 0u;
+    assert(s5_cpu3_is_loader_present() == 0);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_NO_LOADER);
+    assert(v_c3_kicks == 1u);
+
+    s5_net_init();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    uint32_t prev_icc = v_icc_kicks;
+    uint32_t prev_c3  = v_c3_kicks;
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_NO_DAEMON);
+    assert(v_c3_kicks == prev_c3 && v_icc_kicks == prev_icc);
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+
+    /* 5. Consecutive crash circuit breaker (2 crashes -> 3rd launch refused with -5!) */
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = S5_C3_MAGIC;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(bundle, bundle_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC01000u);
+    v_c3_kicks = 0u;
+
+    /* Launch #1 -> crashes with -11 (SIGSEGV) */
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 1u);
+    c3_state[0] = (uint32_t)(-11);
+    /* Launch #2 -> observes failure #1 (< 2), retries -> crashes with -11 again */
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 2u);
+    c3_state[0] = (uint32_t)(-11);
+    /* Launch #3 -> observes failure #2 (>= 2) -> breaker tripped, 0 doorbells! */
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BREAKER && v_c3_kicks == 2u);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_ERR_BREAKER && v_c3_kicks == 2u);
+    /* Verify healthy RUNNING resets breaker cleanly */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 2u);
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 3u);
+    s5_cpu3_release_stage2_buf();
+
+    /* 6. End-to-end s5_net_set_enabled(1) with s5ldr active -> stages s5_sae.ko in SHM,
+     *    launches s5netd on 0xC002, enables on 0xC003, reclaims DRAM on linux_ready=1,
+     *    and disables cleanly on 0xC003! */
+    s5_heap_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = S5_C3_MAGIC;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_mock_phys(0x8FC02000u);
+    s5_cpu3_init(&env); /* Read from real virtual SD A:\S5_DK.BIN */
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    v_icc_last_op = 0u;
+
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
+    assert(hdr->asset_sae_phys == 0x8FC02000u && hdr->asset_sae_size == sizeof(fake_sae) && hdr->asset_sae_crc32 == crc_sae);
+    assert(v_c3_kicks == 1u && v_c3_last_msg.magic == S5_C3_MAGIC && v_c3_last_msg.size == sizeof(fake_s5netd));
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+
+    /* Both staged buffers (s5_sae.ko + s5netd) are held live in s5_heap until linux_ready=1 */
+    S5HeapStats hs;
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 2u);
+
+    /* Simulate s5netd coming online -> s5_net_poll() MUST reclaim BOTH temporary DRAM buffers! */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    hdr->linux_ready = 1u;
+    (void)s5_net_poll();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u && hs.used_bytes == 0u);
+    assert(s5_cpu3_has_stage2_buf() == 0);
+
+    /* Disable cleanly -> sends S5_NET_ICC_DISABLE on 0xC003, 0 extra 0xC002 writes */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(v_icc_last_op == S5_NET_ICC_DISABLE && v_c3_kicks == 1u);
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+
+    /* 7. S5_BD_FLAG_AUTOSTART deferred timer -> auto-launches as soon as C3LD appears */
+    uint8_t auto_bundle[2048];
+    uint32_t auto_sz = build_test_s5bd(auto_bundle, (uint32_t)sizeof(auto_bundle),
+                                       fake_s5netd, (uint32_t)sizeof(fake_s5netd), S5_BD_FLAG_AUTOSTART,
+                                       0, 0u);
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = 0u; /* CPU3 still booting */
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(auto_bundle, auto_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC03000u);
+    v_c3_kicks = 0u;
+    s5_cpu3_init(&env);
+    (void)s5_sched_tick(10u);  /* Runs probe job -> registers 50ms timer */
+    assert(v_c3_kicks == 0u);
+    (void)s5_sched_tick(70u);  /* Still booting -> 0 doorbells */
+    assert(v_c3_kicks == 0u);
+    c3_state[1] = S5_C3_MAGIC; /* CPU3 s5ldr ready! */
+    (void)s5_sched_tick(130u); /* Timer fires -> launches Stage-2 and unregisters itself! */
+    assert(v_c3_kicks == 1u && v_c3_last_msg.phys_addr == 0x8FC03000u);
+    s5_sched_get_stats(&sstats);
+    assert(sstats.active_timers == 0u);
+
+    s5_cpu3_shutdown();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+
+    /* 8. Cold-boot handoff: s5_net_set_enabled(1) before "C3LD" -> 0 premature 0xC003 kicks ->
+     *    "C3LD" appears -> s5_net_poll() stages s5_sae.ko, launches s5netd on 0xC002, resets
+     *    retry counter -> linux_ready=1 frees buffers, clears asset_sae_*, & resets breaker! */
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = S5_C3_MAGIC;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_mock_phys(0x8FC02000u);
+    s5_cpu3_init(&env);
+    /* Seed 1 prior crash (-11) and leave c3_state[0] = -11 across cold-boot launch so
+     * s5_cpu3_launch_stage2() genuinely observes -11 (consecutive_fail: 0 -> 1), clears
+     * stale -11 to IDLE BEFORE ringing 0xC002 (C1), and s5_cpu3_mark_healthy() resets 1 -> 0! */
+    v_c3_kicks = 0u;
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 1u);
+    c3_state[0] = (uint32_t)(-11);
+    s5_cpu3_release_stage2_buf();
+    /* Now simulate cold boot before "C3LD" appears (keeping stale -11 in c3_state[0]!) */
+    c3_state[1] = 0u;
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    v_icc_last_op = 0u;
+
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_c3_kicks == 0u && v_icc_kicks == 0u); /* ZERO premature 0xC003 kicks! */
+    for (int i = 0; i < 150; ++i) (void)s5_net_poll();
+    assert(s5_net_is_enabled() == 1 && v_c3_kicks == 0u && v_icc_kicks == 0u);
+
+    /* "C3LD" appears -> next s5_net_poll() stages s5_sae.ko, launches s5netd on 0xC002,
+     * clears stale -11 -> IDLE (C1), resets retry counter, and sends 1 S5_NET_ICC_ENABLE! */
+    c3_state[1] = S5_C3_MAGIC;
+    (void)s5_net_poll();
+    assert((int32_t)c3_state[0] == S5_C3_ST_IDLE); /* C1: stale -11 cleared before 0xC002! */
+    assert(v_c3_kicks == 1u && v_c3_last_msg.magic == S5_C3_MAGIC && v_c3_last_msg.size == sizeof(fake_s5netd));
+    assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+    assert(hdr->asset_sae_phys == 0x8FC02000u && hdr->asset_sae_size == sizeof(fake_sae) && hdr->asset_sae_crc32 == crc_sae);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 2u);
+    /* Polling again BEFORE CPU3 sets RUNNING must NOT falsely abort on stale -11! */
+    assert(s5_net_poll() == 0);
+    assert(s5_net_is_enabled() == 1 && s5_cpu3_has_stage2_buf() == 1);
+
+    /* Transition linux_ready 0->1 -> frees both buffers, clears asset_sae_*, resets breaker! */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    hdr->linux_ready = 1u;
+    (void)s5_net_poll();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u && hs.used_bytes == 0u);
+    assert(hdr->asset_sae_phys == 0u && hdr->asset_sae_size == 0u && hdr->asset_sae_crc32 == 0u);
+    assert(s5_cpu3_has_stage2_buf() == 0);
+    /* Verify breaker was reset (1 -> 0): 1 crash after healthy run must STILL allow relaunch
+     * (if mark_healthy() hadn't reset consecutive_fail, -11 would trip 1 -> 2 = BREAKER)! */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u); /* C1 */
+    c3_state[0] = (uint32_t)(-11);
+    assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 2u);
+    assert((int32_t)c3_state[0] == S5_C3_ST_IDLE);
+    s5_cpu3_release_stage2_buf();
+
+    /* 9. s5_net_poll() cold-boot launch failure with valid s5_sae.ko + corrupt s5netd payload:
+     *    proves s5_sae.ko allocates sae_stage_buf & populates hdr->asset_sae_* BEFORE s5netd
+     *    CRC failure triggers net_clear_sae_hdr + net_free_staged_assets (0 leaks, 0 thrash)! */
+    s5_heap_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = 0u;
+    s5_cpu3_host_set_state(c3_state);
+    memcpy(bad_bundle, bundle, bundle_sz);
+    {
+        /* Keep S5BD header & s5_sae.ko 100% valid; corrupt ONLY s5netd payload byte */
+        S5BundleEntry *be0_bad = (S5BundleEntry *)(bad_bundle + sizeof(S5BundleHeader));
+        bad_bundle[be0_bad->data_off + 8u] ^= 0xFFu;
+    }
+    s5_cpu3_host_set_bundle(bad_bundle, bundle_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC02000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_c3_kicks == 0u && v_icc_kicks == 0u);
+    c3_state[1] = S5_C3_MAGIC;
+    (void)s5_net_poll();
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+    assert(hdr->asset_sae_phys == 0u && hdr->asset_sae_size == 0u && hdr->asset_sae_crc32 == 0u);
+    assert(v_c3_kicks == 0u && v_icc_kicks == 0u);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u && hs.used_bytes == 0u);
+    /* Polling 50 more times must stay disabled with ZERO SD/ICC thrashing */
+    for (int i = 0; i < 50; ++i) assert(s5_net_poll() == 0);
+    assert(v_c3_kicks == 0u && v_icc_kicks == 0u);
+    /* Direct enable with C3LD present + valid s5_sae.ko + corrupt s5netd returns S5_NET_ERR_IO & frees sae_stage_buf */
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_IO);
+    assert(s5_net_is_enabled() == 0 && v_c3_kicks == 0u);
+    assert(hdr->asset_sae_phys == 0u && hdr->asset_sae_size == 0u && hdr->asset_sae_crc32 == 0u);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u && hs.used_bytes == 0u);
+
+    /* 10. Mid-session crash (status = -61 while linux_ready = 1):
+     *     s5_net_poll() clears linux_ready=0, clears LXNT, powers off MT6630,
+     *     notifies closed conns, and subsequent s5_net_set_enabled(1) succeeds! */
+    s5_heap_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = S5_C3_MAGIC;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_mock_phys(0x8FC02000u);
+    s5_cpu3_init(&env);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    hdr->linux_ready = 1u;
+    hdr->wifi_up = 1u;
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    (void)s5_net_poll();
+
+    /* Open an active TCP conn and turn on MT6630 via WIFI_CTRL */
+    s_net_test_closed = 0;
+    int crash_cid = s5_net_tcp_connect(0x0136A8C0u, 8080u, net_test_event, 0);
+    assert(crash_cid >= (int)S5_NET_OUTBOUND_BASE);
+    S5NetWifiCtrlReq scan_req;
+    memset(&scan_req, 0, sizeof(scan_req));
+    scan_req.mode = S5_NET_WIFI_MODE_SCAN;
+    assert(s5_net_wifi_ctrl(&scan_req) == S5_NET_OK);
+
+    /* Simulate sudden CPU3 s5netd crash (status = -61 while linux_ready == 1)! */
+    c3_state[0] = (uint32_t)(-61);
+    assert(s5_net_poll() == 0);
+    assert(hdr->linux_ready == 0u && hdr->rtos_enabled == 0u && hdr->wifi_up == 0u);
+    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u);
+    assert(s5_net_is_enabled() == 0);
+    assert(s_net_test_closed == 1);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+
+    /* Verify H4 guard: RUNNING with linux_ready=0 returns S5_NET_ERR_BUSY */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_BUSY);
+    /* Now restore crash status (-61) -> subsequent s5_net_set_enabled(1) recovers,
+     * clears stale -61 to IDLE before ringing 0xC002 (C1), and survives s5_net_poll()
+     * BEFORE CPU3 sets RUNNING & linux_ready=1! */
+    c3_state[0] = (uint32_t)(-61);
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(s5_net_is_enabled() == 1 && v_c3_kicks == 2u);
+    assert((int32_t)c3_state[0] == S5_C3_ST_IDLE);
+    assert(s5_net_poll() == 0);
+    assert(s5_net_is_enabled() == 1 && s5_cpu3_has_stage2_buf() == 1);
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    hdr->linux_ready = 1u;
+    (void)s5_net_poll();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+
+    /* 11. Warm-boot s5_net_shutdown_poweroff() clears 0x87A00FFC ("LXNT") */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    s5_net_shutdown_poweroff();
+    assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
+    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u);
+    /* Also verify when s5netd wasn't launched in this session but C3LD is present */
+    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
+    s5_net_shutdown_poweroff();
+    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u);
+
+    /* 12. AUTOSTART timer + s5_net_poll() concurrent launch:
+     *     no double-launch and no stage2_buf UAF in either arrival order! */
+    uint8_t auto_both[2048];
+    uint32_t auto_both_sz = build_test_s5bd(auto_both, (uint32_t)sizeof(auto_both),
+                                            fake_s5netd, (uint32_t)sizeof(fake_s5netd), S5_BD_FLAG_AUTOSTART,
+                                            fake_sae, (uint32_t)sizeof(fake_sae));
+    /* 12a. AUTOSTART launches first while status is still IDLE, then s5_net_poll() runs */
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = 0u;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC04000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    s5_cpu3_init(&env);
+    (void)s5_sched_tick(10u); /* probe arms 50 ms autostart timer */
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_c3_kicks == 0u && v_icc_kicks == 0u);
+    c3_state[1] = S5_C3_MAGIC;
+    (void)s5_sched_tick(70u); /* AUTOSTART fires -> 1 doorbell, stage2_buf live, status still IDLE */
+    assert(v_c3_kicks == 1u && s5_cpu3_has_stage2_buf() == 1);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 1u);
+    /* Now s5_net_poll() also runs before CPU3 transitions IDLE -> RUNNING:
+     * MUST NOT free stage2_buf or send a 2nd 0xC002 doorbell, and MUST clear autostart_launched! */
+    (void)s5_net_poll();
+    assert(v_c3_kicks == 1u && v_icc_kicks == 1u && s5_cpu3_has_stage2_buf() == 1);
+    assert(s5_cpu3_was_autostart_launched() == 0);
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 2u); /* stage2_buf (preserved!) + sae_stage_buf */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    hdr->linux_ready = 1u;
+    (void)s5_net_poll();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+
+    /* 12b. Reverse order: s5_net_poll() launches first while AUTOSTART timer is armed ->
+     *      autostart timer is cancelled immediately, so subsequent ticks send 0 extra doorbells! */
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = 0u;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC05000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    s5_cpu3_init(&env);
+    (void)s5_sched_tick(10u); /* probe arms 50 ms autostart timer */
+    s5_sched_get_stats(&sstats);
+    assert(sstats.active_timers == 1u);
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    c3_state[1] = S5_C3_MAGIC;
+    (void)s5_net_poll(); /* s5_net_poll() launches first & cancels autostart timer! */
+    assert(v_c3_kicks == 1u && v_icc_kicks == 1u);
+    s5_sched_get_stats(&sstats);
+    assert(sstats.active_timers == 0u);
+    (void)s5_sched_tick(70u);
+    (void)s5_sched_tick(130u);
+    assert(v_c3_kicks == 1u); /* ZERO double-launch! */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+
+    /* 12c. M3: AUTOSTART launches s5netd and reaches RUNNING (linux_ready still 0) BEFORE
+     *      s5_net_set_enabled(1) -> must SUCCEED (not BUSY), send 0xC003 ENABLE, and clear
+     *      autostart_launched so a later dying RUNNING session still returns S5_NET_ERR_BUSY! */
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    c3_state[1] = 0u;
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
+    s5_cpu3_host_set_mock_phys(0x8FC06000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    v_c3_kicks = 0u;
+    v_icc_kicks = 0u;
+    v_icc_last_op = 0u;
+    s5_cpu3_init(&env);
+    (void)s5_sched_tick(10u);
+    c3_state[1] = S5_C3_MAGIC;
+    (void)s5_sched_tick(70u); /* AUTOSTART launches s5netd */
+    assert(v_c3_kicks == 1u && s5_cpu3_was_autostart_launched() == 1);
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING; /* s5netd running, awaiting 0xC003 ENABLE */
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(v_c3_kicks == 1u && v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
+    assert(s5_cpu3_was_autostart_launched() == 0);
+    hdr->linux_ready = 1u;
+    (void)s5_net_poll();
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    /* Subsequent dying session (RUNNING with linux_ready=0) MUST return S5_NET_ERR_BUSY */
+    hdr->linux_ready = 0u;
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    assert(s5_net_set_enabled(1) == S5_NET_ERR_BUSY);
+
+    s5_cpu3_shutdown();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+    s5_cpu3_host_reset();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_i18n();
     test_kv_service();
     test_net_and_stream_fs();
+    test_cpu3_bundle_and_hotload();
+    test_wifi_ui_osk_and_bench();
     test_fs_v2_ops();
     test_gl_lookup();
     test_burst_logic();

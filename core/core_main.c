@@ -14,6 +14,7 @@
 #include "s5_devlink.h"
 #include <stddef.h>
 #include "s5_sched_abi.h"
+#include "s5_cpu3.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -295,6 +296,7 @@ static void core_hook_power_off(void) {
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
         s5_net_shutdown_poweroff();
+        s5_cpu3_shutdown_poweroff();
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
@@ -324,6 +326,10 @@ static void core_hook_power_off(void) {
             env->loaded         = 0u;
             env->probe_attempts = 0u;
             env->load_err       = S5_LOAD_OK;
+            if (env->struct_size >= (uint32_t)(offsetof(S5BootstrapEnv, last_drv_b) + sizeof(env->last_drv_b))) {
+                env->last_drv_a = 0u;
+                env->last_drv_b = 0u;
+            }
             __asm__ volatile("dmb sy" ::: "memory");
             s5_dcache_clean((uint32_t)(uintptr_t)env, (uint32_t)sizeof(S5BootstrapEnv));
         }
@@ -341,6 +347,7 @@ int core_shutdown(void) {
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_net_shutdown();
+    s5_cpu3_shutdown();
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
@@ -370,6 +377,7 @@ static void core_cold_reboot(void) {
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_net_shutdown();
+    s5_cpu3_shutdown();
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
@@ -527,6 +535,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_key_init();
     s5_net_init();
     s5_sched_init();
+    s5_cpu3_init(env);
     core_register_services();
     s5_plugin_mgr_init();
 

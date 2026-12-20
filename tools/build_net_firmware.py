@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Build & Strictly Verify S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1 s5netd bridge).
+"""Build & Strictly Verify S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1 pure s5ldr).
 
-Zero-bloat, zero-overhead-when-disabled CPU3 Linux bridge packaging pipeline:
-  1. Compiles `linux/s5netd.c` (zero-glibc static ARMv7 ELF, e_flags=0x5000200) and
-     `linux/s5_sae.c` (Linux 3.18.18 WPA3-SAE + 5 GHz VHT80 + /proc/s5_dma LKM).
+Zero-bloat, zero-business-logic CPU3 Pure Stage-1 packaging pipeline (v4):
+  1. Compiles `linux/s5ldr.c` (zero-glibc static ARMv7 ELF, e_flags=0x05000200, <= 16 KiB).
+     Also exports `compile_s5netd()` and `compile_s5_sae_ko()` for `build_devkit.py`
+     to pack into `out/S5_DK.BIN`'s trailing `S5BD` container.
   2. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from internal `build/S5___V29_DEVKIT_BASE.bin`.
   3. Uses root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
-     100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding ONLY:
-       - /usr/pvc/bin/s5netd      (0755 root:root)
-       - /etc/init.d/S99-s5netd   (0755 root:root)
-       - /usr/pvc/bin/hostapd_sae (0755 root:root, static soft-float hostapd-2.11 SAE)
-       - /usr/pvc/bin/s5_sae.ko   (0644 root:root, companion WPA3-SAE/VHT80/DMA LKM)
+     100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding ONLY +2 files:
+       - /usr/pvc/bin/s5ldr      (0755 root:root)
+       - /etc/init.d/S99-s5ldr   (0755 root:root)
   4. Audits `unsquashfs -ll` diff between stock & modified rootfs1:
        - Asserts 0 deleted/corrupted `/dev/*` nodes, symlinks, or existing files
-       - Asserts EXACTLY +4 new files added
-       - Asserts SquashFS size < 3,145,728 - 4096 B, padded with 0xFF to exact 3,145,728 B
+       - Asserts EXACTLY +2 new files added
+       - Asserts `/dev/icc2`, `/dev/icc3`, `/dev/icsm`, `/dev/mem`, `/dev/wmtWifi` preserved verbatim
+       - Asserts SquashFS size <= 3,145,728 - 4096 B, padded with 0xFF to exact 3,145,728 B
   5. Packs `out/S5___V29_DEVKIT_NET.bin` via `pack_from_safe_updater.mjs --rootfs1` which
      mandatorily passes `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict --allow-partition rootfs1`.
 """
@@ -29,7 +29,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.request
 from pathlib import Path
 
 DEVKIT_ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +37,8 @@ sys.path.insert(0, str(TOOLS_DIR))
 from build_devkit import find_default_arm_bin, resolve_arm_tool  # noqa: E402
 
 ROOTFS1_EXACT_SIZE = 3 * 1024 * 1024  # 3,145,728 B (0x300000)
-DEFAULT_HOSTAPD_CACHE = DEVKIT_ROOT / "build" / "hostapd_sae"
+S5LDR_MAX_SIZE = 16384
+STOCK_ROOTFS1_SHA256 = "4a41552e007d5048e32c542899324935c762ae8583b818712cb78b028ba49bf0"
 
 
 def win_to_wsl_path(p: Path) -> str:
@@ -56,10 +56,45 @@ def _require(cond: bool, msg: str) -> None:
         raise RuntimeError(msg)
 
 
-def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
+def _verify_arm_static_elf(raw: bytes, label: str, max_size: int | None = None) -> int:
+    """Verify strict ELF32 LE static ARMv7 soft-float executable (0 PT_DYNAMIC/PT_INTERP)."""
+    _require(len(raw) >= 52 and raw[:4] == b"\x7fELF", f"{label} is not an ELF!")
+    _require(
+        raw[4] == 1 and raw[5] == 1,
+        f"{label} must be ELF32 little-endian (class={raw[4]}, data={raw[5]})",
+    )
+    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+    e_phoff = struct.unpack_from("<I", raw, 28)[0]
+    e_flags = struct.unpack_from("<I", raw, 36)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
+    _require(e_type == 2, f"{label} must be static ET_EXEC (got e_type={e_type})")
+    _require(e_machine == 40, f"{label} must be ARM EM_ARM=40 (got e_machine={e_machine})")
+    _require(e_flags == 0x05000200, f"Unexpected {label} e_flags=0x{e_flags:08X} (expected 0x05000200)")
+    _require(
+        e_phentsize >= 32 and e_phnum > 0 and e_phoff + e_phentsize * e_phnum <= len(raw),
+        f"{label} has invalid ELF program headers (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})",
+    )
+    for i in range(e_phnum):
+        p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
+        _require(
+            p_type not in (2, 3),
+            f"{label} is dynamically linked (found PT_DYNAMIC/PT_INTERP p_type={p_type})!",
+        )
+    if max_size is not None:
+        _require(len(raw) <= max_size, f"{label} size {len(raw)} B exceeds limit {max_size} B!")
+    return e_flags
+
+
+def _compile_nolibc_arm_elf(
+    arm_bin: Path | None,
+    src: Path,
+    out_elf: Path,
+    label: str,
+    max_size: int | None = None,
+) -> bytes:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     strip = resolve_arm_tool(arm_bin, "arm-none-eabi-strip")
-    src = DEVKIT_ROOT / "linux" / "s5netd.c"
+    out_elf.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         gcc,
         "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft",
@@ -78,17 +113,35 @@ def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
     subprocess.run(cmd, check=True)
     subprocess.run([strip, str(out_elf)], check=True)
     raw = out_elf.read_bytes()
-    _require(len(raw) >= 52 and raw[:4] == b"\x7fELF", "s5netd not an ELF!")
-    e_flags = struct.unpack_from("<I", raw, 36)[0]
-    _require(e_flags == 0x05000200, f"Unexpected ARM ELF e_flags=0x{e_flags:08X} (expected 0x05000200)")
-    print(f"[PASS] Compiled static zero-glibc ARMv7 Linux s5netd: {len(raw)} B (e_flags=0x{e_flags:08X})")
+    e_flags = _verify_arm_static_elf(raw, label, max_size=max_size)
+    print(f"[PASS] Compiled static zero-glibc ARMv7 Linux {label}: {len(raw)} B (e_flags=0x{e_flags:08X}, 0 PT_DYNAMIC/PT_INTERP)")
     return raw
+
+
+def compile_s5ldr(arm_bin: Path | None, out_elf: Path) -> bytes:
+    return _compile_nolibc_arm_elf(
+        arm_bin,
+        DEVKIT_ROOT / "linux" / "s5ldr.c",
+        out_elf,
+        "s5ldr",
+        max_size=S5LDR_MAX_SIZE,
+    )
+
+
+def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
+    return _compile_nolibc_arm_elf(
+        arm_bin,
+        DEVKIT_ROOT / "linux" / "s5netd.c",
+        out_elf,
+        "s5netd",
+    )
 
 
 def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     nm = resolve_arm_tool(arm_bin, "arm-none-eabi-nm")
     src = DEVKIT_ROOT / "linux" / "s5_sae.c"
+    out_ko.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         gcc,
         "-march=armv7-a", "-marm", "-mfloat-abi=soft",
@@ -112,80 +165,6 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     return raw
 
 
-def download_hostapd_sae(url: str, dst: Path, expected_sha256: str | None) -> Path:
-    if not expected_sha256 or len(expected_sha256.strip()) != 64:
-        raise RuntimeError(
-            "Refusing unverified remote download of hostapd_sae: "
-            "pass a 64-hex --hostapd-sae-sha256 <SHA256> (or set S5_HOSTAPD_SAE_SHA256)."
-        )
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(".tmp")
-    print(f"[INFO] Downloading hostapd_sae from {url} -> {dst} ...")
-    req = urllib.request.Request(url, headers={"User-Agent": "Luminol-build_net_firmware/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = resp.read()
-    got_sha = hashlib.sha256(data).hexdigest()
-    want = expected_sha256.strip().lower()
-    _require(got_sha == want, f"hostapd_sae SHA-256 mismatch: got {got_sha}, expected {want}")
-    tmp.write_bytes(data)
-    os.chmod(tmp, 0o755)
-    tmp.replace(dst)
-    print(f"[PASS] Downloaded hostapd_sae ({len(data):,} B, SHA-256={got_sha})")
-    return dst
-
-
-def resolve_hostapd_sae(
-    cli_path: Path | None,
-    cli_url: str | None,
-    cli_sha256: str | None,
-    no_hostapd_sae: bool,
-) -> Path | None:
-    if no_hostapd_sae:
-        print("[INFO] --no-hostapd-sae set: building WPA2-PSK-only rootfs1 (+3 files; stock hostapd fallback)")
-        return None
-    if cli_path is not None:
-        _require(cli_path.is_file(), f"Specified --hostapd-sae not found: {cli_path}")
-        return cli_path
-    env_path = os.environ.get("S5_HOSTAPD_SAE", "").strip()
-    if env_path:
-        p = Path(env_path)
-        _require(p.is_file(), f"S5_HOSTAPD_SAE not found: {p}")
-        return p
-    if DEFAULT_HOSTAPD_CACHE.is_file():
-        return DEFAULT_HOSTAPD_CACHE
-    url = (cli_url or os.environ.get("S5_HOSTAPD_SAE_URL", "")).strip()
-    sha = (cli_sha256 or os.environ.get("S5_HOSTAPD_SAE_SHA256", "")).strip() or None
-    if url:
-        return download_hostapd_sae(url, DEFAULT_HOSTAPD_CACHE, sha)
-    print(
-        "[INFO] Optional WPA3-SAE binary build/hostapd_sae not found; packing +3 files "
-        "(s5netd falls back to stock /usr/pvc/bin/hostapd WPA2-PSK).\n"
-        "       To enable WPA3-SAE, either:\n"
-        "         - pass --hostapd-sae-url <URL> --hostapd-sae-sha256 <SHA256> to auto-download, or\n"
-        "         - run linux/build_hostapd_sae.sh to build build/hostapd_sae reproducibly from source."
-    )
-    return None
-
-
-def verify_hostapd_sae(bin_path: Path) -> None:
-    _require(bin_path.is_file(), f"Missing static hostapd_sae at {bin_path}")
-    raw = bin_path.read_bytes()
-    _require(len(raw) >= 52 and raw[:4] == b"\x7fELF", "hostapd_sae not an ELF!")
-    _require(raw[4] == 1 and raw[5] == 1, f"hostapd_sae must be ELF32 little-endian (class={raw[4]}, data={raw[5]})")
-    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
-    e_phoff = struct.unpack_from("<I", raw, 28)[0]
-    e_flags = struct.unpack_from("<I", raw, 36)[0]
-    e_phentsize, e_phnum = struct.unpack_from("<HH", raw, 42)
-    _require(e_type == 2, f"hostapd_sae must be static ET_EXEC (got e_type={e_type})")
-    _require(e_machine == 40, f"hostapd_sae must be ARM (EM_ARM=40, got e_machine={e_machine})")
-    _require(e_flags == 0x05000200, f"Unexpected hostapd_sae e_flags=0x{e_flags:08X} (expected 0x05000200)")
-    _require(e_phentsize >= 32 and e_phoff + e_phentsize * e_phnum <= len(raw), "hostapd_sae has corrupt ELF program headers")
-    for i in range(e_phnum):
-        p_type = struct.unpack_from("<I", raw, e_phoff + i * e_phentsize)[0]
-        _require(p_type not in (2, 3), f"hostapd_sae is dynamically linked (found PT_DYNAMIC/PT_INTERP p_type={p_type})!")
-    print(f"[PASS] Verified static soft-float ARMv7 hostapd_sae: {len(raw):,} B (e_flags=0x{e_flags:08X})")
-
-
 def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
     """Map path -> 'mode owner type/dev/link' (ignoring mtime & file size for dirs)."""
     out: dict[str, str] = {}
@@ -199,6 +178,8 @@ def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
         owner = parts[1]
         # Character / block device nodes have 'major, minor' instead of size
         if mode[0] in ("c", "b"):
+            if len(parts) < 7:
+                continue
             dev = f"{parts[2]}{parts[3]}"
             path = parts[6]
             out[path] = f"{mode} {owner} {dev}"
@@ -211,22 +192,15 @@ def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
 
 def repack_rootfs1_wsl(
     stock_rfs1: Path,
-    s5netd_bin: Path,
+    s5ldr_bin: Path,
     init_script: Path,
-    hostapd_sae_bin: Path | None,
-    s5_sae_ko: Path,
     out_rfs1: Path,
     distro: str,
 ) -> None:
     q_in   = shlex.quote(win_to_wsl_path(stock_rfs1))
-    q_bin  = shlex.quote(win_to_wsl_path(s5netd_bin))
+    q_bin  = shlex.quote(win_to_wsl_path(s5ldr_bin))
     q_init = shlex.quote(win_to_wsl_path(init_script))
-    q_ko   = shlex.quote(win_to_wsl_path(s5_sae_ko))
     q_out  = shlex.quote(win_to_wsl_path(out_rfs1))
-    hapd_install = ""
-    if hostapd_sae_bin is not None:
-        q_hapd = shlex.quote(win_to_wsl_path(hostapd_sae_bin))
-        hapd_install = f'install -m 0755 -o 0 -g 0 {q_hapd} "$WORK/root/usr/pvc/bin/hostapd_sae"\n'
 
     with tempfile.TemporaryDirectory(prefix="s5-rfs1-audit-") as ad:
         before_p = Path(ad) / "before.txt"
@@ -240,11 +214,10 @@ case "$WORK" in /tmp/s5-rfs1-*) ;; *) echo "BAD WORK=$WORK" >&2; exit 99 ;; esac
 trap 'rm -rf "$WORK"' EXIT
 unsquashfs -ll {q_in} > "$WORK/before.txt"
 unsquashfs -d "$WORK/root" {q_in} >/dev/null
-install -m 0755 -o 0 -g 0 {q_bin} "$WORK/root/usr/pvc/bin/s5netd"
-{hapd_install}install -m 0644 -o 0 -g 0 {q_ko} "$WORK/root/usr/pvc/bin/s5_sae.ko"
-tr -d '\\r' < {q_init} > "$WORK/root/etc/init.d/S99-s5netd"
-chown 0:0 "$WORK/root/etc/init.d/S99-s5netd"
-chmod 0755 "$WORK/root/etc/init.d/S99-s5netd"
+install -m 0755 -o 0 -g 0 {q_bin} "$WORK/root/usr/pvc/bin/s5ldr"
+tr -d '\\r' < {q_init} > "$WORK/root/etc/init.d/S99-s5ldr"
+chown 0:0 "$WORK/root/etc/init.d/S99-s5ldr"
+chmod 0755 "$WORK/root/etc/init.d/S99-s5ldr"
 mksquashfs "$WORK/root" "$WORK/new.sqfs" -comp lzo -b 131072 -noI -no-xattrs -noappend >/dev/null
 unsquashfs -ll "$WORK/new.sqfs" > "$WORK/after.txt"
 cp "$WORK/new.sqfs" {q_out}
@@ -278,40 +251,47 @@ cp "$WORK/after.txt" {q_aft}
     _require(not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}")
     _require(not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}")
     expected_added = [
-        "squashfs-root/etc/init.d/S99-s5netd",
-        "squashfs-root/usr/pvc/bin/s5_sae.ko",
-        "squashfs-root/usr/pvc/bin/s5netd",
+        "squashfs-root/etc/init.d/S99-s5ldr",
+        "squashfs-root/usr/pvc/bin/s5ldr",
     ]
-    if hostapd_sae_bin is not None:
-        expected_added.append("squashfs-root/usr/pvc/bin/hostapd_sae")
-        expected_added.sort()
-    _require(added == expected_added, f"ABORT: Unexpected added entries: {added}")
+    _require(added == expected_added, f"ABORT: Unexpected added entries: {added} (expected {expected_added})")
 
-    # Verify critical device nodes preserved verbatim
-    for dev in ("squashfs-root/dev/icc2", "squashfs-root/dev/icsm", "squashfs-root/dev/mem", "squashfs-root/dev/wmtWifi"):
+    # Verify critical device nodes preserved verbatim (including both /dev/icc2 and /dev/icc3)
+    for dev in (
+        "squashfs-root/dev/icc2",
+        "squashfs-root/dev/icc3",
+        "squashfs-root/dev/icsm",
+        "squashfs-root/dev/mem",
+        "squashfs-root/dev/wmtWifi",
+    ):
         _require(dev in after_map and after_map[dev].startswith("c"), f"Missing char device node {dev}!")
 
     # Pad with 0xFF to exact 3,145,728 B (matches stock NAND partition layout + 4B tail version slot)
     padded = raw_sqfs + b"\xff" * (ROOTFS1_EXACT_SIZE - len(raw_sqfs))
     out_rfs1.write_bytes(padded)
     print(
-        f"[PASS] Repacked 30_rootfs1.bin (LZO SquashFS 4.0): used={len(raw_sqfs):,}/{ROOTFS1_EXACT_SIZE:,} B "
-        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +{len(expected_added)} files verified, 0 existing entries/dev nodes altered!"
+        f"[PASS] Repacked 30_rootfs1.bin (LZO SquashFS 4.0, pure s5ldr Stage-1): "
+        f"used={len(raw_sqfs):,}/{ROOTFS1_EXACT_SIZE:,} B (free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), "
+        f"+2 files verified (s5ldr + S99-s5ldr), 0 existing entries/dev nodes altered!"
     )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build Safe-Updater-verified S5___V29_DEVKIT_NET.bin with s5netd + WPA3-SAE")
+    ap = argparse.ArgumentParser(description="Build Safe-Updater-verified S5___V29_DEVKIT_NET.bin with pure CPU3 Stage-1 s5ldr")
     ap.add_argument("--base", type=Path, default=None, help="Internal [3]program base UPD (default: build/S5___V29_DEVKIT_BASE.bin)")
     ap.add_argument("--out", type=Path, default=DEVKIT_ROOT / "out" / "S5___V29_DEVKIT_NET.bin")
     ap.add_argument("--arm-bin", type=Path, default=find_default_arm_bin())
     ap.add_argument("--wsl-distro", default="Ubuntu-24.04")
     ap.add_argument("--version-bcd", default="0x0300")
-    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Path to static soft-float ARMv7 hostapd_sae binary")
-    ap.add_argument("--hostapd-sae-url", default=None, help="URL to auto-download hostapd_sae into build/hostapd_sae")
-    ap.add_argument("--hostapd-sae-sha256", default=None, help="Optional expected SHA-256 for downloaded hostapd_sae")
-    ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files, WPA2-PSK stock fallback)")
+    # Legacy flags kept for CLI backward compatibility (ignored in v4 pure Stage-1 rootfs1)
+    ap.add_argument("--hostapd-sae", type=Path, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--hostapd-sae-url", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--hostapd-sae-sha256", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--no-hostapd-sae", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    if any((args.hostapd_sae, args.hostapd_sae_url, args.hostapd_sae_sha256, args.no_hostapd_sae)):
+        print("[INFO] Legacy --hostapd-sae*/--no-hostapd-sae option ignored: [30] rootfs1 now carries pure Stage-1 s5ldr only (+2 files).")
 
     if args.base is None:
         internal_base = DEVKIT_ROOT / "build" / "S5___V29_DEVKIT_BASE.bin"
@@ -321,14 +301,9 @@ def main() -> None:
 
     build_dir = DEVKIT_ROOT / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
-    s5netd_elf = build_dir / "s5netd"
-    s5_sae_ko  = build_dir / "s5_sae.ko"
+    s5ldr_elf = build_dir / "s5ldr"
 
-    compile_s5netd(args.arm_bin, s5netd_elf)
-    compile_s5_sae_ko(args.arm_bin, s5_sae_ko)
-    hostapd_sae = resolve_hostapd_sae(args.hostapd_sae, args.hostapd_sae_url, args.hostapd_sae_sha256, args.no_hostapd_sae)
-    if hostapd_sae is not None:
-        verify_hostapd_sae(hostapd_sae)
+    compile_s5ldr(args.arm_bin, s5ldr_elf)
 
     with tempfile.TemporaryDirectory(prefix="s5-net-fw-") as td:
         td_path = Path(td)
@@ -338,10 +313,17 @@ def main() -> None:
             "--unpack", "--in", str(args.base), "--out-dir", str(unpacked), "--indices", "30",
         ], check=True)
         stock_rfs1 = unpacked / "30_rootfs1.bin"
+        _require(stock_rfs1.is_file(), f"ABORT: Unpacked 30_rootfs1.bin missing at {stock_rfs1}")
+        stock_sha = hashlib.sha256(stock_rfs1.read_bytes()).hexdigest()
+        _require(
+            stock_sha == STOCK_ROOTFS1_SHA256,
+            f"ABORT: Stock 30_rootfs1.bin SHA-256 mismatch: {stock_sha} != {STOCK_ROOTFS1_SHA256} "
+            f"(refusing to repack non-official V2.9 rootfs1!)",
+        )
         new_rfs1 = build_dir / "30_rootfs1_net.bin"
         repack_rootfs1_wsl(
-            stock_rfs1, s5netd_elf, DEVKIT_ROOT / "linux" / "S99-s5netd",
-            hostapd_sae, s5_sae_ko, new_rfs1, args.wsl_distro,
+            stock_rfs1, s5ldr_elf, DEVKIT_ROOT / "linux" / "S99-s5ldr",
+            new_rfs1, args.wsl_distro,
         )
 
         subprocess.run([
