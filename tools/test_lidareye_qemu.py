@@ -181,7 +181,7 @@ def main() -> None:
             assert led["loaded_count"] == 1 and led["trace"] == "E", f"Boot failed: {led}"
             rec = led["records"][0]
             arena_sz = rec["payload_size"] + rec["bss_size"]
-            assert arena_sz < 6144, f"lidareye arena too large: {arena_sz} B"
+            assert arena_sz < 8192, f"lidareye arena too large: {arena_sz} B"
             assert g.rmem(VA_PB5_LIDAR_CALL, 4) != stock_lidar_bl, "0x07F6163E BL hook not installed!"
             assert g.rmem(VA_EEP_FIX_MFG, 64) == stock_eep_fix, "eep_fix must NEVER be modified!"
             assert struct.unpack("<H", g.rmem(VA_EEP_OW_S5D_FLAG, 2))[0] == 0, "eep_ow_a must NEVER be modified!"
@@ -212,6 +212,48 @@ def main() -> None:
             rv_mf = call_lidar_site(0x03010031, struct.pack("<I", 0x00000100))
             assert rv_mf == 0, f"Non-zero cam_ctl rc=5 should map to 0, got {rv_mf}"
             print("[PASS] QEMU Test 2 (LiDAR PTP 0x03010031/32): bypassed S5D gate on stock S5 -> cat=4 cmd 0x68/0x69 OK")
+
+            # ------------------------------------------------------------------
+            # Test 2B: Signed Distance Offset via Live View AF-ON + Rear/Front Dial
+            # ------------------------------------------------------------------
+            # Seed Live View screen state (0x08A9288C = 0x1001, 0x08AA0CA7 = 0)
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08AA0CA7, b"\x00")
+
+            def dial_chord(b0_held: int, b1_trig: int, f_delta: int = 0, r_delta: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 0x00, b0_held)
+                struct.pack_into("<I", pkt, 0x14, b1_trig)
+                pkt[0x41] = f_delta & 0xFF
+                pkt[0x42] = r_delta & 0xFF
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return rv
+
+            # Hold AF-ON (0x400) + Front Dial Right (+1 click => +10) & Rear Dial Right (+2 clicks => +2) => offset = +12
+            rv_d1 = dial_chord(0x00000400, 0x00000002, f_delta=1, r_delta=0)
+            assert rv_d1 == 1, f"AF-ON+FrontDial should be consumed, got {rv_d1}"
+            rv_d2 = dial_chord(0x00000400, 0x00000008, f_delta=0, r_delta=2)
+            assert rv_d2 == 1, f"AF-ON+RearDial should be consumed, got {rv_d2}"
+
+            cam_ctl_log.clear()
+            cam_ctl_next_rc[0] = 0
+            rv_off_pos = call_lidar_site(0x03010031, struct.pack("<I", 248))
+            assert rv_off_pos == 1 and cam_ctl_log[-1] == (4, 0x68, struct.pack("<I", 260)), (
+                f"Expected offset +12 (248->260), got {cam_ctl_log[-1]}"
+            )
+            # 0x03010032 must pass through untouched even when offset != 0
+            rv_32_raw = call_lidar_site(0x03010032, struct.pack("<II", 248, 999))
+            assert rv_32_raw == 1 and cam_ctl_log[-1] == (4, 0x69, struct.pack("<II", 248, 999)), (
+                f"0x03010032 should remain untouched, got {cam_ctl_log[-1]}"
+            )
+            # Negative offset clamping to >= 1: spin Front Dial Left 3 clicks (-30 => offset = -18)
+            dial_chord(0x00000400, 0x00000001, f_delta=-3, r_delta=0)
+            rv_clamp = call_lidar_site(0x03010031, struct.pack("<I", 5))
+            assert rv_clamp == 1 and cam_ctl_log[-1] == (4, 0x68, struct.pack("<I", 1)), (
+                f"Expected negative offset clamp (5-18 -> 1), got {cam_ctl_log[-1]}"
+            )
+            print("[PASS] QEMU Test 2B (Signed Offset & AF-ON+Dial): +12 (248->260), clamp >=1, 0x03010032 untouched")
 
             # ------------------------------------------------------------------
             # Test 3: USB iProduct / iManufacturer & PTP GetDeviceInfo Model parity
