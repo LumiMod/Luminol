@@ -748,6 +748,7 @@ def main() -> None:
                 allow_fpu=False,
             )
             print(f"[PASS] Gate 3 [s5_devkit_loader]: payload={len(ldr_payload)} B, bss={ldr_bss} B, Zero-FPU=OK, Zero-ARM-BLX=OK, max_stack={ldr_stk} B")
+            _require(ldr_bss == 0, f"Stage-1 loader must keep ldr_bss == 0 (crt0 does not clear 0x070FA000): got {ldr_bss} B")
             _require(len(ldr_payload) + ldr_bss <= 0x2000, f"Stage-1 loader exceeds 8 KiB cave: {len(ldr_payload) + ldr_bss} B")
 
             if not args.no_firmware:

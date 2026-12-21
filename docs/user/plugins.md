@@ -140,8 +140,10 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 81 波长全光谱物理胶片/放大机/相纸/扫描仪模拟引擎（20 款胶卷 × 8 款相纸、光晕、颗粒、柔光镜、10-bit HLG `.HSP` 管线与 JSON 配方库）。  
 - 注意：**与 `lut17.s5p` 互斥**（不要在 `LIST.TXT` 中同时启用两者）；需先运行 [`tools/pack_spektra.py`](../../tools/pack_spektra.py) 生成 `A:\SPK\` 资产包。
 
-### 14. LidarEye 激光对焦测试 — `lidareye.s5p` [不稳定测试版]（可选）
-绕过原厂 S5D 专属 USB-C PTP 对焦门禁并可选临时伪装机型为 `DC-S5D`，用于老款 S5 测试 DJI LiDAR 激光对焦。当前仅通过 QEMU 仿真验证，尚未完成真机联调，默认在 `LIST.TXT` 中关闭。
+### 14. LidarEye 激光对焦解锁与距离偏移校准 — `lidareye.s5p`（可选）
+绕过原厂 S5D 专属 USB-C PTP 对焦门禁（`0x07F6163E`）并可选零改 `eep_fix` 临时伪装机型为 `DC-S5D`，已在 **DC-S5（MC801 V2.90）+ 实体 DJI Focus Pro LiDAR** 实机验证闭环（默认在 `LIST.TXT` 中关闭，按需开启）：
+- **有符号对焦距离偏移（`-1000..+1000`）**：对 `0x03010031`（`cmd 0x68`）实时叠加偏移并下限钳位 `>= 1`（`0x03010032` 原样透传），补偿 LiDAR 相对机身传感器平面的安装位移，配置经 KV 自动持久化。
+- **取景实时快捷微调（`AF-ON + 拨轮`）**：在 Live View 拍摄态按住 **`AF-ON`** 转动 **后拨轮（`±1`）** 或 **前拨轮（`±10`）** 实时调整偏移，自动吞噬拨轮事件不干扰曝光参数，并通过半透明 Toast 实时回显 `LiDAR +49 (248>297)`。
 
 ### 15. SD 卡驱动加速与诊断 — `sd_fix.s5p`（可选）
 针对 DC-S5 原生 SDD 驱动实锤 Bug 提供零刷机热插拔修复与双槽实时诊断面板（详见 [`sd-driver-speed-analysis.md`](../design/sd-driver-speed-analysis.md)）：

@@ -403,7 +403,7 @@ static void test_hook_engine(void) {
     assert(s5_hook_test_thumb32_safe(0xEA4Fu, 0x0001u) == 1); /* MOV.W r0, r1 (Rn=15 unused) */
     assert(s5_hook_test_thumb32_safe(0xEA6Fu, 0x0001u) == 1); /* MVN.W r0, r1 (Rn=15 unused) */
 
-    /* Redline firewall bit-31 normalization, u32 wraparound, and new protected regions */
+    /* Redline firewall bit-31 normalization, u32 wraparound, MMIO/usbcharge/gate & cross-domain checks */
     assert(s5_addr_is_protected(0x862A0000u, 4u) == 1);
     assert(s5_addr_is_protected(0x00000000u, 4u) == 1);
     assert(s5_addr_is_protected(0x06270000u, 4u) == 1);
@@ -411,8 +411,36 @@ static void test_hook_engine(void) {
     assert(s5_addr_is_protected(0x07FE7000u, 4u) == 1);
     assert(s5_addr_is_protected(0x8F000000u, 4u) == 1);
     assert(s5_addr_is_protected(0xFFFFFFFCu, 8u) == 1);
+    /* Hardware MMIO (NAND, UART2 usbcharge, PMIC SPI3, SDHCI, dram_sleep SRAM) & firmware gaps */
+    assert(s5_addr_is_protected(0x40000000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x70021000u, 4u) == 1); /* NAND controller */
+    assert(s5_addr_is_protected(0x70028000u, 4u) == 1); /* dram_sleep SRAM */
+    assert(s5_addr_is_protected(0x7C300000u, 4u) == 1); /* SDHCI */
+    assert(s5_addr_is_protected(0x7F043000u, 4u) == 1); /* PMIC SPI3 */
+    assert(s5_addr_is_protected(0x7F052000u, 4u) == 1); /* UART2 usbcharge */
+    assert(s5_addr_is_protected(0x7FFFFFFCu, 8u) == 1); /* Cross-0x80000000 low-vector alias */
+    assert(s5_addr_is_protected(0xC0000000u, 4u) == 1); /* Kernel/high VA fail-closed */
+    assert(s5_addr_is_protected(0x0686740Eu, 8u) == 1); /* usbcharge Phase-D trigger */
+    assert(s5_addr_is_protected(0x06448EA6u, 4u) == 1); /* UART2 usbcharge burn engine */
+    assert(s5_addr_is_protected(0x0644FC2Au, 4u) == 1); /* Hard PMIC power-off */
+    assert(s5_addr_is_protected(0x068C704Eu, 4u) == 1); /* ECDSA switch gap */
+    assert(s5_addr_is_protected(0x068C7274u, 4u) == 1); /* Safe-Updater gate branch */
     assert(s5_addr_is_protected(0x066C0038u, 4u) == 0);
     assert(s5_addr_is_protected(0x06475632u, 4u) == 0);
+    assert(s5_addr_is_protected(0x877537A2u, 4u) == 0); /* Valid High-VA postboot3 hook */
+
+    /* SDK file write redline: block MC801e.upd, *.upd, trailing slash/dot, drive-less paths */
+    {
+        uint32_t bad_fd = 0u;
+        const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
+        assert(s5_file_open("A:\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("b:\\mc801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801.UPD", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801e.upd\\", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801e.upd\\FOO.BIN", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_write_all("A:\\MC801E.UPD", z4, 4u) == S5_ERR_INVAL);
+    }
 
     s5_hook_init();
     S5HookId id_a = -1, id_b = -1, id_c = -1, id_bad = -1;
@@ -431,12 +459,35 @@ static void test_hook_engine(void) {
     assert(s5_hook_inline(0x064C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
     assert(s5_hook_inline(0x864C3CDCu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
 
+    /* Duplicate replacement OR shared next_fn_slot on the same site must return CONFLICT
+     * (prevents self-referential next_fn_slot infinite recursion under concurrent poll_heal) */
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x864C3CDAu, (void *)fn_b, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_stock, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_inline(0x064C3CDAu, (void *)fn_c, &id_bad, (void **)&s_next_c) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_site_count() == 1u && s5_hook_active_count() == 3u);
+
     trace_reset(); assert(fn_a(0) == 107); assert(strcmp(g_trace, "ABC*") == 0);
     assert(s5_hook_remove(id_b) == S5_HOOK_OK);
     trace_reset(); assert(fn_a(0) == 105); assert(strcmp(g_trace, "AC*") == 0);
     assert(s5_hook_remove(id_a) == S5_HOOK_OK);
     trace_reset(); assert(fn_c(0) == 104); assert(strcmp(g_trace, "C*") == 0);
     assert(s5_hook_remove(id_c) == S5_HOOK_OK);
+    assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
+
+    /* Same-site duplicate guard on BL hooks (reproduces DevLink concurrent poll_heal race) */
+    s_next_a = fn_stock;
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_a, (void **)&s_next_a) == S5_HOOK_OK);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_bad, &dummy_slot) == S5_HOOK_ERR_CONFLICT);
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_b, &id_bad, (void **)&s_next_a) == S5_HOOK_ERR_CONFLICT);
+    assert(s_next_a == fn_stock && s5_hook_site_count() == 1u && s5_hook_active_count() == 1u);
+    trace_reset(); assert(fn_a(0) == 101); assert(strcmp(g_trace, "A*") == 0);
+    assert(s5_hook_remove(id_a) == S5_HOOK_OK);
+    /* Re-attaching the same replacement/slot after clean removal must succeed */
+    s_next_a = fn_stock;
+    assert(s5_hook_bl(0x064C3CE0u, (void *)fn_a, &id_a, (void **)&s_next_a) == S5_HOOK_OK);
+    assert(s5_hook_remove(id_a) == S5_HOOK_OK);
     assert(s5_hook_site_count() == 0u && s5_hook_active_count() == 0u);
 
     /* Capacity & trampoline pool boundary test: fill all S5_HOOK_MAX_SITES (128) sites & S5_HOOK_MAX_NODES (256) nodes */

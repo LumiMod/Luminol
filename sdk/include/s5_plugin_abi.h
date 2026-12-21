@@ -33,8 +33,11 @@
 #define S5_DEVLINK_STAGE_SIZE      S5_MM_DEVLINK_STAGE_SIZE
 #define S5_PLUGIN_ARENA2_ADDR      S5_MM_PLG_ARENA2_BASE    /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
 #define S5_PLUGIN_ARENA2_SIZE      S5_MM_PLG_ARENA2_SIZE
+#define S5_PB1_BASE_ADDR           0x07267000u  /* 05_postboot1.bin cached Low-VA load base */
 #define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
-#define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
+#define S5_PB5_BASE_ADDR           0x07F07000u  /* 09_postboot5.bin cached Low-VA load base */
+#define S5_PB_LOAD_MAGIC           0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot1/3/5 */
+#define S5_PB3_LOAD_MAGIC          S5_PB_LOAD_MAGIC
 #define S5_PLUGIN_ARENA_SEG_COUNT  3u
 #define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
 #define S5_PLUGIN_MAX_COUNT        24u

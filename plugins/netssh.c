@@ -194,9 +194,23 @@ static void be_tcp_close(void *ctx, int32_t cid) {
     (void)s_api->net_tcp_close(cid);
 }
 
+static int be_path_is_core_bin(const char *path) {
+    if (!path || path[0] == '\0' || path[1] != ':' || path[2] != '\\') return 0;
+    const char *f = path + 3;
+    static const char k_core[] = "S5_DK.BIN";
+    for (uint32_t i = 0u; i < 9u; ++i) {
+        char c = f[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+        if (c != k_core[i]) return 0;
+    }
+    return f[9] == '\0';
+}
+
 static int be_file_open(void *ctx, const char *path, uint32_t wr, uint32_t *out_fd) {
     (void)ctx;
     if (s_api->file_validate_83(path) != 0) return -1;
+    /* Block remote overwrite of Core runtime S5_DK.BIN (firmware *.UPD is blocked in SDK) */
+    if (wr && be_path_is_core_bin(path)) return -1;
     return s_api->file_open(path, wr ? S5_FOPEN_WRITE : S5_FOPEN_READ, out_fd);
 }
 
