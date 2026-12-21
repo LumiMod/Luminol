@@ -8,21 +8,21 @@
  *
  * Bridges CPU0~2 RTOS (S5_DK.BIN + .s5p plugins) and CPU3 ARM Linux 3.18.18
  * (MT6630 Wi-Fi + TCP/IP stack) via:
- *   - Control doorbell : Unused Panasonic ICC Channel 3 (0xC003 <-> /dev/icc3, SGI14)
+ *   - Control doorbell : Unused Panasonic ICC Channel 2 (0xC002 <-> /dev/icc2, SGI14)
  *   - High-speed data  : 384 KiB shared-memory dual ring + ZC pools @ 0x87A00000
  *                        (07_postboot3 tail cave: 0B NAND patch, 0B from S5_DK.BIN)
  *
  * Strict Zero-Overhead Guarantee when disabled:
  *   - RTOS  : enabled == 0 -> s5_net_poll() returns immediately; no ICC/SHM traffic.
- *   - Linux : s5netd is launched on-demand by CPU3 Stage-1 s5ldr (/dev/icc2) and
- *             exits cleanly back to 0% CPU when disabled.
+ *   - Linux : s5netd blocks inside kernel read(/dev/icc2) with 0% CPU, 0 open sockets,
+ *             and 0 /dev/mem mappings until RTOS explicitly sends S5_NET_ICC_ENABLE.
  * ============================================================================ */
 
 #define S5_NET_SHM_MAGIC          0x544E3553u /* "S5NT" */
 #define S5_NET_SHM_VERSION        2u
 
-#define S5_NET_ICC_CH_LINUX       0xC003u     /* CPU3 /dev/icc3 (s5netd control plane; /dev/icc2 is s5ldr) */
-#define S5_NET_ICC_DEV_PATH       "/dev/icc3"
+#define S5_NET_ICC_CH_LINUX       0xC002u     /* CPU3 /dev/icc2 (unused by Panasonic) */
+#define S5_NET_ICC_DEV_PATH       "/dev/icc2"
 #define S5_NET_ICC_IOCTL_TIMEOUT  0x5C01u     /* libicc.so verified ioctl cmd */
 
 /* 384 KiB Bank-0 RAM right after high_tramp_pool (0x879F7900..0x879FB8FF):
@@ -83,7 +83,7 @@
 #define S5_NET_ERR_BUSY           (-7)
 #define S5_NET_ERR_NO_DAEMON      (-8) /* CPU3 s5netd absent: plain DEVKIT_BASE firmware detected */
 
-/* ICC doorbell opcodes (16-byte packet sent over /dev/icc3) */
+/* ICC doorbell opcodes (16-byte packet sent over /dev/icc2) */
 #define S5_NET_ICC_ENABLE         1u
 #define S5_NET_ICC_DISABLE        2u
 #define S5_NET_ICC_KICK           3u
@@ -144,24 +144,7 @@ typedef struct {
     volatile uint8_t  ap_state;    /* 0 = idle/off, 1 = starting, 2 = ready, 3 = failed */
     volatile int8_t   ap_err;      /* Last AP startup errno (negative, 0 = ok) */
     uint8_t           ap_pad[2];
-
-    /* Wi-Fi STA (client) telemetry published by Linux s5netd (0 = inactive/unknown).
-     * Strictly appended inside the 4 KiB header so all v2 offsets stay 100% compatible. */
-    volatile uint8_t  sta_state;     /* S5_NET_STA_* */
-    volatile int8_t   sta_err;       /* Last STA error (0=ok, -1=auth, -2=timeout/no_ap, -3=dhcp, -ENODEV) */
-    volatile int8_t   sta_rssi;      /* Signal strength in dBm (e.g. -52; 0 if unknown) */
-    volatile uint8_t  sta_band;      /* 0 = unknown, 2 = 2.4 GHz, 5 = 5 GHz */
-    volatile uint16_t sta_freq_mhz;  /* Operating channel frequency in MHz */
-    volatile uint16_t sta_link_mbps; /* Link PHY speed in Mbps (0 if unknown) */
-    char              sta_ssid[36];  /* NUL-terminated active/target SSID */
-
-    /* Companion kernel module staging (s5_sae.ko from S5_DK.BIN S5BD trailer) */
-    volatile uint32_t asset_sae_phys;   /* Physical DRAM address (High-VA | 0x80000000) of s5_sae.ko, or 0 */
-    volatile uint32_t asset_sae_size;   /* Byte size of s5_sae.ko (0 if absent) */
-    volatile uint32_t asset_sae_crc32;  /* IEEE 802.3 CRC32 of s5_sae.ko */
 } S5NetShmHdr;
-
-_Static_assert(sizeof(S5NetShmHdr) <= S5_NET_SHM_HDR_SIZE - 4u, "S5NetShmHdr overlaps boot marker at +0xFFC");
 
 /* Ring frame header (8 bytes; followed by `len` payload bytes, padded to 4B boundary) */
 typedef struct {
@@ -192,67 +175,22 @@ typedef struct {
 #define S5_NET_MSG_CONNECT_ACK    0x8004u /* payload: int32_t rc */
 #define S5_NET_MSG_RECV_DATA      0x8005u /* payload: raw bytes */
 #define S5_NET_MSG_CONN_CLOSED    0x8006u /* payload: int32_t reason */
-#define S5_NET_MSG_WIFI_SCAN_RES  0x8007u /* payload: S5NetWifiScanResult */
 #define S5_NET_MSG_UDP_ACK        0x8010u /* payload: S5NetUdpAck (rc + bound_port) */
 #define S5_NET_MSG_UDP_RECV       0x8011u /* payload: S5NetUdpDgramHdr + raw datagram */
 /* 0x8020..0x802F reserved for s5_bt_abi.h */
 #define S5_NET_MSG_ZC_RX          0x8030u /* payload: S5NetZcDesc (16B zero-copy RX descriptor) */
 #define S5_NET_MSG_SEND_PHYS_DONE 0x8031u /* payload: S5NetSendPhysDone (8B completion) */
 
-/* Standalone Wi-Fi AP & STA control modes (does NOT start stock lighttpd/mtkbt) */
+/* Standalone Wi-Fi AP control modes (does NOT start stock lighttpd/mtkbt) */
 #define S5_NET_WIFI_MODE_STOP     0u
 #define S5_NET_WIFI_MODE_AP       1u
-#define S5_NET_WIFI_MODE_STA      2u /* Connect wlan0 to external AP (wpa_supplicant + dhcpcd) */
-#define S5_NET_WIFI_MODE_SCAN     3u /* Trigger wlan0 active Wi-Fi scan */
-
-/* STA connection states (S5NetShmHdr.sta_state) */
-#define S5_NET_STA_IDLE           0u
-#define S5_NET_STA_SCANNING       1u
-#define S5_NET_STA_CONNECTING     2u
-#define S5_NET_STA_DHCP           3u
-#define S5_NET_STA_CONNECTED      4u
-#define S5_NET_STA_FAILED         5u
-
-/* STA security classification (S5NetWifiScanEntry.sec) */
-#define S5_NET_WIFI_SEC_OPEN      0u
-#define S5_NET_WIFI_SEC_WEP       1u
-#define S5_NET_WIFI_SEC_WPA2      2u
-#define S5_NET_WIFI_SEC_WPA3      3u
-
-#define S5_NET_WIFI_SCAN_MAX      16u
-
-typedef struct {
-    char     ssid[33];    /* NUL-terminated SSID (1..32 chars) */
-    int8_t   rssi;        /* Signal level in dBm (e.g. -55) */
-    uint8_t  sec;         /* S5_NET_WIFI_SEC_* */
-    uint8_t  band;        /* 2 = 2.4 GHz, 5 = 5 GHz */
-    uint16_t freq_mhz;    /* Frequency in MHz (e.g. 2437, 5180) */
-    uint8_t  pad[2];
-} S5NetWifiScanEntry;
-
-typedef struct {
-    uint8_t            count;       /* 0..S5_NET_WIFI_SCAN_MAX */
-    uint8_t            status;      /* 0 = ok, 1 = busy, 2 = error */
-    uint8_t            reserved[2];
-    S5NetWifiScanEntry entries[S5_NET_WIFI_SCAN_MAX];
-} S5NetWifiScanResult;
-
-typedef struct {
-    uint8_t  sta_state;
-    int8_t   sta_err;
-    int8_t   sta_rssi;
-    uint8_t  sta_band;
-    uint16_t sta_freq_mhz;
-    uint16_t sta_link_mbps;
-    char     sta_ssid[36];
-} S5NetStaInfo;
 
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */
-    uint8_t  channel;       /* AP: 1..11 (2.4G) or 36..161 (5G); STA: 0=auto(prefer 5G), 2=2.4G, 5=5G */
+    uint8_t  channel;       /* 1..11 (2.4GHz; 0=ch6) or 36/40/44/48/149/153/157/161 (5GHz) */
     uint16_t flags;         /* S5_NET_WIFI_F_* (0 = auto WPA3-SAE if installed, else WPA2) */
     uint32_t ipv4_be;       /* AP IPv4 in network byte order (0 = 192.168.54.1) */
     char     ssid[32];      /* NUL-terminated ASCII SSID (1..31 chars) */
@@ -361,7 +299,6 @@ typedef void (*s5_net_event_cb)(void *ctx, int32_t conn_id, uint32_t ev_type,
 typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
                               uint32_t peer_ipv4_be, uint16_t peer_port,
                               const uint8_t *data, uint32_t len);
-typedef void (*s5_net_wifi_scan_cb)(void *ctx, const S5NetWifiScanResult *res);
 
 /* Core runtime API (implemented in sdk/src/s5_net.c) */
 void s5_net_init(void);
@@ -372,8 +309,6 @@ void s5_net_release_owner(int32_t owner_slot);
 int  s5_net_set_enabled(int enable);
 int  s5_net_is_enabled(void);
 int  s5_net_get_status(S5NetStatus *out);
-int  s5_net_get_sta_info(S5NetStaInfo *out);
-void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx);
 int  s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
 int  s5_net_tcp_unlisten(int32_t listener_id);
 int  s5_net_tcp_connect(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);

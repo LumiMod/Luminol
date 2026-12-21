@@ -25,7 +25,6 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sched_abi.h"
-#include "s5_wifi_ui.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
 
@@ -148,11 +147,6 @@ static volatile uint32_t s_dialog_seq = 0u;
 static void          *s_dialog_ctx = 0;
 static void         (*s_dialog_cb)(void *ctx, int32_t btn_idx) = 0;
 
-static S5UiOskView    s_osk;
-static volatile uint32_t s_osk_seq = 0u;
-static void          *s_osk_ctx = 0;
-static void         (*s_osk_cb)(void *ctx, int32_t ok, const char *text) = 0;
-
 #define S5_TR_PREFIX_MAX        8u
 
 typedef struct {
@@ -274,22 +268,6 @@ static const uint16_t k_menu_title_luminol[8] = {
 static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.active_plgs",         S5_LANG_EN, "Active Plugins"),
     TRANSLATION("CORE.active_plgs",         S5_LANG_ZH, "已启用插件数"),
-    TRANSLATION("CORE.bench.addr",          S5_LANG_EN, "Server Addr"),
-    TRANSLATION("CORE.bench.addr",          S5_LANG_ZH, "测速地址"),
-    TRANSLATION("CORE.bench.en",            S5_LANG_EN, "Bench Server"),
-    TRANSLATION("CORE.bench.en",            S5_LANG_ZH, "测速服务"),
-    TRANSLATION("CORE.bench.rx",            S5_LANG_EN, "PC -> Cam (RX)"),
-    TRANSLATION("CORE.bench.rx",            S5_LANG_ZH, "电脑->相机"),
-    TRANSLATION("CORE.bench.started",       S5_LANG_EN, "Bench server started :2224"),
-    TRANSLATION("CORE.bench.started",       S5_LANG_ZH, "测速服务已开启 :2224"),
-    TRANSLATION("CORE.bench.stats",         S5_LANG_EN, "Last Volume"),
-    TRANSLATION("CORE.bench.stats",         S5_LANG_ZH, "测试数据量"),
-    TRANSLATION("CORE.bench.stopped",       S5_LANG_EN, "Bench server stopped"),
-    TRANSLATION("CORE.bench.stopped",       S5_LANG_ZH, "测速服务已关闭"),
-    TRANSLATION("CORE.bench.tx",            S5_LANG_EN, "Cam -> PC (TX)"),
-    TRANSLATION("CORE.bench.tx",            S5_LANG_ZH, "相机->电脑"),
-    TRANSLATION("CORE.bench.wait_wifi",     S5_LANG_EN, "Connect Wi-Fi first"),
-    TRANSLATION("CORE.bench.wait_wifi",     S5_LANG_ZH, "请先连接 Wi-Fi"),
     TRANSLATION("CORE.cancel",              S5_LANG_EN, "Cancel"),
     TRANSLATION("CORE.cancel",              S5_LANG_ZH, "取消"),
     TRANSLATION("CORE.cfg.save_fail",       S5_LANG_EN, "Save failed: No SD"),
@@ -354,88 +332,8 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.list.save_fail",      S5_LANG_ZH, "清单保存失败：无 SD 卡"),
     TRANSLATION("CORE.list.saved",          S5_LANG_EN, "LIST saved (reboot)"),
     TRANSLATION("CORE.list.saved",          S5_LANG_ZH, "清单已保存，重启后生效"),
-    TRANSLATION("CORE.net.add_manual",      S5_LANG_EN, "Add Wi-Fi Manually"),
-    TRANSLATION("CORE.net.add_manual",      S5_LANG_ZH, "手动输入 Wi-Fi"),
-    TRANSLATION("CORE.net.auto_conn",       S5_LANG_EN, "Auto-Connect"),
-    TRANSLATION("CORE.net.auto_conn",       S5_LANG_ZH, "开机自动连接"),
-    TRANSLATION("CORE.net.bench_tab",       S5_LANG_EN, "Benchmark"),
-    TRANSLATION("CORE.net.bench_tab",       S5_LANG_ZH, "速度测试"),
-    TRANSLATION("CORE.net.busy",            S5_LANG_EN, "Stock Wi-Fi/BT active"),
-    TRANSLATION("CORE.net.busy",            S5_LANG_ZH, "原厂Wi-Fi/蓝牙占用中"),
-    TRANSLATION("CORE.net.connect_now",     S5_LANG_EN, "Connect"),
-    TRANSLATION("CORE.net.connect_now",     S5_LANG_ZH, "立即连接"),
-    TRANSLATION("CORE.net.connected",       S5_LANG_EN, "Wi-Fi connected"),
-    TRANSLATION("CORE.net.connected",       S5_LANG_ZH, "Wi-Fi 已连接"),
-    TRANSLATION("CORE.net.connecting",      S5_LANG_EN, "Connecting..."),
-    TRANSLATION("CORE.net.connecting",      S5_LANG_ZH, "正在连接..."),
-    TRANSLATION("CORE.net.edit_pass",       S5_LANG_EN, "Edit Pass"),
-    TRANSLATION("CORE.net.edit_pass",       S5_LANG_ZH, "修改密码"),
-    TRANSLATION("CORE.net.enter_pass",      S5_LANG_EN, "Enter Password"),
-    TRANSLATION("CORE.net.enter_pass",      S5_LANG_ZH, "输入 Wi-Fi 密码"),
-    TRANSLATION("CORE.net.enter_pass_opt",  S5_LANG_EN, "Password (Empty=Open)"),
-    TRANSLATION("CORE.net.enter_pass_opt",  S5_LANG_ZH, "输入密码(留空为开放)"),
-    TRANSLATION("CORE.net.enter_ssid",      S5_LANG_EN, "Enter Wi-Fi SSID"),
-    TRANSLATION("CORE.net.enter_ssid",      S5_LANG_ZH, "输入 Wi-Fi 名称"),
-    TRANSLATION("CORE.net.err_auth",        S5_LANG_EN, "Auth failed (wrong pass)"),
-    TRANSLATION("CORE.net.err_auth",        S5_LANG_ZH, "认证失败(密码错误)"),
-    TRANSLATION("CORE.net.err_dhcp",        S5_LANG_EN, "DHCP IP timeout"),
-    TRANSLATION("CORE.net.err_dhcp",        S5_LANG_ZH, "获取 IP 超时"),
-    TRANSLATION("CORE.net.err_fail",        S5_LANG_EN, "Wi-Fi connect failed"),
-    TRANSLATION("CORE.net.err_fail",        S5_LANG_ZH, "Wi-Fi 连接失败"),
-    TRANSLATION("CORE.net.forget",          S5_LANG_EN, "Forget"),
-    TRANSLATION("CORE.net.forget",          S5_LANG_ZH, "忘记网络"),
-    TRANSLATION("CORE.net.forgotten",       S5_LANG_EN, "Wi-Fi profile removed"),
-    TRANSLATION("CORE.net.forgotten",       S5_LANG_ZH, "已忘记该 Wi-Fi"),
-    TRANSLATION("CORE.net.ip",              S5_LANG_EN, "IP / Signal"),
-    TRANSLATION("CORE.net.ip",              S5_LANG_ZH, "IP / 信号"),
-    TRANSLATION("CORE.net.manage",          S5_LANG_EN, "Manage"),
-    TRANSLATION("CORE.net.manage",          S5_LANG_ZH, "管理/改密"),
-    TRANSLATION("CORE.net.manage_msg",      S5_LANG_EN, "Edit saved password or\nforget this Wi-Fi network?"),
-    TRANSLATION("CORE.net.manage_msg",      S5_LANG_ZH, "修改该网络密码，或从已保存\n列表中忘记该 Wi-Fi？"),
     TRANSLATION("CORE.net.need_base",       S5_LANG_EN, "Needs NET base FW (no s5netd)"),
     TRANSLATION("CORE.net.need_base",       S5_LANG_ZH, "需要NET底座固件(未检测到s5netd)"),
-    TRANSLATION("CORE.net.no_saved",        S5_LANG_EN, "No Saved Networks"),
-    TRANSLATION("CORE.net.no_saved",        S5_LANG_ZH, "暂无已保存网络"),
-    TRANSLATION("CORE.net.pass_len_err",    S5_LANG_EN, "WPA2 pass needs 8..63 chars"),
-    TRANSLATION("CORE.net.pass_len_err",    S5_LANG_ZH, "WPA2 密码需 8..63 位"),
-    TRANSLATION("CORE.net.pass_saved",      S5_LANG_EN, "Password saved"),
-    TRANSLATION("CORE.net.pass_saved",      S5_LANG_ZH, "密码已保存"),
-    TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_EN, "Connect to this Wi-Fi or\nmanage saved credentials?"),
-    TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_ZH, "立即连接此 Wi-Fi，或进入\n管理/修改密码？"),
-    TRANSLATION("CORE.net.saved_tab",       S5_LANG_EN, "Saved Wi-Fi"),
-    TRANSLATION("CORE.net.saved_tab",       S5_LANG_ZH, "已保存网络"),
-    TRANSLATION("CORE.net.scan",            S5_LANG_EN, "Scan Nearby Wi-Fi"),
-    TRANSLATION("CORE.net.scan",            S5_LANG_ZH, "扫描附近 Wi-Fi"),
-    TRANSLATION("CORE.net.scan_done",       S5_LANG_EN, "Wi-Fi scan complete"),
-    TRANSLATION("CORE.net.scan_done",       S5_LANG_ZH, "Wi-Fi 扫描完成"),
-    TRANSLATION("CORE.net.scan_empty",      S5_LANG_EN, "No Wi-Fi networks found"),
-    TRANSLATION("CORE.net.scan_empty",      S5_LANG_ZH, "未扫描到附近 Wi-Fi"),
-    TRANSLATION("CORE.net.scanning",        S5_LANG_EN, "Scanning..."),
-    TRANSLATION("CORE.net.scanning",        S5_LANG_ZH, "正在扫描..."),
-    TRANSLATION("CORE.net.sec_open",        S5_LANG_EN, "Open"),
-    TRANSLATION("CORE.net.sec_open",        S5_LANG_ZH, "开放"),
-    TRANSLATION("CORE.net.st_conn",         S5_LANG_EN, "Connected"),
-    TRANSLATION("CORE.net.st_conn",         S5_LANG_ZH, "已连接"),
-    TRANSLATION("CORE.net.st_dhcp",         S5_LANG_EN, "Acquiring IP..."),
-    TRANSLATION("CORE.net.st_dhcp",         S5_LANG_ZH, "获取 IP 中..."),
-    TRANSLATION("CORE.net.st_ext",          S5_LANG_EN, "Active"),
-    TRANSLATION("CORE.net.st_ext",          S5_LANG_ZH, "外部已连"),
-    TRANSLATION("CORE.net.st_idle",         S5_LANG_EN, "Ready"),
-    TRANSLATION("CORE.net.st_idle",         S5_LANG_ZH, "就绪"),
-    TRANSLATION("CORE.net.st_off",          S5_LANG_EN, "OFF (0 overhead)"),
-    TRANSLATION("CORE.net.st_off",          S5_LANG_ZH, "已关闭(零开销)"),
-    TRANSLATION("CORE.net.st_wait_cpu3",    S5_LANG_EN, "Waiting CPU3..."),
-    TRANSLATION("CORE.net.st_wait_cpu3",    S5_LANG_ZH, "等待CPU3桥接..."),
-    TRANSLATION("CORE.net.status",          S5_LANG_EN, "Status"),
-    TRANSLATION("CORE.net.status",          S5_LANG_ZH, "连接状态"),
-    TRANSLATION("CORE.net.tab",             S5_LANG_EN, "Network"),
-    TRANSLATION("CORE.net.tab",             S5_LANG_ZH, "网络"),
-    TRANSLATION("CORE.net.wifi_en",         S5_LANG_EN, "Wi-Fi STA"),
-    TRANSLATION("CORE.net.wifi_en",         S5_LANG_ZH, "Wi-Fi 开关"),
-    TRANSLATION("CORE.net.wifi_off",        S5_LANG_EN, "Wi-Fi disconnected"),
-    TRANSLATION("CORE.net.wifi_off",        S5_LANG_ZH, "Wi-Fi 已断开"),
-    TRANSLATION("CORE.net.wifi_tab",        S5_LANG_EN, "Wi-Fi"),
-    TRANSLATION("CORE.net.wifi_tab",        S5_LANG_ZH, "Wi-Fi 连接"),
     TRANSLATION("CORE.notice",              S5_LANG_EN, "Notice"),
     TRANSLATION("CORE.notice",              S5_LANG_ZH, "提示"),
     TRANSLATION("CORE.off",                 S5_LANG_EN, "OFF"),
@@ -444,18 +342,6 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.ok",                  S5_LANG_ZH, "确定"),
     TRANSLATION("CORE.on",                  S5_LANG_EN, "ON"),
     TRANSLATION("CORE.on",                  S5_LANG_ZH, "开启"),
-    TRANSLATION("CORE.osk.del",             S5_LANG_EN, "Del"),
-    TRANSLATION("CORE.osk.del",             S5_LANG_ZH, "退格"),
-    TRANSLATION("CORE.osk.hint",            S5_LANG_EN, "DISP: Mode  DEL: Backspace  Q: Cancel"),
-    TRANSLATION("CORE.osk.hint",            S5_LANG_ZH, "DISP: 切换字符  DEL: 退格  Q: 取消"),
-    TRANSLATION("CORE.osk.mode",            S5_LANG_EN, "Mode"),
-    TRANSLATION("CORE.osk.mode",            S5_LANG_ZH, "切换"),
-    TRANSLATION("CORE.osk.space",           S5_LANG_EN, "Space"),
-    TRANSLATION("CORE.osk.space",           S5_LANG_ZH, "空格"),
-    TRANSLATION("CORE.osk.title",           S5_LANG_EN, "Text Input"),
-    TRANSLATION("CORE.osk.title",           S5_LANG_ZH, "输入文本"),
-    TRANSLATION("CORE.osk.too_short",       S5_LANG_EN, "Input too short"),
-    TRANSLATION("CORE.osk.too_short",       S5_LANG_ZH, "输入长度不足"),
     TRANSLATION("CORE.plg.base",            S5_LANG_EN, " B\nBase: "),
     TRANSLATION("CORE.plg.base",            S5_LANG_ZH, " B\n基址: "),
     TRANSLATION("CORE.plg.bss",             S5_LANG_EN, " B  BSS: "),
@@ -1796,90 +1682,14 @@ void s5_ui_close_dialog(void) {
     s_dialog.active = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
-    g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
+    g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     ui_commit_now(1);
 }
 
 int s5_ui_is_dialog_open(void) {
-    return (s_dialog.active || s_osk.active || g_ui_state.dialog_open) ? 1 : 0;
-}
-
-/* 3 keyboard pages x 4 rows x 10 cols covering all printable ASCII 0x21..0x7E (+ Space on row 4) */
-static const char *const k_osk_rows[3][4] = {
-    { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_.@" },
-    { "1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_.@" },
-    { "!@#$%^&*()", "-_=+[]{}|\\", ";:'\",.<>/?", "~`12345678" },
-};
-
-const char *s5_ui_osk_row_chars(uint8_t page, uint8_t row) {
-    if (page >= 3u) page = 0u;
-    if (row >= 4u)  row  = 0u;
-    return k_osk_rows[page][row];
-}
-
-int s5_ui_show_osk(const S5UiOskSpec *spec) {
-    if (!spec) return -1;
-    S5UiOskView tmp;
-    uint8_t *p = (uint8_t *)&tmp;
-    for (uint32_t i = 0u; i < sizeof(tmp); ++i) p[i] = 0u;
-
-    uint8_t lang = s5_ui_get_lang();
-    (void)s5_atomic_fetch_add_u32(&s_ui_tr_depth, 1u);
-    s5_dmb_sy();
-    const char *raw_title = (spec->title && spec->title[0]) ? spec->title : "CORE.osk.title";
-    ui_strcpy_lim(tmp.title, s5_ui_tr_lang(raw_title, lang), sizeof(tmp.title));
-    s5_dmb_sy();
-    (void)s5_atomic_fetch_add_u32(&s_ui_tr_depth, 0xFFFFFFFFu);
-
-    uint8_t max_l = spec->max_len;
-    if (max_l == 0u || max_l >= S5_UI_OSK_TEXT_MAX) max_l = (uint8_t)(S5_UI_OSK_TEXT_MAX - 1u);
-    tmp.max_len = max_l;
-    tmp.min_len = (spec->min_len <= max_l) ? spec->min_len : max_l;
-    if (spec->initial_text) {
-        uint32_t n = 0u;
-        while (spec->initial_text[n] && n < max_l) {
-            uint8_t c = (uint8_t)spec->initial_text[n];
-            if (c >= 0x20u && c <= 0x7Eu) tmp.text[tmp.len++] = (char)c;
-            n++;
-        }
-        tmp.text[tmp.len] = '\0';
-    }
-    tmp.active = 1u;
-    tmp.page   = 0u;
-    tmp.row    = 1u; /* Start on 'q' row for rapid typing */
-    tmp.col    = 0u;
-
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    s5_dmb_sy();
-    s_osk     = tmp;
-    s_osk_ctx = spec->ctx;
-    s_osk_cb  = spec->on_result;
-    g_ui_state.dialog_open = 1u;
-    s5_dmb_sy();
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    ui_commit_now(1);
-    return 0;
-}
-
-void s5_ui_close_osk(void) {
-    if (!s_osk.active) return;
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    s5_dmb_sy();
-    s_osk.active = 0u;
-    s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i) s_osk.text[i] = '\0';
-    s_osk_ctx    = 0;
-    s_osk_cb     = 0;
-    g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
-    s5_dmb_sy();
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    ui_commit_now(1);
-}
-
-int s5_ui_is_osk_open(void) {
-    return s_osk.active ? 1 : 0;
+    return (s_dialog.active || g_ui_state.dialog_open) ? 1 : 0;
 }
 
 int s5_ui_is_open(void) {
@@ -1948,29 +1758,9 @@ void s5_ui_close(int save_cfg) {
     s_dialog.active = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
-    s5_dmb_sy();
-    (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    s5_dmb_sy();
-    int had_osk = s_osk.active ? 1 : 0;
-    void (*osk_cb)(void *, int32_t, const char *) = s_osk_cb;
-    void *osk_ctx = s_osk_ctx;
-    s_osk.active = 0u;
-    s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-        ((volatile char *)s_osk.text)[i] = '\0';
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
-    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    if (had_osk && osk_cb) {
-        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-        s5_dmb_sy();
-        osk_cb(osk_ctx, 0, "");
-        s5_dmb_sy();
-        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
-    }
+    (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
         (void)s5_ui_cfg_save();
     s_plg_mgr_entered = 0u;
@@ -2244,7 +2034,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_dialog.active = 0u;
             s_dialog_ctx = 0;
             s_dialog_cb = 0;
-            g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
+            g_ui_state.dialog_open = 0u;
             s5_dmb_sy();
             (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
             if (cb) {
@@ -2265,7 +2055,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_dialog.active = 0u;
             s_dialog_ctx = 0;
             s_dialog_cb = 0;
-            g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
+            g_ui_state.dialog_open = 0u;
             s5_dmb_sy();
             (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
             if (cb) {
@@ -2278,171 +2068,6 @@ int s5_ui_handle_key(uint32_t key) {
             ui_commit_now(1);
             return 1;
         }
-        return 1;
-    }
-
-    /* 0b. Active Modal On-Screen Virtual Keyboard (OSK) captures ALL keys exclusively */
-    if (s_osk.active) {
-        g_ui_state.key_events++;
-        if (ui_is_shutter_key(key)) {
-            void (*cb)(void *, int32_t, const char *) = s_osk_cb;
-            void *ctx = s_osk_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            s5_dmb_sy();
-            s_osk.active = 0u;
-            s_osk.len    = 0u;
-            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-                ((volatile char *)s_osk.text)[i] = '\0';
-            s_osk_ctx = 0;
-            s_osk_cb = 0;
-            g_ui_state.dialog_open = 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-                s5_dmb_sy();
-                cb(ctx, 0, "");
-                s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
-            }
-            s5_ui_close(1);
-            return 1;
-        }
-        if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
-            void (*cb)(void *, int32_t, const char *) = s_osk_cb;
-            void *ctx = s_osk_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            s5_dmb_sy();
-            s_osk.active = 0u;
-            s_osk.len    = 0u;
-            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-                ((volatile char *)s_osk.text)[i] = '\0';
-            s_osk_ctx = 0;
-            s_osk_cb = 0;
-            g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-                s5_dmb_sy();
-                cb(ctx, 0, "");
-                s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
-            }
-            ui_commit_now(1);
-            return 1;
-        }
-
-        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-        s5_dmb_sy();
-        uint8_t cols = (s_osk.row == 4u) ? (uint8_t)S5_UI_OSK_ACT_COLS : (uint8_t)S5_UI_OSK_COLS;
-        int do_finish = 0;
-        int finish_ok = 0;
-        int show_short_toast = 0;
-
-        if (key == S5_UI_KEY_UP) {
-            uint8_t prev_row = s_osk.row;
-            s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
-            if (prev_row == 4u && s_osk.row == 3u)
-                s_osk.col = (uint8_t)(s_osk.col * 2u);
-            else if (prev_row == 0u && s_osk.row == 4u)
-                s_osk.col = (uint8_t)(s_osk.col / 2u);
-        } else if (key == S5_UI_KEY_DOWN) {
-            uint8_t prev_row = s_osk.row;
-            s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
-            if (prev_row == 3u && s_osk.row == 4u)
-                s_osk.col = (uint8_t)(s_osk.col / 2u);
-            else if (prev_row == 4u && s_osk.row == 0u)
-                s_osk.col = (uint8_t)(s_osk.col * 2u);
-        } else if (key == S5_UI_KEY_LEFT) {
-            s_osk.col = (s_osk.col == 0u) ? (uint8_t)(cols - 1u) : (uint8_t)(s_osk.col - 1u);
-        } else if (key == S5_UI_KEY_RIGHT) {
-            s_osk.col = (uint8_t)((s_osk.col + 1u >= cols) ? 0u : (s_osk.col + 1u));
-        } else if (key == S5_UI_KEY_DIAL_L) {
-            if (s_osk.col > 0u) {
-                s_osk.col--;
-            } else {
-                s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
-                s_osk.col = (s_osk.row == 4u) ? (uint8_t)(S5_UI_OSK_ACT_COLS - 1u) : (uint8_t)(S5_UI_OSK_COLS - 1u);
-            }
-        } else if (key == S5_UI_KEY_DIAL_R) {
-            if (s_osk.col + 1u < cols) {
-                s_osk.col++;
-            } else {
-                s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
-                s_osk.col = 0u;
-            }
-        } else if (key == S5_UI_KEY_DISP) {
-            s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
-        } else if (key == S5_UI_KEY_DELETE || key == S5_UI_KEY_DELETE_LONG) {
-            if (s_osk.len > 0u) {
-                s_osk.len--;
-                s_osk.text[s_osk.len] = '\0';
-            }
-        } else if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
-            if (s_osk.row < 4u) {
-                const char *rstr = s5_ui_osk_row_chars(s_osk.page, s_osk.row);
-                if (s_osk.len < s_osk.max_len && s_osk.col < S5_UI_OSK_COLS) {
-                    s_osk.text[s_osk.len++] = rstr[s_osk.col];
-                    s_osk.text[s_osk.len]   = '\0';
-                }
-            } else {
-                if (s_osk.col == 0u) {
-                    s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
-                } else if (s_osk.col == 1u) {
-                    if (s_osk.len < s_osk.max_len) {
-                        s_osk.text[s_osk.len++] = ' ';
-                        s_osk.text[s_osk.len]   = '\0';
-                    }
-                } else if (s_osk.col == 2u) {
-                    if (s_osk.len > 0u) {
-                        s_osk.len--;
-                        s_osk.text[s_osk.len] = '\0';
-                    }
-                } else if (s_osk.col == 3u) {
-                    do_finish = 1;
-                    finish_ok = 0;
-                } else if (s_osk.col == 4u) {
-                    if (s_osk.len < s_osk.min_len) {
-                        show_short_toast = 1;
-                    } else {
-                        do_finish = 1;
-                        finish_ok = 1;
-                    }
-                }
-            }
-        }
-
-        char result_copy[S5_UI_OSK_TEXT_MAX];
-        void (*cb)(void *, int32_t, const char *) = 0;
-        void *ctx = 0;
-        if (do_finish) {
-            ui_strcpy_lim(result_copy, s_osk.text, sizeof(result_copy));
-            cb  = s_osk_cb;
-            ctx = s_osk_ctx;
-            s_osk.active = 0u;
-            s_osk.len    = 0u;
-            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-                ((volatile char *)s_osk.text)[i] = '\0';
-            s_osk_ctx    = 0;
-            s_osk_cb     = 0;
-            g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
-        }
-        s5_dmb_sy();
-        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-
-        if (show_short_toast)
-            s5_ui_toast("CORE.osk.too_short", 1500u);
-        if (do_finish && cb) {
-            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-            s5_dmb_sy();
-            cb(ctx, finish_ok, finish_ok ? result_copy : "");
-            s5_dmb_sy();
-            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
-        }
-        for (uint32_t i = 0u; i < (uint32_t)sizeof(result_copy); ++i)
-            ((volatile char *)result_copy)[i] = '\0';
-        ui_commit_now(1);
         return 1;
     }
 
@@ -2646,9 +2271,8 @@ int s5_ui_handle_key(uint32_t key) {
 void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
     ui_sync_clock_ms((elapsed_ms == 0u) ? S5_UI_POLL_TICK_MS : elapsed_ms);
 
-    /* 0. Drive cross-CPU network ring & Core Wi-Fi manager (0 overhead when disabled) */
+    /* 0. Drive cross-CPU network ring (returns immediately when disabled -> 0 overhead) */
     (void)s5_net_poll();
-    s5_wifi_ui_on_poll_tick((elapsed_ms == 0u) ? 50u : elapsed_ms);
 
     int need_redraw = 0;
     int force_redraw = 0;
@@ -3863,9 +3487,6 @@ void s5_ui_finalize_boot(void) {
         s5_ui_refresh_system_pages();
     }
 
-    /* Built-in Left-Rail L1 Tab: "网络" (Wi-Fi STA, Saved Networks in KV, Throughput Benchmark) */
-    s5_wifi_ui_register_ui();
-
     (void)s5_ui_cfg_load();
     ui_sync_active_content_page(1);
 }
@@ -3961,18 +3582,11 @@ static void ui_hook_heartbeat(void) {
     s5_key_remote_tick(hw);
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
-            uint32_t delta = 1u;
+            s_last_hb_ms = hw;
             if (!s_hw_ms_init) {
                 s_last_hw_ms = hw;
-                s_last_hb_ms = hw;
                 s5_dmb_sy();
                 s_hw_ms_init = 1u;
-            } else {
-                uint32_t prev_hb_ms = s_last_hb_ms;
-                s_last_hb_ms = hw;
-                delta = hw - prev_hb_ms;
-                if (delta < 1u) delta = 1u;
-                else if (delta > 500u) delta = 500u;
             }
             int need_ui = (g_ui_state.visible || g_ui_state.dialog_open ||
                            s_toast_msg[0] || g_ui_state.dirty || s5_ui_has_active_huds()) ? 1 : 0;
@@ -3998,8 +3612,6 @@ static void ui_hook_heartbeat(void) {
             if (need_ui) {
                 s5_ui_on_poll_tick(0u);
                 polled_net = 1;
-            } else {
-                s5_wifi_ui_on_poll_tick(delta);
             }
             if ((++s_hb_div & 7u) == 0u) {
                 (void)ui_try_install_postboot1_hooks();
@@ -4454,10 +4066,6 @@ void s5_ui_init(void) {
     s_dialog_seq = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
-    s_osk.active = 0u;
-    s_osk_seq = 0u;
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
     s_sys_l2_plgs = S5_UI_INVALID_HANDLE;
     s_sys_l2_keymap = S5_UI_INVALID_HANDLE;
     s_plg_label_bank = 0u;
@@ -4543,8 +4151,6 @@ void s5_ui_shutdown(void) {
 #ifndef S5_HOST_TEST
     s5_ui_render_shutdown();
 #endif
-    /* Unregister & free Wi-Fi UI labels strictly AFTER renderer teardown (no render UAF) */
-    s5_wifi_ui_shutdown();
     s_sys_refresh_pending = 0u;
     s_plg_scan_pending    = 0u;
     s_plg_list_dirty      = 0u;
@@ -4557,18 +4163,11 @@ void s5_ui_shutdown(void) {
     s_dialog.active = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
-    s_osk.active = 0u;
-    s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-        ((volatile char *)s_osk.text)[i] = '\0';
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     ui_release_heap_tables();
 }
 
 void s5_ui_shutdown_poweroff(void) {
-    s5_wifi_ui_shutdown_poweroff();
     s5_log_register_ui_cb(0);
     /* dram_sleep fast RAM-only path: skip yield_ms(2) & s5_heap_free() (Core frees the
      * entire heap slab in s5_heap_shutdown_poweroff() immediately afterwards). */
@@ -4584,12 +4183,6 @@ void s5_ui_shutdown_poweroff(void) {
     s_dialog.active = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
-    s_osk.active = 0u;
-    s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
-        ((volatile char *)s_osk.text)[i] = '\0';
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
@@ -4769,21 +4362,6 @@ int s5_ui_snapshot_dialog(S5UiDialogView *out_dlg) {
         s5_dmb_sy();
         if (s_dialog_seq == seq1)
             return out_dlg->active ? 1 : 0;
-    }
-    return 0;
-}
-
-int s5_ui_snapshot_osk(S5UiOskView *out_osk) {
-    if (!out_osk) return 0;
-    for (uint32_t tries = 0u; tries < 4u; ++tries) {
-        uint32_t seq1 = s_osk_seq;
-        if (seq1 & 1u) continue;
-        s5_dmb_sy();
-        if (!s_osk.active) return 0;
-        *out_osk = s_osk;
-        s5_dmb_sy();
-        if (s_osk_seq == seq1)
-            return out_osk->active ? 1 : 0;
     }
     return 0;
 }

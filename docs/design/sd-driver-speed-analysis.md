@@ -148,15 +148,15 @@ flowchart TD
 
 ## 五、Luminol 热插拔修复与诊断方案（0 字节刷写 NAND）
 
-### 5.1 红线合规核查（对照 [`registry/s5_v29.json`](../../registry/s5_v29.json) 66 条 `protected_regions`）
+### 5.1 红线合规核查（对照 [`registry/s5_v29.json`](../../registry/s5_v29.json) 47 条 `protected_regions`）
 
 | 候选地址 | 所在函数 | 是否命中 `protected_regions` | 可行性 |
 | :---: | :--- | :---: | :--- |
 | `0x063C1982` | `Sdd_IocCardInit`（`movs r1, #0x40`） | **是**（`rtos_boot_vectors_early` `0x06280000..0x063C88AE`） | **禁止触碰** |
 | **`0x064BBE6A`** | `Sdds_SDInit`（`BL Sdds_SetCardFunction` 电流限制） | **否（安全）** | **推荐 Hook 点（方案 1）** |
 | **`0x063C341E`** | `Sdd_IocSetCardFunc` Group 4（`ioctl 0x33`） | **仅调用，不修改代码**（`0x063C341E` 在保护区内但只做只读调用） | **开机热升级已挂载卡（方案 1）** |
-| **`0x063CA3AE`** | 槽 1 初始化（`BL SDD_Ioctl`） | **否（运行期显式豁免孔洞；周边函数已纳入保护区）** | **可选 Hook 点（方案 3）** |
-| **`0x063E5EF4`** | `sd_uhs_refcount`（`BL sd_set_uhs_mode`） | **否（运行期显式豁免孔洞；周边函数已纳入保护区）** | **可选实验 Hook 点（方案 4）** |
+| **`0x063CA3AE`** | 槽 1 初始化（`BL SDD_Ioctl`） | **否（安全）** | **可选 Hook 点（方案 3）** |
+| **`0x063E5EF4`** | `sd_uhs_refcount`（`BL sd_set_uhs_mode`） | **否（安全）** | **可选实验 Hook 点（方案 4）** |
 
 > 所有修改均可通过 Luminol `.s5p` 插件（`A:\MODS\sd_fix.s5p`）在运行时通过 Chained Hook Engine 注入，**零 NAND 刷机风险，拔卡即 100% 复原**。
 
@@ -226,17 +226,17 @@ flowchart TD
 
 ---
 
-## 七、关联研究：Boot 期早拉起与通道 4 隔离审计 `[反汇编]`
+## 七、关联研究：Boot 期 `vfs_mount` 早拉起与通道 4 隔离审计 `[反汇编]`
 
-为评估将 Stage-1 Loader 触发时机从现有 `~2.9–4.7 s`（等待 `ev[1]==1` 或首次按键）前移至 SD 卡挂载完成瞬间的安全性，对 `03_program.bin` 中通道 4（`0x063CA7A6..0x063CA91C`）、`vfs_mount (0x065D3FBA)` 及 `uiTSK`（TID 285）进行了全量反汇编与控制流审计：
+为评估将 Stage-1 Loader 触发时机从现有 `~2.9–4.7 s`（等待 `ev[1]==1` 或首次按键）前移至 SD 卡挂载完成瞬间的安全性，对 `03_program.bin` 中全部 `vfs_mount (0x065D3FBA)` 调用点进行了全量交叉引用审计：
 
-1. **通道 4 实际挂载路径与 `vfs_mount` 钩子否决结论（关键红线纠偏）**：
-   - 反汇编 `0x063CA7A6..0x063CA828` 证明：通道 4 首先调用 `sus_tsk (0x06535968)` 挂起 `tid=2..289` 全部任务（仅保活 TID 1 `uiTSK001` 与串口任务 TID 8/9），随后经 `0x063CA812`/`0x063CA820` 直接调 `0x065D4084 -> 0x065D3FBA (vfs_mount)`，因 `.data` 中 `*(uint8_t *)0x08AA08C8 == 1` 而直接进入活动挂载实现 **`0x063E5264`**（卸载对应 `0x063E53D0`），并经 `0x063EA55C` 将卷句柄原子写入 `.bss` 表 **`0x08C97CB0`（槽 1）/`0x08C97CB4`（槽 2）**。
-   - **严禁在 `0x0646F8DC`/`0x0646FE98` 等任何 `vfs_mount` 调用点植入 Stage-1 永久 NAND 钩子**：
-     - 一方面存储层间接调用表 `0x0647026C`/`0x0647066C` 在通道 4 前的可达性未穷举证真，且扩大了存储驱动的永久 NAND 风险面；
-     - 另一方面 `vfs_mount` 对写保护（只读）SD 卡会挂载成功但返回非零警告码（如 `0xA008`/`0xA009`），仅判 `ret == 0` 会漏触发；且跨任务写入 `S5BootstrapEnv` 会与 `ldr_get_env()` 懒初始化清零产生竞态。
-2. **唯一推荐的零触碰通道 4 方案（仅 `0x06475E62` + 原厂挂载表 `0x08C97CB0`）**：
-   - **100% 物理隔离证明**：`0x06475E62`（心跳）、`0x064759C6`（软键）、`0x06642F5C`（物理键）全部运行于 **TID 285（`0x06475DD5`，栈 50 KiB）**；TID 285 创建时为 DORMANT（`tskatr=0`），全 16.67 MB `03_program.bin` 仅有唯一 1 处 `act_tsk` 激活点 `0x063C7DCC`（唯一调用者 `uiTSK001 @ 0x063C8B94`），严格晚于通道 4 门控 `0x063C8A58 -> 0x063CA7A6 -> 0x0686749E -> hw_reboot (0x06878F74)`。通道 4 有效刷写期 **100% 不可达 TID 285**。
-   - **零 `vfs_mount` 钩子、单线程边沿检测**：Stage-1 仅在 `0x06475E62` 心跳快路径读取原厂 `.bss` 卷句柄 `*(const volatile uint32_t *)0x08C97CB0`（槽 1）与 `0x08C97CB4`（槽 2），配合 `S5BootstrapEnv` 中的 `last_drv_a`/`last_drv_b` 边沿检测触发 `ldr_try_bootstrap()`——**0 字节改动 SD/VFS 驱动、兼容写保护只读卡、无 `S5_DK.BIN` 时 0 次重复刷盘、开机与热插卡均在 `<= 10 ms` 内自动拉起**；Core 加载后接管 `0x06475E62` 稳态零开销。
-   - **Safe-Updater v2.2 联动防护**：已将通道 4 活动底层链 `0x063CA2D6..0x063CA778`、`0x063E374A..0x063EA750`、`0x06554D72..0x06554DA0`、`0x067076D4..0x067076E4` 纳入 Safe-Updater v2.2（52 处受保护区 / `1,995,604 B`）与运行期红线（避让 `sd_fix.s5p` 两处已审计运行期钩子 `0x063CA3AE`、`0x063E5EF4`）。
-   - **发布策略**：已随双核 Stage-1 底包（Safe-Updater v2.2 + `s5ldr` + `hostapd_sae`）落地并经 Safe-Updater v2.2 `--strict` 与 QEMU 全量验证。
+1. **全固件仅存在 2 处 `BL 0x065D3FBA`**：
+   - **`0x0646F8DC`**（位于 `0x0646F86E`，由 `0x068C4FF2` 跳板供存储管理器 `0x065DD5AC`/`0x065DE782`/`0x065E07A4`/`0x065E0870` 调用）；
+   - **`0x0646FE98`**（位于 `0x0646FDE2`，状态机表 `0x0647026C`/`0x0647066C` 负责槽 1/2 自动挂载）。
+2. **通道 4 离线救砖共享挂载证明（关键红线结论）**：
+   - 通道 4 盲刷入口 `0x063CA840` 在调用 `0x065C6C68`（`fs_file_exists`）探测 `A:\MC801e.upd` / `A:\MC801.upd` 前，**依赖同一套存储任务经上述 `vfs_mount` 挂载槽 1**；且两处 `BL 0x065D3FBA` 紧接着执行 `0x0646F664` 更新存储状态机。
+   - 因此 **严禁** 在 `0x0646F8DC`/`0x0646FE98` 回调中同步直接执行 `ldr_try_bootstrap()` / `s5_devkit_main()`（既可能在存储任务栈上重入 VFS 死锁，也会在通道 4 盲刷救砖时误拉起损坏的 `S5_DK.BIN`）。
+3. **未来底包里程碑推荐的唯一安全设计（两段式解耦）**：
+   - **第一段（`< 1 µs`，0 栈、0 重入）**：`0x0646F8DC`/`0x0646FE98` 仅在原厂 `vfs_mount` 返回 `0` 后向 `S5BootstrapEnv` 原子置 1 字节标志 `env->sd_mounted = 1u`；通道 4 救砖流程绝不受干扰。
+   - **第二段（`uiTSK` 安全上下文）**：在 Stage-1 挂接的 `uiTSK` 心跳快路径中检查 `if (!env->loaded && env->sd_mounted) ldr_try_bootstrap();`——通道 4 盲刷不进入正常 `uiTSK` 心跳循环，天然 100% 隔离；正常开机与无卡开机后热插 SD 卡均可在挂载后 10 ms 内自动拉起，免等首次按键或 `ev[1]==1`。
+   - **发布策略**：不单独为此强制存量用户重刷 NAND，留待下一次需更新 Stage-1 底包的大版本时随 Safe-Updater `--strict` 与 L3 `pvc03v` 一并合入。

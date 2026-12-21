@@ -4,8 +4,8 @@
     "model": "MC801",
     "firmware_version": "2.90",
     "safe_updater_gate_va": "0x070F8000",
-    "safe_updater_gate_size": 5384,
-    "safe_updater_gate_sha256": "360cba9def93f1cdf01578fd28b6705411480c98121deb14b9d5993fe375efc8",
+    "safe_updater_gate_size": 5224,
+    "safe_updater_gate_sha256": "592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668",
     "domains": {
       "program":   { "low_va": "0x06280000", "high_va": "0x86280000", "size": "0x00FE7000", "component": "03_program.bin" },
       "postboot1": { "low_va": "0x07267000", "high_va": "0x87267000", "size": "0x00480000", "component": "05_postboot1.bin" },
@@ -15,7 +15,7 @@
     },
     "memory_map": {
       "plugin_arena_2":    { "addr": "0x070DD000", "size": "0x0001B000", "owner": "sd_module",             "desc": "Plugin Arena 2 (108KB RWX in 03_program tail cave, 1.7KB after .data @ 0x070DC95C, live pvc03v 100% 0xFF)" },
-      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2.2 (5,384B)" },
+      "safe_updater_gate": { "addr": "0x070F8000", "size": "0x00002000", "owner": "lumix-s5-safe-updater", "desc": "LOCKED 8KB reserved for in-camera Safe-To-Flash gate v2.1 (5,224B)" },
       "loader_code":       { "addr": "0x070FA000", "size": "0x00002000", "owner": "lumix-s5-devkit",       "desc": "Stage-1 minimal bootstrapper (8KB RWX, zero hardcoded feature hooks)" },
       "abi_region":        { "addr": "0x070FC000", "size": "0x00004000", "owner": "shared",                "desc": "S5BootstrapEnv (+0x0000), lock (+0x0100), 4KB DMA (+0x0400)" },
       "mod_code":          { "addr": "0x07100000", "size": "0x00040000", "owner": "sd_module",             "desc": "Hot-pluggable SD module S5_DK.BIN (256KB RWX; ~32KB payload + ~85KB bss using official FDL vector font, <= Stage-1 1MB cap)" },
@@ -26,7 +26,6 @@
       "low_tramp_pool":    { "addr": "0x07204000", "size": "0x00001000", "owner": "sd_module",             "desc": "Low-VA Dynamic Hook Trampoline Pool (128 x 32B RWX = S5_HOOK_MAX_SITES)" },
       "plugin_arena":      { "addr": "0x07205000", "size": "0x00062000", "owner": "sd_module",             "desc": "Plugin Arena 0 primary (392KB RWX; total 3-segment arena = 1,012KB + 256KB DevLink stage)" },
       "high_tramp_pool":   { "addr": "0x879F7900", "size": "0x00004000", "owner": "sd_module",             "desc": "High-VA Dynamic Hook Trampoline Pool in 07_postboot3 RWX RAM (0B NAND patch!)" },
-      "cpu3_ldr_state":    { "addr": "0x879FFFF8", "size": "0x00000008", "owner": "s5_cpu3",               "desc": "CPU3 Pure Stage-1 s5ldr 8B state word (+0x0 status_word, +0x4 boot_marker 'C3LD')" },
       "s5_net_shm":        { "addr": "0x87A00000", "size": "0x00060000", "owner": "s5_net",                "desc": "Cross-CPU s5_net/s5_bt 384 KiB shared-memory ring + Plan A zero-copy pool (07_postboot3 tail cave)" },
       "pb3_heap_fallback": { "addr": "0x07A60000", "size": "0x00487000", "owner": "s5_heap",               "desc": "07_postboot3 tail cave fallback heap (4.53 MiB RW, strictly after s5_net_shm)" }
     }
@@ -36,11 +35,7 @@
     { "name": "mmu_l1_page_tables",             "lo": "0x06270000", "hi": "0x06280000" },
     { "name": "rtos_boot_vectors_early",        "lo": "0x06280000", "hi": "0x063C88AE" },
     { "name": "uiTSK001_early_boot_ch4_gate",   "lo": "0x063C88AE", "hi": "0x063C9000" },
-    { "name": "ch4_slot1_sdd_pre",              "lo": "0x063CA2D6", "hi": "0x063CA3AE" },
-    { "name": "ch4_slot1_sdd_post",             "lo": "0x063CA3B2", "hi": "0x063CA778" },
     { "name": "ch4_sd_mount_and_flash_launcher","lo": "0x063CA778", "hi": "0x063CA960" },
-    { "name": "ch4_active_vfs_mount_pre",       "lo": "0x063E374A", "hi": "0x063E5E1A" },
-    { "name": "ch4_active_vfs_mount_post",      "lo": "0x063E5F46", "hi": "0x063EA750" },
     { "name": "nand_emmc_ll_driver",            "lo": "0x06403540", "hi": "0x06407820" },
     { "name": "cpu_cache_maint_driver",         "lo": "0x0640FDC8", "hi": "0x064100B4" },
     { "name": "sdmmc_host_ctrl_driver",         "lo": "0x06415B30", "hi": "0x0641BA00" },
@@ -55,7 +50,6 @@
     { "name": "rtos_sus_tsk_api",               "lo": "0x06535968", "hi": "0x06535A00" },
     { "name": "ch4_dial_key_sd_and_ev125_prod", "lo": "0x065439C0", "hi": "0x06549620" },
     { "name": "ch4_early_key_helpers",          "lo": "0x06549D20", "hi": "0x06549E80" },
-    { "name": "ch4_hw_timer_read",              "lo": "0x06554D72", "hi": "0x06554DA0" },
     { "name": "sd_file_exists_api",             "lo": "0x065C6C60", "hi": "0x065C6CE0" },
     { "name": "sd_mount_unmount_api",           "lo": "0x065D2F20", "hi": "0x065D4480" },
     { "name": "irq_c_dispatcher",               "lo": "0x065DD080", "hi": "0x065DD180" },
@@ -63,7 +57,6 @@
     { "name": "libc_strcmp_arm",                "lo": "0x066BDD24", "hi": "0x066BDDF0" },
     { "name": "poff_eeprom_flush_dispatch",     "lo": "0x066BFE9A", "hi": "0x066BFF46" },
     { "name": "libc_mem_cache_rtos_helpers",    "lo": "0x066C1A60", "hi": "0x066C2670" },
-    { "name": "ch4_delay_timer_poll",           "lo": "0x067076D4", "hi": "0x067076E4" },
     { "name": "libc_memcmp",                    "lo": "0x0672D660", "hi": "0x0672D6C0" },
     { "name": "fs_close_and_open_fat_exfat",    "lo": "0x067DA140", "hi": "0x067DC2A0" },
     { "name": "model_id_mc801_getter",          "lo": "0x067FF130", "hi": "0x067FF180" },
@@ -219,7 +212,6 @@
     { "name": "s5_fw_wlan_pwr_rail",      "domain": "program",   "addr": "0x06745B84", "isa": "thumb", "kind": "func", "ret": "uint32_t", "args": "uint32_t on", "group": "hw" },
     { "name": "s5_fw_icc_write",          "domain": "program",   "addr": "0x068DA728", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t dst_ch_id, const void *buf, uint32_t len, int32_t timeout", "group": "ipc" },
     { "name": "s5_fw_icc_reg_cb",         "domain": "program",   "addr": "0x068DA7B0", "isa": "thumb", "kind": "func", "ret": "int32_t",  "args": "uint16_t local_ch_id, void *cb", "group": "ipc" },
-    { "name": "s5_fw_ui_heartbeat",       "domain": "program",   "addr": "0x06832C1C", "isa": "thumb", "kind": "func", "ret": "void",     "args": "void", "group": "ui" },
 
     { "name": "s5_fw_text_create_path",     "domain": "postboot1", "addr": "0x072A09B6", "isa": "thumb", "kind": "func", "ret": "uint32_t",         "args": "const uint8_t *desc, const char *utf8", "group": "gfx" },
     { "name": "s5_fw_text_release_path",    "domain": "postboot1", "addr": "0x072A09BE", "isa": "thumb", "kind": "func", "ret": "void",             "args": "uint32_t path", "group": "gfx" },
@@ -262,8 +254,7 @@
     { "name": "s5_var_sound_table",       "domain": "program",   "addr": "0x06E35100", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 224, "group": "audio" },
     { "name": "s5_var_focus_beep_len",    "domain": "program",   "addr": "0x06E35134", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "audio" },
     { "name": "s5_var_osd_lang_id",       "domain": "dram_bss",  "addr": "0x0B1C3D68", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "ui" },
-    { "name": "s5_var_osd_ready_flag",    "domain": "dram_bss",  "addr": "0x0B1C3D6C", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "ui" },
-    { "name": "s5_var_sd_mount_drvs",     "domain": "dram_bss",  "addr": "0x08C97CB0", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 2, "group": "fs" }
+    { "name": "s5_var_osd_ready_flag",    "domain": "dram_bss",  "addr": "0x0B1C3D6C", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "ui" }
   ],
   "hooks": [
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },

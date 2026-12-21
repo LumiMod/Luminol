@@ -409,12 +409,6 @@ static void eye_ensure_pb5_ready(void) {
      * (aligned halfword reads: 0x07F6163E is 4n+2 aligned!) */
     const volatile uint16_t *pc = (const volatile uint16_t *)(uintptr_t)VA_PB5_LIDAR_CALLSITE;
     uint32_t insn = (uint32_t)pc[0] | ((uint32_t)pc[1] << 16);
-    if (!s_pb5_hooked && insn != PB5_LIDAR_CALLSITE_STOCK &&
-        s_hook->struct_size >= (uint32_t)(offsetof(S5HookSvc, heal_stale_bl) + sizeof(s_hook->heal_stale_bl)) &&
-        s_hook->heal_stale_bl) {
-        if (s_hook->heal_stale_bl(VA_PB5_LIDAR_CALLSITE, PB5_LIDAR_CALLSITE_STOCK) > 0)
-            insn = PB5_LIDAR_CALLSITE_STOCK;
-    }
     if (!s_pb5_hooked && insn == PB5_LIDAR_CALLSITE_STOCK) {
         if (s_hook->hook_bl(VA_PB5_LIDAR_CALLSITE, (void *)eye_hook_lidar_ptp,
                             &s_hk_lidar, (void **)&s_next_lidar) == S5_HOOK_OK) {

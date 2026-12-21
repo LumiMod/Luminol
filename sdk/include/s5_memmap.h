@@ -23,7 +23,7 @@
 #define S5_MM_PLG_ARENA2_SIZE      0x0001B000u /* 108 KiB: Plugin Arena 2 */
 
 #define S5_MM_SAFE_GATE_BASE       0x070F8000u
-#define S5_MM_SAFE_GATE_SIZE       0x00002000u /*   8 KiB: LOCKED Safe-Updater Gate v2.2 (5,384 B) */
+#define S5_MM_SAFE_GATE_SIZE       0x00002000u /*   8 KiB: LOCKED Safe-Updater Gate v2.1 */
 
 #define S5_MM_LOADER_CODE_BASE     0x070FA000u
 #define S5_MM_LOADER_CODE_SIZE     0x00002000u /*   8 KiB: Stage-1 Minimal Bootstrapper */
@@ -56,17 +56,13 @@
 #define S5_MM_PB3_CAVE_LO          0x079F7900u
 #define S5_MM_PB3_CAVE_HI          0x07EE7000u
 
-#define S5_MM_HIGH_TRAMP_LOW_BASE      0x079F7900u
-#define S5_MM_HIGH_TRAMP_HIGH_BASE     0x879F7900u
-#define S5_MM_HIGH_TRAMP_SIZE          0x00004000u /*  16 KiB: High-VA Hook Trampoline Pool */
+#define S5_MM_HIGH_TRAMP_LOW_BASE  0x079F7900u
+#define S5_MM_HIGH_TRAMP_HIGH_BASE 0x879F7900u
+#define S5_MM_HIGH_TRAMP_SIZE      0x00004000u /*  16 KiB: High-VA Hook Trampoline Pool */
 
-#define S5_MM_CPU3_LDR_STATE_LOW_BASE  0x079FFFF8u
-#define S5_MM_CPU3_LDR_STATE_HIGH_BASE 0x879FFFF8u
-#define S5_MM_CPU3_LDR_STATE_SIZE      0x00000008u /*     8 B: CPU3 s5ldr Status (+0) & Marker (+4) */
-
-#define S5_MM_NET_SHM_LOW_BASE         0x07A00000u
-#define S5_MM_NET_SHM_HIGH_BASE        0x87A00000u
-#define S5_MM_NET_SHM_SIZE             0x00060000u /* 384 KiB: s5_net Cross-CPU SHM */
+#define S5_MM_NET_SHM_LOW_BASE     0x07A00000u
+#define S5_MM_NET_SHM_HIGH_BASE    0x87A00000u
+#define S5_MM_NET_SHM_SIZE         0x00060000u /* 384 KiB: s5_net Cross-CPU SHM */
 
 #define S5_MM_PB3_HEAP_BASE        0x07A60000u
 #define S5_MM_PB3_HEAP_SIZE        0x00487000u /* 4.53 MiB: s5_heap PB3 Fallback Pool */
@@ -94,12 +90,9 @@ _Static_assert(S5_MM_LOW_TRAMP_BASE + S5_MM_LOW_TRAMP_SIZE <= S5_MM_PLG_ARENA0_B
 _Static_assert(S5_MM_PLG_ARENA0_BASE + S5_MM_PLG_ARENA0_SIZE <= S5_MM_PROG_CAVE_HI, "Arena0 overflows prog cave");
 
 _Static_assert(S5_MM_HIGH_TRAMP_LOW_BASE >= S5_MM_PB3_CAVE_LO, "HighTramp underflows PB3 cave");
-_Static_assert(S5_MM_HIGH_TRAMP_LOW_BASE + S5_MM_HIGH_TRAMP_SIZE <= S5_MM_CPU3_LDR_STATE_LOW_BASE, "HighTramp overlaps Cpu3LdrState");
-_Static_assert(S5_MM_CPU3_LDR_STATE_LOW_BASE + S5_MM_CPU3_LDR_STATE_SIZE <= S5_MM_NET_SHM_LOW_BASE, "Cpu3LdrState overlaps NetSHM");
 _Static_assert(S5_MM_HIGH_TRAMP_LOW_BASE + S5_MM_HIGH_TRAMP_SIZE <= S5_MM_NET_SHM_LOW_BASE, "HighTramp overlaps NetSHM");
 _Static_assert(S5_MM_NET_SHM_LOW_BASE + S5_MM_NET_SHM_SIZE <= S5_MM_PB3_HEAP_BASE, "NetSHM overlaps PB3Heap");
 _Static_assert(S5_MM_PB3_HEAP_BASE + S5_MM_PB3_HEAP_SIZE <= S5_MM_PB3_CAVE_HI, "PB3Heap overflows PB3 cave");
-_Static_assert(S5_MM_CPU3_LDR_STATE_HIGH_BASE == S5_MM_CPU3_LDR_STATE_LOW_BASE + 0x80000000u, "Cpu3LdrState High/Low alias mismatch");
 _Static_assert(S5_MM_NET_SHM_HIGH_BASE == S5_MM_NET_SHM_LOW_BASE + 0x80000000u, "NetSHM High/Low alias mismatch");
 _Static_assert(S5_MM_HIGH_TRAMP_HIGH_BASE == S5_MM_HIGH_TRAMP_LOW_BASE + 0x80000000u, "HighTramp High/Low alias mismatch");
 
