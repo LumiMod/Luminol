@@ -4,9 +4,9 @@
 Built strictly on top of lumix-s5-safe-updater's S5___V29_SAFE_UPDATER.bin:
   - 47/48 partitions are 0-byte diff from official S5___V29.bin (07_postboot3.bin is UNTOUCHED in NAND!).
   - ONLY [3]program contains:
-      1. 0x068C7274 -> 0x070F8000 (5,224 B lumix-s5-safe-updater v2.1 In-Camera Gate — 100% untouched!)
-      2. 0x070FA000 (~1 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
-      3. ONLY 2 transparent bootstrap triggers (0x064759C6 & 0x06642F5C).
+      1. 0x068C7274 -> 0x070F8000 (5,384 B lumix-s5-safe-updater v2.2 In-Camera Gate — 100% untouched!)
+      2. 0x070FA000 (~1.2 KB minimal Stage-1 bootstrapper with ZERO hardcoded feature hooks!)
+      3. ONLY 3 transparent bootstrap triggers (0x064759C6, 0x06475E62 & 0x06642F5C).
   - SD Card Deployment:
       A:\\S5_DK.BIN           (Stage-2 Core Runtime: Chained Hook Engine + Explicit LIST.TXT Loader)
       A:\\MODS\\LIST.TXT       (Strict explicit startup & chained hook execution order)
@@ -476,10 +476,10 @@ def main() -> None:
         help="Skip [30] rootfs1 NET repack; produce internal RTOS-only build/S5___V29_DEVKIT_BASE.bin (for QEMU or hosts without squashfs-tools)",
     )
     ap.add_argument("--wsl-distro", default="Ubuntu-24.04", help="WSL distro used on Windows for NET rootfs1 SquashFS repack")
-    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Optional static ARMv7 hostapd_sae path for WPA3-SAE in S5___V29_DEVKIT_NET.bin")
-    ap.add_argument("--hostapd-sae-url", default=None, help="Optional URL to auto-download hostapd_sae into build/hostapd_sae")
+    ap.add_argument("--hostapd-sae", type=Path, default=None, help="Static ARMv7 hostapd_sae path for WPA3-SAE & 5GHz VHT80 in S5___V29_DEVKIT_NET.bin (required by default)")
+    ap.add_argument("--hostapd-sae-url", default=None, help="URL to auto-download hostapd_sae into build/hostapd_sae")
     ap.add_argument("--hostapd-sae-sha256", default=None, help="Expected 64-hex SHA-256 for --hostapd-sae-url")
-    ap.add_argument("--no-hostapd-sae", action="store_true", help="Skip hostapd_sae (+3 files in rootfs1; stock hostapd WPA2-PSK fallback)")
+    ap.add_argument("--no-hostapd-sae", action="store_true", help="Explicitly omit hostapd_sae (dev-only +2 files; disables WPA3-SAE & 5GHz VHT80 AP)")
     ap.add_argument(
         "--sanitize-host",
         action="store_true",

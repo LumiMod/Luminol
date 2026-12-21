@@ -100,6 +100,9 @@ def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
     else:
         ok = False
         lines.append(f"[FAIL] Safe-Updater In-Camera Gate @ 0x{gate_va:08X} SHA-256 mismatch: {got_gate_sha} != {gate_exp_sha}")
+        v21_sha = hashlib.sha256(bins["program"][gate_off:gate_off + 5224]).hexdigest()
+        if v21_sha == "592421bf69445b799aa2c549d56137f1f04c9a194a536932515000bb8a9c63f0":
+            lines.append("       Hint: build/S5___V29_SAFE_UPDATER_V2.bin is Safe-Updater v2.1 (5,224 B); re-run build_devkit.py --official <S5___V29.bin> to upgrade it to v2.2 (5,384 B).")
 
     # 3. Verify all 7 hooks are outside protected regions & match exact stock instructions
     for h in reg["hooks"]:

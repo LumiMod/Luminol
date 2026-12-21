@@ -1868,6 +1868,8 @@ void s5_ui_close_osk(void) {
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_dmb_sy();
     s_osk.active = 0u;
+    s_osk.len    = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i) s_osk.text[i] = '\0';
     s_osk_ctx    = 0;
     s_osk_cb     = 0;
     g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
@@ -1950,12 +1952,19 @@ void s5_ui_close(int save_cfg) {
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_dmb_sy();
+    int had_osk = s_osk.active ? 1 : 0;
+    void (*osk_cb)(void *, int32_t, const char *) = s_osk_cb;
+    void *osk_ctx = s_osk_ctx;
     s_osk.active = 0u;
+    s_osk.len    = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i) s_osk.text[i] = '\0';
     s_osk_ctx = 0;
     s_osk_cb = 0;
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    if (had_osk && osk_cb)
+        osk_cb(osk_ctx, 0, "");
     if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
         (void)s5_ui_cfg_save();
     s_plg_mgr_entered = 0u;
@@ -4512,12 +4521,13 @@ void s5_ui_flush_pre_poweroff(void) {
 }
 
 void s5_ui_shutdown(void) {
-    s5_wifi_ui_shutdown();
     s5_log_register_ui_cb(0);
     s5_log_drain_flushes();
 #ifndef S5_HOST_TEST
     s5_ui_render_shutdown();
 #endif
+    /* Unregister & free Wi-Fi UI labels strictly AFTER renderer teardown (no render UAF) */
+    s5_wifi_ui_shutdown();
     s_sys_refresh_pending = 0u;
     s_plg_scan_pending    = 0u;
     s_plg_list_dirty      = 0u;

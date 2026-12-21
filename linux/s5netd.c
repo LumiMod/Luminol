@@ -881,9 +881,13 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
     } else if (fh->type == S5_NET_MSG_QUERY_WIFI) {
         probe_wifi_status(shm, 1);
     } else if (fh->type == S5_NET_MSG_WIFI_CTRL && fh->len >= sizeof(S5NetWifiCtrlReq)) {
-        /* Coalesce consecutive WIFI_CTRL requests so rapid UI toggles don't run obsolete starts */
+        /* Coalesce consecutive WIFI_CTRL requests so rapid UI toggles don't run obsolete starts,
+         * EXCEPT never drop a preceding STOP/mode-change when the next frame is SCAN (AP -> STA scan!). */
         S5NetFrameHdr next_fh;
-        if (shm_peek_tx_hdr(shm, &next_fh, 0, 0u) && next_fh.type == S5_NET_MSG_WIFI_CTRL)
+        uint8_t next_mode = 0u;
+        if (shm_peek_tx_hdr(shm, &next_fh, &next_mode, 1u) &&
+            next_fh.type == S5_NET_MSG_WIFI_CTRL &&
+            next_mode != S5_NET_WIFI_MODE_SCAN)
             return;
         S5NetWifiCtrlReq req;
         k_memcpy(&req, payload, sizeof(req));
@@ -1019,19 +1023,25 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
 static int tx_head_blocked(volatile uint8_t *shm) {
     S5NetFrameHdr peek;
     if (!shm_peek_tx_hdr(shm, &peek, 0, 0u)) return 0;
+    int is_close = 0;
     if (peek.type == S5_NET_MSG_ZC_TX) {
         S5NetZcDesc zc;
         if (!shm_peek_tx_hdr(shm, &peek, &zc, (uint32_t)sizeof(zc))) return 0;
         if (zc.proto != S5_NET_ZC_PROTO_TCP) return 0; /* Never stall UDP ZC behind TCP sockets */
+    } else if (peek.type == S5_NET_MSG_CLOSE_CONN) {
+        is_close = 1;
     } else if (peek.type != S5_NET_MSG_SEND_DATA) {
         return 0;
     }
     int32_t cid = peek.handle;
     if (cid < 0 || (uint32_t)cid >= S5_NET_MAX_CONNS || !s_conns[cid].active)
         return 0;
-    if (s_conns[cid].phys_active)
-        return 1;
-    if (s_conns[cid].tx_len + S5_NET_MAX_FRAME_PAYLOAD > CONN_TX_BUF_CAP) {
+    /* Wait for queued tx_buf / active phys DMA to finish draining before closing the socket,
+     * so high-speed bursts (e.g. benchmark MODE_TX) never truncate tail bytes! */
+    int blocked = s_conns[cid].phys_active ||
+                  (is_close ? (s_conns[cid].tx_len > 0u)
+                            : (s_conns[cid].tx_len + S5_NET_MAX_FRAME_PAYLOAD > CONN_TX_BUF_CAP));
+    if (blocked) {
         /* Guard against a dead/stalled TCP peer wedging the global TX ring for other sockets/BT */
         uint32_t now = sys_mono_ms();
         if (s_conns[cid].tx_stall_ms == 0u) {
@@ -1101,7 +1111,8 @@ static uint32_t s5netd_crc32_ieee_update(uint32_t c, const uint8_t *data, uint32
 
 static void stage_sae_ko_asset(uint32_t phys_addr, uint32_t size, uint32_t expected_crc) {
     if (size < 52u || size > 262144u) return;
-    if (!s5_c3_phys_range_allowed(phys_addr, size)) return;
+    /* Exclude active NetSHM (0x87A00000..0x87A5FFFF) since SHM is live during staging */
+    if (!phys_range_allowed(phys_addr, size)) return;
 
     int ro_fd = sys_open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC, 0);
     if (ro_fd < 0) return;
@@ -1312,8 +1323,8 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
             ? 2 : (wifi_sta_is_busy() ? 150 : 500);
         int32_t pr = sys_poll(pfds, nfds, poll_ms);
         hdr->linux_ticks = ++tick_cnt;
+        wifi_sta_tick(shm);
         if (!any_phys) {
-            wifi_sta_tick(shm);
             uint32_t now_ms = sys_mono_ms();
             if ((uint32_t)(now_ms - last_probe_ms) >= 4000u) {
                 last_probe_ms = now_ms;

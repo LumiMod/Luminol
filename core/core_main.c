@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include "s5_sched_abi.h"
 #include "s5_cpu3.h"
+#include "s5_wifi_ui.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -261,6 +262,7 @@ static void dummy_stub(void) {}
 static void core_pre_power_off_flush(void) {
     if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
         return;
+    s5_wifi_ui_prepare_shutdown();
     s5_devlink_flush_pre_poweroff();
     s5_ui_flush_pre_poweroff();
     if (g_kv_state.initialized && g_kv_state.dirty)
@@ -323,13 +325,16 @@ static void core_hook_power_off(void) {
             ? s_boot_env
             : (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
         if (env && env->magic == S5_DK_ENV_MAGIC) {
-            env->loaded         = 0u;
-            env->probe_attempts = 0u;
-            env->load_err       = S5_LOAD_OK;
+            /* Reset edge-detection & retry fields BEFORE clearing env->loaded = 0 so
+             * any concurrent 100 Hz uiTSK heartbeat never observes loaded=0 with stale state. */
             if (env->struct_size >= (uint32_t)(offsetof(S5BootstrapEnv, last_drv_b) + sizeof(env->last_drv_b))) {
                 env->last_drv_a = 0u;
                 env->last_drv_b = 0u;
             }
+            env->probe_attempts = 0u;
+            env->load_err       = S5_LOAD_OK;
+            __asm__ volatile("dmb sy" ::: "memory");
+            env->loaded         = 0u;
             __asm__ volatile("dmb sy" ::: "memory");
             s5_dcache_clean((uint32_t)(uintptr_t)env, (uint32_t)sizeof(S5BootstrapEnv));
         }

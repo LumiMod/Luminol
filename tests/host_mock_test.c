@@ -5148,7 +5148,9 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(brsp.magic == S5_WIFI_BENCH_RSP_MAGIC && brsp.bytes_done == 4096u && brsp.zc_pkts == 2u);
     assert(s5_wifi_ui_get_last_rx_kibs() > 0u);
 
-    /* TX benchmark request (4096 B Cam -> PC via ZC TX) */
+    /* TX benchmark request (4096 B Cam -> PC via ZC TX):
+     * Pre-poison ZC TX pool to verify bench_pump_tx scrubs 100% of bytes (no RAM disclosure!) */
+    memset(s_mock_net_shm + S5_NET_ZC_TX_POOL_OFF, 0xA5, 4096u);
     S5WifiBenchReq treq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_TX, 0u, 0u, 4096u };
     mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &treq, (uint16_t)sizeof(treq));
     assert(s5_net_poll() > 0);
@@ -5157,17 +5159,55 @@ static void test_wifi_ui_osk_and_bench(void) {
         if (fh.type == S5_NET_MSG_ZC_TX && fh.len >= sizeof(S5NetZcDesc)) {
             S5NetZcDesc zd;
             memcpy(&zd, pay, sizeof(zd));
+            const uint8_t *slot_p = s_mock_net_shm + S5_NET_ZC_TX_POOL_OFF + (uint32_t)zd.slot_id * S5_NET_ZC_SLOT_SIZE;
+            for (uint32_t bi = 0u; bi < zd.len; ++bi)
+                assert(slot_p[bi] != 0xA5u); /* Zero residual ZC TX bytes leaked */
             tx_total += zd.len;
             hdr->zc_tx_owner[zd.slot_id] = S5_NET_ZC_FREE;
         }
     }
     assert(tx_total == 4096u && s5_wifi_ui_get_last_tx_kibs() > 0u);
 
+    /* Verify async LISTEN_ACK failure cleans up bench_lid / bench_en cleanly */
+    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
+    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1 && fh.type == S5_NET_MSG_LISTEN_REQ);
+    int32_t fail_lid = fh.handle;
+    int32_t err_rc = -98; /* -EADDRINUSE */
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_LISTEN_ACK, fail_lid, &err_rc, 4u);
+    assert(s5_net_poll() > 0);
+    /* Re-enabling benchmark must cleanly re-issue LISTEN_REQ (previous bench_en was cleared) */
+    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1 && fh.type == S5_NET_MSG_LISTEN_REQ);
+    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
+
+    /* Verify scan status=1 (SoftAP busy) aborts auto-connect and NEVER sends MODE_STA! */
+    assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
+    assert(s5_wifi_ui_set_enabled(1) == S5_NET_OK);
+    hdr->linux_ready = 1u;
+    s5_wifi_ui_on_poll_tick(50u);
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
+    memset(&sres, 0, sizeof(sres));
+    sres.status = 1u; /* AP active busy */
+    sres.count  = 0u;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_WIFI_SCAN_RES, 0, &sres, (uint16_t)sizeof(sres));
+    assert(s5_net_poll() > 0);
+    /* Must NOT send MODE_STA (would kill lumixlab SoftAP!) */
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 0);
+    s5_wifi_ui_on_poll_tick(50u);
+    assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
+
+    /* Verify s5_wifi_ui_prepare_shutdown() blocks pending boot auto-connect */
+    s5_wifi_ui_prepare_shutdown();
+    s5_wifi_ui_on_poll_tick(2000u);
+    assert(s5_net_is_enabled() == 0);
+    s5_wifi_ui_init();
+
     /* Delete profile & verify decoupled Wi-Fi switch state (switch ON stays ON with 0 saved APs) */
     assert(s5_wifi_ui_delete_profile("Cafe_2G") == 0);
     assert(s5_wifi_ui_delete_profile("Home_5G") == 0);
     assert(s5_wifi_ui_saved_count() == 0u && s5_wifi_ui_find_profile("Cafe_2G") < 0);
-    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
     assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
 

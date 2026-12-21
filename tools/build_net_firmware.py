@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Build & Strictly Verify S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1 pure s5ldr).
+"""Build & Strictly Verify S5___V29_DEVKIT_NET.bin ([3]program + [30]rootfs1 s5ldr + hostapd_sae).
 
-Zero-bloat, zero-business-logic CPU3 Pure Stage-1 packaging pipeline (v4):
+CPU3 Stage-1 packaging pipeline (v4):
   1. Compiles `linux/s5ldr.c` (zero-glibc static ARMv7 ELF, e_flags=0x05000200, <= 16 KiB).
      Also exports `compile_s5netd()` and `compile_s5_sae_ko()` for `build_devkit.py`
      to pack into `out/S5_DK.BIN`'s trailing `S5BD` container.
-  2. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from internal `build/S5___V29_DEVKIT_BASE.bin`.
-  3. Uses root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
-     100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding ONLY +2 files:
-       - /usr/pvc/bin/s5ldr      (0755 root:root)
-       - /etc/init.d/S99-s5ldr   (0755 root:root)
-  4. Audits `unsquashfs -ll` diff between stock & modified rootfs1:
-       - Asserts 0 deleted/corrupted `/dev/*` nodes, symlinks, or existing files
-       - Asserts EXACTLY +2 new files added
-       - Asserts `/dev/icc2`, `/dev/icc3`, `/dev/icsm`, `/dev/mem`, `/dev/wmtWifi` preserved verbatim
-       - Asserts SquashFS size <= 3,145,728 - 4096 B, padded with 0xFF to exact 3,145,728 B
-  5. Packs `out/S5___V29_DEVKIT_NET.bin` via `pack_from_safe_updater.mjs --rootfs1` which
+  2. Resolves & verifies static soft-float ARMv7 `hostapd_sae` (required by default for
+     Android LUMIX Lab WPA3-SAE & 5 GHz VHT80 AP; opt-out only via `--no-hostapd-sae`).
+  3. Unpacks `[30] rootfs1` (3,145,728 B LZO SquashFS 4.0) from internal `build/S5___V29_DEVKIT_BASE.bin`.
+  4. Uses root `unsquashfs` + `mksquashfs -comp lzo -b 131072 -noI -no-xattrs` to preserve
+     100% of original `/dev/*` character/block nodes, symlinks, and permissions while adding +3 files:
+       - /usr/pvc/bin/s5ldr       (0755 root:root)
+       - /etc/init.d/S99-s5ldr    (0755 root:root)
+       - /usr/pvc/bin/hostapd_sae (0755 root:root, unless --no-hostapd-sae)
+  5. Audits SquashFS 4.0 LZO superblock + `unsquashfs -ll` diff between stock & modified rootfs1:
+       - Rejects CR (0x0D) and asserts 0 deleted/mutated files, symlinks, or `/dev/*` nodes
+       - Asserts exact added file list and mandatory CPU3 boot nodes (`/dev/console`, `/dev/icc1..3`,
+         `/dev/icsm`, `/dev/mem`, `/dev/wmtWifi`, `/sbin/init`, `/bin/sh`, `rcS`, `nwa`)
+       - Asserts SquashFS size <= 3,145,728 - 4096 B, pads with 0xFF and atomically publishes
+  6. Packs `out/S5___V29_DEVKIT_NET.bin` via `pack_from_safe_updater.mjs --rootfs1` which
      mandatorily passes `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict --allow-partition rootfs1`.
 """
 

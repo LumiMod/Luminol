@@ -296,11 +296,12 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
     publish_status(S5_C3_ST_RUNNING);
 
     int32_t wstatus = 0;
+    int reaped = 0;
     int term_sent = 0;
     uint32_t term_t0_ms = 0u;
     for (;;) {
         int32_t r = sys_wait4(pid, &wstatus, WNOHANG, 0);
-        if (r == pid) break;
+        if (r == pid) { reaped = 1; break; }
         if (r < 0 && r != -EINTR) break;
 
         if (s_sigterm && !term_sent) {
@@ -308,9 +309,11 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
             term_sent = 1;
             term_t0_ms = sys_mono_ms();
         }
-        if (term_sent && (sys_mono_ms() - term_t0_ms) >= 3000u) {
+        /* Allow up to 6.0 s for s5netd graceful teardown (s5_sae rmmod + netdevstop + umount) */
+        if (term_sent && (sys_mono_ms() - term_t0_ms) >= 6000u) {
             (void)sys_kill(pid, SIGKILL);
             while (sys_wait4(pid, &wstatus, 0, 0) == -EINTR) {}
+            reaped = 1;
             break;
         }
 
@@ -336,15 +339,19 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
             break;
     }
 
-    int32_t sig = wstatus & 0x7F;
-    int32_t code = (wstatus >> 8) & 0xFF;
     int32_t final_st;
-    if (sig != 0) {
-        final_st = S5_C3_ERR_SIG_BASE - sig;
-    } else if (code == 0) {
-        final_st = S5_C3_ST_IDLE;
+    if (!reaped) {
+        final_st = S5_C3_ERR_FORK;
     } else {
-        final_st = S5_C3_ERR_EXIT_BASE - code;
+        int32_t sig = wstatus & 0x7F;
+        int32_t code = (wstatus >> 8) & 0xFF;
+        if (sig != 0) {
+            final_st = S5_C3_ERR_SIG_BASE - sig;
+        } else if (code == 0) {
+            final_st = S5_C3_ST_IDLE;
+        } else {
+            final_st = S5_C3_ERR_EXIT_BASE - code;
+        }
     }
     publish_status(final_st);
 }
@@ -407,6 +414,9 @@ static void __attribute__((noreturn, used)) s5ldr_main(const uint32_t *sp_args) 
      * 0% CPU idle, 0 lost-SIGTERM window, and reads can never stall on shutdown. */
     int32_t zero_timeout = 0;
     (void)sys_ioctl(icc_fd, S5_C3_ICC_IOCTL_TIMEOUT, &zero_timeout);
+
+    /* Reclaim any leftover /tmp/s5_c3 from an abrupt prior SIGKILL before entering sleep */
+    (void)sys_unlink(S5_C3_TMP_PATH);
 
     /* Publish status=IDLE first, then marker="C3LD" */
     publish_state(1, S5_C3_ST_IDLE, 1, S5_C3_MAGIC);

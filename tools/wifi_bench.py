@@ -21,6 +21,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import math
 import socket
 import struct
 import sys
@@ -36,16 +37,32 @@ MODE_PING = 3
 def parse_size(s: str) -> int:
     t = s.strip().upper()
     mult = 1
-    if t.endswith("M") or t.endswith("MB"):
-        mult = 1024 * 1024
-        t = t.rstrip("MB")
-    elif t.endswith("K") or t.endswith("KB"):
-        mult = 1024
-        t = t.rstrip("KB")
-    val = int(float(t) * mult)
+    for suffix, factor in (("MIB", 1024 * 1024), ("MB", 1024 * 1024), ("M", 1024 * 1024),
+                           ("KIB", 1024), ("KB", 1024), ("K", 1024), ("B", 1)):
+        if t.endswith(suffix):
+            mult = factor
+            t = t[:-len(suffix)].strip()
+            break
+    try:
+        num = float(t)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid size: {s!r}") from exc
+    if not math.isfinite(num):
+        raise argparse.ArgumentTypeError(f"non-finite size: {s!r}")
+    val = int(num * mult)
     if val <= 0 or val > 256 * 1024 * 1024:
         raise argparse.ArgumentTypeError("size must be between 1 B and 256M")
     return val
+
+
+def parse_positive_int(s: str) -> int:
+    try:
+        v = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer: {s!r}") from exc
+    if v <= 0:
+        raise argparse.ArgumentTypeError("value must be > 0")
+    return v
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -79,6 +96,8 @@ def fmt_speed(nbytes: int, sec: float) -> str:
 
 
 def run_ping(host: str, port: int, count: int, timeout: float) -> None:
+    if count <= 0 or count > 1_000_000:
+        raise ValueError(f"ping count out of range: {count}")
     rtts: list[float] = []
     with connect_cam(host, port, timeout) as s:
         hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_PING, 0, 0, count * 16)
@@ -128,16 +147,18 @@ def run_upload(host: str, port: int, total_bytes: int, chunk_size: int, timeout:
 
     pc_dt = t1 - t0
     print(f"[UP]   PC wall-clock : {fmt_speed(total_bytes, pc_dt)}  ({total_bytes:,} B in {pc_dt:.3f} s)")
-    if len(rsp) == 16:
-        magic, cam_bytes, cam_ms, zc_pkts = struct.unpack("<IIII", rsp)
-        if magic == S5_BENCH_RSP_MAGIC:
-            cam_dt = max(cam_ms, 1) / 1000.0
-            print(
-                f"[UP]   Camera RTOS   : {fmt_speed(cam_bytes, cam_dt)}  "
-                f"({cam_bytes:,} B in {cam_ms} ms, {zc_pkts:,} ZC RX pkts)"
-            )
-            if cam_bytes != total_bytes:
-                print(f"[WARN] Camera received {cam_bytes:,} B != {total_bytes:,} B sent")
+    if len(rsp) != 16:
+        raise RuntimeError(f"Upload response truncated (got {len(rsp)} B, expected 16 B)")
+    magic, cam_bytes, cam_ms, zc_pkts = struct.unpack("<IIII", rsp)
+    if magic != S5_BENCH_RSP_MAGIC:
+        raise RuntimeError(f"Bad upload response magic: 0x{magic:08X} != 0x{S5_BENCH_RSP_MAGIC:08X}")
+    cam_dt = max(cam_ms, 1) / 1000.0
+    print(
+        f"[UP]   Camera RTOS   : {fmt_speed(cam_bytes, cam_dt)}  "
+        f"({cam_bytes:,} B in {cam_ms} ms, {zc_pkts:,} ZC RX pkts)"
+    )
+    if cam_bytes != total_bytes:
+        raise RuntimeError(f"Camera received {cam_bytes:,} B != {total_bytes:,} B sent")
 
 
 def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeout: float) -> None:
@@ -169,21 +190,25 @@ def run_download(host: str, port: int, total_bytes: int, chunk_size: int, timeou
     dt = t1 - t0
     print(f"[DOWN] PC wall-clock : {fmt_speed(got, dt)}  ({got:,} B in {dt:.3f} s)")
     if got != total_bytes:
-        print(f"[WARN] Received {got:,} B < requested {total_bytes:,} B")
+        raise RuntimeError(f"Download truncated: received {got:,} B < requested {total_bytes:,} B")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Luminol DC-S5 Wi-Fi Throughput Benchmark (port 2224)")
     ap.add_argument("--host", required=True, help="Camera IPv4 address (shown in Luminol Network -> Benchmark)")
-    ap.add_argument("--port", type=int, default=2224, help="Benchmark TCP port (default: 2224)")
+    ap.add_argument("--port", type=parse_positive_int, default=2224, help="Benchmark TCP port (default: 2224)")
     ap.add_argument("--size", type=parse_size, default=16 * 1024 * 1024, help="Transfer size, e.g. 8M, 16M, 32M (default: 16M)")
-    ap.add_argument("--chunk", type=int, default=65536, help="Socket chunk size in bytes (default: 65536)")
+    ap.add_argument("--chunk", type=parse_positive_int, default=65536, help="Socket chunk size in bytes (default: 65536)")
     ap.add_argument("--ping", type=int, default=10, help="Number of RTT ping probes (0 to skip, default: 10)")
     ap.add_argument("--download", action="store_true", help="Run Camera -> PC download benchmark only")
     ap.add_argument("--both", action="store_true", help="Run both PC -> Camera upload and Camera -> PC download")
-    ap.add_argument("--repeat", type=int, default=1, help="Number of benchmark iterations (default: 1)")
+    ap.add_argument("--repeat", type=parse_positive_int, default=1, help="Number of benchmark iterations (default: 1)")
     ap.add_argument("--timeout", type=float, default=30.0, help="Socket timeout in seconds (default: 30)")
     args = ap.parse_args()
+    if args.ping < 0 or args.ping > 1_000_000:
+        ap.error("--ping must be between 0 and 1000000")
+    if args.timeout <= 0.0:
+        ap.error("--timeout must be > 0")
 
     do_up = (not args.download) or args.both
     do_down = args.download or args.both
@@ -199,8 +224,8 @@ def main() -> int:
                 run_upload(args.host, args.port, args.size, args.chunk, args.timeout)
             if do_down:
                 run_download(args.host, args.port, args.size, args.chunk, args.timeout)
-    except OSError as exc:
-        print(f"[ERROR] Connection failed to {args.host}:{args.port}: {exc}", file=sys.stderr)
+    except (OSError, RuntimeError, struct.error, ValueError) as exc:
+        print(f"[ERROR] Benchmark failed ({args.host}:{args.port}): {exc}", file=sys.stderr)
         print("        Ensure camera is connected to Wi-Fi and 'Network -> Benchmark -> Bench Server' is ON.", file=sys.stderr)
         return 1
     return 0

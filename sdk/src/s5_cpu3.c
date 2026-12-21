@@ -9,6 +9,7 @@
 #include "s5_sdk.h"
 #include "s5_heap_abi.h"
 #include "s5_sched_abi.h"
+#include "s5_sync.h"
 
 #define S5_CPU3_AUTOSTART_POLL_MS   50u
 #define S5_CPU3_AUTOSTART_MAX_POLLS 300u /* 15 s bounded wait */
@@ -27,12 +28,15 @@ typedef struct {
     uint8_t       autostart_found;
     uint8_t       autostart_launched;
     uint8_t       launch_in_flight;
+    uint8_t       healthy_acked;
     char          autostart_name[16];
+    char          active_name[16];
 } S5Cpu3State;
 
-_Static_assert(sizeof(S5Cpu3State) <= 64u, "S5Cpu3State .bss budget exceeded");
+_Static_assert(sizeof(S5Cpu3State) <= 80u, "S5Cpu3State .bss budget exceeded");
 
 static S5Cpu3State s_cpu3;
+static S5TaskMutex s_cpu3_lock = S5_TASK_MUTEX_INIT;
 
 #ifdef S5_HOST_TEST
 static volatile uint32_t *s_host_state2    = 0;
@@ -43,6 +47,7 @@ static uint32_t           s_host_mock_phys = 0u;
 void s5_cpu3_host_reset(void) {
     uint8_t *p = (uint8_t *)&s_cpu3;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cpu3); ++i) p[i] = 0u;
+    s5_mutex_init(&s_cpu3_lock);
     s_cpu3.autostart_timer = S5_SCHED_INVALID_HANDLE;
     s_host_state2    = 0;
     s_host_bundle    = 0;
@@ -285,7 +290,9 @@ int s5_cpu3_read_entry_dram(const char *name, uint16_t expected_type,
     uint32_t data_size = entries[match_idx].data_size;
     uint32_t data_crc  = entries[match_idx].crc32;
 
-    void *buf = s5_heap_alloc_for_owner(data_size, 32u, -1);
+    /* 64 B alignment hits s5_file_stream_read()'s direct-DMA fast path and avoids
+     * sharing a Cortex-A7 64 B cache line with adjacent heap metadata. */
+    void *buf = s5_heap_alloc_for_owner(data_size, 64u, -1);
     if (!buf) {
         if (!is_mem) s5_file_stream_close(fd);
         return S5_CPU3_ERR_IO_OOM;
@@ -366,15 +373,22 @@ int s5_cpu3_read_entry_dram(const char *name, uint16_t expected_type,
 
 void s5_cpu3_mark_healthy(void) {
     s_cpu3.consecutive_fail   = 0u;
+    s_cpu3.healthy_acked      = 1u;
     s_cpu3.launch_in_flight   = 0u;
     s_cpu3.autostart_launched = 0u;
 }
 
-void s5_cpu3_release_stage2_buf(void) {
+static void cpu3_release_stage2_buf_locked(void) {
     void *buf = __sync_lock_test_and_set(&s_cpu3.stage2_buf, (void *)0);
     s_cpu3.launch_in_flight = 0u;
     if (buf)
         s5_heap_free(buf);
+}
+
+void s5_cpu3_release_stage2_buf(void) {
+    s5_mutex_lock(&s_cpu3_lock);
+    cpu3_release_stage2_buf_locked();
+    s5_mutex_unlock(&s_cpu3_lock);
 }
 
 int s5_cpu3_has_stage2_buf(void) {
@@ -385,12 +399,24 @@ int s5_cpu3_was_autostart_launched(void) {
     return (s_cpu3.autostart_launched != 0u) ? 1 : 0;
 }
 
+static void cpu3_set_status_raw(int32_t st) {
+#ifdef S5_HOST_TEST
+    if (s_host_state2)
+        s_host_state2[0] = (uint32_t)st;
+#else
+    *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS = st;
+    cpu3_dmb();
+#endif
+}
+
 int s5_cpu3_launch_stage2(const char *name) {
     if (!name || !name[0])
         return S5_CPU3_ERR_NOT_FOUND;
 
     if (!s5_cpu3_is_loader_present())
         return S5_CPU3_ERR_NO_LOADER;
+
+    s5_mutex_lock(&s_cpu3_lock);
 
     /* Retire autostart immediately so cpu3_autostart_tick() can never race a manual launch */
     s_cpu3.autostart_done = 1u;
@@ -401,24 +427,38 @@ int s5_cpu3_launch_stage2(const char *name) {
 
     int32_t st = s5_cpu3_get_status();
     if (st == S5_C3_ST_RUNNING) {
+        if (s_cpu3.active_name[0] != '\0' && !cpu3_name_eq(s_cpu3.active_name, name)) {
+            s5_mutex_unlock(&s_cpu3_lock);
+            return S5_CPU3_ERR_BREAKER;
+        }
         s_cpu3.consecutive_fail   = 0u;
+        s_cpu3.healthy_acked      = 1u;
+        s_cpu3.launched_once      = 0u;
         s_cpu3.launch_in_flight   = 0u;
         s_cpu3.autostart_launched = 0u;
-        s5_cpu3_release_stage2_buf();
+        cpu3_release_stage2_buf_locked();
+        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_OK;
     }
 
     /* Protect stage2_buf while CPU3 s5ldr is still reading it via /dev/mem */
     if (s_cpu3.launch_in_flight && s_cpu3.stage2_buf != 0) {
-        if (st == S5_C3_ST_IDLE && (s5_sys_tick_ms() - s_cpu3.launch_tick_ms) < 2500u) {
+        uint32_t now_ms = s5_sys_tick_ms();
+        int same_name = (s_cpu3.active_name[0] == '\0' || cpu3_name_eq(s_cpu3.active_name, name));
+        if (st == S5_C3_ST_IDLE && (now_ms - s_cpu3.launch_tick_ms) < 2500u) {
+            if (!same_name) {
+                s5_mutex_unlock(&s_cpu3_lock);
+                return S5_CPU3_ERR_BREAKER;
+            }
             s_cpu3.autostart_launched = 0u;
+            s5_mutex_unlock(&s_cpu3_lock);
             return S5_CPU3_OK;
         }
         s_cpu3.launch_in_flight = 0u;
     }
 
     if (s_cpu3.launched_once) {
-        if (st < 0) {
+        if (st < 0 || !s_cpu3.healthy_acked) {
             if (s_cpu3.consecutive_fail < 255u)
                 s_cpu3.consecutive_fail++;
         } else if (st == S5_C3_ST_IDLE) {
@@ -429,16 +469,18 @@ int s5_cpu3_launch_stage2(const char *name) {
 
     if (s_cpu3.consecutive_fail >= S5_CPU3_MAX_CONSEC_FAIL) {
         S5_LOG("[cpu3] launch refused: circuit breaker tripped\n");
+        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_ERR_BREAKER;
     }
 
-    s5_cpu3_release_stage2_buf();
+    cpu3_release_stage2_buf_locked();
 
     uint32_t phys = 0u, size = 0u, crc = 0u;
     void *buf = 0;
     int rc = s5_cpu3_read_entry_dram(name, S5_BD_TYPE_C3_STAGE2, &phys, &size, &crc, &buf);
     if (rc != S5_CPU3_OK) {
         S5_LOG("[cpu3] bundle read/verify failed\n");
+        s5_mutex_unlock(&s_cpu3_lock);
         return rc;
     }
 
@@ -450,31 +492,32 @@ int s5_cpu3_launch_stage2(const char *name) {
     msg.size      = size;
     msg.crc32     = crc;
 
-    /* Clear stale negative crash status BEFORE ringing /dev/icc2 doorbell so
-     * s5_net_poll() / s5_cpu3 cannot misread a prior failure code while s5ldr
-     * is staging the fresh ELF. Race-free because s5ldr sleeps in sys_poll(). */
-    if (st < 0) {
-#ifdef S5_HOST_TEST
-        if (s_host_state2)
-            s_host_state2[0] = (uint32_t)S5_C3_ST_IDLE;
-#else
-        *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS = S5_C3_ST_IDLE;
-        cpu3_dmb();
-#endif
-    }
+    /* Re-sample status after blocking SD I/O; clear stale negative crash status BEFORE
+     * ringing /dev/icc2 doorbell, restoring it if icc_write fails. */
+    int32_t prev_st = s5_cpu3_get_status();
+    if (prev_st < 0)
+        cpu3_set_status_raw(S5_C3_ST_IDLE);
 
     int32_t wrc = s5_fw_icc_write(S5_C3_ICC_CH, &msg, (uint32_t)sizeof(msg), 100);
     if (wrc < 0) {
-        s5_cpu3_release_stage2_buf();
+        if (prev_st < 0)
+            cpu3_set_status_raw(prev_st);
+        cpu3_release_stage2_buf_locked();
         S5_LOG("[cpu3] icc2 doorbell write failed\n");
+        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_ERR_IO_OOM;
     }
 
+    uint32_t k = 0u;
+    for (; k < 15u && name[k] != '\0'; ++k) s_cpu3.active_name[k] = name[k];
+    s_cpu3.active_name[k]     = '\0';
     s_cpu3.autostart_launched = 0u;
+    s_cpu3.healthy_acked      = 0u;
     s_cpu3.launched_once      = 1u;
     s_cpu3.launch_in_flight   = 1u;
     s_cpu3.launch_tick_ms     = s5_sys_tick_ms();
     S5_LOG("[cpu3] stage2 doorbell sent\n");
+    s5_mutex_unlock(&s_cpu3_lock);
     return S5_CPU3_OK;
 }
 
@@ -559,6 +602,7 @@ static void cpu3_autostart_probe_job(void *ctx) {
 void s5_cpu3_init(volatile S5BootstrapEnv *env) {
     uint8_t *p = (uint8_t *)&s_cpu3;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cpu3); ++i) p[i] = 0u;
+    s5_mutex_init(&s_cpu3_lock);
     s_cpu3.autostart_timer = S5_SCHED_INVALID_HANDLE;
 
     if (!env || env->magic != S5_DK_ENV_MAGIC || env->mod_size == 0u)
@@ -580,20 +624,31 @@ void s5_cpu3_init(volatile S5BootstrapEnv *env) {
 }
 
 void s5_cpu3_shutdown(void) {
+    s5_mutex_lock(&s_cpu3_lock);
     if (s_cpu3.autostart_timer != S5_SCHED_INVALID_HANDLE) {
         (void)s5_sched_del_timer(s_cpu3.autostart_timer);
         s_cpu3.autostart_timer = S5_SCHED_INVALID_HANDLE;
     }
-    s5_cpu3_release_stage2_buf();
+    cpu3_release_stage2_buf_locked();
     s_cpu3.initialized        = 0u;
     s_cpu3.autostart_done     = 1u;
     s_cpu3.autostart_found    = 0u;
     s_cpu3.autostart_launched = 0u;
     s_cpu3.launch_in_flight   = 0u;
+    s_cpu3.healthy_acked      = 0u;
+    s_cpu3.active_name[0]     = '\0';
+    s5_mutex_unlock(&s_cpu3_lock);
 }
 
 void s5_cpu3_shutdown_poweroff(void) {
-    /* Strictly pure-RAM teardown for dram_sleep: ZERO heap/sched locks or SD I/O */
+    /* Strictly pure-RAM teardown for dram_sleep: ZERO heap/sched locks or SD I/O.
+     * Clear CPU3 Stage-1 "C3LD" marker so warm wake never rings /dev/icc2 prematurely
+     * before CPU3 Linux cold-boots S99-s5ldr. */
+#ifndef S5_HOST_TEST
+    *(volatile uint32_t *)(uintptr_t)S5_C3_MARKER_PHYS = 0u;
+    *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS  = S5_C3_ST_IDLE;
+    cpu3_dmb();
+#endif
     s_cpu3.stage2_buf         = 0;
     s_cpu3.autostart_timer    = S5_SCHED_INVALID_HANDLE;
     s_cpu3.initialized        = 0u;
@@ -601,4 +656,6 @@ void s5_cpu3_shutdown_poweroff(void) {
     s_cpu3.autostart_found    = 0u;
     s_cpu3.autostart_launched = 0u;
     s_cpu3.launch_in_flight   = 0u;
+    s_cpu3.healthy_acked      = 0u;
+    s_cpu3.active_name[0]     = '\0';
 }
