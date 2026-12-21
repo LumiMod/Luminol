@@ -179,7 +179,7 @@ static u32                              g_rx_napi[24]; /* Linux 3.18.18 struct n
 static u64                              g_rx_gro_timer[8]; /* sizeof(struct hrtimer) == 48 on Linux 3.18.18 ARM */
 static void                            *g_rx_gro_glue;
 static volatile ulong                   g_rx_thread_ti;
-static volatile u8                      g_rx_gro_enabled  = 1u;
+static volatile u8                      g_rx_gro_enabled  = 0u; /* Stock default OFF; enabled via /proc/s5_perf 1 */
 static volatile u32                     g_rx_gro_max_pkts = 32u;
 static volatile u32                     g_rx_gro_hold_us  = 1800u;
 static volatile u32                     g_rx_gro_held_pkts;
@@ -203,7 +203,7 @@ static volatile u8                      g_tx_coal_armed;
 static volatile u8                      g_tx_coal_inited;
 static volatile u32                     g_sdio_hs_lock;
 static volatile u32                     g_tx_coal_since_wake;
-static volatile u32                     g_tx_coal_batch = 12u;
+static volatile u32                     g_tx_coal_batch = 0u; /* Stock default OFF; enabled via /proc/s5_perf 1 */
 static volatile u32                     g_tx_coal_us    = 1000u;
 static u32                              g_tx_coal_imm_cnt;
 static u32                              g_tx_coal_done_imm_cnt;
@@ -214,11 +214,15 @@ static volatile u8                      g_rx_batch_more;
 static u8                              *g_perf_adapter;
 static u32                              g_perf_orig_rx2os;
 static u8                               g_perf_orig_rxvhtba;
+static u8                               g_perf_rvar_valid;
 static u8                               g_perf_applied;
 static u8                              *g_perf_tc1_adapter;
 static u32                              g_perf_orig_tc1_minrsv;
 static u32                              g_perf_orig_qlen_upd;
+static u8                               g_perf_rqm_valid;
 static u8                               g_perf_tc1_applied;
+static u8                               g_perf_enabled;
+static u8                               g_proc_perf_created;
 static fn_wlanGetGlueInfo_t             p_wlanGetGlueInfo;
 static fn_nicQmUpdateWmmParms_t         p_nicQmUpdateWmmParms;
 static u8                               g_edca_orig_vi[10];
@@ -581,6 +585,13 @@ static void revert_all_patches(void)
         g_hal_dbg_ptr[1] = g_hal_dbg_orig;
         g_hal_dbg_saved  = 0u;
     }
+    if (g_proc_perf_created && p_remove_proc_entry) {
+        p_remove_proc_entry("s5_perf", NULL);
+        g_proc_perf_created = 0u;
+    }
+    g_perf_enabled   = 0u;
+    g_rx_gro_enabled = 0u;
+    g_tx_coal_batch  = 0u;
     if (g_proc_rx_gro_created && p_remove_proc_entry) {
         p_remove_proc_entry("s5_rx_gro", NULL);
         g_proc_rx_gro_created = 0u;
@@ -911,8 +922,8 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
             *p_rtype = 0u;      /* Lookup by u2CountryCode */
             *p_dom   = 0u;      /* Reload rlmDomainGetDomainInfo() */
         }
-        /* Tune wlan_gen3.ko rWifiVar RX burst & VHT RX BA window (keep HifTx/Rx2Re/OsTx=1;
-         * raising OsTxLoop > 1 causes 80-STA qmDequeue busy-spinning when TC credits wait). */
+        /* Snapshot wlan_gen3.ko rWifiVar & rQM stock values (leave 100% stock at init;
+         * only apply tuned values when /proc/s5_perf 1 is requested!). */
         {
             u8  *ad = (u8 *)prAdapter;
             u32 *p_rx2os = (u32 *)(ad + 0x318b0u);
@@ -921,31 +932,18 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
                 g_perf_adapter      = ad;
                 g_perf_orig_rx2os   = *p_rx2os;
                 g_perf_orig_rxvhtba = *p_vhtba;
-                *p_rx2os = 32u;
-                *p_vhtba = 64u;
-                g_perf_applied = 1u;
-                printk(KERN_INFO "[s5_sae] perf rWifiVar tuned: rx2os=4->32 vht_rxba=32->64\n");
+                g_perf_rvar_valid   = 1u;
             }
-            /* Protect AC_BE (TC1: ping/SSH/ARP/DHCP) from starvation when bulk data sockets
-             * use WMM AC_VI (TC2) / AC_VO (TC3) TXOP burst and qmDoAdaptiveTcResourceCtrl
-             * dynamically migrates TX pages. Stock Tc1MinRsv=1 (< 2 pkts) can starve BE;
-             * reserve 6 buffers (78/507 data pages) for BE while leaving 33 buffers for VI/VO. */
             {
                 u32 *p_tc0_rsv = (u32 *)(ad + 0x31c14u);
                 u32 *p_tc1_rsv = (u32 *)(ad + 0x31c18u);
                 u32 *p_tc4_rsv = (u32 *)(ad + 0x31c24u);
-                u32 *p_ql_upd  = (u32 *)(ad + 0x31c48u); /* rQM.u4QueLenUpdateTime (r6+0x26c, stock=60) */
+                u32 *p_ql_upd  = (u32 *)(ad + 0x31c48u);
                 if (*p_tc0_rsv == 0u && *p_tc1_rsv == 1u && *p_tc4_rsv == 2u) {
                     g_perf_tc1_adapter     = ad;
                     g_perf_orig_tc1_minrsv = *p_tc1_rsv;
-                    *p_tc1_rsv             = 6u;
-                    if (*p_ql_upd == 60u) {
-                        g_perf_orig_qlen_upd = 60u;
-                        *p_ql_upd = 15u; /* 4x faster adaptive TC2/VI page ramp-up */
-                    }
-                    g_perf_tc1_applied     = 1u;
-                    printk(KERN_INFO "[s5_sae] perf rQM Tc1MinRsv=1->6 qlen_upd=%u->%u\n",
-                           g_perf_orig_qlen_upd, *p_ql_upd);
+                    g_perf_orig_qlen_upd   = (*p_ql_upd == 60u) ? 60u : 0u;
+                    g_perf_rqm_valid       = 1u;
                 }
             }
         }
@@ -1556,6 +1554,7 @@ static void *g_sdio_hs_fops[32];
 static void *g_tx_coal_fops[32];
 static void *g_rx_gro_fops[32];
 static void *g_edca_fops[32];
+static void *g_perf_fops[32];
 
 /* /proc/s5_sdio_hs: Opt-in (default OFF) 49.5 MHz High Speed SDIO0 clock fix.
  * Stock pvc_sdio.ko pvcsd_set_ios() starts its divider loop at /2 (0x0100 = 24.75 MHz)
@@ -1845,8 +1844,10 @@ static int s5_rx_ind_batch_hook(void *prGlueInfo, void *prSwRfb, void *prNext)
 static int s5_netif_rx_batch_hook(void *skb)
 {
     int rc = 0;
+    int in_rx_thread;
     __sync_fetch_and_add(&g_active_hooks, 1);
-    if (g_rx_thread_ti != 0UL && g_rx_thread_ti == s5_current_ti() &&
+    in_rx_thread = (g_rx_thread_ti != 0UL && g_rx_thread_ti == s5_current_ti()) ? 1 : 0;
+    if (in_rx_thread &&
         g_rx_gro_ready && g_rx_gro_enabled && skb &&
         p_napi_gro_receive && p_napi_gro_flush && p_local_bh_enable_ip) {
         void *dev = *(void **)((u8 *)skb + 0x14u); /* skb->dev */
@@ -1895,7 +1896,7 @@ static int s5_netif_rx_batch_hook(void *skb)
             return 0;
         }
     }
-    if (g_rx_batch_more && p_netif_rx)
+    if (in_rx_thread && g_rx_batch_more && p_netif_rx)
         rc = p_netif_rx(skb);
     else if (p_netif_rx_ni)
         rc = p_netif_rx_ni(skb);
@@ -2124,9 +2125,135 @@ static s32 s5_proc_tx_coal_write(void *file, const void *ubuf, u32 count, void *
     }
     g_tx_coal_batch = b;
     g_tx_coal_us    = us;
+    if (b == 0u) {
+        ulong flags = s5_irq_save();
+        void *glue = g_tx_coal_glue;
+        if (g_tx_coal_armed && p_hrtimer_try_to_cancel) {
+            g_tx_coal_armed = 0u;
+            (void)p_hrtimer_try_to_cancel((void *)g_tx_coal_timer);
+        }
+        g_tx_coal_since_wake = 0u;
+        s5_irq_restore(flags);
+        if (glue && p_orig_kalSetEvent && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue &&
+            (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
+            p_orig_kalSetEvent(glue);
+    }
     printk(KERN_INFO "[s5_sae] tx_coal set: batch=%u us=%u (imm=%u done=%u tmr=%u)\n",
            b, us, g_tx_coal_imm_cnt, g_tx_coal_done_imm_cnt, g_tx_coal_tmr_cnt);
     return (s32)count;
+}
+
+/* /proc/s5_perf: Unified Stock (0) / High-Speed (1) wlan_gen3 performance profile.
+ *   0 = 100% Stock (rWifiVar rx2os=4/vhtba=32, rQM Tc1MinRsv=1/qlen_upd=60, rx_gro=0, tx_coal=0, edca=0)
+ *   1 = Best verified High-Speed (rWifiVar rx2os=32/vhtba=64, rQM Tc1MinRsv=6/qlen_upd=15,
+ *       rx_gro=1 max=32 hold=1800us, tx_coal=16/1000us, AP native WMM AC_VI) */
+static int s5_perf_apply(int enable)
+{
+    void *cur_glue;
+    u8 *cur_ad;
+    if (p_rtnl_lock) p_rtnl_lock();
+    cur_glue = p_wlanGetGlueInfo ? p_wlanGetGlueInfo() : NULL;
+    cur_ad   = (cur_glue && (*(volatile u32 *)((u8 *)cur_glue + 0xd8u) & 1u) == 0u)
+               ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
+
+    if (enable) {
+        if (cur_ad && (u32)cur_ad >= 0xC0001000u) {
+            if (!g_perf_rvar_valid && *(u32 *)(cur_ad + 0x318b0u) == 4u &&
+                *(u8 *)(cur_ad + 0x316c4u) == 32u) {
+                g_perf_adapter      = cur_ad;
+                g_perf_orig_rx2os   = 4u;
+                g_perf_orig_rxvhtba = 32u;
+                g_perf_rvar_valid   = 1u;
+            }
+            if (g_perf_rvar_valid && cur_ad == g_perf_adapter) {
+                *(u32 *)(cur_ad + 0x318b0u) = 32u;
+                *(u8  *)(cur_ad + 0x316c4u) = 64u;
+                g_perf_applied = 1u;
+            }
+            if (!g_perf_rqm_valid &&
+                *(u32 *)(cur_ad + 0x31c14u) == 0u &&
+                *(u32 *)(cur_ad + 0x31c18u) == 1u &&
+                *(u32 *)(cur_ad + 0x31c24u) == 2u) {
+                g_perf_tc1_adapter     = cur_ad;
+                g_perf_orig_tc1_minrsv = 1u;
+                g_perf_orig_qlen_upd   = (*(u32 *)(cur_ad + 0x31c48u) == 60u) ? 60u : 0u;
+                g_perf_rqm_valid       = 1u;
+            }
+            if (g_perf_rqm_valid && cur_ad == g_perf_tc1_adapter) {
+                *(u32 *)(cur_ad + 0x31c18u) = 6u;
+                if (g_perf_orig_qlen_upd)
+                    *(u32 *)(cur_ad + 0x31c48u) = 15u;
+                g_perf_tc1_applied = 1u;
+            }
+        }
+        g_rx_gro_max_pkts = 32u;
+        g_rx_gro_hold_us  = 1800u;
+        g_rx_gro_enabled  = 1u;
+        g_tx_coal_us      = 1000u;
+        g_tx_coal_batch   = 16u;
+        g_perf_enabled    = 1u;
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        printk(KERN_INFO "[s5_sae] perf=%u (HIGH SPEED: rvar=%u rqm=%u gro=32/1800us tx_coal=16/1000us)\n",
+               (u32)g_perf_enabled, (u32)g_perf_applied, (u32)g_perf_tc1_applied);
+    } else {
+        if (g_perf_applied && g_perf_adapter && cur_ad == g_perf_adapter) {
+            *(u32 *)(g_perf_adapter + 0x318b0u) = g_perf_orig_rx2os;
+            *(u8  *)(g_perf_adapter + 0x316c4u) = g_perf_orig_rxvhtba;
+        }
+        g_perf_applied = 0u;
+        if (g_perf_tc1_applied && g_perf_tc1_adapter && cur_ad == g_perf_tc1_adapter) {
+            *(u32 *)(g_perf_tc1_adapter + 0x31c18u) = g_perf_orig_tc1_minrsv;
+            if (g_perf_orig_qlen_upd)
+                *(u32 *)(g_perf_tc1_adapter + 0x31c48u) = g_perf_orig_qlen_upd;
+        }
+        g_perf_tc1_applied = 0u;
+        g_rx_gro_enabled   = 0u;
+        g_tx_coal_batch    = 0u;
+        g_perf_enabled     = 0u;
+        if (p_rtnl_unlock) p_rtnl_unlock();
+
+        /* Flush any queued GRO skbs & wake tx_thread cleanly outside rtnl_lock */
+        if (g_rx_gro_glue && p_kalSetTxEvent2Rx && p_wlanGetGlueInfo &&
+            p_wlanGetGlueInfo() == g_rx_gro_glue &&
+            (*(volatile u32 *)((u8 *)g_rx_gro_glue + 0xd8u) & 1u) == 0u) {
+            g_rx_gro_flush_req = 1u;
+            p_kalSetTxEvent2Rx(g_rx_gro_glue);
+        }
+        {
+            ulong flags = s5_irq_save();
+            void *glue = g_tx_coal_glue;
+            if (g_tx_coal_armed && p_hrtimer_try_to_cancel) {
+                g_tx_coal_armed = 0u;
+                (void)p_hrtimer_try_to_cancel((void *)g_tx_coal_timer);
+            }
+            g_tx_coal_since_wake = 0u;
+            s5_irq_restore(flags);
+            if (glue && p_orig_kalSetEvent && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue &&
+                (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
+                p_orig_kalSetEvent(glue);
+        }
+        if (g_edca_enabled || g_edca_saved)
+            (void)s5_edca_apply(0, 0u, 0u, 0u, 0u);
+        printk(KERN_INFO "[s5_sae] perf=0 (STOCK restored)\n");
+    }
+    return 0;
+}
+
+static s32 s5_proc_perf_write(void *file, const void *ubuf, u32 count, void *ppos)
+{
+    u8 ch = 0u;
+    int rc;
+    (void)file;
+    (void)ppos;
+    if (!p_copy_from_user || !ubuf || count == 0u || count > 16u ||
+        (ulong)ubuf > 0xbf000000UL - 16UL)
+        return -22;
+    if (p_copy_from_user(&ch, ubuf, 1u) != 0UL)
+        return -14;
+    if (ch != '0' && ch != '1')
+        return -22;
+    rc = s5_perf_apply(ch == '1' ? 1 : 0);
+    return (rc == 0) ? (s32)count : (s32)rc;
 }
 
 /* /proc/s5_edca: Custom WMM AC_VI EDCA turbo ("<en> [cwmin] [cwmax] [txop] [aifsn]").
@@ -2329,6 +2456,7 @@ static int s5_stop_ap_hook(void *wiphy, void *dev)
     s5_sta_mfp_clear_all();
     if (p_orig_stop_ap)
         rc = p_orig_stop_ap(wiphy, dev);
+    s5_rx_gro_flush_if_needed();
     __sync_fetch_and_sub(&g_active_hooks, 1);
     if (pinned && p_module_put) p_module_put(&__this_module);
     return rc;
@@ -2561,6 +2689,7 @@ int init_module(void)
     {
         u8 *bss_sym = *(u8 **)(fn_create_wdev + 0x150u);
         if (bss_sym) {
+            if (p_rtnl_lock) p_rtnl_lock();
             void *prP2pInfo = *(void **)(bss_sym + 4u);
             if (prP2pInfo) {
                 void *wiphy = *(void **)prP2pInfo;
@@ -2576,6 +2705,7 @@ int init_module(void)
                     s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
                 }
             }
+            if (p_rtnl_unlock) p_rtnl_unlock();
         }
     }
 
@@ -2721,13 +2851,18 @@ int init_module(void)
         g_edca_fops[3] = (void *)&s5_proc_edca_write;   /* .write @ +0x0c */
         if (p_proc_create_data("s5_edca", 0200u, NULL, g_edca_fops, NULL))
             g_proc_edca_created = 1u;
+        for (k = 0u; k < 32u; ++k) g_perf_fops[k] = NULL;
+        g_perf_fops[0] = (void *)&__this_module;        /* .owner @ +0x00 */
+        g_perf_fops[3] = (void *)&s5_proc_perf_write;   /* .write @ +0x0c */
+        if (p_proc_create_data("s5_perf", 0200u, NULL, g_perf_fops, NULL))
+            g_proc_perf_created = 1u;
     }
 
     /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy AFTER all code patches succeed */
     s5_unlock_sta_wiphy_5g(p_wlanGetGlueInfo);
 
-    printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u sdio_hs=%u(off)\n",
-           (u32)g_proc_dma_created, (u32)g_proc_sdio_hs_created);
+    printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u perf=%u(stock)\n",
+           (u32)g_proc_dma_created, (u32)g_proc_perf_created);
     return 0;
 
 fail_range:

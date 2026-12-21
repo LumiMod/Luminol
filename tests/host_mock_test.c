@@ -5049,14 +5049,18 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_save_profile("Home_5G", "homepass99", S5_NET_WIFI_SEC_WPA2) >= 0);
     assert(s5_wifi_ui_saved_count() == 2u);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
-    assert(s5_wifi_ui_get_sdio_hs() == 0); /* Opt-in SDIO 49.5 MHz High Speed MUST default OFF */
-    assert(s5_wifi_ui_set_sdio_hs(1) == 0);
+    assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_STOCK); /* MUST default to 100% Stock */
+    assert(s5_wifi_ui_get_sdio_hs() == 0);
+    assert(s5_wifi_ui_get_power_save() == 1);
+    assert(s5_wifi_ui_set_perf_mode((int)S5_WIFI_PERF_FAST) == 0);
+    assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_FAST);
     assert(s5_wifi_ui_get_sdio_hs() == 1);
+    assert(s5_wifi_ui_get_power_save() == 0);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_5G) == 0);
     assert(s5_wifi_ui_set_auto_connect(1) == 0);
     assert(s5_kv_flush() == S5_KV_OK);
 
-    /* Simulate reboot: re-init KV + UI -> profiles, auto_connect, sdio_hs & band_pref MUST survive! */
+    /* Simulate reboot: re-init KV + UI -> profiles, auto_connect, perf_mode & band_pref MUST survive! */
     s5_ui_shutdown();
     s5_net_shutdown();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -5068,8 +5072,10 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_find_profile("Home_5G") >= 0);
     assert(s5_wifi_ui_find_profile("Cafe_2G") >= 0);
     assert(s5_wifi_ui_get_auto_connect() == 1);
+    assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_FAST);
     assert(s5_wifi_ui_get_sdio_hs() == 1);
-    assert(s5_wifi_ui_set_sdio_hs(0) == 0);
+    assert(s5_wifi_ui_set_perf_mode((int)S5_WIFI_PERF_STOCK) == 0);
+    assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_STOCK);
     assert(s5_wifi_ui_get_sdio_hs() == 0);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_5G);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_AUTO) == 0);
@@ -5984,6 +5990,146 @@ static void test_review_hardening_guards(void) {
     s5_net_shutdown();
 }
 
+static uint32_t s_budp_ev_opened = 0u;
+static uint32_t s_budp_ev_tx_done = 0u;
+static uint32_t s_budp_ev_rx_done = 0u;
+static uint32_t s_budp_ev_closed = 0u;
+static S5NetBudpDone s_budp_last_done;
+
+static void mock_budp_cb(void *ctx, int32_t budp_id, uint32_t ev_type, const S5NetBudpDone *done) {
+    (void)ctx;
+    (void)budp_id;
+    if (ev_type == S5_NET_EV_BUDP_OPENED) s_budp_ev_opened++;
+    else if (ev_type == S5_NET_EV_BUDP_TX_DONE) {
+        s_budp_ev_tx_done++;
+        if (done) s_budp_last_done = *done;
+    } else if (ev_type == S5_NET_EV_BUDP_RX_DONE) {
+        s_budp_ev_rx_done++;
+        if (done) s_budp_last_done = *done;
+    } else if (ev_type == S5_NET_EV_BUDP_CLOSED) {
+        s_budp_ev_closed++;
+    }
+}
+
+static void test_budp_api_and_perf_mode(void) {
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_net_init();
+    s5_net_host_set_shm(s_mock_net_shm);
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    hdr->linux_ready = 1u;
+
+    /* 1. Verify unified S5_NET_WIFI_MODE_PERF control frame */
+    S5NetWifiCtrlReq wreq;
+    memset(&wreq, 0, sizeof(wreq));
+    wreq.mode  = S5_NET_WIFI_MODE_PERF;
+    wreq.flags = S5_NET_WIFI_F_HIGH_SPEED;
+    assert(s5_net_wifi_ctrl(&wreq) == S5_NET_OK);
+    S5NetFrameHdr fh;
+    uint8_t pay[256];
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_WIFI_CTRL && fh.len == sizeof(S5NetWifiCtrlReq));
+    S5NetWifiCtrlReq got_wreq;
+    memcpy(&got_wreq, pay, sizeof(got_wreq));
+    assert(got_wreq.mode == S5_NET_WIFI_MODE_PERF && (got_wreq.flags & S5_NET_WIFI_F_HIGH_SPEED));
+
+    /* 2. Open up to S5_NET_MAX_BUDP channels; 3rd MUST return FULL */
+    s_budp_ev_opened = s_budp_ev_tx_done = s_budp_ev_rx_done = s_budp_ev_closed = 0u;
+    memset(&s_budp_last_done, 0, sizeof(s_budp_last_done));
+    int32_t b0 = s5_net_budp_open(0u, S5_NET_BUDP_F_AC_VI | S5_NET_BUDP_F_REUSEADDR, mock_budp_cb, 0);
+    int32_t b1 = s5_net_budp_open(5500u, S5_NET_BUDP_F_REUSEADDR, mock_budp_cb, 0);
+    assert(b0 >= 0 && b1 >= 0 && b0 != b1);
+    assert(s5_net_budp_open(0u, 0u, mock_budp_cb, 0) == S5_NET_ERR_FULL);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_BUDP_OPEN && fh.handle == b0);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_BUDP_OPEN && fh.handle == b1);
+
+    /* Deliver OPEN_ACK -> triggers OPENED callback & records bound port */
+    S5NetUdpAck ack = { 0, 41234u, 0u };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_BUDP_OPEN_ACK, b0, &ack, (uint16_t)sizeof(ack));
+    assert(s5_net_poll() > 0);
+    assert(s_budp_ev_opened == 1u);
+    assert(s5_net_budp_get_port(b0) == 41234u);
+
+    /* 3. Strict alignment, whitelist & bounds guards */
+    S5NetBudpXfer x;
+    memset(&x, 0, sizeof(x));
+    x.phys_addr    = 0x07B00020u; /* 32B aligned, NOT 64B -> RX MUST reject, TX OK */
+    x.len          = 65536u;
+    x.peer_ipv4_be = 0x2D01A8C0u; /* 192.168.1.45 */
+    x.peer_port    = 9000u;
+    x.token        = 101u;
+    assert(s5_net_budp_recv_phys(b0, &x) == S5_NET_ERR_INVAL);
+
+    x.phys_addr = 0x0F000000u; /* 20_osdover -> MUST reject both TX and RX! */
+    assert(s5_net_budp_send_phys(b0, &x) == S5_NET_ERR_INVAL);
+    assert(s5_net_budp_recv_phys(b0, &x) == S5_NET_ERR_INVAL);
+
+    x.phys_addr = 0x07B00000u;
+    x.len       = S5_NET_BUDP_MAX_LEN + 1u; /* > 1 MiB -> MUST reject */
+    assert(s5_net_budp_send_phys(b0, &x) == S5_NET_ERR_INVAL);
+
+    x.len = 262144u;
+    x.peer_port = 0u; /* TX requires peer_port */
+    assert(s5_net_budp_send_phys(b0, &x) == S5_NET_ERR_INVAL);
+
+    /* 4. Valid BUDP TX + busy guard + stale token ignore + TX_DONE callback */
+    x.peer_port = 9000u;
+    assert(s5_net_budp_send_phys(b0, &x) == S5_NET_OK);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_BUDP_TX && fh.handle == b0 && fh.len == sizeof(S5NetBudpXfer));
+    S5NetBudpXfer got_x;
+    memcpy(&got_x, pay, sizeof(got_x));
+    assert(got_x.phys_addr == 0x87B00000u && got_x.len == 262144u && got_x.token == 101u);
+
+    /* Overlapping TX/RX while active MUST return BUSY */
+    x.token = 102u;
+    assert(s5_net_budp_send_phys(b0, &x) == S5_NET_ERR_BUSY);
+    assert(s5_net_budp_recv_phys(b0, &x) == S5_NET_ERR_BUSY);
+
+    /* Stale token MUST be ignored */
+    S5NetBudpDone done;
+    memset(&done, 0, sizeof(done));
+    done.token        = 999u;
+    done.bytes_or_err = 262144;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_BUDP_TX_DONE, b0, &done, (uint16_t)sizeof(done));
+    assert(s5_net_poll() > 0);
+    assert(s_budp_ev_tx_done == 0u);
+
+    /* Matching TX_DONE completes transfer and unlocks slot */
+    done.token        = 101u;
+    done.bytes_or_err = 262144;
+    done.elapsed_ms   = 30u;
+    done.rtx_pkts     = 0u;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_BUDP_TX_DONE, b0, &done, (uint16_t)sizeof(done));
+    assert(s5_net_poll() > 0);
+    assert(s_budp_ev_tx_done == 1u && s_budp_last_done.bytes_or_err == 262144 && s_budp_last_done.elapsed_ms == 30u);
+
+    /* 5. Valid BUDP RX (64B-aligned) + RX_DONE callback + close */
+    x.token        = 102u;
+    x.peer_ipv4_be = 0u;
+    x.peer_port    = 0u;
+    assert(s5_net_budp_recv_phys(b0, &x) == S5_NET_OK);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_BUDP_RX && fh.handle == b0);
+    done.token        = 102u;
+    done.bytes_or_err = 262144;
+    done.elapsed_ms   = 31u;
+    done.peer_ipv4_be = 0x2D01A8C0u;
+    done.peer_port    = 50123u;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_BUDP_RX_DONE, b0, &done, (uint16_t)sizeof(done));
+    assert(s5_net_poll() > 0);
+    assert(s_budp_ev_rx_done == 1u && s_budp_last_done.peer_port == 50123u);
+
+    assert(s5_net_budp_close(b0) == S5_NET_OK);
+    assert(s5_net_budp_close(b1) == S5_NET_OK);
+    assert(s5_net_budp_get_port(b0) == 0u);
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    s5_net_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -5992,6 +6138,7 @@ int main(void) {
     test_net_and_stream_fs();
     test_c3_exec_bridge();
     test_review_hardening_guards();
+    test_budp_api_and_perf_mode();
     test_cpu3_bundle_and_hotload();
     test_wifi_ui_osk_and_bench();
     test_fs_v2_ops();

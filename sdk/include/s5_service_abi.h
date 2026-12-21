@@ -235,6 +235,13 @@ typedef struct {
     /* v2 extensions (CPU3 Linux instant shell exec over ICC) */
     int      (*c3_exec)(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
     void     (*c3_exec_abort)(uint32_t seq);
+    /* v3 extensions (symmetric Plan B RECV_PHYS + Reliable Bulk-UDP zero-copy transport) */
+    int      (*recv_phys)(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+    int      (*budp_open)(uint16_t local_port, uint16_t flags, s5_net_budp_cb on_event, void *ctx);
+    int      (*budp_send_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int      (*budp_recv_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int      (*budp_close)(int32_t budp_id);
+    uint16_t (*budp_get_port)(int32_t budp_id);
 } S5NetSvc;
 
 /* --- 11. Cross-CPU Bluetooth Layer (HCI / Scan / BLE Adv) --- */

@@ -28,6 +28,9 @@
 #define S5_WIFI_BAND_5G          1u /* 5 GHz Only */
 #define S5_WIFI_BAND_2G          2u /* 2.4 GHz Only */
 
+#define S5_WIFI_PERF_STOCK       0u /* Default: 100% stock Wi-Fi (Fast PS ON, SDIO 24.75 MHz) */
+#define S5_WIFI_PERF_FAST        1u /* High Speed (Power): CAM + SDIO 49.5 MHz + s5_perf + WMM AC_VI */
+
 typedef struct {
     uint32_t magic;       /* S5_WIFI_BENCH_REQ_MAGIC */
     uint8_t  mode;        /* S5_WIFI_BENCH_MODE_* */
@@ -59,6 +62,9 @@ int      s5_wifi_ui_set_enabled(int enable);
 int      s5_wifi_ui_is_enabled(void);
 int      s5_wifi_ui_set_auto_connect(int enable);
 int      s5_wifi_ui_get_auto_connect(void);
+int      s5_wifi_ui_set_perf_mode(int mode);
+int      s5_wifi_ui_get_perf_mode(void);
+/* Backward-compatible wrappers mapped to s5_wifi_ui_set_perf_mode() */
 int      s5_wifi_ui_set_power_save(int enable);
 int      s5_wifi_ui_get_power_save(void);
 int      s5_wifi_ui_set_sdio_hs(int enable);

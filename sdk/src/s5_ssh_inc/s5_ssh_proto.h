@@ -409,6 +409,13 @@ static void ssh_server_tick(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
 
+    s->idle_ticks++;
+    uint32_t limit = s->authed ? S5_WIRE_IDLE_TIMEOUT : S5_WIRE_AUTH_TIMEOUT;
+    if (s->cmd_mode != SSH_CMD_REBOOT_PENDING && s->idle_ticks > limit) {
+        ssh_abort_session(srv);
+        return;
+    }
+
     if (s->pending_exit_valid) {
         uint8_t eb[4];
         ssh_wr32le(eb, s->pending_exit_code);
@@ -416,13 +423,7 @@ static void ssh_server_tick(SshServer *srv) {
         if (erc == -3) return;
         s->pending_exit_valid = 0u;
         if (erc != 0) return;
-    }
-
-    s->idle_ticks++;
-    uint32_t limit = s->authed ? S5_WIRE_IDLE_TIMEOUT : S5_WIRE_AUTH_TIMEOUT;
-    if (s->cmd_mode != SSH_CMD_REBOOT_PENDING && s->idle_ticks > limit) {
-        ssh_abort_session(srv);
-        return;
+        s->idle_ticks = 0u;
     }
 
     if (s->cmd_mode == SSH_CMD_GET_FILE && s->file_open_flag) {

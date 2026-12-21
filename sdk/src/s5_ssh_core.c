@@ -329,8 +329,10 @@ static void sshc_free_runtime(void) {
     /* Wait for any SMP core mid-write inside ssh_trace_dispatch() before freeing s_rt */
     for (uint32_t w = 0u; w < 50u && __atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) != 0u; ++w)
         s5_yield_ms(2u);
-    if (s_rt && __atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) == 0u) {
-        s5_heap_free(s_rt);
+    if (s_rt) {
+        if (__atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) == 0u)
+            s5_heap_free(s_rt);
+        /* Always detach s_rt so a subsequent enable allocates a clean slab & binds all 5 boxes */
         s_rt = 0;
     }
     s_srv_inited = 0u;
@@ -371,7 +373,7 @@ static int sshc_ensure_runtime(void) {
         sshc_bind_core_api(&s_rt->api);
         s_ssh_patches_box = &s_rt->patches;
         s_cmd_out_box     = &s_rt->cmd_out;
-        s_trace_ring_box  = &s_rt->trace_ring;
+        __atomic_store_n(&s_trace_ring_box, &s_rt->trace_ring, __ATOMIC_RELEASE);
         s_watch_ring_box  = &s_rt->watch_ring;
         s_ssh_bt_box      = &s_rt->bt_bufs;
         s5_dmb_sy();
@@ -506,6 +508,10 @@ int32_t s5_ssh_core_get_port(void) {
 void s5_ssh_core_on_poll_tick(uint32_t elapsed_ms) {
     if (!s_ssh_enable && !s_net_held && !s_rt)
         return;
+
+    /* Run deferred plugin_unload/hot_load/hot_run strictly OUTSIDE s5_net_poll() (poll_busy == 0) */
+    if (s_rt && s_srv_inited)
+        s5_ssh_hr_poll_deferred(&s_rt->api, &s_rt->srv);
 
     s_sync_acc_ms += elapsed_ms;
     if (s_sync_acc_ms < 500u)

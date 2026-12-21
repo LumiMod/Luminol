@@ -237,7 +237,7 @@ class S5WireClient:
         if need_auth_reply:
             try:
                 ftype, pay = self.recv_frame()
-            except EOFError:
+            except (EOFError, OSError):
                 if write_err is not None:
                     raise write_err
                 raise
@@ -251,7 +251,7 @@ class S5WireClient:
         while True:
             try:
                 ftype, pay = self.recv_frame()
-            except EOFError:
+            except (EOFError, OSError):
                 if write_err is not None:
                     raise write_err
                 raise

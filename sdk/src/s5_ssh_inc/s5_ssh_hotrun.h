@@ -20,10 +20,14 @@
 #include "s5_plugin_abi.h"
 #include "s5_ssh_proto.h"
 
-#define SSH_HR_MODE_NONE     0u
-#define SSH_HR_MODE_C3       1u
-#define SSH_HR_MODE_MOD_PUSH 2u
-#define SSH_HR_MODE_HOTRUN   3u
+#define SSH_HR_MODE_NONE        0u
+#define SSH_HR_MODE_C3          1u
+#define SSH_HR_MODE_MOD_PUSH    2u
+#define SSH_HR_MODE_HOTRUN      3u
+#define SSH_HR_MODE_PEND_UNLOAD 4u
+#define SSH_HR_MODE_PEND_RELOAD 5u
+#define SSH_HR_MODE_PEND_PUSH   6u
+#define SSH_HR_MODE_PEND_HOTRUN 7u
 
 #define SSH_MOD_PUSH_MAX     (256u * 1024u) /* 256 KiB max .s5p RAM staging */
 #define SSH_HOTRUN_BIN_MAX   (64u * 1024u)  /* 64 KiB max one-shot S5P3 snippet */
@@ -32,7 +36,8 @@
 typedef struct {
     uint8_t    mode;
     uint8_t    overflow;
-    uint8_t    pad[2];
+    uint8_t    from_shell;
+    uint8_t    pad;
     uint32_t   c3_seq;
     SshServer *c3_srv;
     uint8_t   *buf;
@@ -238,23 +243,12 @@ static void cmd_handle_mod_unload(const S5CoreApi *api, SshServer *srv, const ch
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    int rc = api->plugin_unload(name);
-    uint32_t p = 0u;
-    if (rc == 0) {
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK unloaded ");
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), name);
-        sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
-        ssh_send_chan_str(srv, s_cmd_out, 0);
-        cmd_finish(srv, from_shell, 0u);
-    } else {
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR unload ");
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), name);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rc=");
-        hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), (int32_t)rc);
-        sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
-        ssh_send_chan_str(srv, s_cmd_out, 1);
-        cmd_finish(srv, from_shell, 1u);
-    }
+    /* Defer plugin_unload out of s5_net_poll() so s5_net_release_owner() runs with poll_busy == 0 */
+    hr_free_buf(api);
+    ssh_memcpy(s_hr.name, name, S5_PLUGIN_NAME_MAX);
+    s_hr.from_shell    = from_shell ? 1u : 0u;
+    s_hr.mode          = SSH_HR_MODE_PEND_UNLOAD;
+    srv->sess.cmd_mode = SSH_CMD_EXT_STREAM;
 }
 
 __attribute__((noinline))
@@ -272,62 +266,12 @@ static void cmd_handle_mod_reload(const S5CoreApi *api, SshServer *srv, const ch
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-
-    uint8_t *buf = (uint8_t *)api->heap_alloc(SSH_MOD_PUSH_MAX, 64u);
-    if (!buf) {
-        ssh_send_chan_str(srv, "ERR heap_alloc failed for mod_reload\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
-
-    char path[64];
-    uint32_t got = 0u;
-    int read_ok = 0;
-    for (uint32_t d = 0u; d < 2u && !read_ok; ++d) {
-        uint32_t pp = 0u;
-        sb_str(path, &pp, sizeof(path), d == 0u ? "A:\\MODS\\" : "B:\\MODS\\");
-        sb_str(path, &pp, sizeof(path), name);
-        if (api->file_validate_83 && api->file_validate_83(path) != 0)
-            continue;
-        if (api->file_read_all(path, buf, SSH_MOD_PUSH_MAX, &got) == 0 && got >= (uint32_t)sizeof(S5PluginHeader))
-            read_ok = 1;
-    }
-    if (!read_ok) {
-        api->heap_free(buf);
-        ssh_send_chan_str(srv, "ERR failed to read A:\\MODS\\ or B:\\MODS\\ file\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
-
-    uint32_t slot = 0u, base = 0u;
-    int32_t init_rc = 0;
-    int rc = api->plugin_hot_load(name, buf, got, &slot, &base, &init_rc);
-    api->heap_free(buf);
-
-    uint32_t p = 0u;
-    if (rc == (int)S5_PLG_OK) {
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK reloaded ");
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), name);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " slot=");
-        sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), slot);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " base=0x");
-        sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), base);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " init_rc=");
-        hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), init_rc);
-        sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
-        ssh_send_chan_str(srv, s_cmd_out, 0);
-        cmd_finish(srv, from_shell, 0u);
-    } else {
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR mod_reload ");
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), name);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rc=");
-        hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), (int32_t)rc);
-        sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " init_rc=");
-        hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), init_rc);
-        sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
-        ssh_send_chan_str(srv, s_cmd_out, 1);
-        cmd_finish(srv, from_shell, 1u);
-    }
+    /* Defer SD read + plugin_hot_load out of s5_net_poll() (poll_busy == 0) */
+    hr_free_buf(api);
+    ssh_memcpy(s_hr.name, name, S5_PLUGIN_NAME_MAX);
+    s_hr.from_shell    = from_shell ? 1u : 0u;
+    s_hr.mode          = SSH_HR_MODE_PEND_RELOAD;
+    srv->sess.cmd_mode = SSH_CMD_EXT_STREAM;
 }
 
 __attribute__((noinline))
@@ -415,17 +359,113 @@ static void s5_ssh_hr_on_eof(const S5CoreApi *api, SshServer *srv) {
     uint8_t mode = s_hr.mode;
     if (mode != SSH_HR_MODE_MOD_PUSH && mode != SSH_HR_MODE_HOTRUN)
         return;
-    s_hr.mode = SSH_HR_MODE_NONE;
 
     if (!s_hr.buf || s_hr.overflow || s_hr.len < (uint32_t)sizeof(S5PluginHeader)) {
         uint8_t ovf = s_hr.overflow;
+        s_hr.mode = SSH_HR_MODE_NONE;
         hr_free_buf(api);
         ssh_send_chan_str(srv, ovf ? "ERR payload exceeds RAM limit\n" : "ERR empty or truncated S5P3 payload\n", 1);
         ssh_finish_channel(srv, 1u);
         return;
     }
 
-    if (mode == SSH_HR_MODE_MOD_PUSH) {
+    /* Defer execution to s5_ssh_hr_poll_deferred() OUTSIDE s5_net_poll() (poll_busy == 0) */
+    s_hr.mode = (mode == SSH_HR_MODE_MOD_PUSH) ? SSH_HR_MODE_PEND_PUSH : SSH_HR_MODE_PEND_HOTRUN;
+}
+
+__attribute__((noinline))
+static void s5_ssh_hr_poll_deferred(const S5CoreApi *api, SshServer *srv) {
+    uint8_t mode = s_hr.mode;
+    if (mode < SSH_HR_MODE_PEND_UNLOAD)
+        return;
+    s_hr.mode = SSH_HR_MODE_NONE;
+    if (!api || !srv || !srv->sess.active) {
+        hr_free_buf(api);
+        return;
+    }
+
+    if (mode == SSH_HR_MODE_PEND_UNLOAD) {
+        srv->sess.cmd_mode = SSH_CMD_NONE;
+        int rc = api->plugin_unload(s_hr.name);
+        uint32_t p = 0u;
+        if (rc == 0) {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK unloaded ");
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), s_hr.name);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 0);
+            cmd_finish(srv, (int)s_hr.from_shell, 0u);
+        } else {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR unload ");
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), s_hr.name);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rc=");
+            hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), (int32_t)rc);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 1);
+            cmd_finish(srv, (int)s_hr.from_shell, 1u);
+        }
+        return;
+    }
+
+    if (mode == SSH_HR_MODE_PEND_RELOAD) {
+        srv->sess.cmd_mode = SSH_CMD_NONE;
+        uint8_t *buf = (uint8_t *)api->heap_alloc(SSH_MOD_PUSH_MAX, 64u);
+        if (!buf) {
+            ssh_send_chan_str(srv, "ERR heap_alloc failed for mod_reload\n", 1);
+            cmd_finish(srv, (int)s_hr.from_shell, 1u);
+            return;
+        }
+        char path[64];
+        uint32_t got = 0u;
+        int read_ok = 0;
+        for (uint32_t d = 0u; d < 2u && !read_ok; ++d) {
+            uint32_t pp = 0u;
+            sb_str(path, &pp, sizeof(path), d == 0u ? "A:\\MODS\\" : "B:\\MODS\\");
+            sb_str(path, &pp, sizeof(path), s_hr.name);
+            if (api->file_validate_83 && api->file_validate_83(path) != 0)
+                continue;
+            if (api->file_read_all(path, buf, SSH_MOD_PUSH_MAX, &got) == 0 &&
+                got >= (uint32_t)sizeof(S5PluginHeader))
+                read_ok = 1;
+        }
+        if (!read_ok) {
+            api->heap_free(buf);
+            ssh_send_chan_str(srv, "ERR failed to read A:\\MODS\\ or B:\\MODS\\ file\n", 1);
+            cmd_finish(srv, (int)s_hr.from_shell, 1u);
+            return;
+        }
+        uint32_t slot = 0u, base = 0u;
+        int32_t init_rc = 0;
+        int rc = api->plugin_hot_load(s_hr.name, buf, got, &slot, &base, &init_rc);
+        api->heap_free(buf);
+
+        uint32_t p = 0u;
+        if (rc == (int)S5_PLG_OK) {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK reloaded ");
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), s_hr.name);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " slot=");
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), slot);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " base=0x");
+            sb_hex8(s_cmd_out, &p, sizeof(s_cmd_out), base);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " init_rc=");
+            hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), init_rc);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 0);
+            cmd_finish(srv, (int)s_hr.from_shell, 0u);
+        } else {
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR mod_reload ");
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), s_hr.name);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rc=");
+            hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), (int32_t)rc);
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " init_rc=");
+            hr_append_i32(s_cmd_out, &p, sizeof(s_cmd_out), init_rc);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 1);
+            cmd_finish(srv, (int)s_hr.from_shell, 1u);
+        }
+        return;
+    }
+
+    if (mode == SSH_HR_MODE_PEND_PUSH) {
         uint32_t slot = 0u, base = 0u;
         int32_t init_rc = 0;
         int rc = api->plugin_hot_load(s_hr.name, s_hr.buf, s_hr.len, &slot, &base, &init_rc);
@@ -458,7 +498,7 @@ static void s5_ssh_hr_on_eof(const S5CoreApi *api, SshServer *srv) {
         return;
     }
 
-    /* SSH_HR_MODE_HOTRUN */
+    /* SSH_HR_MODE_PEND_HOTRUN */
     char *out = (char *)api->heap_alloc(SSH_HOTRUN_OUT_CAP, 16u);
     if (!out) {
         hr_free_buf(api);

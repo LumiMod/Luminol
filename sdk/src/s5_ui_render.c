@@ -2098,15 +2098,12 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_render_busy = 1u;
 #endif
     s5_dmb_sy();
+    int has_osk = 0;
     if (s_render_closed || s5_ui_is_mutating())
         goto out_unlock;
 
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
-    int has_osk   = s5_ui_snapshot_osk(&s_render_osk_snap);
-    if (!has_osk && s_render_osk_snap.text[0] != '\0') {
-        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
-            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
-    }
+    has_osk       = s5_ui_snapshot_osk(&s_render_osk_snap);
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         goto out_unlock;
@@ -2271,6 +2268,11 @@ out_restore:
     (void)ui_check_vg_err(S5_UI_VG_STAGE_RESTORE, cur_ctx, surf);
 
 out_unlock:
+    /* Never leave plaintext OSK input (e.g. Wi-Fi PSK) lingering in static .bss after any frame */
+    if (has_osk || s_render_osk_snap.text[0] != '\0') {
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
+    }
 #ifndef S5_HOST_TEST
     s5_dmb_sy();
     __sync_lock_release(&s_render_busy);

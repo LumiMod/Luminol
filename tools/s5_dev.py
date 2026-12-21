@@ -857,7 +857,7 @@ def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
 
     if len(data) > MAX_TX_CHUNK - 64:
         _, _, ping_data = ptp.transact(OP_PING, expect_data_in=True)
-        info = parse_ping(ping_data)
+        info = parse_devlink_info(ping_data)
         if info["version"] < 2:
             raise SystemExit(
                 f"[FAIL] Camera runs DevLink v{info['version']} (< v2 streaming); cannot safely upload "

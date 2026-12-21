@@ -811,9 +811,9 @@ def main() -> int:
             coal_rows: list[tuple[int, float, float, float]] = []
             try:
                 configs = [
-                    ("1. 24.75M Stock-EDCA", "echo 0 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0x00, False),
-                    ("2. 49.5M AC_VI (AP)",  "echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0xA0, True),
-                    ("3. 49.5M EDCA-5ms",    "echo 1 > /proc/s5_sdio_hs; echo '1 3 7 156 2' > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0xA0, False),
+                    ("1. Stock (24.75M)",    "echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0x00, False),
+                    ("2. High Speed (AC_VI)", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0xA0, True),
+                    ("3. High Speed + EDCA", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs; echo '1 3 7 156 2' > /proc/s5_edca", 0xA0, False),
                 ]
                 for name, sh_cmd, pc_tos, do_prof in configs:
                     print(f"\n================ {name} ================")
@@ -860,7 +860,7 @@ def main() -> int:
                 print(c3_set("dmesg | grep s5_sae; dmesg | grep HAL"))
             finally:
                 try:
-                    c3_set("echo '12 1000' > /proc/s5_tx_coal; echo 0 > /proc/s5_edca; echo 0 > /proc/s5_sdio_hs")
+                    c3_set("echo 0 > /proc/s5_perf; echo 0 > /proc/s5_edca; echo 0 > /proc/s5_sdio_hs")
                 except Exception:
                     pass
             print("\n==================== ONE-SHOT EXTREME SUITE SUMMARY ====================")

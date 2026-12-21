@@ -191,6 +191,10 @@ typedef struct {
 #define S5_NET_MSG_C3_EXEC_REQ    0x0032u /* payload: ASCII bash command (1..1024 B), handle = seq */
 #define S5_NET_MSG_C3_EXEC_ABORT  0x0033u /* payload: empty, handle = seq (kills running c3_sh) */
 #define S5_NET_MSG_RECV_PHYS      0x0034u /* payload: S5NetRecvPhysDesc (16B Plan B zero-copy RX) */
+#define S5_NET_MSG_BUDP_OPEN      0x0035u /* payload: S5NetBudpOpenReq (4B reliable Bulk-UDP open) */
+#define S5_NET_MSG_BUDP_TX        0x0036u /* payload: S5NetBudpXfer (24B Bulk-UDP phys DRAM TX) */
+#define S5_NET_MSG_BUDP_RX        0x0037u /* payload: S5NetBudpXfer (24B Bulk-UDP phys DRAM RX) */
+#define S5_NET_MSG_BUDP_CLOSE     0x0038u /* payload: empty */
 
 /* Linux -> RTOS ring message types */
 #define S5_NET_MSG_WIFI_STATUS    0x8001u /* payload: S5NetWifiStatusPayload */
@@ -209,14 +213,19 @@ typedef struct {
 #define S5_NET_MSG_C3_EXEC_OUT    0x8032u /* payload: stdout/stderr chunk, handle = seq */
 #define S5_NET_MSG_C3_EXEC_DONE   0x8033u /* payload: int32_t exit_code (4B), handle = seq */
 #define S5_NET_MSG_RECV_PHYS_DONE 0x8034u /* payload: S5NetRecvPhysDone (8B zero-copy RX done) */
+#define S5_NET_MSG_BUDP_OPEN_ACK  0x8035u /* payload: S5NetUdpAck (rc + bound_port) */
+#define S5_NET_MSG_BUDP_TX_DONE   0x8036u /* payload: S5NetBudpDone (24B Bulk-UDP TX done) */
+#define S5_NET_MSG_BUDP_RX_DONE   0x8037u /* payload: S5NetBudpDone (24B Bulk-UDP RX done) */
+#define S5_NET_MSG_BUDP_CLOSED    0x8038u /* payload: int32_t reason */
 
 /* Standalone Wi-Fi AP & STA control modes (does NOT start stock lighttpd/mtkbt) */
 #define S5_NET_WIFI_MODE_STOP     0u
 #define S5_NET_WIFI_MODE_AP       1u
 #define S5_NET_WIFI_MODE_STA      2u /* Connect wlan0 to external AP (wpa_supplicant + dhcpcd) */
 #define S5_NET_WIFI_MODE_SCAN     3u /* Trigger wlan0 active Wi-Fi scan */
-#define S5_NET_WIFI_MODE_STA_PS   4u /* Live toggle wlan0 STA 802.11 Power Save (flags bit1) */
-#define S5_NET_WIFI_MODE_SDIO_HS  5u /* Live toggle SDIO0 49.5 MHz High Speed (flags bit2, default OFF) */
+#define S5_NET_WIFI_MODE_STA_PS   4u /* Legacy: toggle wlan0 STA 802.11 Power Save (flags bit1) */
+#define S5_NET_WIFI_MODE_SDIO_HS  5u /* Legacy: toggle SDIO0 49.5 MHz High Speed (flags bit2) */
+#define S5_NET_WIFI_MODE_PERF     6u /* Unified Wi-Fi Perf Mode (flags bit3: 0=Stock, 1=High Speed) */
 
 /* STA connection states (S5NetShmHdr.sta_state) */
 #define S5_NET_STA_IDLE           0u
@@ -262,8 +271,9 @@ typedef struct {
 
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
-#define S5_NET_WIFI_F_STA_PS      (1u << 1)  /* STA 802.11 Power Save ON (0 = CAM / PS OFF, default) */
-#define S5_NET_WIFI_F_SDIO_HS     (1u << 2)  /* Opt-in SDIO0 49.5 MHz High Speed (0 = stock 24.75 MHz, default) */
+#define S5_NET_WIFI_F_STA_PS      (1u << 1)  /* STA 802.11 Power Save ON (1 = Stock Fast PS, 0 = CAM) */
+#define S5_NET_WIFI_F_SDIO_HS     (1u << 2)  /* Legacy SDIO0 49.5 MHz High Speed bit */
+#define S5_NET_WIFI_F_HIGH_SPEED  (1u << 3)  /* Unified High-Speed profile (CAM + SDIO 49.5M + s5_perf + AC_VI) */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */
@@ -315,6 +325,48 @@ typedef struct {
     uint32_t token;
     int32_t  bytes_or_err;  /* >=0 bytes received into DRAM, <0 error */
 } S5NetRecvPhysDone;
+
+/* Reliable Bulk-UDP (BUDP) Zero-Copy Physical DRAM Transport (S5NetSvc v3):
+ *   - Hardware-paced 100%-lossless sliding-window UDP + sparse 256-bit bitmap SACK
+ *     running natively on CPU3 Linux (sendmmsg/recvmmsg + WBWA /proc/s5_dma).
+ *   - Reaches ~8.5 MiB/s (71+ Mbps) on 5 GHz VHT80 High-Speed mode with 0% packet loss.
+ *   - Wire format (1472 B max UDP payload = 1500 B IPv4 MTU, zero fragmentation):
+ *       Data pkt : { uint32_t xfer_id, uint32_t seq, uint32_t dlen } + payload[<=1460 B]
+ *       SACK pkt : { uint32_t magic("SACK"), uint32_t xfer_id, uint32_t base, uint32_t mask[8] } */
+#define S5_NET_MAX_BUDP           2u
+#define S5_NET_BUDP_MAX_LEN       (1024u * 1024u) /* 1 MiB per transfer (double-buffer for streaming) */
+#define S5_NET_BUDP_HDR_SZ        12u
+#define S5_NET_BUDP_PAY_SZ        1460u
+#define S5_NET_BUDP_SACK_MAGIC    0x4B434153u     /* "SACK" little-endian */
+#define S5_NET_BUDP_SACK_SZ       44u
+#define S5_NET_BUDP_WIN           256u            /* 256 pkts (~374 KiB sliding window) */
+#define S5_NET_BUDP_F_AC_VI       (1u << 0)       /* Request WMM AC_VI (DSCP CS5 / SO_PRIORITY 5) */
+#define S5_NET_BUDP_F_REUSEADDR   (1u << 1)       /* SO_REUSEADDR on bind */
+
+typedef struct {
+    uint16_t local_port;    /* 0 = OS ephemeral port */
+    uint16_t flags;         /* S5_NET_BUDP_F_* */
+} S5NetBudpOpenReq;
+
+typedef struct {
+    uint32_t phys_addr;     /* RTOS VA or Bus PA (32B aligned TX, 64B aligned RX, Bank-0/1 whitelist) */
+    uint32_t len;           /* Exact transfer byte count (1..S5_NET_BUDP_MAX_LEN) */
+    uint32_t peer_ipv4_be;  /* Peer IPv4 (network byte order; RX: 0 = accept any peer) */
+    uint16_t peer_port;     /* Peer UDP port (host byte order; RX: 0 = learn from first pkt) */
+    uint16_t flags;         /* Reserved, 0 */
+    uint32_t token;         /* Caller transfer ID (also transmitted on wire as xfer_id) */
+    uint32_t timeout_ms;    /* Stall timeout in ms (0 = default 10000 ms, clamped 500..60000) */
+} S5NetBudpXfer;
+
+typedef struct {
+    uint32_t token;         /* Echoed caller token / xfer_id */
+    int32_t  bytes_or_err;  /* >= 0 exact bytes transferred (100% lossless), < 0 negative errno */
+    uint32_t elapsed_ms;    /* CPU3 wall-clock transfer duration in ms */
+    uint32_t rtx_pkts;      /* TX: retransmitted pkts; RX: duplicate/out-of-window pkts ignored */
+    uint32_t peer_ipv4_be;  /* Peer IPv4 (network byte order) */
+    uint16_t peer_port;     /* Peer UDP port (host byte order) */
+    uint16_t reserved;
+} S5NetBudpDone;
 
 typedef struct {
     uint16_t slot_id;      /* 0..63 index into TX or RX zero-copy pool */
@@ -382,6 +434,10 @@ typedef struct {
 #define S5_NET_EV_UDP_RECV        5u /* Datagram received on UDP socket with sender IP & port */
 #define S5_NET_EV_PHYS_DONE       6u /* Plan B SEND_PHYS completed (data = S5NetSendPhysDone *) */
 #define S5_NET_EV_RECV_PHYS_DONE  7u /* Plan B RECV_PHYS completed (data = S5NetRecvPhysDone *) */
+#define S5_NET_EV_BUDP_OPENED    10u /* BUDP channel bound & ready (call s5_net_budp_get_port) */
+#define S5_NET_EV_BUDP_TX_DONE   11u /* BUDP phys DRAM TX done (done != NULL) */
+#define S5_NET_EV_BUDP_RX_DONE   12u /* BUDP phys DRAM RX done (done != NULL, D-cache cleaned) */
+#define S5_NET_EV_BUDP_CLOSED    13u /* BUDP channel closed or open failed */
 
 typedef void (*s5_net_accept_cb)(void *ctx, int32_t listener_id, int32_t conn_id,
                                  uint32_t peer_ipv4_be, uint16_t peer_port);
@@ -390,6 +446,8 @@ typedef void (*s5_net_event_cb)(void *ctx, int32_t conn_id, uint32_t ev_type,
 typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
                               uint32_t peer_ipv4_be, uint16_t peer_port,
                               const uint8_t *data, uint32_t len);
+typedef void (*s5_net_budp_cb)(void *ctx, int32_t budp_id, uint32_t ev_type,
+                               const S5NetBudpDone *done);
 typedef void (*s5_net_wifi_scan_cb)(void *ctx, const S5NetWifiScanResult *res);
 typedef void (*s5_net_c3_exec_cb)(void *ctx, uint32_t seq, int is_done, int32_t exit_code,
                                   const uint8_t *data, uint32_t len);
@@ -418,6 +476,11 @@ uint16_t s5_net_udp_get_port(int32_t udp_id);
 int   s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req);
 int   s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc);
 int   s5_net_recv_phys(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+int      s5_net_budp_open(uint16_t local_port, uint16_t flags, s5_net_budp_cb on_event, void *ctx);
+int      s5_net_budp_send_phys(int32_t budp_id, const S5NetBudpXfer *xfer);
+int      s5_net_budp_recv_phys(int32_t budp_id, const S5NetBudpXfer *xfer);
+int      s5_net_budp_close(int32_t budp_id);
+uint16_t s5_net_budp_get_port(int32_t budp_id);
 int   s5_net_c3_exec(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
 void  s5_net_c3_exec_abort(uint32_t seq);
 /* Plan A: Fixed-Slot Zero-Copy Packet Pool API (64 x 2 KiB TX + 64 x 2 KiB RX) */

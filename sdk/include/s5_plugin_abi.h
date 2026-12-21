@@ -303,6 +303,13 @@ typedef struct {
     void          (*net_c3_exec_abort)(uint32_t seq);
     /* Hook v2 stale retained-DRAM BL self-heal */
     int           (*hook_heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
+    /* Net v3 symmetric Plan B RECV_PHYS + Reliable Bulk-UDP zero-copy transport */
+    int           (*net_recv_phys)(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+    int           (*net_budp_open)(uint16_t local_port, uint16_t flags, s5_net_budp_cb on_event, void *ctx);
+    int           (*net_budp_send_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int           (*net_budp_recv_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int           (*net_budp_close)(int32_t budp_id);
+    uint16_t      (*net_budp_get_port)(int32_t budp_id);
 } S5CoreApi;
 
 /* ============================================================================
@@ -549,6 +556,14 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, c3_exec_abort) + sizeof(net->c3_exec_abort))) {
             out->net_c3_exec       = net->c3_exec;
             out->net_c3_exec_abort = net->c3_exec_abort;
+        }
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, budp_get_port) + sizeof(net->budp_get_port))) {
+            out->net_recv_phys      = net->recv_phys;
+            out->net_budp_open      = net->budp_open;
+            out->net_budp_send_phys = net->budp_send_phys;
+            out->net_budp_recv_phys = net->budp_recv_phys;
+            out->net_budp_close     = net->budp_close;
+            out->net_budp_get_port  = net->budp_get_port;
         }
     }
     if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {

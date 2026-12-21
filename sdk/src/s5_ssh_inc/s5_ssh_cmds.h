@@ -1039,18 +1039,23 @@ static void cmd_handle_log(const S5CoreApi *api, SshServer *srv, const char *arg
     }
 
     uint32_t seq = 0u;
-    uint32_t cap = (want_tail < sizeof(s_cmd_out)) ? want_tail : (uint32_t)sizeof(s_cmd_out);
-    uint32_t total = s5_log_read_linear(s_cmd_out, cap, &seq);
+    char *lbuf = (api && api->heap_alloc && want_tail > sizeof(s_cmd_out))
+                 ? (char *)api->heap_alloc(want_tail, 16u) : 0;
+    char *dst  = lbuf ? lbuf : s_cmd_out;
+    uint32_t cap = lbuf ? want_tail : ((want_tail < sizeof(s_cmd_out)) ? want_tail : (uint32_t)sizeof(s_cmd_out));
+    uint32_t total = s5_log_read_linear(dst, cap, &seq);
     if (total == 0u || seq == 0u) {
+        if (lbuf && api && api->heap_free) api->heap_free(lbuf);
         ssh_send_chan_str(srv, "(ring log empty)\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
     }
     for (uint32_t i = 0u; i < total; ++i) {
-        uint8_t c = (uint8_t)s_cmd_out[i];
-        s_cmd_out[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
+        uint8_t c = (uint8_t)dst[i];
+        dst[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
     }
-    (void)ssh_send_chan_data(srv, s_cmd_out, total, 0);
+    (void)ssh_send_chan_data(srv, dst, total, 0);
+    if (lbuf && api && api->heap_free) api->heap_free(lbuf);
     cmd_finish(srv, from_shell, 0u);
 }
 

@@ -74,6 +74,7 @@ python3 tools/s5_ssh_dev.py --host <IP> hotrun -c '<C body with ctx, api, hr_str
 | **Reference** | Checking `03_program` / `07_postboot3` / `s5_heap` addresses & budgets | [`docs/reference/memory-map.md`](docs/reference/memory-map.md) |
 | **Reference** | Reverse-engineering SoC, MMU, MMIO, UPD-v2 partitions, or firmware symbols | [`docs/reference/hardware-and-fw.md`](docs/reference/hardware-and-fw.md) |
 | **Reference** | Working on `s5_net`/`s5_bt`/BLE GATT/Wi-Fi AP/Wire v2.0 protocol | [`docs/reference/net-and-bt.md`](docs/reference/net-and-bt.md) |
+| **Guides** | High-speed Wi-Fi Perf Mode (`Stock`/`High Speed`) & Reliable Bulk-UDP (`BUDP`) zero-copy API | [`docs/guides/bulk-udp-transport.md`](docs/guides/bulk-udp-transport.md) |
 | **Guides** | Writing a `.s5p` plugin end-to-end (UI / KV / Heap / Scheduler / Lifecycle) | [`docs/guides/plugin-development.md`](docs/guides/plugin-development.md) |
 | **Guides** | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, or hardware iron rules | [`docs/guides/core-engineering.md`](docs/guides/core-engineering.md) |
 | **Guides** | Building photo CDU / Still-DAG / Live View LUT / 3-core SMP effects | [`docs/guides/photo-pipeline.md`](docs/guides/photo-pipeline.md) |

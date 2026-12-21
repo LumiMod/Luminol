@@ -143,6 +143,7 @@ static uint32_t s_toast_expire_ms = 0u;
 static volatile uint8_t s_toast_commit_req = 0u;
 static volatile uint32_t s_toast_seq = 0u;
 static S5TaskMutex s_toast_lock = S5_TASK_MUTEX_INIT;
+static S5TaskMutex s_modal_lock = S5_TASK_MUTEX_INIT;
 
 static S5UiDialogView s_dialog;
 static volatile uint32_t s_dialog_seq = 0u;
@@ -398,8 +399,12 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.pass_len_err",    S5_LANG_ZH, "WPA2 密码需 8..63 位"),
     TRANSLATION("CORE.net.pass_saved",      S5_LANG_EN, "Password saved"),
     TRANSLATION("CORE.net.pass_saved",      S5_LANG_ZH, "密码已保存"),
-    TRANSLATION("CORE.net.power_save",      S5_LANG_EN, "STA Power Save"),
-    TRANSLATION("CORE.net.power_save",      S5_LANG_ZH, "STA 省电模式"),
+    TRANSLATION("CORE.net.perf_fast",       S5_LANG_EN, "High Speed"),
+    TRANSLATION("CORE.net.perf_fast",       S5_LANG_ZH, "高速(耗电)"),
+    TRANSLATION("CORE.net.perf_mode",       S5_LANG_EN, "Wi-Fi Perf Mode"),
+    TRANSLATION("CORE.net.perf_mode",       S5_LANG_ZH, "Wi-Fi 性能模式"),
+    TRANSLATION("CORE.net.perf_stock",      S5_LANG_EN, "Stock"),
+    TRANSLATION("CORE.net.perf_stock",      S5_LANG_ZH, "原厂"),
     TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_EN, "Connect to this Wi-Fi or\nmanage saved credentials?"),
     TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_ZH, "立即连接此 Wi-Fi，或进入\n管理/修改密码？"),
     TRANSLATION("CORE.net.saved_tab",       S5_LANG_EN, "Saved Wi-Fi"),
@@ -412,8 +417,6 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.scan_empty",      S5_LANG_ZH, "未扫描到附近 Wi-Fi"),
     TRANSLATION("CORE.net.scanning",        S5_LANG_EN, "Scanning..."),
     TRANSLATION("CORE.net.scanning",        S5_LANG_ZH, "正在扫描..."),
-    TRANSLATION("CORE.net.sdio_hs",         S5_LANG_EN, "SDIO High Speed"),
-    TRANSLATION("CORE.net.sdio_hs",         S5_LANG_ZH, "SDIO 高速(49.5M)"),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_EN, "Open"),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_ZH, "开放"),
     TRANSLATION("CORE.net.st_conn",         S5_LANG_EN, "Connected"),
@@ -1816,6 +1819,7 @@ static int ui_show_dialog_internal(const S5UiDialogSpec *spec, int translate) {
     (void)s5_atomic_fetch_add_u32(&s_ui_tr_depth, 0xFFFFFFFFu);
     tmp.active = 1u;
 
+    s5_mutex_lock(&s_modal_lock);
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     s5_dmb_sy();
     s_dialog     = tmp;
@@ -1824,6 +1828,7 @@ static int ui_show_dialog_internal(const S5UiDialogSpec *spec, int translate) {
     g_ui_state.dialog_open = 1u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
     ui_commit_now(1);
     return 0;
 }
@@ -1833,9 +1838,13 @@ int s5_ui_show_dialog(const S5UiDialogSpec *spec) {
 }
 
 void s5_ui_close_dialog(void) {
-    if (!s_dialog.active && !g_ui_state.dialog_open) return;
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
+    s5_mutex_lock(&s_modal_lock);
+    if (!s_dialog.active && !g_ui_state.dialog_open) {
+        s5_mutex_unlock(&s_modal_lock);
+        return;
+    }
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     s5_dmb_sy();
     s_dialog.active = 0u;
@@ -1844,6 +1853,7 @@ void s5_ui_close_dialog(void) {
     g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
     ui_commit_now(1);
 }
 
@@ -1896,6 +1906,7 @@ int s5_ui_show_osk(const S5UiOskSpec *spec) {
     tmp.row    = 1u; /* Start on 'q' row for rapid typing */
     tmp.col    = 0u;
 
+    s5_mutex_lock(&s_modal_lock);
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_dmb_sy();
     s_osk     = tmp;
@@ -1904,12 +1915,22 @@ int s5_ui_show_osk(const S5UiOskSpec *spec) {
     g_ui_state.dialog_open = 1u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
+
+    {
+        volatile char *tp = (volatile char *)tmp.text;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(tmp.text); ++i) tp[i] = '\0';
+    }
     ui_commit_now(1);
     return 0;
 }
 
 void s5_ui_close_osk(void) {
-    if (!s_osk.active) return;
+    s5_mutex_lock(&s_modal_lock);
+    if (!s_osk.active) {
+        s5_mutex_unlock(&s_modal_lock);
+        return;
+    }
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_dmb_sy();
     s_osk.active = 0u;
@@ -1919,6 +1940,7 @@ void s5_ui_close_osk(void) {
     g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
     ui_commit_now(1);
 }
 
@@ -1987,6 +2009,7 @@ void s5_ui_open(S5UiHandle page) {
 void s5_ui_close(int save_cfg) {
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
+    s5_mutex_lock(&s_modal_lock);
     (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
     s5_dmb_sy();
     s_dialog.active = 0u;
@@ -2003,6 +2026,7 @@ void s5_ui_close(int save_cfg) {
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
     if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
         (void)s5_ui_cfg_save();
     s_plg_mgr_entered = 0u;
@@ -2237,242 +2261,267 @@ static void ui_sys_on_plg_detail(void *ctx);
 int s5_ui_handle_key(uint32_t key) {
     /* 0. Active Modal Dialog captures ALL keys exclusively until dismissed! */
     if (s_dialog.active) {
-        g_ui_state.key_events++;
-        if (ui_is_shutter_key(key)) {
-            void (*cb)(void *, int32_t) = s_dialog_cb;
-            void *ctx = s_dialog_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            s5_dmb_sy();
-            s_dialog.active = 0u;
-            s_dialog_ctx = 0;
-            s_dialog_cb = 0;
-            g_ui_state.dialog_open = 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_mutex_lock(&s_modal_lock);
+        if (s_dialog.active) {
+            g_ui_state.key_events++;
+            if (ui_is_shutter_key(key)) {
+                void (*cb)(void *, int32_t) = s_dialog_cb;
+                void *ctx = s_dialog_ctx;
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
                 s5_dmb_sy();
-                cb(ctx, -1);
+                s_dialog.active = 0u;
+                s_dialog_ctx = 0;
+                s_dialog_cb = 0;
+                g_ui_state.dialog_open = 0u;
                 s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                if (cb) {
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+                    s5_dmb_sy();
+                    cb(ctx, -1);
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                }
+                s5_ui_close(1);
+                return 1;
             }
-            s5_ui_close(1);
-            return 1;
-        }
-        if (s_dialog.btn_count == 2u &&
-            (key == S5_UI_KEY_LEFT   || key == S5_UI_KEY_RIGHT ||
-             key == S5_UI_KEY_UP     || key == S5_UI_KEY_DOWN  ||
-             key == S5_UI_KEY_DIAL_L || key == S5_UI_KEY_DIAL_R)) {
-            s_dialog.focus_btn = s_dialog.focus_btn ? 0u : 1u;
-            ui_commit_now(1);
-            return 1;
-        }
-        if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
-            int32_t chosen = (int32_t)s_dialog.focus_btn;
-            void (*cb)(void *, int32_t) = s_dialog_cb;
-            void *ctx = s_dialog_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            s5_dmb_sy();
-            s_dialog.active = 0u;
-            s_dialog_ctx = 0;
-            s_dialog_cb = 0;
-            g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+            if (s_dialog.btn_count == 2u &&
+                (key == S5_UI_KEY_LEFT   || key == S5_UI_KEY_RIGHT ||
+                 key == S5_UI_KEY_UP     || key == S5_UI_KEY_DOWN  ||
+                 key == S5_UI_KEY_DIAL_L || key == S5_UI_KEY_DIAL_R)) {
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
                 s5_dmb_sy();
-                cb(ctx, chosen);
+                s_dialog.focus_btn = s_dialog.focus_btn ? 0u : 1u;
                 s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                ui_commit_now(1);
+                return 1;
             }
-            ui_commit_now(1);
-            return 1;
-        }
-        if (ui_is_back_key(key) || (s_dialog.btn_count == 1u && key == S5_UI_KEY_DISP)) {
-            void (*cb)(void *, int32_t) = s_dialog_cb;
-            void *ctx = s_dialog_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            s5_dmb_sy();
-            s_dialog.active = 0u;
-            s_dialog_ctx = 0;
-            s_dialog_cb = 0;
-            g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+            if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
+                int32_t chosen = (int32_t)s_dialog.focus_btn;
+                void (*cb)(void *, int32_t) = s_dialog_cb;
+                void *ctx = s_dialog_ctx;
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
                 s5_dmb_sy();
-                cb(ctx, -1);
+                s_dialog.active = 0u;
+                s_dialog_ctx = 0;
+                s_dialog_cb = 0;
+                g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
                 s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                if (cb) {
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+                    s5_dmb_sy();
+                    cb(ctx, chosen);
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                }
+                ui_commit_now(1);
+                return 1;
             }
-            ui_commit_now(1);
+            if (ui_is_back_key(key) || (s_dialog.btn_count == 1u && key == S5_UI_KEY_DISP)) {
+                void (*cb)(void *, int32_t) = s_dialog_cb;
+                void *ctx = s_dialog_ctx;
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+                s5_dmb_sy();
+                s_dialog.active = 0u;
+                s_dialog_ctx = 0;
+                s_dialog_cb = 0;
+                g_ui_state.dialog_open = s_osk.active ? 1u : 0u;
+                s5_dmb_sy();
+                (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                if (cb) {
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+                    s5_dmb_sy();
+                    cb(ctx, -1);
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                }
+                ui_commit_now(1);
+                return 1;
+            }
+            s5_mutex_unlock(&s_modal_lock);
             return 1;
         }
-        return 1;
+        s5_mutex_unlock(&s_modal_lock);
     }
 
     /* 0b. Active Modal On-Screen Virtual Keyboard (OSK) captures ALL keys exclusively */
     if (s_osk.active) {
-        g_ui_state.key_events++;
-        if (ui_is_shutter_key(key)) {
-            void (*cb)(void *, int32_t, const char *) = s_osk_cb;
-            void *ctx = s_osk_ctx;
+        s5_mutex_lock(&s_modal_lock);
+        if (!s_osk.active) {
+            s5_mutex_unlock(&s_modal_lock);
+        } else {
+            g_ui_state.key_events++;
+            if (ui_is_shutter_key(key)) {
+                void (*cb)(void *, int32_t, const char *) = s_osk_cb;
+                void *ctx = s_osk_ctx;
+                (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+                s5_dmb_sy();
+                s_osk.active = 0u;
+                s_osk_ctx = 0;
+                s_osk_cb = 0;
+                ui_osk_wipe_text_locked();
+                g_ui_state.dialog_open = 0u;
+                s5_dmb_sy();
+                (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                if (cb) {
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+                    s5_dmb_sy();
+                    cb(ctx, 0, "");
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                }
+                s5_ui_close(1);
+                return 1;
+            }
+            if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
+                void (*cb)(void *, int32_t, const char *) = s_osk_cb;
+                void *ctx = s_osk_ctx;
+                (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+                s5_dmb_sy();
+                s_osk.active = 0u;
+                s_osk_ctx = 0;
+                s_osk_cb = 0;
+                ui_osk_wipe_text_locked();
+                g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
+                s5_dmb_sy();
+                (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+                s5_mutex_unlock(&s_modal_lock);
+                if (cb) {
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+                    s5_dmb_sy();
+                    cb(ctx, 0, "");
+                    s5_dmb_sy();
+                    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+                }
+                ui_commit_now(1);
+                return 1;
+            }
+
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
             s5_dmb_sy();
-            s_osk.active = 0u;
-            s_osk_ctx = 0;
-            s_osk_cb = 0;
-            ui_osk_wipe_text_locked();
-            g_ui_state.dialog_open = 0u;
+            if (s_osk.len >= S5_UI_OSK_TEXT_MAX)
+                s_osk.len = (uint8_t)(S5_UI_OSK_TEXT_MAX - 1u);
+            uint8_t max_l = (s_osk.max_len < S5_UI_OSK_TEXT_MAX)
+                            ? s_osk.max_len : (uint8_t)(S5_UI_OSK_TEXT_MAX - 1u);
+            uint8_t cols = (s_osk.row == 4u) ? (uint8_t)S5_UI_OSK_ACT_COLS : (uint8_t)S5_UI_OSK_COLS;
+            int do_finish = 0;
+            int finish_ok = 0;
+            int show_short_toast = 0;
+
+            if (key == S5_UI_KEY_UP) {
+                uint8_t prev_row = s_osk.row;
+                s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
+                if (prev_row == 4u && s_osk.row == 3u)
+                    s_osk.col = (uint8_t)(s_osk.col * 2u);
+                else if (prev_row == 0u && s_osk.row == 4u)
+                    s_osk.col = (uint8_t)(s_osk.col / 2u);
+            } else if (key == S5_UI_KEY_DOWN) {
+                uint8_t prev_row = s_osk.row;
+                s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
+                if (prev_row == 3u && s_osk.row == 4u)
+                    s_osk.col = (uint8_t)(s_osk.col / 2u);
+                else if (prev_row == 4u && s_osk.row == 0u)
+                    s_osk.col = (uint8_t)(s_osk.col * 2u);
+            } else if (key == S5_UI_KEY_LEFT) {
+                s_osk.col = (s_osk.col == 0u) ? (uint8_t)(cols - 1u) : (uint8_t)(s_osk.col - 1u);
+            } else if (key == S5_UI_KEY_RIGHT) {
+                s_osk.col = (uint8_t)((s_osk.col + 1u >= cols) ? 0u : (s_osk.col + 1u));
+            } else if (key == S5_UI_KEY_DIAL_L) {
+                if (s_osk.col > 0u) {
+                    s_osk.col--;
+                } else {
+                    s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
+                    s_osk.col = (s_osk.row == 4u) ? (uint8_t)(S5_UI_OSK_ACT_COLS - 1u) : (uint8_t)(S5_UI_OSK_COLS - 1u);
+                }
+            } else if (key == S5_UI_KEY_DIAL_R) {
+                if (s_osk.col + 1u < cols) {
+                    s_osk.col++;
+                } else {
+                    s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
+                    s_osk.col = 0u;
+                }
+            } else if (key == S5_UI_KEY_DISP) {
+                s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
+            } else if (key == S5_UI_KEY_DELETE || key == S5_UI_KEY_DELETE_LONG) {
+                if (s_osk.len > 0u) {
+                    s_osk.len--;
+                    s_osk.text[s_osk.len] = '\0';
+                }
+            } else if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
+                if (s_osk.row < 4u) {
+                    const char *rstr = s5_ui_osk_row_chars(s_osk.page, s_osk.row);
+                    if (s_osk.len < max_l && s_osk.col < S5_UI_OSK_COLS) {
+                        s_osk.text[s_osk.len++] = rstr[s_osk.col];
+                        s_osk.text[s_osk.len]   = '\0';
+                    }
+                } else {
+                    if (s_osk.col == 0u) {
+                        s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
+                    } else if (s_osk.col == 1u) {
+                        if (s_osk.len < max_l) {
+                            s_osk.text[s_osk.len++] = ' ';
+                            s_osk.text[s_osk.len]   = '\0';
+                        }
+                    } else if (s_osk.col == 2u) {
+                        if (s_osk.len > 0u) {
+                            s_osk.len--;
+                            s_osk.text[s_osk.len] = '\0';
+                        }
+                    } else if (s_osk.col == 3u) {
+                        do_finish = 1;
+                        finish_ok = 0;
+                    } else if (s_osk.col == 4u) {
+                        if (s_osk.len < s_osk.min_len) {
+                            show_short_toast = 1;
+                        } else {
+                            do_finish = 1;
+                            finish_ok = 1;
+                        }
+                    }
+                }
+            }
+
+            char result_copy[S5_UI_OSK_TEXT_MAX];
+            void (*cb)(void *, int32_t, const char *) = 0;
+            void *ctx = 0;
+            if (do_finish) {
+                ui_strcpy_lim(result_copy, s_osk.text, sizeof(result_copy));
+                cb  = s_osk_cb;
+                ctx = s_osk_ctx;
+                s_osk.active = 0u;
+                s_osk_ctx    = 0;
+                s_osk_cb     = 0;
+                ui_osk_wipe_text_locked();
+                g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
+            }
             s5_dmb_sy();
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            if (cb) {
+            s5_mutex_unlock(&s_modal_lock);
+
+            if (show_short_toast)
+                s5_ui_toast("CORE.osk.too_short", 1500u);
+            if (do_finish && cb) {
                 s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
                 s5_dmb_sy();
-                cb(ctx, 0, "");
+                cb(ctx, finish_ok, finish_ok ? result_copy : "");
                 s5_dmb_sy();
                 s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
             }
-            s5_ui_close(1);
-            return 1;
-        }
-        if (key == S5_UI_KEY_Q_MENU || key == S5_UI_KEY_PLAY) {
-            void (*cb)(void *, int32_t, const char *) = s_osk_cb;
-            void *ctx = s_osk_ctx;
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            s5_dmb_sy();
-            s_osk.active = 0u;
-            s_osk_ctx = 0;
-            s_osk_cb = 0;
-            ui_osk_wipe_text_locked();
-            g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
-            s5_dmb_sy();
-            (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-            if (cb) {
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-                s5_dmb_sy();
-                cb(ctx, 0, "");
-                s5_dmb_sy();
-                s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+            if (do_finish) {
+                volatile char *rp = (volatile char *)result_copy;
+                for (uint32_t i = 0u; i < (uint32_t)sizeof(result_copy); ++i)
+                    rp[i] = '\0';
             }
             ui_commit_now(1);
             return 1;
         }
-
-        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-        s5_dmb_sy();
-        uint8_t cols = (s_osk.row == 4u) ? (uint8_t)S5_UI_OSK_ACT_COLS : (uint8_t)S5_UI_OSK_COLS;
-        int do_finish = 0;
-        int finish_ok = 0;
-        int show_short_toast = 0;
-
-        if (key == S5_UI_KEY_UP) {
-            uint8_t prev_row = s_osk.row;
-            s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
-            if (prev_row == 4u && s_osk.row == 3u)
-                s_osk.col = (uint8_t)(s_osk.col * 2u);
-            else if (prev_row == 0u && s_osk.row == 4u)
-                s_osk.col = (uint8_t)(s_osk.col / 2u);
-        } else if (key == S5_UI_KEY_DOWN) {
-            uint8_t prev_row = s_osk.row;
-            s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
-            if (prev_row == 3u && s_osk.row == 4u)
-                s_osk.col = (uint8_t)(s_osk.col / 2u);
-            else if (prev_row == 4u && s_osk.row == 0u)
-                s_osk.col = (uint8_t)(s_osk.col * 2u);
-        } else if (key == S5_UI_KEY_LEFT) {
-            s_osk.col = (s_osk.col == 0u) ? (uint8_t)(cols - 1u) : (uint8_t)(s_osk.col - 1u);
-        } else if (key == S5_UI_KEY_RIGHT) {
-            s_osk.col = (uint8_t)((s_osk.col + 1u >= cols) ? 0u : (s_osk.col + 1u));
-        } else if (key == S5_UI_KEY_DIAL_L) {
-            if (s_osk.col > 0u) {
-                s_osk.col--;
-            } else {
-                s_osk.row = (s_osk.row == 0u) ? 4u : (uint8_t)(s_osk.row - 1u);
-                s_osk.col = (s_osk.row == 4u) ? (uint8_t)(S5_UI_OSK_ACT_COLS - 1u) : (uint8_t)(S5_UI_OSK_COLS - 1u);
-            }
-        } else if (key == S5_UI_KEY_DIAL_R) {
-            if (s_osk.col + 1u < cols) {
-                s_osk.col++;
-            } else {
-                s_osk.row = (s_osk.row >= 4u) ? 0u : (uint8_t)(s_osk.row + 1u);
-                s_osk.col = 0u;
-            }
-        } else if (key == S5_UI_KEY_DISP) {
-            s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
-        } else if (key == S5_UI_KEY_DELETE || key == S5_UI_KEY_DELETE_LONG) {
-            if (s_osk.len > 0u) {
-                s_osk.len--;
-                s_osk.text[s_osk.len] = '\0';
-            }
-        } else if (key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
-            if (s_osk.row < 4u) {
-                const char *rstr = s5_ui_osk_row_chars(s_osk.page, s_osk.row);
-                if (s_osk.len < s_osk.max_len && s_osk.col < S5_UI_OSK_COLS) {
-                    s_osk.text[s_osk.len++] = rstr[s_osk.col];
-                    s_osk.text[s_osk.len]   = '\0';
-                }
-            } else {
-                if (s_osk.col == 0u) {
-                    s_osk.page = (uint8_t)((s_osk.page + 1u) % 3u);
-                } else if (s_osk.col == 1u) {
-                    if (s_osk.len < s_osk.max_len) {
-                        s_osk.text[s_osk.len++] = ' ';
-                        s_osk.text[s_osk.len]   = '\0';
-                    }
-                } else if (s_osk.col == 2u) {
-                    if (s_osk.len > 0u) {
-                        s_osk.len--;
-                        s_osk.text[s_osk.len] = '\0';
-                    }
-                } else if (s_osk.col == 3u) {
-                    do_finish = 1;
-                    finish_ok = 0;
-                } else if (s_osk.col == 4u) {
-                    if (s_osk.len < s_osk.min_len) {
-                        show_short_toast = 1;
-                    } else {
-                        do_finish = 1;
-                        finish_ok = 1;
-                    }
-                }
-            }
-        }
-
-        char result_copy[S5_UI_OSK_TEXT_MAX];
-        void (*cb)(void *, int32_t, const char *) = 0;
-        void *ctx = 0;
-        if (do_finish) {
-            ui_strcpy_lim(result_copy, s_osk.text, sizeof(result_copy));
-            cb  = s_osk_cb;
-            ctx = s_osk_ctx;
-            s_osk.active = 0u;
-            s_osk_ctx    = 0;
-            s_osk_cb     = 0;
-            ui_osk_wipe_text_locked();
-            g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
-        }
-        s5_dmb_sy();
-        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-
-        if (show_short_toast)
-            s5_ui_toast("CORE.osk.too_short", 1500u);
-        if (do_finish && cb) {
-            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
-            s5_dmb_sy();
-            cb(ctx, finish_ok, finish_ok ? result_copy : "");
-            s5_dmb_sy();
-            s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
-        }
-        if (do_finish) {
-            volatile char *rp = (volatile char *)result_copy;
-            for (uint32_t i = 0u; i < (uint32_t)sizeof(result_copy); ++i)
-                rp[i] = '\0';
-        }
-        ui_commit_now(1);
-        return 1;
     }
 
     /* 1. If control panel is closed, let active HUDs inspect the key first */
@@ -4402,6 +4451,7 @@ static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
     if (g_ui_state.visible || g_ui_state.dialog_open || s_osk.active) {
+        s5_mutex_lock(&s_modal_lock);
         (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
         s5_dmb_sy();
         g_ui_state.visible     = 0u;
@@ -4420,6 +4470,7 @@ static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
         ui_osk_wipe_text_locked();
         s5_dmb_sy();
         (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+        s5_mutex_unlock(&s_modal_lock);
     }
     s_plg_mgr_entered = 0u;
     if (s_plg_list_dirty || s_plg_list_retry)
@@ -4500,6 +4551,7 @@ void s5_ui_init(void) {
     s_toast_commit_req = 0u;
     s_toast_seq = 0u;
     s5_mutex_init(&s_toast_lock);
+    s5_mutex_init(&s_modal_lock);
     s_dialog_seq = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
@@ -4589,15 +4641,25 @@ void s5_ui_flush_pre_poweroff(void) {
 
 void s5_ui_shutdown(void) {
     /* 1. Hide UI & halt EGL renderer FIRST so no active frame can read s_wctx/s_rt/s_items */
+    s5_mutex_lock(&s_modal_lock);
+    (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+    s5_dmb_sy();
     g_ui_state.visible     = 0u;
     g_ui_state.dialog_open = 0u;
     s_dialog.active        = 0u;
     s_dialog_ctx           = 0;
     s_dialog_cb            = 0;
+    s5_dmb_sy();
+    (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    s5_dmb_sy();
     s_osk.active           = 0u;
     s_osk_ctx              = 0;
     s_osk_cb               = 0;
     ui_osk_wipe_text_locked();
+    s5_dmb_sy();
+    (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+    s5_mutex_unlock(&s_modal_lock);
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     s5_dmb_sy();
 #ifndef S5_HOST_TEST

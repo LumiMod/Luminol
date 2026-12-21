@@ -471,11 +471,20 @@ static void wifi_ap_teardown(void) {
     s_wifi_ap_owned = 0u;
 }
 
+static uint8_t s_wifi_high_speed = 0u; /* Default 0 = Stock; 1 = High Speed (Power) */
+static uint8_t s_sta_ps_enable   = 1u; /* Default 1 = Stock Fast PS ON; 0 = CAM */
+static uint8_t s_sta_sdio_hs     = 0u; /* Default 0 = Stock 24.75 MHz; 1 = 49.5 MHz */
+
+static void wifi_apply_sdio_hs(int enable);
+static void wifi_apply_kernel_perf(int enable);
+
 static void wifi_sta_teardown(void);
 
 static void wifi_ctrl_teardown(void) {
     wifi_ap_teardown();
     wifi_sta_teardown();
+    wifi_apply_sdio_hs(0);
+    wifi_apply_kernel_perf(0);
 }
 
 static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
@@ -654,6 +663,9 @@ static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
         return;
     }
     s_ap_act_state = 2u; s_ap_act_err = 0;
+    s_wifi_high_speed = (req->flags & S5_NET_WIFI_F_HIGH_SPEED) ? 1u : 0u;
+    wifi_apply_kernel_perf((int)s_wifi_high_speed);
+    wifi_apply_sdio_hs((int)s_wifi_high_speed);
 }
 
 /* ========================= STA (WIFI CLIENT) ENGINE ========================== */
@@ -1298,9 +1310,21 @@ typedef struct {
 } WifiScanBssCache;
 
 static WifiScanBssCache s_scan_bss[S5_NET_WIFI_SCAN_MAX];
-static uint32_t         s_scan_bss_cnt   = 0u;
-static uint8_t          s_sta_ps_enable  = 0u; /* Default 0 = CAM (Power Save OFF) */
-static uint8_t          s_sta_sdio_hs    = 0u; /* Default 0 = Stock 24.75 MHz (SDIO HS OFF) */
+static uint32_t         s_scan_bss_cnt    = 0u;
+
+static void wifi_apply_kernel_perf(int enable) {
+    if (enable && !bt_file_exists("/proc/s5_perf")) {
+        if (wifi_resolve_sae_ko_path() != 0)
+            (void)wifi_ensure_sae_module();
+    }
+    int fd = sys_open("/proc/s5_perf", O_WRONLY | O_CLOEXEC, 0);
+    if (fd >= 0) {
+        char v = enable ? '1' : '0';
+        (void)sys_write(fd, &v, 1u);
+        (void)sys_close(fd);
+    }
+    tune_tcp_sysctls(enable ? 1 : 0);
+}
 
 static void wifi_apply_sdio_hs(int enable) {
     if (enable && !bt_file_exists("/proc/s5_sdio_hs")) {
@@ -1669,8 +1693,19 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
 
     k_strncpy(s_sta_ssid, req->ssid, sizeof(s_sta_ssid));
     s_sta_static_ip = req->ipv4_be;
-    s_sta_ps_enable = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
-    s_sta_sdio_hs   = (req->flags & S5_NET_WIFI_F_SDIO_HS) ? 1u : 0u;
+    if (req->flags & S5_NET_WIFI_F_HIGH_SPEED) {
+        s_wifi_high_speed = 1u;
+        s_sta_ps_enable   = 0u; /* CAM */
+        s_sta_sdio_hs     = 1u; /* 49.5 MHz after CONNECTED */
+    } else if (req->flags & S5_NET_WIFI_F_SDIO_HS) {
+        s_wifi_high_speed = 1u;
+        s_sta_ps_enable   = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
+        s_sta_sdio_hs     = 1u;
+    } else {
+        s_wifi_high_speed = 0u;
+        s_sta_ps_enable   = 1u; /* Stock Fast PS ON */
+        s_sta_sdio_hs     = 0u; /* Stock 24.75 MHz */
+    }
     wifi_apply_sdio_hs(0); /* Always associate at stock 24.75 MHz; elevate only after CONNECTED */
     s_sta_state     = S5_NET_STA_CONNECTING;
     s_sta_err       = 0;
@@ -1695,6 +1730,7 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
 
     /* Ensure companion s5_sae.ko is loaded if available for /proc/s5_dma fast TX & 5GHz */
     if (wifi_resolve_sae_ko_path() != 0) (void)wifi_ensure_sae_module();
+    wifi_apply_kernel_perf((int)s_wifi_high_speed);
 
     /* Strictly match wlan_gen3.ko mtk_channels_5ghz (ch 144 / 5720 MHz is absent!) */
     static const char k_freqs_5g[] =
@@ -1805,7 +1841,7 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             if (s_sta_state == S5_NET_STA_SCANNING) {
                 s_sta_state = S5_NET_STA_IDLE;
                 wifi_sta_publish_shm(hdr);
-            } else if (s_wifi_sta_owned && s_sta_state != S5_NET_STA_IDLE && s_sta_want_band != 0u) {
+            } else if (s_wifi_sta_owned && s_sta_state != S5_NET_STA_IDLE) {
                 char ack[32];
                 (void)wifi_wpa_cmd(wifi_setband_cmd_for(s_sta_want_band), ack, sizeof(ack), 150u);
             }
@@ -1978,6 +2014,23 @@ static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req)
         wifi_sta_start_connect(shm, req);
     } else if (req->mode == S5_NET_WIFI_MODE_SCAN) {
         wifi_sta_start_scan(shm, req->channel);
+    } else if (req->mode == S5_NET_WIFI_MODE_PERF) {
+        int hs = (req->flags & S5_NET_WIFI_F_HIGH_SPEED) ? 1 : 0;
+        s_wifi_high_speed = (uint8_t)hs;
+        s_sta_ps_enable   = hs ? 0u : 1u;
+        s_sta_sdio_hs     = (uint8_t)hs;
+        wifi_apply_kernel_perf(hs);
+        if (s_wifi_sta_owned &&
+            (s_sta_state == S5_NET_STA_CONNECTED || s_sta_state == S5_NET_STA_DHCP)) {
+            wifi_sta_apply_ps((int)s_sta_ps_enable);
+        }
+        if (!hs) {
+            wifi_apply_sdio_hs(0);
+        } else if ((s_wifi_sta_owned && s_sta_state == S5_NET_STA_CONNECTED) ||
+                   (s_wifi_ap_owned && s_ap_act_state == 2u)) {
+            wifi_apply_sdio_hs(1);
+        }
+        return;
     } else if (req->mode == S5_NET_WIFI_MODE_STA_PS) {
         s_sta_ps_enable = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
         if (s_wifi_sta_owned &&

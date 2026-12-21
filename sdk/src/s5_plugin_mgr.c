@@ -907,6 +907,8 @@ int32_t s5_plugin_find_owner_by_pc(uintptr_t pc) {
 
 const char *s5_plugin_find_name_by_pc(uintptr_t pc) {
     int32_t slot = s5_plugin_find_owner_by_pc(pc);
+    if (slot == S5_OWNER_HOTRUN)
+        return "hotrun";
     if (slot < 0 || (uint32_t)slot >= S5_PLUGIN_MAX_COUNT)
         return 0;
     return g_plugin_ledger.records[slot].name[0] ? g_plugin_ledger.records[slot].name : 0;
@@ -1452,30 +1454,53 @@ int s5_plugin_hot_run(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
     s_hotrun_lo = load_base;
     s_hotrun_hi = load_base + hdr.payload_size;
     s5_dmb_sy();
+#ifdef S5_HOST_TEST
+    /* On host mock tests, snippets execute via host callback outside [s_hotrun_lo, s_hotrun_hi).
+     * On real ARM hardware, PC-based ownership resolves S5_OWNER_HOTRUN / "hotrun" cleanly without
+     * mutating global *_loading_owner outside s_plg_lock (preventing races with hot-load & Core UI). */
     plg_set_all_owners(S5_OWNER_HOTRUN, "hotrun");
+#endif
     int32_t rc = plg_invoke_hotrun(&hctx, load_base, hdr.entry_off);
+#ifdef S5_HOST_TEST
     plg_set_all_owners(-1, 0);
+#endif
 
     if (out_buf && out_cap > 0u)
         out_buf[out_cap - 1u] = '\0';
 
-    /* Automatically detach any leaked hooks/timers/services/UI/net/heap before zeroing RWX code */
+    /* Automatically detach any leaked hooks/timers/services/UI/net/heap and quiesce before zeroing RWX code */
     uint32_t removed_hooks = 0u;
     plg_release_all_owners(S5_OWNER_HOTRUN, &removed_hooks);
     if (removed_hooks > 0u)
-        s5_yield_ms(10u);
-    s_hotrun_lo = 0u;
-    s_hotrun_hi = 0u;
-    s5_dmb_sy();
-    (void)s5_heap_free_owner(S5_OWNER_HOTRUN);
+        s5_yield_ms(40u);
+    uint32_t q_waited = 0u;
+    while ((s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) &&
+           q_waited < 500u) {
+        s5_yield_ms(2u);
+        q_waited += 2u;
+    }
+    int safe_reclaim = !(s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
+                         s5_sched_is_busy()) &&
+                       (__atomic_load_n(&s_plg_shutting_down, __ATOMIC_ACQUIRE) == 0u);
+    if (safe_reclaim) {
+        s_hotrun_lo = 0u;
+        s_hotrun_hi = 0u;
+        s5_dmb_sy();
+        (void)s5_heap_free_owner(S5_OWNER_HOTRUN);
 
-    __builtin_memset(dst, 0, alloc_size);
-    s5_icache_sync_smp(load_base, alloc_size);
+        __builtin_memset(dst, 0, alloc_size);
+        s5_icache_sync_smp(load_base, alloc_size);
 
-    s5_mutex_lock(&s_plg_lock);
-    plg_arena_free(load_base, alloc_size, seg_idx);
-    plg_recalc_ledger_counts();
-    s5_mutex_unlock(&s_plg_lock);
+        s5_mutex_lock(&s_plg_lock);
+        plg_arena_free(load_base, alloc_size, seg_idx);
+        plg_recalc_ledger_counts();
+        s5_mutex_unlock(&s_plg_lock);
+    } else {
+        /* Fail-safe: leave span pinned rather than freeing/zeroing active code/rodata under concurrent reader */
+        s_hotrun_lo = 0u;
+        s_hotrun_hi = 0u;
+        s5_dmb_sy();
+    }
     __sync_lock_release(&s_hotrun_busy);
 
     if (out_rc) *out_rc = rc;

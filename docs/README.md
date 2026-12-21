@@ -27,6 +27,7 @@
 | [`core-engineering.md`](guides/core-engineering.md) | Core 运行时、15 条硬件铁律、OpenVG/FDL/休眠生命周期与 16 条踩坑录 |
 | [`photo-pipeline.md`](guides/photo-pipeline.md) | Still DAG 串行化、CDU 8 槽 LRU、Live View LUT 与 3 核 SMP 照片插件 SDK |
 | [`devlink-debugging.md`](guides/devlink-debugging.md) | USB-C PTP（`04DA:2382`）免拔卡热加载、截屏与 `s5_dev.py` 调试手册 |
+| [`bulk-udp-transport.md`](guides/bulk-udp-transport.md) | Wi-Fi 性能模式（原厂/高速）与 Reliable Bulk-UDP（`BUDP`）零拷贝高速大块传输 API 指南 |
 | [`testing-and-qemu.md`](guides/testing-and-qemu.md) · [`qemu/README.md`](../qemu/README.md) | L0–L3 验证金字塔、16 套 L2 QEMU 套件与 L3 `pvc03v` 全启动链模型 |
 | [`ai-code-review.md`](guides/ai-code-review.md) | 全代码提交与新增模块的强制 AI Code Review 流程、ABI v3 安全清单、零容忍准入标准与 Review Prompt |
 

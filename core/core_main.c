@@ -194,7 +194,7 @@ static const S5PhotoSvc g_svc_photo = {
 };
 
 static const S5NetSvc g_svc_net = {
-    .version                = 2u,
+    .version                = 3u,
     .struct_size            = (uint32_t)sizeof(S5NetSvc),
     .set_enabled            = s5_net_set_enabled,
     .is_enabled             = s5_net_is_enabled,
@@ -221,6 +221,12 @@ static const S5NetSvc g_svc_net = {
     .wifi_bench_is_enabled  = s5_wifi_ui_is_bench_enabled,
     .c3_exec                = s5_net_c3_exec,
     .c3_exec_abort          = s5_net_c3_exec_abort,
+    .recv_phys              = s5_net_recv_phys,
+    .budp_open              = s5_net_budp_open,
+    .budp_send_phys         = s5_net_budp_send_phys,
+    .budp_recv_phys         = s5_net_budp_recv_phys,
+    .budp_close             = s5_net_budp_close,
+    .budp_get_port          = s5_net_budp_get_port,
 };
 
 static const S5BtSvc g_svc_bt = {

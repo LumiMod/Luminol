@@ -684,9 +684,15 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
                 } else {
                     uint32_t clen = 0u;
                     __builtin_memcpy(&clen, src, 4u);
-                    s_rx_expected = (clen >= 12u) ? (clen - 12u) : 0u;
-                    src += 12u;
-                    len -= 12u;
+                    if (clen < 12u) {
+                        s_rx_overflow = 1u;
+                        s_rx_expected = 0u;
+                        len = 0u;
+                    } else {
+                        s_rx_expected = clen - 12u;
+                        src += 12u;
+                        len -= 12u;
+                    }
                 }
             }
             s_rx_chunks++;
@@ -707,7 +713,7 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
                     dl_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
                     return;
                 }
-                if (s_rx_expected > 0u && s_rx_off > s_rx_expected)
+                if (!s_rx_overflow && s_rx_off > s_rx_expected)
                     s_rx_off = s_rx_expected;
                 dl_finish_data_out();
             } else {
