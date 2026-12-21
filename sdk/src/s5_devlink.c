@@ -33,6 +33,7 @@ typedef enum {
 static S5HookId   s_hk_ptp       = S5_HOOK_INVALID_ID;
 static ptp_msg_fn s_next_ptp_msg = 0;
 static uint32_t   s_ptp_heals    = 0u;
+static S5TryLock  s_poll_heal_lock = S5_TRYLOCK_INIT;
 static const S5DevLinkTransport *s_custom_tr = 0;
 
 /* Active transaction state (single-threaded inside USB PTP task) */
@@ -44,8 +45,9 @@ static uint32_t   s_rx_expected  = 0u;
 static uint32_t   s_rx_chunks    = 0u;
 static S5PtpHdr   s_cmd_snap;
 static char       s_staged_path[64];
-static uint32_t   s_wr_fd        = 0u;
-static uint8_t    s_wr_open      = 0u;
+static uint32_t    s_wr_fd       = 0u;
+static uint8_t     s_wr_open     = 0u;
+static S5TaskMutex s_wr_lock     = S5_TASK_MUTEX_INIT;
 
 static uint16_t   s_pending_rc     = S5_PTP_RC_OK;
 static uint32_t   s_pending_npar   = 0u;
@@ -234,7 +236,7 @@ static int dl_validate_sd_path(const char *path, int for_write) {
         n++;
     }
     if (path[n] != '\0') return 0;
-    if (n > 0u && path[n - 1u] == '.') return 0;
+    if (n > 0u && (path[n - 1u] == '.' || path[n - 1u] == '\\')) return 0;
     if (for_write && dl_ends_with_ci(path, ".UPD"))
         return 0; /* Hardware red line: never allow creating MC801e.upd! */
     return 1;
@@ -355,12 +357,20 @@ static void dl_exec_screen_grab(uint32_t byte_off, uint32_t len, uint32_t fb_idx
     dl_begin_data_in((const void *)(uintptr_t)(fb_base + byte_off), n, S5_PTP_RC_OK, pars, 2u);
 }
 
-static void dl_close_wr_stream(void) {
+static void dl_close_wr_stream_ex(int bounded) {
+    int got = bounded ? s5_mutex_trylock_bounded(&s_wr_lock, 256u) : (s5_mutex_lock(&s_wr_lock), 1);
+    if (!got) return;
     if (s_wr_open) {
-        s5_file_stream_close(s_wr_fd);
+        uint32_t fd = s_wr_fd;
         s_wr_open = 0u;
         s_wr_fd   = 0u;
+        s5_file_stream_close(fd);
     }
+    s5_mutex_unlock(&s_wr_lock);
+}
+
+static void dl_close_wr_stream(void) {
+    dl_close_wr_stream_ex(0);
 }
 
 static void dl_exec_file_read(uint32_t off, uint32_t req_len) {
@@ -472,21 +482,30 @@ static void dl_finish_data_out(void) {
         const uint8_t *data = buf;
         uint32_t dlen = s_rx_off;
 
+        s5_mutex_lock(&s_wr_lock);
         if (flags & S5_DEVLINK_FWR_OPEN) {
-            dl_close_wr_stream();
+            if (s_wr_open) {
+                uint32_t old_fd = s_wr_fd;
+                s_wr_open = 0u;
+                s_wr_fd   = 0u;
+                s5_file_stream_close(old_fd);
+            }
             if (s_rx_off < 64u) {
+                s5_mutex_unlock(&s_wr_lock);
                 dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
                 return;
             }
             char path[64];
             dl_copy_zstr(path, sizeof(path), buf, 64u);
             if (!dl_validate_sd_path(path, 1)) {
+                s5_mutex_unlock(&s_wr_lock);
                 dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
                 return;
             }
             uint32_t fd = 0u;
             int orc = s5_file_stream_open(path, (flags & S5_DEVLINK_FWR_MKDIR) ? 1 : 0, &fd);
             if (orc != S5_OK) {
+                s5_mutex_unlock(&s_wr_lock);
                 uint32_t pars[2] = { 1u, 0u };
                 dl_reply_now(S5_PTP_RC_GENERAL_ERROR, pars, 2u);
                 return;
@@ -497,6 +516,7 @@ static void dl_finish_data_out(void) {
             dlen      = s_rx_off - 64u;
         } else {
             if (!(flags & (S5_DEVLINK_FWR_CONT | S5_DEVLINK_FWR_CLOSE)) || !s_wr_open) {
+                s5_mutex_unlock(&s_wr_lock);
                 dl_reply_now(S5_PTP_RC_INVALID_PARAM, 0, 0u);
                 return;
             }
@@ -505,8 +525,15 @@ static void dl_finish_data_out(void) {
         int wrc = S5_OK;
         if (dlen > 0u)
             wrc = s5_file_stream_write(s_wr_fd, data, dlen);
-        if (wrc != S5_OK || (flags & S5_DEVLINK_FWR_CLOSE))
-            dl_close_wr_stream();
+        if (wrc != S5_OK || (flags & S5_DEVLINK_FWR_CLOSE)) {
+            if (s_wr_open) {
+                uint32_t old_fd = s_wr_fd;
+                s_wr_open = 0u;
+                s_wr_fd   = 0u;
+                s5_file_stream_close(old_fd);
+            }
+        }
+        s5_mutex_unlock(&s_wr_lock);
 
         uint32_t pars[2] = { (uint32_t)((wrc == S5_OK) ? 0u : 1u), (wrc == S5_OK) ? dlen : 0u };
         dl_reply_now((wrc == S5_OK) ? S5_PTP_RC_OK : S5_PTP_RC_GENERAL_ERROR, pars, 2u);
@@ -700,17 +727,29 @@ static void devlink_hook_ptp_msg(S5PtpMsg *msg) {
 void s5_devlink_poll_heal(void) {
 #ifndef S5_HOST_TEST
     if (s_custom_tr) return;
-    /* 09_postboot5.bin (0x07F07000) is loaded asynchronously by TID 254.
-     * Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
+    if (!s5_trylock_acquire(&s_poll_heal_lock)) return;
+    /* 09_postboot5.bin (0x07F07000) is DMA-loaded asynchronously by TID 254, which only
+     * runs core-local DCCISW after DMA. Invalidate L1 D-Cache before reading both the
+     * "LOAD" header magic and the BL callsite so CPU0 never pins pre-DMA zeroes. */
+    s5_dcache_clean_inv(S5_PB5_BASE_ADDR, 4u);
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB5_BASE_ADDR != S5_PB_LOAD_MAGIC) {
+        s5_trylock_release(&s_poll_heal_lock);
+        return;
+    }
+    /* Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
      * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE.
      * Use two aligned uint16_t reads (0x07F6943E is 4n+2 halfword-aligned). */
+    s5_dcache_clean_inv(S5_VA_PTP_MSG_CALLSITE, 4u);
     const volatile uint16_t *pw = (const volatile uint16_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
     uint32_t w = (uint32_t)pw[0] | ((uint32_t)pw[1] << 16);
     if (w == S5_PTP_MSG_CALLSITE_STOCK ||
         (s_hk_ptp == S5_HOOK_INVALID_ID && (w & 0xD000F800u) == 0xD000F000u)) {
         int was_hooked = (s_hk_ptp != S5_HOOK_INVALID_ID);
         if (was_hooked) {
-            (void)s5_hook_remove(s_hk_ptp);
+            if (s5_hook_remove(s_hk_ptp) != S5_HOOK_OK) {
+                s5_trylock_release(&s_poll_heal_lock);
+                return;
+            }
             s_hk_ptp = S5_HOOK_INVALID_ID;
         }
         /* Core-owned hook: hook_resolve_owner() auto-assigns -1 without racing s_hook_loading_owner */
@@ -720,6 +759,7 @@ void s5_devlink_poll_heal(void) {
             S5_LOG("[devlink] usb ptp hook active\n");
         }
     }
+    s5_trylock_release(&s_poll_heal_lock);
 #endif
 }
 
@@ -728,6 +768,8 @@ void s5_devlink_set_transport(const S5DevLinkTransport *tr) {
 }
 
 void s5_devlink_init(void) {
+    s5_trylock_init(&s_poll_heal_lock);
+    s5_mutex_init(&s_wr_lock);
     s_hk_ptp       = S5_HOOK_INVALID_ID;
     s_next_ptp_msg = 0;
     s_ptp_heals    = 0u;
@@ -744,8 +786,8 @@ void s5_devlink_init(void) {
 }
 
 void s5_devlink_flush_pre_poweroff(void) {
-    /* Called BEFORE SD unmount (pre-EEPROM flush): safely close active FILE_WRITE stream */
-    dl_close_wr_stream();
+    /* Called BEFORE SD unmount (pre-EEPROM flush): bounded lock so power-off never deadlocks */
+    dl_close_wr_stream_ex(1);
 }
 
 void s5_devlink_shutdown(void) {

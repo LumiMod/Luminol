@@ -258,13 +258,19 @@ def main() -> None:
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
             # --- Test 1: Self-healing 09_postboot5.bin BL hook @ 0x07F6943E ---
+            # 1a. Negative gate: without "LOAD" header magic at 0x07F07000, poll_heal must NOT hook
+            g.wmem(0x07F07000, b"\x00\x00\x00\x00")
             g.wmem(VA_PTP_CALLSITE, STOCK_PTP_BL)
+            vq.run_thumb(g, int(exp["s5_devlink_poll_heal"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert g.rmem(VA_PTP_CALLSITE, 4) == STOCK_PTP_BL, "0x07F6943E hooked before postboot5 LOAD magic!"
+            # 1b. Positive gate: once "LOAD" magic is present at 0x07F07000, poll_heal installs BL hook
+            g.wmem(0x07F07000, b"LOAD")
             vq.run_thumb(g, int(exp["s5_devlink_poll_heal"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             patched_bl = g.rmem(VA_PTP_CALLSITE, 4)
             assert patched_bl != STOCK_PTP_BL, "0x07F6943E was not hooked by s5_devlink_poll_heal"
             hw1, hw2 = struct.unpack("<HH", patched_bl)
             assert (hw1 & 0xF800) == 0xF000 and (hw2 & 0xD000) == 0xD000, f"Not a Thumb-2 BL: {patched_bl.hex()}"
-            print("[PASS] DevLink Test 1 (09_postboot5 Self-Heal Hook @ 0x07F6943E): valid Thumb-2 BL installed")
+            print("[PASS] DevLink Test 1 (09_postboot5 LOAD Gate + Self-Heal Hook @ 0x07F6943E): valid Thumb-2 BL installed")
 
             # Install mock transport to drive s5_devlink_handle_msg directly
             drv = MockPtpDriver(g, h, int(exp["s5_devlink_handle_msg"], 16))

@@ -966,17 +966,54 @@ def cmd_restore_ram(args: argparse.Namespace) -> int:
     if not isinstance(entries, list) or not entries:
         raise SystemExit(f"Invalid snapshot entries in {snap_path}")
 
-    restored: list[dict[str, Any]] = []
-    # Restore in reverse order (opcode/menu first, switches last), preserving unmasked sibling bits!
-    with open_transport(args) as svc:
-        for ent in reversed(entries):
+    # Strict allowlist: every entry must exactly match one of the 13 hardcoded V2.90 UNLOCK_OPS
+    allowed_ops = {key: (addr, mask) for key, addr, mask, _, _ in UNLOCK_OPS}
+    validated: list[tuple[str, int, int, int]] = []
+    for ent in entries:
+        if not isinstance(ent, dict):
+            raise SystemExit(f"REFUSED: Malformed snapshot entry in {snap_path}")
+        key = str(ent.get("key", ""))
+        if key not in allowed_ops:
+            raise SystemExit(f"REFUSED: Snapshot key '{key}' is NOT in the hardcoded UNLOCK_OPS allowlist!")
+        if "addr" not in ent or "orig_u16" not in ent:
+            raise SystemExit(f"REFUSED: Snapshot entry '{key}' missing required 'addr' or 'orig_u16' field!")
+        try:
             addr = int(ent["addr"], 16)
-            mask = int(ent.get("mask", "0xFFFF"), 16) & 0xFFFF
-            orig_u16 = int(ent["orig_u16"], 16) & 0xFFFF
+            raw_mask = int(ent.get("mask", "0xFFFF"), 16)
+            raw_orig = int(ent["orig_u16"], 16)
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"REFUSED: Invalid hex field in snapshot entry '{key}': {exc}") from exc
+        if not (0 <= raw_mask <= 0xFFFF and 0 <= raw_orig <= 0xFFFF):
+            raise SystemExit(f"REFUSED: Snapshot entry '{key}' mask/orig_u16 out of 16-bit range!")
+        exp_addr, exp_mask = allowed_ops[key]
+        if addr != exp_addr or raw_mask != exp_mask:
+            raise SystemExit(
+                f"REFUSED: Snapshot entry '{key}' addr/mask mismatch! "
+                f"got=(0x{addr:08X}, 0x{raw_mask:04X}), expected=(0x{exp_addr:08X}, 0x{exp_mask:04X})"
+            )
+        if key == "menu_default_insn" and raw_orig not in (ORIG_MENU_INSN, UNLOCKED_MENU_INSN):
+            raise SystemExit(
+                f"REFUSED: Executable instruction snapshot 'menu_default_insn' has unexpected opcode "
+                f"0x{raw_orig:04X} (expected 0x{ORIG_MENU_INSN:04X} or 0x{UNLOCKED_MENU_INSN:04X})!"
+            )
+        validated.append((key, addr, raw_mask, raw_orig))
+
+    restored: list[dict[str, Any]] = []
+    # Probe camera model/version BEFORE issuing any 0x9C RAM writes, then restore in reverse order!
+    with open_transport(args) as svc:
+        probe = probe_camera(svc)
+        if not probe.get("is_mc801_v29") or not probe.get("menu_insn_known"):
+            raise SystemExit(
+                f"REFUSED: Connected camera is NOT MC801 V2.90 "
+                f"(body_ver={probe.get('body_ver_0')}/{probe.get('body_ver_1')}, "
+                f"menu_insn_known={probe.get('menu_insn_known')}). "
+                "Aborting restore-ram to prevent corrupting non-V2.90 RAM!"
+            )
+        for key, addr, mask, orig_u16 in reversed(validated):
             before, after = svc.rmw_halfword(addr, mask, orig_u16 & mask)
             restored.append({
-                "key": ent["key"],
-                "addr": ent["addr"],
+                "key": key,
+                "addr": f"0x{addr:08X}",
                 "mask": f"0x{mask:04X}",
                 "before": f"0x{before:04X}",
                 "after": f"0x{after:04X}",

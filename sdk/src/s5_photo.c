@@ -38,6 +38,7 @@ static volatile uint32_t s_dag_ser_hits       = 0u;
 static volatile uint32_t s_cfg_gen            = 1u;
 static int32_t           s_photo_loading_owner = -1;
 static uint8_t           s_hooks_installed     = 0u;
+static S5TryLock         s_photo_heal_lock     = S5_TRYLOCK_INIT;
 
 static S5HookId          s_hk_cdu_a            = S5_HOOK_INVALID_ID;
 static S5HookId          s_hk_cdu_b            = S5_HOOK_INVALID_ID;
@@ -401,20 +402,32 @@ static void photo_poll_heal_internal(int from_poll) {
     /* Defer poll self-heal while plugin loading/unloading owns s_hook_loading_owner */
     if (from_poll && s_photo_loading_owner >= 0)
         return;
-    if (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR != S5_PB3_LOAD_MAGIC)
+    if (!s5_trylock_acquire(&s_photo_heal_lock))
         return;
+    s5_dcache_clean_inv(S5_PB3_BASE_ADDR, 4u);
+    if (*(const volatile uint32_t *)(uintptr_t)S5_PB3_BASE_ADDR != S5_PB3_LOAD_MAGIC) {
+        s5_trylock_release(&s_photo_heal_lock);
+        return;
+    }
+    s5_dcache_clean_inv(S5_VA_PB3_EXIF_SW_CALL, 4u);
     const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)S5_VA_PB3_EXIF_SW_CALL;
     uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
-    if (w != S5_PB3_EXIF_SW_STOCK)
+    if (w != S5_PB3_EXIF_SW_STOCK) {
+        s5_trylock_release(&s_photo_heal_lock);
         return;
+    }
 
     if (s_hk_exif_sw != S5_HOOK_INVALID_ID) {
-        (void)s5_hook_remove(s_hk_exif_sw);
+        if (s5_hook_remove(s_hk_exif_sw) != S5_HOOK_OK) {
+            s5_trylock_release(&s_photo_heal_lock);
+            return;
+        }
         s_hk_exif_sw = S5_HOOK_INVALID_ID;
     }
     /* Core-owned hook: hook_resolve_owner() auto-assigns -1 without mutating s_hook_loading_owner */
     (void)s5_hook_bl(S5_VA_PB3_EXIF_SW_CALL, (void *)photo_hook_exif_sw,
                      &s_hk_exif_sw, (void **)&s_next_exif_sw);
+    s5_trylock_release(&s_photo_heal_lock);
 #else
     (void)from_poll;
 #endif
@@ -463,6 +476,7 @@ void s5_photo_init(void) {
     s_pass._slot          = -1;
     s_photo_loading_owner = -1;
     s_hooks_installed     = 0u;
+    s5_trylock_init(&s_photo_heal_lock);
     s_hk_cdu_a            = S5_HOOK_INVALID_ID;
     s_hk_cdu_b            = S5_HOOK_INVALID_ID;
     s_hk_dag_norm         = S5_HOOK_INVALID_ID;

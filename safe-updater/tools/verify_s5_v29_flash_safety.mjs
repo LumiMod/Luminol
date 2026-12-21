@@ -590,6 +590,17 @@ function main() {
       const slice = plain.subarray(magicSpec.off, magicSpec.off + magicSpec.bytes.length);
       if (!slice.equals(magicSpec.bytes)) {
         fail(`运行期头魔数损坏 [${i}] ${spec.name} (${magicSpec.label})！got=${slice.toString('hex')}`);
+      } else if (i === 30) {
+        // [30] rootfs1 额外强检 SquashFS 4.0 superblock（防 XZ/ZSTD 不兼容压缩或截断导致 CPU3 半砖）
+        const compId = plain.readUInt16LE(20);
+        const sMaj = plain.readUInt16LE(28);
+        const sMin = plain.readUInt16LE(30);
+        const bytesUsed = Number(plain.readBigUInt64LE(40));
+        if (sMaj !== 4 || sMin !== 0 || (compId !== 1 && compId !== 3) || bytesUsed <= 96 || bytesUsed > spec.bytes - 4096) {
+          fail(`[30] rootfs1 SquashFS superblock 非法: ver=${sMaj}.${sMin}, comp=${compId} (仅支持 gzip=1/lzo=3), bytes_used=${bytesUsed}`);
+        } else {
+          magicOk++;
+        }
       } else {
         magicOk++;
       }

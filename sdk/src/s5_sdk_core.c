@@ -213,9 +213,77 @@ void s5_file_mkdir_parents(const char *path) {
     fs_io_unlock();
 }
 
+/* Defense-in-depth write path gate:
+ *   - Must target explicit SD slot A:\... or B:\... (case-insensitive)
+ *   - Rejects ".." traversal, forward slashes, control chars, trailing backslash/dot
+ *   - Hardware redline: NEVER allow creating any *.UPD firmware package (incl. MC801e.upd) */
+static int s5_file_write_path_forbidden(const char *path) {
+    if (!path) return 1;
+    char d = path[0];
+    if (d >= 'a' && d <= 'z') d = (char)(d - ('a' - 'A'));
+    if ((d != 'A' && d != 'B') || path[1] != ':' || path[2] != '\\' || path[3] == '\0')
+        return 1;
+
+    uint32_t n = 0u;
+    while (path[n]) {
+        uint8_t c = (uint8_t)path[n];
+        if (n >= 127u || c < 0x20u || c >= 0x7Fu || c == '/') return 1;
+        if (c == '.' && path[n + 1u] == '.') return 1;
+        n++;
+    }
+    if (n <= 3u || path[n - 1u] == '\\' || path[n - 1u] == '.')
+        return 1;
+
+    /* Trim any trailing spaces/dots when checking for .UPD suffix (FAT32 normalization defense) */
+    uint32_t eff = n;
+    while (eff > 3u && (path[eff - 1u] == ' ' || path[eff - 1u] == '.'))
+        eff--;
+    if (eff <= 3u)
+        return 1; /* Reject all-space/dot filenames such as "A:\   " */
+    if (eff >= 4u) {
+        static const char k_upd[4] = { '.', 'U', 'P', 'D' };
+        int is_upd = 1;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            char c = path[eff - 4u + i];
+            if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+            if (c != k_upd[i]) { is_upd = 0; break; }
+        }
+        if (is_upd) return 1;
+    }
+
+    /* Block empty/dot-only segments and any segment equal to MC801E.UPD */
+    const char *p = path + 3;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '\\') p++;
+        uint32_t raw_slen = (uint32_t)(p - seg);
+        if (raw_slen == 0u || (raw_slen == 1u && seg[0] == '.'))
+            return 1;
+        uint32_t slen = raw_slen;
+        while (slen > 0u && (seg[slen - 1u] == ' ' || seg[slen - 1u] == '.'))
+            slen--;
+        if (slen == 0u)
+            return 1;
+        if (slen == 10u) {
+            static const char k_mc801e[] = "MC801E.UPD";
+            int eq = 1;
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                char c = seg[i];
+                if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                if (c != k_mc801e[i]) { eq = 0; break; }
+            }
+            if (eq) return 1;
+        }
+        if (*p == '\\') p++;
+    }
+    return 0;
+}
+
 int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd) {
     if (!path || !out_fd) return S5_ERR_INVAL;
     *out_fd = 0u;
+    if (s5_file_write_path_forbidden(path))
+        return S5_ERR_INVAL;
     if (create_dirs)
         s5_file_mkdir_parents(path);
     uint32_t drv = 0u, fd = 0u;

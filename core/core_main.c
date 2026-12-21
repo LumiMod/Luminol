@@ -560,9 +560,15 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
 
     uint32_t ms_sub = s5_sys_tick_ms() - t_sub0;
 
-    /* 0. Reserve physical key poll gate (0x06642F5C) as HEAD BEFORE any plugin loads,
-     *    preserving ui_hook_phys_poll_gate's naked `add r0, sp, #0x48` invariant! */
+    /* 0. Reserve physical key poll gate (0x06642F5C) AND Core power-off/pre-poff hooks
+     *    as HEAD BEFORE any plugin loads so plugin slot pressure can never starve teardown! */
     s5_ui_install_phys_gate_hook();
+    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
+                     &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
+    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,
+                     &s_hk_pre_poff_b, (void **)&s_next_pre_poff_b);
+    (void)s5_hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)core_hook_power_off,
+                         &s_hk_power_off, (void **)&s_next_power_off);
 
     /* 1. Load plugins explicitly listed in LIST.TXT (Stage 1: on_register) */
     uint32_t t_plg0 = s5_sys_tick_ms();
@@ -575,16 +581,10 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_plugin_notify_config_ready();
     uint32_t ms_cfg = s5_sys_tick_ms() - t_cfg0;
 
-    /* 3. Install DevLink USB-C PTP hook, remaining UI hooks, pre-poff flush & dram_sleep hook */
+    /* 3. Install DevLink USB-C PTP hook and remaining UI hooks */
     uint32_t t_hk0 = s5_sys_tick_ms();
     s5_devlink_init();
     s5_ui_install_hooks();
-    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
-                     &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
-    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,
-                     &s_hk_pre_poff_b, (void **)&s_next_pre_poff_b);
-    (void)s5_hook_inline(VA_POWER_OFF_DRAM_SLEEP, (void *)core_hook_power_off,
-                         &s_hk_power_off, (void **)&s_next_power_off);
     uint32_t ms_hk = s5_sys_tick_ms() - t_hk0;
 
     g_core_state.ui_item_count = g_ui_state.total_item_count;

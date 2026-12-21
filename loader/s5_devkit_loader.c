@@ -189,7 +189,7 @@ static void ldr_try_bootstrap_locked(volatile S5BootstrapEnv *env) {
         while (rem > 0u) {
             uint32_t chunk = (rem > S5_LOADER_DMA_BUF_SIZE) ? S5_LOADER_DMA_BUF_SIZE : rem;
             uint32_t n = ldr_fs_read_dma(fd, io, chunk);
-            if (n == 0u) break;
+            if (n == 0u || n > chunk) break;
             ldr_copy_fast(dst + off, io, n);
             off += n;
             rem -= n;

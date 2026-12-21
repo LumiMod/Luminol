@@ -1704,11 +1704,25 @@ def main() -> None:
             _, other_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x0849, lr=RET_TRAP)
             assert other_ptr == 0x0A003400 and read_utf16(other_ptr) == "StockOther"
 
-            # Async 05_postboot1 DMA overwrite self-heal (8 poll ticks @ 0x06642F5C)
+            # Async 05_postboot1 DMA overwrite self-heal:
+            # 1) Physical key poll @ 0x06642F5C must NOT race postboot1/3/5 self-heal
             g.wmem(0x073636F2, stock_osdstr_bytes)
             g.wmem(0x073636AC, stock_osdchr_bytes)
             for _ in range(8):
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes and g.rmem(0x073636AC, 4) == stock_osdchr_bytes
+            # 2) Single-task uiTSK heartbeat @ 0x06475E62: 50 ms throttle must hold (<50ms burst must not spam)
+            cur_ms = struct.unpack("<I", g.rmem(0x08AB6394, 4))[0]
+            base_ms = cur_ms if cur_ms >= 1000 else 1000
+            g.wmem(0x08AB6394, struct.pack("<I", base_ms))
+            for i in range(8):
+                g.wmem(0x08AB6394, struct.pack("<I", base_ms + i * 5))
+                run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes, "Heartbeat 50ms throttle bypassed when idle!"
+            # 3) Advancing SYSTIM by 50 ms x 8 (=400 ms) triggers single-task postboot1 self-heal cleanly
+            for i in range(1, 9):
+                g.wmem(0x08AB6394, struct.pack("<I", base_ms + i * 50))
+                run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert g.rmem(0x073636F2, 4) != stock_osdstr_bytes and g.rmem(0x073636AC, 4) != stock_osdchr_bytes
             _, healed_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
             assert read_utf16(healed_ptr) == "Luminol"

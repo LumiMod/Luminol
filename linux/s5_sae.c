@@ -582,6 +582,12 @@ static int s5_add_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
     int rc = 0;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        if (p_orig_add_key)
+            rc = p_orig_add_key(wiphy, netdev, key_index, pairwise, mac_addr, params);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     if (key_index >= 4u && !pairwise) {
         g_bip_key_cnt++;
         printk(KERN_INFO "[s5_sae] add_key IGTK idx=%u skipped HW WTBL (preserve CCMP GTK)\n",
@@ -606,6 +612,12 @@ static int s5_del_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
     int rc = 0;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        if (p_orig_del_key)
+            rc = p_orig_del_key(wiphy, netdev, key_index, pairwise, mac_addr);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     if (key_index >= 4u && !pairwise) {
         rc = 0;
     } else if (p_orig_del_key) {
@@ -838,6 +850,11 @@ static int s5_wiphy_register_hook(void *wiphy)
     int rc;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        rc = p_wiphy_register(wiphy);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     if (wiphy) {
         u32 *p_features = (u32 *)((u8 *)wiphy + 0x2cu);
         *p_features |= 0x20u; /* NL80211_FEATURE_SAE */
@@ -1332,7 +1349,7 @@ static void s5_rsn_gen_ie_hook(void *prAdapter, void *prMsduInfo)
 }
 
 /* /proc/s5_dma: true WBWA cached Bank-0/Bank-1 DRAM read via __arm_ioremap(MT_DEVICE_CACHED)
- * + ARMv7 DCIMVAC (L1+L2 invalidate to PoC) + __copy_to_user().
+ * + ARMv7 DCCIMVAC (L1+L2 clean+invalidate to PoC) + __copy_to_user().
  * Cuts single-core CPU3 s5netd copy load by ~80% vs uncached /dev/mem! */
 static int s5_dma_phys_allowed(u32 pa, u32 len)
 {
@@ -1377,13 +1394,15 @@ static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos
     kbuf  = kmap + page_off;
     end_k = (u32)(ulong)(kbuf + len);
     if (dir == 0u) {
-        /* Invalidate CPU3 L1+L2 to PoC before reading fresh CPU0 RTOS DRAM */
+        /* Clean+Invalidate (DCCIMVAC, never DCIMVAC!) CPU3 64B cache lines so sibling dirty
+         * RTOS words sharing a 64B line with a 32B-aligned buffer are NEVER discarded. */
         for (a = ((u32)(ulong)kbuf) & ~63u; a < end_k; a += 64u)
-            __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 1" :: "r"(a) : "memory");
+            __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
         __asm__ __volatile__("dsb sy" ::: "memory");
         rem = p_copy_to_user((void *)(ulong)uva, kbuf, (ulong)len);
+        /* Clean+Invalidate again before unmapping so no cached RTOS DRAM lines linger in CPU3 L2 */
         for (a = ((u32)(ulong)kbuf) & ~63u; a < end_k; a += 64u)
-            __asm__ __volatile__("mcr p15, 0, %0, c7, c6, 1" :: "r"(a) : "memory");
+            __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
         __asm__ __volatile__("dsb sy" ::: "memory");
     } else {
         /* Copy user->RTOS DRAM then clean+invalidate (DCCIMVAC) to PoC for CPU0 visibility */
@@ -2028,6 +2047,12 @@ static int s5_start_ap_hook(void *wiphy, void *dev, void *settings)
     u32 chan_width  = 0xffffffffu;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        if (p_orig_start_ap)
+            rc = p_orig_start_ap(wiphy, dev, settings);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     /* Linux 3.18 struct cfg80211_ap_settings (verified against mtk_p2p_cfg80211_start_ap):
      *   +0x00: chandef.chan (+0x04 = u16 center_freq)
      *   +0x04: chandef.width (0=20_NOHT, 1=20, 2=40, 3=80)
@@ -2065,6 +2090,12 @@ static int s5_change_beacon_hook(void *wiphy, void *dev, void *info)
     u32 head_len = 0u, tail_len = 0u;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        if (p_orig_change_beacon)
+            rc = p_orig_change_beacon(wiphy, dev, info);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     /* Linux 3.18 struct cfg80211_beacon_data (verified against mtk_p2p_cfg80211_change_beacon):
      *   +0x00: head, +0x04: tail, +0x18: head_len, +0x1c: tail_len */
     if (info) {
@@ -2091,6 +2122,12 @@ static int s5_stop_ap_hook(void *wiphy, void *dev)
     int rc = 0;
     int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        if (p_orig_stop_ap)
+            rc = p_orig_stop_ap(wiphy, dev);
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return rc;
+    }
     s5_clear_ap_ies();
     s5_sta_mfp_clear_all();
     if (p_orig_stop_ap)
@@ -2165,12 +2202,20 @@ int init_module(void)
     p_module_put                = (fn_module_put_t)kallsyms_lookup_name("module_put");
 
     /* Pin wlan_gen3 module refcount so stock netdevstop cannot unload wlan_gen3 out from
-     * under s5_sae.ko (prevents vmalloc unmapped write panic on subsequent rmmod s5_sae). */
+     * under s5_sae.ko (prevents vmalloc unmapped write panic on subsequent rmmod s5_sae).
+     * Strictly fail-closed if module refcount helpers are missing or wlan_gen3 is unloading! */
     g_wlan_mod = NULL;
-    if (p_find_module && p_try_module_get && p_module_put) {
+    if (!p_find_module || !p_try_module_get || !p_module_put) {
+        printk(KERN_ERR "[s5_sae] abort: missing module refcount helpers\n");
+        return -2; /* -ENOENT */
+    }
+    {
         void *wm = p_find_module("wlan_gen3");
-        if (wm && p_try_module_get(wm))
-            g_wlan_mod = wm;
+        if (!wm || !p_try_module_get(wm)) {
+            printk(KERN_ERR "[s5_sae] abort: failed to pin wlan_gen3 module refcount\n");
+            return -16; /* -EBUSY */
+        }
+        g_wlan_mod = wm;
     }
 
     fn_parse_beacon = (u8 *)resolve_sym("p2pFuncParseBeaconContent");
