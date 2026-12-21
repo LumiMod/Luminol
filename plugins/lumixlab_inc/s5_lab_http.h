@@ -665,15 +665,12 @@ static void lht_log_kv(LabHttpServer *h, const char *tag, uint32_t v1, uint32_t 
 
 static void lht_handle_gallery_info(LabHttpServer *h, uint32_t idx, const char *body, uint32_t blen) {
     LabHttpSlot *s = &h->slots[idx];
+    lab_gal_bind_slot(h->gal, h->gal->ui_cur_slot);
+    lab_gal_scan(h->gal, 0);
     uint32_t start = 0u, limit = 50u;
     (void)lht_json_get_u32(body, blen, "StartIndex", &start);
     (void)lht_json_get_u32(body, blen, "Limit", &limit);
     if (limit == 0u || limit > 50u) limit = 50u;
-    lab_gal_bind_slot(h->gal, h->gal->ui_cur_slot);
-    if (start == 0u)
-        lab_gal_scan_if_stale(h->gal, lht_now_ms(), 2000u);
-    else
-        lab_gal_scan(h->gal, 0);
     uint16_t fy = 0u; uint8_t fm = 0u, fd = 0u;
     int has_date = lht_parse_date_filter(body, blen, &fy, &fm, &fd);
 
@@ -1034,9 +1031,7 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
     }
     if (lht_streq(path, plen, "/media/gallery/count") || lht_streq(path, plen, "/media/transfer/count")) {
         lab_gal_bind_slot(h->gal, h->gal->ui_cur_slot);
-        /* 2 s debounce avoids redundant rescans in a single burst while ensuring
-         * newly taken photos appear immediately on pull-to-refresh (0 ms when empty). */
-        lab_gal_scan_if_stale(h->gal, lht_now_ms(), 2000u);
+        lab_gal_scan_if_stale(h->gal, lht_now_ms(), 60000u);
         uint32_t cnt = h->gal->item_count;
         uint16_t fy = 0u; uint8_t fm = 0u, fd = 0u;
         if (lht_parse_date_filter(jb, blen, &fy, &fm, &fd)) {
