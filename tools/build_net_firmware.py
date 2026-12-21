@@ -187,9 +187,11 @@ def verify_hostapd_sae(bin_path: Path) -> None:
 
 
 def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
-    """Map path -> 'mode owner type/dev/link' (ignoring mtime & file size for dirs)."""
+    """Map path -> 'mode owner [size] type/dev/link' (strictly preserves file/symlink sizes & rejects CR!)."""
     out: dict[str, str] = {}
-    for line in txt.splitlines():
+    for line in txt.split("\n"):
+        if "\r" in line:
+            raise RuntimeError(f"ABORT: CR (0x0D) detected in SquashFS listing line (Issue #147 CRLF hazard): {line!r}")
         if not line or line.startswith("Parallel") or line.startswith("squashfs-root"):
             continue
         parts = line.split()
@@ -199,14 +201,34 @@ def parse_unsquashfs_ll(txt: str) -> dict[str, str]:
         owner = parts[1]
         # Character / block device nodes have 'major, minor' instead of size
         if mode[0] in ("c", "b"):
+            if len(parts) < 7:
+                continue
             dev = f"{parts[2]}{parts[3]}"
             path = parts[6]
             out[path] = f"{mode} {owner} {dev}"
+        elif mode[0] == "d":
+            path = parts[5]
+            out[path] = f"{mode} {owner}"
         else:
+            # Preserve exact byte size (parts[2]) for regular files and symlink target lengths!
+            size_tok = parts[2]
             path = parts[5]
             extra = " ".join(parts[6:]) if len(parts) > 6 else ""
-            out[path] = f"{mode} {owner} {extra}".strip()
+            out[path] = f"{mode} {owner} {size_tok} {extra}".strip()
     return out
+
+
+def verify_squashfs4_superblock(raw_sqfs: bytes) -> None:
+    """Validate SquashFS 4.0 LE superblock for DC-S5 Linux 3.18.18 (LZO comp_id=3)."""
+    _require(len(raw_sqfs) >= 96, f"Repacked rootfs1 too small for SquashFS superblock: {len(raw_sqfs)} B")
+    magic, _inodes, _mkfs_t, _blk_sz, _frags, comp_id, _blk_log, _flags, _id_cnt, s_maj, s_min = struct.unpack_from(
+        "<IIIIIHHHHHH", raw_sqfs, 0
+    )
+    bytes_used = struct.unpack_from("<Q", raw_sqfs, 40)[0]
+    _require(magic == 0x73717368, f"Repacked rootfs1 bad SquashFS magic: 0x{magic:08X}")
+    _require((s_maj, s_min) == (4, 0), f"Repacked rootfs1 bad SquashFS version: {s_maj}.{s_min} (expect 4.0)")
+    _require(comp_id == 3, f"Repacked rootfs1 unsupported compression id={comp_id} (DC-S5 requires LZO=3)")
+    _require(96 < bytes_used <= len(raw_sqfs), f"Repacked rootfs1 bad bytes_used={bytes_used} vs file={len(raw_sqfs)}")
 
 
 def repack_rootfs1_wsl(
@@ -222,7 +244,6 @@ def repack_rootfs1_wsl(
     q_bin  = shlex.quote(win_to_wsl_path(s5netd_bin))
     q_init = shlex.quote(win_to_wsl_path(init_script))
     q_ko   = shlex.quote(win_to_wsl_path(s5_sae_ko))
-    q_out  = shlex.quote(win_to_wsl_path(out_rfs1))
     hapd_install = ""
     if hostapd_sae_bin is not None:
         q_hapd = shlex.quote(win_to_wsl_path(hostapd_sae_bin))
@@ -231,8 +252,10 @@ def repack_rootfs1_wsl(
     with tempfile.TemporaryDirectory(prefix="s5-rfs1-audit-") as ad:
         before_p = Path(ad) / "before.txt"
         after_p  = Path(ad) / "after.txt"
+        tmp_out  = out_rfs1.with_suffix(".bin.tmp")
         q_bef    = shlex.quote(win_to_wsl_path(before_p))
         q_aft    = shlex.quote(win_to_wsl_path(after_p))
+        q_tmp    = shlex.quote(win_to_wsl_path(tmp_out))
 
         script = f"""set -euo pipefail
 WORK=$(mktemp -d /tmp/s5-rfs1-XXXXXX)
@@ -247,56 +270,78 @@ chown 0:0 "$WORK/root/etc/init.d/S99-s5netd"
 chmod 0755 "$WORK/root/etc/init.d/S99-s5netd"
 mksquashfs "$WORK/root" "$WORK/new.sqfs" -comp lzo -b 131072 -noI -no-xattrs -noappend >/dev/null
 unsquashfs -ll "$WORK/new.sqfs" > "$WORK/after.txt"
-cp "$WORK/new.sqfs" {q_out}
+cp "$WORK/new.sqfs" {q_tmp}
 cp "$WORK/before.txt" {q_bef}
 cp "$WORK/after.txt" {q_aft}
 """
-        if os.name == "nt":
-            subprocess.run(["wsl", "-d", distro, "-u", "root", "--", "bash", "-s"], input=script.encode("utf-8"), check=True)
-        else:
-            if os.geteuid() == 0:
-                subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+        try:
+            if os.name == "nt":
+                subprocess.run(["wsl", "-d", distro, "-u", "root", "--", "bash", "-s"], input=script.encode("utf-8"), check=True)
             else:
-                uid, gid = os.getuid(), os.getgid()
-                script_sudo = script + f"chown {uid}:{gid} {q_out} {q_bef} {q_aft}\n"
-                subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
+                if os.geteuid() == 0:
+                    subprocess.run(["bash", "-s"], input=script.encode("utf-8"), check=True)
+                else:
+                    uid, gid = os.getuid(), os.getgid()
+                    script_sudo = script + f"chown {uid}:{gid} {q_tmp} {q_bef} {q_aft}\n"
+                    subprocess.run(["sudo", "bash", "-s"], input=script_sudo.encode("utf-8"), check=True)
 
-        raw_sqfs = out_rfs1.read_bytes()
-        _require(raw_sqfs[:4] == b"hsqs", "Repacked rootfs1 missing SquashFS 'hsqs' magic!")
-        _require(
-            len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096,
-            f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}",
-        )
+            raw_sqfs = tmp_out.read_bytes()
+            verify_squashfs4_superblock(raw_sqfs)
+            _require(
+                len(raw_sqfs) <= ROOTFS1_EXACT_SIZE - 4096,
+                f"Repacked rootfs1 too large: {len(raw_sqfs)} > {ROOTFS1_EXACT_SIZE - 4096}",
+            )
 
-        before_map = parse_unsquashfs_ll(before_p.read_text(encoding="utf-8", errors="replace"))
-        after_map  = parse_unsquashfs_ll(after_p.read_text(encoding="utf-8", errors="replace"))
+            before_map = parse_unsquashfs_ll(before_p.read_bytes().decode("utf-8", errors="replace"))
+            after_map  = parse_unsquashfs_ll(after_p.read_bytes().decode("utf-8", errors="replace"))
 
-    missing = sorted(set(before_map) - set(after_map))
-    added   = sorted(set(after_map) - set(before_map))
-    changed = sorted(k for k in (set(before_map) & set(after_map)) if before_map[k] != after_map[k])
+            missing = sorted(set(before_map) - set(after_map))
+            added   = sorted(set(after_map) - set(before_map))
+            changed = sorted(k for k in (set(before_map) & set(after_map)) if before_map[k] != after_map[k])
 
-    _require(not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}")
-    _require(not changed, f"ABORT: Repacked rootfs1 mutated existing entries (e.g. /dev nodes!): {changed[:10]}")
-    expected_added = [
-        "squashfs-root/etc/init.d/S99-s5netd",
-        "squashfs-root/usr/pvc/bin/s5_sae.ko",
-        "squashfs-root/usr/pvc/bin/s5netd",
-    ]
-    if hostapd_sae_bin is not None:
-        expected_added.append("squashfs-root/usr/pvc/bin/hostapd_sae")
-        expected_added.sort()
-    _require(added == expected_added, f"ABORT: Unexpected added entries: {added}")
+            _require(not missing, f"ABORT: Repacked rootfs1 lost entries: {missing[:10]}")
+            _require(not changed, f"ABORT: Repacked rootfs1 mutated existing entries (size/mode/symlink/dev): {changed[:10]}")
+            expected_added = [
+                "squashfs-root/etc/init.d/S99-s5netd",
+                "squashfs-root/usr/pvc/bin/s5_sae.ko",
+                "squashfs-root/usr/pvc/bin/s5netd",
+            ]
+            if hostapd_sae_bin is not None:
+                expected_added.append("squashfs-root/usr/pvc/bin/hostapd_sae")
+                expected_added.sort()
+            _require(added == expected_added, f"ABORT: Unexpected added entries: {added}")
 
-    # Verify critical device nodes preserved verbatim
-    for dev in ("squashfs-root/dev/icc2", "squashfs-root/dev/icsm", "squashfs-root/dev/mem", "squashfs-root/dev/wmtWifi"):
-        _require(dev in after_map and after_map[dev].startswith("c"), f"Missing char device node {dev}!")
+            # Verify critical boot binaries & device nodes (including icc1/console for nwa 0x500F handshake!)
+            for dev in (
+                "squashfs-root/dev/console",
+                "squashfs-root/dev/icc1",
+                "squashfs-root/dev/icc2",
+                "squashfs-root/dev/icsm",
+                "squashfs-root/dev/mem",
+                "squashfs-root/dev/wmtWifi",
+            ):
+                _require(dev in after_map and after_map[dev].startswith("c"), f"Missing char device node {dev}!")
+            for req_boot in (
+                "squashfs-root/sbin/init",
+                "squashfs-root/bin/sh",
+                "squashfs-root/etc/init.d/rcS",
+                "squashfs-root/usr/pvc/bin/nwa",
+            ):
+                _require(req_boot in after_map, f"Missing critical CPU3 boot entry {req_boot}!")
 
-    # Pad with 0xFF to exact 3,145,728 B (matches stock NAND partition layout + 4B tail version slot)
-    padded = raw_sqfs + b"\xff" * (ROOTFS1_EXACT_SIZE - len(raw_sqfs))
-    out_rfs1.write_bytes(padded)
+            # Pad with 0xFF to exact 3,145,728 B and atomically publish only after ALL audits pass
+            padded = raw_sqfs + b"\xff" * (ROOTFS1_EXACT_SIZE - len(raw_sqfs))
+            tmp_out.write_bytes(padded)
+            os.replace(tmp_out, out_rfs1)
+        except Exception:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     print(
         f"[PASS] Repacked 30_rootfs1.bin (LZO SquashFS 4.0): used={len(raw_sqfs):,}/{ROOTFS1_EXACT_SIZE:,} B "
-        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +{len(expected_added)} files verified, 0 existing entries/dev nodes altered!"
+        f"(free={ROOTFS1_EXACT_SIZE - len(raw_sqfs):,} B), +{len(expected_added)} files verified, 0 existing entries/dev nodes/symlinks altered!"
     )
 
 

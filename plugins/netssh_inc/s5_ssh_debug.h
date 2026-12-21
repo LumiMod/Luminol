@@ -745,12 +745,16 @@ static int dbg_call_is_blocked(uint32_t addr) {
     static const struct { uint32_t lo; uint32_t hi; } BLOCKED_RANGES[] = {
         { 0x06878F74u, 0x06879000u }, /* hw_reboot (use `reboot`) */
         { 0x066806D8u, 0x06680780u }, /* hw_reset_ctrl */
-        { 0x0644F9BEu, 0x0644FB00u }, /* power_off_dram_sleep */
-        { 0x0686749Eu, 0x06867B00u }, /* nand_updater_engine */
-        { 0x068096DAu, 0x068097A0u }, /* nand_erase_all */
+        { 0x0644F9BEu, 0x0644FC80u }, /* power_off_dram_sleep & hard_power_off */
+        { 0x06448B72u, 0x06449520u }, /* usbcharge UART2 burn engine */
+        { 0x06474FB0u, 0x06475660u }, /* async EEPROM flush state machine */
+        { 0x0657A54Eu, 0x0657A660u }, /* mechanical shutter MSHUT driver */
+        { 0x066C0030u, 0x066C1700u }, /* shutdown FSM & EEPROM flush callers */
+        { 0x0686740Eu, 0x06867EC0u }, /* usbcharge phase-D & nand_updater_engine */
+        { 0x068096DAu, 0x06809B30u }, /* nand_erase_all / block IO wrapper */
         { 0x065C6CD2u, 0x065C6D00u }, /* vfs_unlink */
         { 0x06839C02u, 0x06839DA0u }, /* poff_save / NAND EEPROM flush */
-        { 0x068323E6u, 0x06832500u }, /* eep_flush async NAND commit */
+        { 0x06832104u, 0x06832650u }, /* eep_flush / calibration NVRAM manager */
     };
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED_RANGES) / sizeof(BLOCKED_RANGES[0])); ++i)
         if (addr >= BLOCKED_RANGES[i].lo && addr < BLOCKED_RANGES[i].hi) return 1;
