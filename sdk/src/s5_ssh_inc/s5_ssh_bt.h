@@ -58,8 +58,9 @@ static int32_t      s_ssh_bt_hdl     = -1;
 
 static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint32_t len) {
     (void)ctx;
+    if (!sshc_rt_try_ref()) return;
     SshBtBufBox *bb = s_ssh_bt_box;
-    if (!bb) return;
+    if (!bb) { sshc_rt_unref(); return; }
     if (ev_type == S5_BT_EV_ADV_REPORT && len >= sizeof(S5BtAdvReport)) {
         const S5BtAdvReport *rep = (const S5BtAdvReport *)data;
         int idx = -1;
@@ -110,6 +111,7 @@ static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint3
         const uint8_t *p = (const uint8_t *)data;
         for (uint32_t i = 0u; i < cpy; ++i) e->data[i] = p[i];
     }
+    sshc_rt_unref();
 }
 
 static uint8_t s_ssh_bt_scan_started = 0u;
