@@ -274,6 +274,9 @@ typedef struct {
     const char   *(*ui_tr)(const char *key);
     /* Hook v2 stale retained-DRAM BL self-heal (ABI v3.4) */
     int           (*hook_heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
+    /* Net v2 STA/AP telemetry snapshots (ABI v3.5) */
+    int           (*net_get_sta_info)(S5NetStaInfo *out);
+    int           (*net_get_ap_info)(S5NetApInfo *out);
 } S5CoreApi;
 
 /* ============================================================================
@@ -496,7 +499,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->photo_set_active = ph->set_active; out->photo_notify_cfg_changed = ph->notify_cfg_changed;
         out->photo_get_dag_stats = ph->get_dag_stats; out->photo_set_exif = ph->set_exif;
     }
-    if (net && net->struct_size >= (uint32_t)sizeof(S5NetSvc)) {
+    if (net && net->struct_size >= (uint32_t)(offsetof(S5NetSvc, send_phys) + sizeof(net->send_phys))) {
         out->net_set_enabled = net->set_enabled; out->net_is_enabled = net->is_enabled;
         out->net_get_status = net->get_status; out->net_tcp_listen = net->tcp_listen;
         out->net_tcp_unlisten = net->tcp_unlisten; out->net_tcp_connect = net->tcp_connect;
@@ -507,6 +510,10 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->net_zc_tx_send_tcp = net->zc_tx_send_tcp; out->net_zc_tx_send_udp = net->zc_tx_send_udp;
         out->net_zc_rx_retain = net->zc_rx_retain; out->net_zc_rx_release = net->zc_rx_release;
         out->net_wifi_ctrl = net->wifi_ctrl; out->net_send_phys = net->send_phys;
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, get_ap_info) + sizeof(net->get_ap_info))) {
+            out->net_get_sta_info = net->get_sta_info;
+            out->net_get_ap_info  = net->get_ap_info;
+        }
     }
     if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {
         out->bt_set_enabled = bt->set_enabled; out->bt_get_status = bt->get_status;

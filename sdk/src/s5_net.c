@@ -57,6 +57,7 @@ typedef struct {
     uint8_t       mt6630_pwr_state;    /* 0=OFF, 1=RAMP(50ms), 2=XO(155ms), 3=ON */
     uint8_t       pending_wifi_ctrl;
     uint8_t       pending_bt_ctrl;
+    uint8_t       pending_bt_adv;
     uint8_t       teardown_pending;
     uint8_t       teardown_was_launched;
     uint16_t      enable_retry_ticks;
@@ -74,6 +75,7 @@ typedef struct {
     uint32_t      teardown_limit_ms;
     S5NetWifiCtrlReq pending_wifi_req;
     S5BtCtrlReq   pending_bt_req;
+    S5BtAdvRawCfg pending_bt_adv_cfg;
     void         *sae_stage_buf;
     volatile uint32_t poll_busy;
     S5TaskMutex   tx_lock;
@@ -238,6 +240,7 @@ static int net_mt6630_start_power_on(void) {
 static void net_mt6630_hw_power_off(void) {
     s_net.pending_wifi_ctrl = 0u;
     s_net.pending_bt_ctrl   = 0u;
+    s_net.pending_bt_adv    = 0u;
     s_net.mt6630_pwr_state  = MT6630_PWR_OFF;
     if (!s_net.mt6630_hw_on) return;
     s_net.mt6630_hw_on = 0u;
@@ -345,7 +348,7 @@ static int net_tx_push_ctrl_locked(uint16_t type, const void *payload, uint16_t 
 static void net_mt6630_tick(void) {
 #ifndef S5_HOST_TEST
     uint8_t st = s_net.mt6630_pwr_state;
-    int has_pend = (s_net.pending_bt_ctrl || s_net.pending_wifi_ctrl) ? 1 : 0;
+    int has_pend = (s_net.pending_bt_ctrl || s_net.pending_bt_adv || s_net.pending_wifi_ctrl) ? 1 : 0;
     if (st != MT6630_PWR_RAMP && st != MT6630_PWR_XO && !(st == MT6630_PWR_ON && has_pend))
         return;
     if (!s5_mutex_trylock_bounded(&s_net.ctrl_lock, 0)) return;
@@ -380,6 +383,13 @@ static void net_mt6630_tick(void) {
                                               (uint16_t)sizeof(s_net.pending_bt_req), &need_kick);
             if (brc != S5_NET_ERR_FULL)
                 s_net.pending_bt_ctrl = 0u;
+        }
+        /* Flush deferred BT_ADV_RAW strictly AFTER BT_CTRL(1) so s5netd opens /dev/stpbt first */
+        if (!s_net.pending_bt_ctrl && s_net.pending_bt_adv) {
+            int arc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_ADV_RAW, &s_net.pending_bt_adv_cfg,
+                                              (uint16_t)sizeof(s_net.pending_bt_adv_cfg), &need_kick);
+            if (arc != S5_NET_ERR_FULL)
+                s_net.pending_bt_adv = 0u;
         }
         if (s_net.pending_wifi_ctrl) {
             int wrc = net_tx_push_ctrl_locked(S5_NET_MSG_WIFI_CTRL, &s_net.pending_wifi_req,
@@ -730,6 +740,7 @@ static int net_set_enabled_locked(int enable) {
         s_net.pending_wifi_ctrl = 0u;
         net_scrub_pending_wifi_req();
         s_net.pending_bt_ctrl   = 0u;
+        s_net.pending_bt_adv    = 0u;
         s_net.cpu3_launched     = 0u;
         s_net.cpu3_seen_running = 0u;
         s_net.pure_shm_compat   = (uint8_t)pure_shm_compat;
@@ -822,6 +833,7 @@ static int net_set_enabled_locked(int enable) {
         s_net.pending_wifi_ctrl = 0u;
         net_scrub_pending_wifi_req();
         s_net.pending_bt_ctrl   = 0u;
+        s_net.pending_bt_adv    = 0u;
         net_dmb();
 #ifndef S5_HOST_TEST
         /* Brief quiescence if an in-flight s5_net_poll() is dispatching a callback */
@@ -937,6 +949,7 @@ void s5_net_shutdown_poweroff(void) {
     s_net.teardown_was_launched = 0u;
     s_net.pending_wifi_ctrl     = 0u;
     s_net.pending_bt_ctrl       = 0u;
+    s_net.pending_bt_adv        = 0u;
     s_net.mt6630_pwr_state      = MT6630_PWR_OFF;
     s_net.cpu3_launched         = 0u;
     s_net.cpu3_seen_running = 0u;
@@ -1039,6 +1052,26 @@ int s5_net_get_sta_info(S5NetStaInfo *out) {
         out->sta_ssid[i] = hdr->sta_ssid[i];
         if (!hdr->sta_ssid[i]) break;
     }
+    return S5_NET_OK;
+}
+
+int s5_net_get_ap_info(S5NetApInfo *out) {
+    if (!out) return S5_NET_ERR_INVAL;
+    uint8_t *p = (uint8_t *)out;
+    for (uint32_t i = 0u; i < sizeof(*out); ++i) p[i] = 0u;
+    if (!s_net.enabled) return s_net.no_daemon ? S5_NET_ERR_NO_DAEMON : S5_NET_OK;
+
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) return S5_NET_ERR_IO;
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    net_dmb();
+    if (hdr->magic != S5_NET_SHM_MAGIC) return S5_NET_OK;
+    out->ap_state   = hdr->ap_state;
+    out->ap_err     = hdr->ap_err;
+    out->ap_band    = hdr->ap_band;
+    out->ap_channel = hdr->ap_channel;
+    out->ap_bw_mhz  = hdr->ap_bw_mhz;
+    out->ap_sec     = hdr->ap_sec;
     return S5_NET_OK;
 }
 
@@ -1556,6 +1589,7 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
         }
         s_net.bt_refcnt       = 0u;
         s_net.pending_bt_ctrl = 0u;
+        s_net.pending_bt_adv  = 0u;
         S5BtCtrlReq req;
         req.enable   = 0u;
         req.flags    = (uint8_t)(flags & 0xFFu);
@@ -1736,7 +1770,25 @@ int s5_bt_adv_raw(uint8_t connectable, uint16_t interval_ms,
     cfg.scan_rsp_len = scan_rsp_len;
     for (uint8_t i = 0u; i < adv_len; ++i)      cfg.adv_data[i]      = adv_data[i];
     for (uint8_t i = 0u; i < scan_rsp_len; ++i) cfg.scan_rsp_data[i] = scan_rsp[i];
-    return net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &cfg, (uint16_t)sizeof(cfg));
+
+    int need_kick = 0;
+    s5_mutex_lock(&s_net.ctrl_lock);
+    if (!s_net.enabled) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_DISABLED;
+    }
+    if (s_net.pending_bt_ctrl) {
+        /* Keep strict FIFO: defer BT_ADV_RAW until pending BT_CTRL(1) flushes after MT6630 ramp */
+        s_net.pending_bt_adv_cfg = cfg;
+        s_net.pending_bt_adv     = 1u;
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_OK;
+    }
+    int rc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_ADV_RAW, &cfg, (uint16_t)sizeof(cfg), &need_kick);
+    s5_mutex_unlock(&s_net.ctrl_lock);
+    if (rc == S5_NET_OK && need_kick)
+        net_icc_kick(S5_NET_ICC_KICK);
+    return rc;
 }
 
 int s5_bt_adv_stop(void) {
@@ -1744,7 +1796,22 @@ int s5_bt_adv_stop(void) {
     S5BtAdvRawCfg cfg;
     uint8_t *p = (uint8_t *)&cfg;
     for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
-    return net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &cfg, (uint16_t)sizeof(cfg));
+    int need_kick = 0;
+    s5_mutex_lock(&s_net.ctrl_lock);
+    if (!s_net.enabled) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_DISABLED;
+    }
+    s_net.pending_bt_adv = 0u;
+    if (s_net.pending_bt_ctrl) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_OK;
+    }
+    int rc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_ADV_RAW, &cfg, (uint16_t)sizeof(cfg), &need_kick);
+    s5_mutex_unlock(&s_net.ctrl_lock);
+    if (rc == S5_NET_OK && need_kick)
+        net_icc_kick(S5_NET_ICC_KICK);
+    return rc;
 }
 
 static void net_notify_and_clear_slots(int8_t bt_err, int clear_bt_listeners) {

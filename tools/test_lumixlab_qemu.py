@@ -76,6 +76,8 @@ C3_MAGIC        = 0x444C3343  # "C3LD"
 C3_ICC_CH       = 0xC002      # S5_C3_ICC_CH (/dev/icc2)
 NET_ICC_CH      = 0xC003      # S5_NET_ICC_CH_LINUX (/dev/icc3)
 VA_SHM          = 0x87A00000
+AP_INFO_OFF     = 272         # S5NetShmHdr.ap_band..ap_err
+STA_INFO_OFF    = 280         # S5NetShmHdr.sta_state..sta_ssid
 ASSET_SAE_OFF   = 324         # S5NetShmHdr.asset_sae_phys/size/crc32
 TX_RING_OFF     = 0x00002000
 TX_RING_CAP     = 56 * 1024
@@ -866,11 +868,25 @@ def main() -> None:
             assert len(listen_reqs) == 1 and struct.unpack_from("<H", listen_reqs[0][1], 0)[0] == 443, f"Expected LISTEN :443, got {listen_reqs}"
             listener_id = listen_reqs[0][0]
 
-            # 6c. Simulate s5netd reporting wifi_up=1 (192.168.54.1 on ap0) -> heartbeat MUST send BLE AP_STATE=0x01 notify!
-            g.wmem(VA_SHM + 0x10, struct.pack("<II", 1, 0x0136A8C0) + b"ap0".ljust(16, b"\x00"))
-            shm_push_rx(g, MSG_WIFI_STATUS, 0, struct.pack("<BBBB I", 1, 0, 0, 0, 0x0136A8C0) + b"ap0".ljust(16, b"\x00"))
+            # 6c-pre. Guard against Core Wi-Fi STA wlan0 false-positive:
+            # wifi_up=1 on wlan0 (192.168.1.42) with ap_state=0 MUST NOT emit BLE AP_STATE=0x01!
+            g.wmem(VA_SHM + 0x10, struct.pack("<II", 1, 0x2A01A8C0) + b"wlan0".ljust(16, b"\x00"))
+            g.wmem(VA_SHM + AP_INFO_OFF, struct.pack("<BBBBBb", 0, 0, 0, 0, 0, 0))
+            g.wmem(VA_SHM + STA_INFO_OFF, struct.pack("<B", 0))
             pump_poll()
             g.wmem(0x08AB6394, struct.pack("<I", 2600))
+            vq.run_thumb(g, hb_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            false_ap_ntf = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
+            assert not any(b"\x1b\x22\x00\x01" in p for p in false_ap_ntf), (
+                f"Premature BLE AP_STATE=0x01 fired while wlan0 STA was up: {[x.hex() for x in false_ap_ntf]}"
+            )
+
+            # 6c. Simulate s5netd reporting ap0 up (192.168.54.1, ap_state=2, 5G ch36 WPA3) -> MUST send BLE AP_STATE=0x01!
+            g.wmem(VA_SHM + 0x10, struct.pack("<II", 1, 0x0136A8C0) + b"ap0".ljust(16, b"\x00"))
+            g.wmem(VA_SHM + AP_INFO_OFF, struct.pack("<BBBBBb", 5, 36, 80, 2, 2, 0))
+            shm_push_rx(g, MSG_WIFI_STATUS, 0, struct.pack("<BBBB I", 1, 0, 0, 0, 0x0136A8C0) + b"ap0".ljust(16, b"\x00"))
+            pump_poll()
+            g.wmem(0x08AB6394, struct.pack("<I", 3200))
             vq.run_thumb(g, hb_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             ap_ntf_pkts = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_HCI_TX and p and p[0] == 0x02]
             assert any(b"\x1b\x22\x00\x01" in p for p in ap_ntf_pkts), f"Missing BLE AP_STATE=0x01 notify: {[x.hex() for x in ap_ntf_pkts]}"
@@ -1025,7 +1041,29 @@ def main() -> None:
             s_emu.close()
             assert client_result.get("ok"), f"Route C HTTPS client failed: {client_result}"
             assert client_result["cert_fp"] == ble_cert_fp, f"Cert FP mismatch: {client_result['cert_fp']} != {ble_cert_fp}"
-            print(f"[PASS] QEMU Test 6 (Route C BLE->AP_STATE + Real OpenSSL {client_result['version']} {client_result['cipher'][0]} + /auth + /gallery + 206 Range + /lut): 100% PASS!")
+
+            # 6e. v4 Coexistence: Core Wi-Fi STA preempts AP -> lumixlab yields AP & frees HTTPS slab WITHOUT WIFI_MODE_STOP!
+            shm_pop_tx(g)
+            g.wmem(VA_SHM + AP_INFO_OFF, struct.pack("<BBBBBb", 0, 0, 0, 0, 0, 0))
+            g.wmem(VA_SHM + STA_INFO_OFF, struct.pack("<B", 2))  # S5_NET_STA_CONNECTING
+            g.wmem(VA_SHM + 0x10, struct.pack("<II", 0, 0) + b"wlan0".ljust(16, b"\x00"))
+            g.wmem(0x08AB6394, struct.pack("<I", 3800))
+            vq.run_thumb(g, hb_fn, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            yield_tx = shm_pop_tx(g)
+            # Must NOT have sent WIFI_CTRL(STOP) (would kill Core STA!)
+            assert not any(t == MSG_WIFI_CTRL for t, _hh, _p in yield_tx), (
+                f"lumixlab sent WIFI_CTRL during STA yield: {[hex(t) for t, _, _ in yield_tx]}"
+            )
+            # Verify ~3.4 MiB LabHttpServer slab was freed immediately upon yield!
+            st_va_y = SCRATCH_VA + 64
+            vq.run_thumb(g, heap_stats_fn, 0x0A002FF0, {RET_TRAP}, h, r0=st_va_y, lr=RET_TRAP)
+            used_after_yield = struct.unpack("<10I", g.rmem(st_va_y, 40))[3]
+            assert used_after_yield < 512 * 1024, (
+                f"HTTPS slab (~3.4 MiB) leaked after STA yield: used={used_after_yield}"
+            )
+            # Cleanly restore SHM STA state before Test 7 unload checks
+            g.wmem(VA_SHM + STA_INFO_OFF, struct.pack("<B", 0))
+            print(f"[PASS] QEMU Test 6 (Route C BLE->AP_STATE + STA Coexistence/Yield + Real OpenSSL {client_result['version']} {client_result['cipher'][0]} + /auth + /gallery + 206 Range + /lut): 100% PASS!")
 
             # ------------------------------------------------------------------
             # Test 7: 2-Round Hot-Load / Hot-Unload (deinit) Atomic Restore + Zero Heap Leak + DevLink Alive!

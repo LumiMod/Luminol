@@ -190,7 +190,7 @@ static const S5PhotoSvc g_svc_photo = {
 };
 
 static const S5NetSvc g_svc_net = {
-    .version        = 1u,
+    .version        = 2u,
     .struct_size    = (uint32_t)sizeof(S5NetSvc),
     .set_enabled    = s5_net_set_enabled,
     .is_enabled     = s5_net_is_enabled,
@@ -213,6 +213,8 @@ static const S5NetSvc g_svc_net = {
     .zc_rx_release  = s5_net_zc_rx_release,
     .wifi_ctrl      = s5_net_wifi_ctrl,
     .send_phys      = s5_net_send_phys,
+    .get_sta_info   = s5_net_get_sta_info,
+    .get_ap_info    = s5_net_get_ap_info,
 };
 
 static const S5BtSvc g_svc_bt = {
@@ -241,7 +243,7 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_UI,    g_svc_ui.version, &g_svc_ui);
     (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
     (void)s5_service_register(S5_SVC_PHOTO, 1u, &g_svc_photo);
-    (void)s5_service_register(S5_SVC_NET,   1u, &g_svc_net);
+    (void)s5_service_register(S5_SVC_NET,   g_svc_net.version, &g_svc_net);
     (void)s5_service_register(S5_SVC_BT,    1u, &g_svc_bt);
 }
 

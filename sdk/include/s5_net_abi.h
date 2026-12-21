@@ -247,6 +247,16 @@ typedef struct {
     char     sta_ssid[36];
 } S5NetStaInfo;
 
+typedef struct {
+    uint8_t  ap_state;      /* 0 = idle/off, 1 = starting, 2 = ready, 3 = failed */
+    int8_t   ap_err;        /* Last AP startup errno (negative, 0 = ok) */
+    uint8_t  ap_band;       /* 0 = none, 2 = 2.4 GHz, 5 = 5 GHz */
+    uint8_t  ap_channel;    /* Actual active channel (e.g. 6, 36, 149) */
+    uint8_t  ap_bw_mhz;     /* 20 / 40 / 80 */
+    uint8_t  ap_sec;        /* 0 = open, 1 = WPA2-PSK, 2 = WPA2/WPA3-Trans, 3 = WPA3-SAE */
+    uint8_t  reserved[2];
+} S5NetApInfo;
+
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
 
@@ -373,6 +383,7 @@ int  s5_net_set_enabled(int enable);
 int  s5_net_is_enabled(void);
 int  s5_net_get_status(S5NetStatus *out);
 int  s5_net_get_sta_info(S5NetStaInfo *out);
+int  s5_net_get_ap_info(S5NetApInfo *out);
 void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx);
 int  s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
 int  s5_net_tcp_unlisten(int32_t listener_id);

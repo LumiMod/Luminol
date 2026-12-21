@@ -167,8 +167,12 @@ static const S5TrEntry k_lab_tr[] = {
     TRANSLATION("lab.st_wait_net",        S5_LANG_ZH, "等待NET服务..."),
     TRANSLATION("lab.toast_ap_fail_net",  S5_LANG_EN, "AP failed (needs NET base)"),
     TRANSLATION("lab.toast_ap_fail_net",  S5_LANG_ZH, "热点启动失败(需NET底座)"),
+    TRANSLATION("lab.toast_ap_failed",    S5_LANG_EN, "AP startup failed"),
+    TRANSLATION("lab.toast_ap_failed",    S5_LANG_ZH, "热点启动失败"),
     TRANSLATION("lab.toast_ap_off",       S5_LANG_EN, "Standalone AP OFF"),
     TRANSLATION("lab.toast_ap_off",       S5_LANG_ZH, "独立热点已关闭"),
+    TRANSLATION("lab.toast_ap_yield_sta", S5_LANG_EN, "AP stopped (Wi-Fi STA active)"),
+    TRANSLATION("lab.toast_ap_yield_sta", S5_LANG_ZH, "热点已让位给 Wi-Fi 连接"),
     TRANSLATION("lab.toast_band_24g",     S5_LANG_EN, "Switched to 2.4GHz (ch6)"),
     TRANSLATION("lab.toast_band_24g",     S5_LANG_ZH, "已切至2.4GHz (ch6)"),
     TRANSLATION("lab.toast_band_5g",      S5_LANG_EN, "Requested 5GHz (check status)"),
@@ -195,6 +199,8 @@ static const S5TrEntry k_lab_tr[] = {
     TRANSLATION("lab.toast_lab_on",       S5_LANG_ZH, "LUMIX Lab已开(重插USB生效)"),
     TRANSLATION("lab.toast_need_net",     S5_LANG_EN, "NET base firmware required"),
     TRANSLATION("lab.toast_need_net",     S5_LANG_ZH, "需要刷入 NET 底座固件"),
+    TRANSLATION("lab.toast_net_closing",  S5_LANG_EN, "Network closing, try again"),
+    TRANSLATION("lab.toast_net_closing",  S5_LANG_ZH, "网络正在释放，请稍后再试"),
     TRANSLATION("lab.toast_off_stock_wfbt", S5_LANG_EN, "Disable stock Wi-Fi/BT first"),
     TRANSLATION("lab.toast_off_stock_wfbt", S5_LANG_ZH, "请先关闭原厂Wi-Fi/蓝牙"),
     TRANSLATION("lab.toast_usbc_ble_fail", S5_LANG_EN, "USB-C ON, BLE failed (disable stock BT)"),
@@ -272,9 +278,10 @@ static usb_out_done_fn  s_next_usb_out   = 0;
 static int32_t          s_enable_lab      = 0;
 static int32_t          s_enable_ap       = 0;
 static int32_t          s_ap_5g           = 1;
-static uint8_t          s_ap_active_wpa2  = 0u;
-static uint8_t          s_ap_wait_restart = 0u;
-static uint32_t         s_ap_req_ms       = 0u;
+static uint8_t          s_ap_active_wpa2   = 0u;
+static uint8_t          s_ap_wait_restart  = 0u;
+static uint8_t          s_ap_fail_notified = 0u;
+static uint32_t         s_ap_req_ms        = 0u;
 
 static uint8_t          s_deinited       = 0u;
 static uint8_t          s_ap_net_held    = 0u;
@@ -1568,6 +1575,56 @@ static void lab_ble_retry_open(uint32_t hw) {
     (void)s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
 }
 
+static void lab_get_ap_info(S5NetApInfo *out) {
+    if (!out) return;
+    s5_gatt_memset(out, 0u, (uint32_t)sizeof(*out));
+    if (s_api && s_api->net_get_ap_info)
+        (void)s_api->net_get_ap_info(out);
+}
+
+static void lab_get_sta_info(S5NetStaInfo *out) {
+    if (!out) return;
+    s5_gatt_memset(out, 0u, (uint32_t)sizeof(*out));
+    if (s_api && s_api->net_get_sta_info)
+        (void)s_api->net_get_sta_info(out);
+}
+
+/* Strictly verify standalone SoftAP ap0 (192.168.54.1) is up so Core Wi-Fi STA wlan0
+ * never triggers false "AP Ready" status or premature BLE AP_STATE notifications! */
+static int lab_is_ap_iface_up(const S5NetStatus *nst, const S5NetApInfo *ap) {
+    if (!nst || !nst->enabled || !nst->linux_ready || !nst->wifi_up)
+        return 0;
+    if (!lab_str_eq(nst->if_name, "ap0") || nst->ipv4_be != 0x0136A8C0u)
+        return 0;
+    if (ap && (ap->ap_state == 1u || ap->ap_state == 3u))
+        return 0;
+    return 1;
+}
+
+static void lab_reset_wireless_on_net_down(void) {
+    if (!s_enable_ap && !s_ap_net_held && !s_ble.bt_active && !s_ble.net_held && !s_http)
+        return;
+    lab_http_stop(&s_http);
+    s_enable_ap             = 0;
+    s_ap_net_held           = 0u;
+    s_ap_wait_restart       = 0u;
+    s_ap_fail_notified      = 0u;
+    s_ble_manual            = 0u;
+    s_ble_retries           = 0u;
+    s_ble.bt_active         = 0u;
+    s_ble.net_held          = 0u;
+    s_ble.bt_cb_id          = -1;
+    s_ble.ble_connected     = 0u;
+    s_ble.gatt.connected    = 0u;
+    s_ble.gatt.conn_handle  = 0xFFFFu;
+    s_ble.ap_req_pending    = 0u;
+    s_ble.ap_notified       = 0u;
+    s_ble.wpa2_requested    = 0u;
+    s_ble.ra_step           = 0u;
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+        s_api->ui_invalidate();
+}
+
 static void lab_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx; (void)now_ms;
     if ((!s_enable_lab && !s_enable_ap && !s_ble.bt_active) || s_deinited) return;
@@ -1632,53 +1689,85 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
     if (s_enable_lab)
         lab_ensure_hooks();
 
-    /* Notify BLE peer once standalone ap0 (192.168.54.1) is ready & refresh UI if open */
+    /* Notify BLE peer once standalone ap0 (192.168.54.1) is ready & sync with v4 net stack */
     if (s_api && s_api->net_get_status) {
         S5NetStatus nst;
         int nrc = s_api->net_get_status(&nst);
-        if (nrc == S5_NET_ERR_NO_DAEMON) {
-            /* Plain DEVKIT_BASE auto-fuse tripped: cleanly roll back wireless toggles */
-            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held) {
-                lab_http_stop(&s_http);
-                s_enable_ap       = 0;
-                s_ap_net_held     = 0u;
-                s_ap_wait_restart = 0u;
-                s_ble_manual      = 0u;
-                s_ble.bt_active   = 0u;
-                s_ble.net_held    = 0u;
-                s_ble.ble_connected = 0u;
-                s_ble.ap_notified   = 0u;
-                if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
-                    s_api->ui_invalidate();
-            }
+        if (nrc == S5_NET_ERR_NO_DAEMON || (nrc == 0 && !nst.enabled)) {
+            /* Plain DEVKIT_BASE no_daemon fuse OR v4 s5netd startup/mid-session crash:
+             * cleanly roll back wireless toggles and reclaim HTTPS heap slab. */
+            lab_reset_wireless_on_net_down();
         } else if (nrc == 0) {
-            static uint8_t s_prev_wifi_up = 0xFFu;
-            if (nst.wifi_up != s_prev_wifi_up) {
-                s_prev_wifi_up = nst.wifi_up;
+            S5NetApInfo  ap;
+            S5NetStaInfo sta;
+            lab_get_ap_info(&ap);
+            lab_get_sta_info(&sta);
+
+            static uint8_t s_prev_wifi_up     = 0xFFu;
+            static uint8_t s_prev_ap_state    = 0xFFu;
+            static uint8_t s_prev_linux_ready = 0xFFu;
+            if (nst.wifi_up != s_prev_wifi_up ||
+                ap.ap_state != s_prev_ap_state ||
+                nst.linux_ready != s_prev_linux_ready) {
+                s_prev_wifi_up     = nst.wifi_up;
+                s_prev_ap_state    = ap.ap_state;
+                s_prev_linux_ready = nst.linux_ready;
                 if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                     s_api->ui_invalidate();
             }
-            if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified && nst.wifi_up) {
-                int ap_ready = 1;
-#ifndef S5_HOST_TEST
-                const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-                if (sh->magic == S5_NET_SHM_MAGIC) {
-                    uint8_t ast  = sh->ap_state;
-                    uint8_t asec = sh->ap_sec;
-                    uint8_t abnd = sh->ap_band;
-                    if (s_ap_wait_restart) {
-                        int sec_ok  = s_ap_active_wpa2 ? (asec == 1u) : (asec >= 2u);
-                        int band_ok = (abnd == (s_ap_5g ? 5u : 2u));
-                        if (ast != 2u || (sec_ok && band_ok) ||
-                            (hw != 0u && (hw - s_ap_req_ms) >= 3500u)) {
-                            s_ap_wait_restart = 0u;
-                        }
-                    }
-                    if (s_ap_wait_restart || ast == 1u || ast == 3u) ap_ready = 0;
+
+            if (s_enable_ap && s_ap_wait_restart) {
+                int sec_ok  = s_ap_active_wpa2 ? (ap.ap_sec == 1u) : (ap.ap_sec >= 2u);
+                int band_ok = (ap.ap_band == (s_ap_5g ? 5u : 2u));
+                if ((ap.ap_state == 2u && sec_ok && band_ok) ||
+                    ap.ap_state == 3u ||
+                    (hw != 0u && (hw - s_ap_req_ms) >= 3500u)) {
+                    s_ap_wait_restart = 0u;
                 }
-#endif
-                if (ap_ready)
-                    lab_ble_notify_ap_ready(&s_ble);
+            }
+
+            /* Coexistence: if Core Wi-Fi STA took over wlan0 while AP was active,
+             * cleanly yield SoftAP + free HTTPS heap WITHOUT sending WIFI_MODE_STOP! */
+            if (s_enable_ap && !s_ap_wait_restart &&
+                ap.ap_state == 0u && sta.sta_state != S5_NET_STA_IDLE) {
+                lab_http_stop(&s_http);
+                s_enable_ap        = 0;
+                s_ap_fail_notified = 0u;
+                s_ble.ap_notified  = 0u;
+                if (!s_ble_manual)
+                    (void)lab_ble_set_active(&s_ble, 0, 0u);
+                if (s_ap_net_held && s_api->net_set_enabled) {
+                    s_ap_net_held = 0u;
+                    (void)s_api->net_set_enabled(0);
+                }
+                if (s_api->ui_is_open && s_api->ui_is_open()) {
+                    if (s_api->ui_invalidate) s_api->ui_invalidate();
+                    if (s_api->ui_toast) s_api->ui_toast("lab.toast_ap_yield_sta", 1800u);
+                }
+                lab_state_unlock();
+                return;
+            }
+
+            /* Recover if HTTPS :443 listener failed async LISTEN_ACK before s5netd was ready */
+            if (s_enable_ap && s_http && !s_http->running) {
+                lab_http_stop(&s_http);
+            }
+            int ap_up = lab_is_ap_iface_up(&nst, &ap);
+            if (s_enable_ap && !s_http && ap_up) {
+                s_http = lab_http_start(s_api, &s_gal, &s_lut);
+            }
+
+            if (s_enable_ap && ap.ap_state == 3u && !s_ap_fail_notified) {
+                s_ap_fail_notified = 1u;
+                if (s_api->ui_is_open && s_api->ui_is_open()) {
+                    if (s_api->ui_invalidate) s_api->ui_invalidate();
+                    if (s_api->ui_toast) s_api->ui_toast("lab.toast_ap_failed", 1800u);
+                }
+            }
+
+            if (s_enable_ap && s_ble.ble_connected && !s_ble.ap_notified &&
+                !s_ap_wait_restart && ap_up) {
+                lab_ble_notify_ap_ready(&s_ble);
             }
         }
     }
@@ -1689,25 +1778,60 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
  * Teardown (Hot-Unload deinit + Warm-Reboot dram_sleep)
  * ============================================================================ */
 
+static void lab_stop_ap_internal(int preserve_ble, int send_wifi_stop) {
+    lab_http_stop(&s_http);
+    s_ble.ap_notified  = 0u;
+    s_ap_wait_restart  = 0u;
+    s_ap_fail_notified = 0u;
+    if (send_wifi_stop && s_api && s_api->net_is_enabled && s_api->net_is_enabled() && s_api->net_wifi_ctrl) {
+        S5NetApInfo  ap;
+        S5NetStaInfo sta;
+        lab_get_ap_info(&ap);
+        lab_get_sta_info(&sta);
+        /* Never send WIFI_MODE_STOP if Core Wi-Fi STA currently owns wlan0 */
+        if (!(sta.sta_state != S5_NET_STA_IDLE && ap.ap_state == 0u)) {
+            S5NetWifiCtrlReq req;
+            s5_gatt_memset(&req, 0u, (uint32_t)sizeof(req));
+            req.mode = S5_NET_WIFI_MODE_STOP;
+            (void)s_api->net_wifi_ctrl(&req);
+        }
+    }
+    /* Only tear down BLE if caller did not ask to preserve a pre-existing/manual BLE session */
+    if (!preserve_ble) {
+        s_ble_manual = 0u;
+        (void)lab_ble_set_active(&s_ble, 0, 0u);
+    }
+    if (s_ap_net_held && s_api && s_api->net_set_enabled) {
+        s_ap_net_held = 0u;
+        (void)s_api->net_set_enabled(0);
+    }
+}
+
 static int lab_apply_ap_ex(int enable, int preserve_ble) {
     if (!s_api || !s_api->net_wifi_ctrl) return -1;
     if (enable) {
         int had_ble = s_ble.bt_active ? 1 : 0;
         if (!s_ap_net_held && s_api->net_set_enabled) {
             int nrc = s_api->net_set_enabled(1);
-            if (nrc != S5_NET_OK)
-                return (nrc == S5_NET_ERR_NO_DAEMON) ? S5_NET_ERR_NO_DAEMON : -1;
+            if (nrc != S5_NET_OK) {
+                if (nrc == S5_NET_ERR_NO_DAEMON) return S5_NET_ERR_NO_DAEMON;
+                if (nrc == S5_NET_ERR_BUSY)      return -5;
+                return -1;
+            }
             s_ap_net_held = 1u;
         }
+        S5NetStaInfo sta;
+        lab_get_sta_info(&sta);
         S5NetWifiCtrlReq req;
         s5_gatt_memset(&req, 0u, (uint32_t)sizeof(req));
         req.mode    = S5_NET_WIFI_MODE_AP;
         req.channel = s_ap_5g ? 36u : 6u;
         uint8_t want_wpa2 = (s_ble.wpa2_requested || lab_ble_is_apple_name(s_ble.paired_phone)) ? 1u : 0u;
         if (want_wpa2) req.flags |= S5_NET_WIFI_F_WPA2_ONLY;
-        s_ap_wait_restart = s_enable_ap ? 1u : 0u;
-        s_ap_req_ms       = lab_now_ms();
-        s_ap_active_wpa2  = want_wpa2;
+        s_ap_wait_restart  = (s_enable_ap || sta.sta_state != S5_NET_STA_IDLE) ? 1u : 0u;
+        s_ap_fail_notified = 0u;
+        s_ap_req_ms        = lab_now_ms();
+        s_ap_active_wpa2   = want_wpa2;
         req.ipv4_be = 0x0136A8C0u; /* 192.168.54.1 */
         lab_copy_str(req.ssid, sizeof(req.ssid), s_ble.wifi_ssid, 15u);
         lab_copy_str(req.psk,  sizeof(req.psk),  s_ble.wifi_psk, 11u);
@@ -1715,13 +1839,14 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
         s_ble.ap_notified = 0u;
         int wrc = s_api->net_wifi_ctrl(&req);
         if (wrc != S5_NET_OK) {
-            (void)lab_apply_ap_ex(0, had_ble || s_ble_manual);
+            /* Roll back without sending WIFI_MODE_STOP since MODE_AP was never accepted */
+            lab_stop_ap_internal(had_ble || s_ble_manual, 0);
             return (wrc == S5_NET_ERR_BUSY) ? -4 : -2;
         }
         if (!s_http) {
             s_http = lab_http_start(s_api, &s_gal, &s_lut);
             if (!s_http) {
-                (void)lab_apply_ap_ex(0, had_ble || s_ble_manual);
+                lab_stop_ap_internal(had_ble || s_ble_manual, 1);
                 return -3;
             }
         }
@@ -1731,23 +1856,7 @@ static int lab_apply_ap_ex(int enable, int preserve_ble) {
         }
         return 0;
     } else {
-        lab_http_stop(&s_http);
-        s_ble.ap_notified = 0u;
-        if (s_api->net_is_enabled && s_api->net_is_enabled()) {
-            S5NetWifiCtrlReq req;
-            s5_gatt_memset(&req, 0u, (uint32_t)sizeof(req));
-            req.mode = S5_NET_WIFI_MODE_STOP;
-            (void)s_api->net_wifi_ctrl(&req);
-        }
-        /* Only tear down BLE if caller did not ask to preserve a pre-existing/manual BLE session */
-        if (!preserve_ble) {
-            s_ble_manual = 0u;
-            (void)lab_ble_set_active(&s_ble, 0, 0u);
-        }
-        if (s_ap_net_held && s_api->net_set_enabled) {
-            s_ap_net_held = 0u;
-            (void)s_api->net_set_enabled(0);
-        }
+        lab_stop_ap_internal(preserve_ble, 1);
         return 0;
     }
 }
@@ -1928,9 +2037,11 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
             if (rc == S5_NET_ERR_NO_DAEMON) {
                 lab_show_need_net_dialog();
             } else if (rc != 0) {
-                s_api->ui_toast((rc == S5_NET_ERR_BUSY)
-                    ? "lab.toast_off_stock_wfbt"
-                    : "lab.toast_ble_fail_net", 1800u);
+                int net_closing = (rc == S5_NET_ERR_BUSY &&
+                                   (!s_api->net_is_enabled || !s_api->net_is_enabled()));
+                s_api->ui_toast(net_closing ? "lab.toast_net_closing"
+                    : (rc == S5_NET_ERR_BUSY ? "lab.toast_off_stock_wfbt" : "lab.toast_ble_fail_net"),
+                    1800u);
             } else if (pair_mode) {
                 s_api->ui_toast("lab.toast_ble_pair_on", 1800u);
             } else {
@@ -1950,13 +2061,15 @@ static void lab_set_ble(void *ctx, int32_t new_val) {
 static void lab_set_ap(void *ctx, int32_t new_val) {
     (void)ctx;
     int want = new_val ? 1 : 0;
-    int rc = lab_apply_ap(want);
+    int rc = want ? lab_apply_ap(1) : lab_apply_ap_ex(0, s_ble_manual);
     if (want && rc != 0) {
         s_enable_ap = 0;
         if (s_api && s_api->ui_is_open && s_api->ui_is_open()) {
             s_api->ui_invalidate();
             if (rc == S5_NET_ERR_NO_DAEMON)
                 lab_show_need_net_dialog();
+            else if (rc == -5)
+                s_api->ui_toast("lab.toast_net_closing", 1800u);
             else
                 s_api->ui_toast((rc == -4)
                     ? "lab.toast_off_stock_wfbt"
@@ -2036,20 +2149,16 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
     if (s_enable_ap) {
         S5NetStatus nst;
         int got_net = (s_api && s_api->net_get_status && s_api->net_get_status(&nst) == 0);
-        uint8_t ab = 0u, ac = 0u, asec = 0u, ast = 0u;
-#ifndef S5_HOST_TEST
-        const volatile S5NetShmHdr *sh = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-        if (sh->magic == S5_NET_SHM_MAGIC) {
-            ab   = sh->ap_band;
-            ac   = sh->ap_channel;
-            asec = sh->ap_sec;
-            ast  = sh->ap_state;
-        }
-#endif
+        S5NetApInfo ap;
+        lab_get_ap_info(&ap);
+        uint8_t ab   = ap.ap_band;
+        uint8_t ac   = ap.ap_channel;
+        uint8_t asec = ap.ap_sec;
+        uint8_t ast  = ap.ap_state;
         if (got_net && !nst.linux_ready) {
             if (p) lab_append_str(buf, &p, cap, " | ");
             lab_append_str(buf, &p, cap, S5_API_TR(s_api, "lab.st_wait_net"));
-        } else if (got_net && nst.wifi_up) {
+        } else if (got_net && lab_is_ap_iface_up(&nst, &ap)) {
             if (p) lab_append_str(buf, &p, cap, " | ");
             if (ab == 5u || ab == 2u) {
                 lab_append_str(buf, &p, cap, (ab == 5u) ? "5G ch" : "2.4G ch");
@@ -2140,6 +2249,8 @@ static void lab_do_clear_pair(void) {
         s_api->ui_invalidate();
         if (rc == 0)
             s_api->ui_toast("lab.toast_clr_ble_on", 1800u);
+        else if (rc == S5_NET_ERR_BUSY && (!s_api->net_is_enabled || !s_api->net_is_enabled()))
+            s_api->ui_toast("lab.toast_net_closing", 1800u);
         else
             s_api->ui_toast((rc == S5_NET_ERR_BUSY)
                 ? "lab.toast_clr_busy"
@@ -2198,9 +2309,10 @@ static int lab_on_register(const S5PluginCtx *ctx) {
     s_next_usb_out   = 0;
     s_enable_ap       = 0;
     s_ap_net_held     = 0u;
-    s_ap_active_wpa2  = 0u;
-    s_ap_wait_restart = 0u;
-    s_ap_req_ms       = 0u;
+    s_ap_active_wpa2   = 0u;
+    s_ap_wait_restart  = 0u;
+    s_ap_fail_notified = 0u;
+    s_ap_req_ms        = 0u;
     s_ble_manual      = 0u;
     s_hb_last_ms     = 0u;
     s_ptp_last_ms    = 0u;

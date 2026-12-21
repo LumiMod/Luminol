@@ -377,6 +377,16 @@ int s5_wifi_ui_get_auto_connect(void) {
 
 /* ========================= NET BRIDGE & STA ACTIONS ========================= */
 
+static int wifi_is_ap_active(void) {
+    S5NetApInfo ai;
+    if (s5_net_get_ap_info(&ai) == S5_NET_OK && (ai.ap_state == 1u || ai.ap_state == 2u))
+        return 1;
+    S5NetStatus st;
+    if (s5_net_get_status(&st) == S5_NET_OK && st.wifi_up && w_streq(st.if_name, "ap0"))
+        return 1;
+    return 0;
+}
+
 static int wifi_ensure_net_held(int interactive) {
     if (!s_wctx) return S5_NET_ERR_INVAL;
     if (__sync_lock_test_and_set(&s_wctx->net_held, 1u) != 0u)
@@ -388,6 +398,8 @@ static int wifi_ensure_net_held(int interactive) {
         if (interactive) {
             if (rc == S5_NET_ERR_NO_DAEMON)
                 s5_ui_toast("CORE.net.need_base", 2200u);
+            else if (rc == S5_NET_ERR_BUSY)
+                s5_ui_toast("CORE.net.net_busy", 1800u);
             else
                 s5_ui_toast("CORE.net.err_fail", 1600u);
         }
@@ -500,7 +512,7 @@ static void wifi_stop_sta(void) {
     s_wctx->auto_scan_connecting = 0u;
     s_wctx->pending_op           = WIFI_PEND_NONE;
     s_wctx->last_sta_state       = S5_NET_STA_IDLE;
-    if (s_wctx->net_held && s5_net_is_enabled()) {
+    if (s_wctx->net_held && s5_net_is_enabled() && !wifi_is_ap_active()) {
         S5NetWifiCtrlReq req;
         w_zero(&req, (uint32_t)sizeof(req));
         req.mode = S5_NET_WIFI_MODE_STOP;
@@ -560,7 +572,10 @@ static void on_wifi_scan_res(void *ctx, const S5NetWifiScanResult *res) {
             s_wctx->deferred_release = 1u;
         }
         if (!was_auto) {
-            s5_ui_toast(res->status == 1u ? "CORE.net.busy" : "CORE.net.err_fail", 1800u);
+            const char *tkey = "CORE.net.err_fail";
+            if (res->status == 1u)
+                tkey = wifi_is_ap_active() ? "CORE.net.ap_busy" : "CORE.net.busy";
+            s5_ui_toast(tkey, 1800u);
         }
         w_invalidate_if_open();
         return;
@@ -965,7 +980,9 @@ static void ui_fmt_wifi_status(void *ctx, char *buf, uint32_t cap) {
         return;
     }
     if (!s_wctx || (!s_wctx->wifi_en && !s_wctx->sta_want && !s_wctx->scan_active)) {
-        if (st.wifi_up && st.ipv4_be != 0u) {
+        if (wifi_is_ap_active()) {
+            w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.st_ap", lang));
+        } else if (st.wifi_up && st.ipv4_be != 0u) {
             w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.st_ext", lang));
             if (st.if_name[0]) {
                 w_append_str(buf, &pos, cap, " (");
@@ -1438,6 +1455,7 @@ void s5_wifi_ui_register_ui(void) {
 static void wifi_boot_auto_job(void *ctx) {
     (void)ctx;
     if (!s_wctx || !s_wctx->inited || s_wifi_shutting_down) return;
+    if (wifi_is_ap_active()) return;
     if (s_wctx->auto_connect && !s_wctx->sta_want && s5_wifi_ui_saved_count() > 0u)
         wifi_begin_scan(1, 0);
 }
@@ -1529,6 +1547,21 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
         w->bench_en             = 0u;
         w->bench_lid            = -1;
         bench_reset_conn();
+        w_invalidate_if_open();
+        s5_trylock_release(&s_wifi_tick_lock);
+        return;
+    }
+
+    /* 1c. Yield STA cleanly if a plugin SoftAP (e.g. lumixlab ap0) took over Wi-Fi */
+    if ((w->wifi_en || w->sta_want || w->scan_active) && wifi_is_ap_active()) {
+        w->wifi_en              = 0u;
+        w->sta_want             = 0u;
+        w->scan_active          = 0u;
+        w->scan_elapsed_ms      = 0u;
+        w->auto_scan_connecting = 0u;
+        w->pending_op           = WIFI_PEND_NONE;
+        w->last_sta_state       = S5_NET_STA_IDLE;
+        wifi_release_net_if_unused();
         w_invalidate_if_open();
         s5_trylock_release(&s_wifi_tick_lock);
         return;

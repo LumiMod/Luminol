@@ -5226,6 +5226,33 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
     assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
 
+    /* Verify s5_net_get_ap_info() + Core Wi-Fi STA yields cleanly when lumixlab SoftAP owns ap0 */
+    assert(s5_wifi_ui_set_enabled(1) == S5_NET_OK);
+    assert(s5_net_set_enabled(1) == S5_NET_OK); /* Simulate lumixlab holding second s5_net refcount */
+    hdr->linux_ready = 1u;
+    hdr->ap_band     = 5u;
+    hdr->ap_channel  = 36u;
+    hdr->ap_bw_mhz   = 80u;
+    hdr->ap_sec      = 2u;
+    hdr->ap_state    = 2u;
+    hdr->ap_err      = 0;
+    hdr->wifi_up     = 1u;
+    hdr->ipv4_be     = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    S5NetApInfo api;
+    assert(s5_net_get_ap_info(&api) == S5_NET_OK);
+    assert(api.ap_state == 2u && api.ap_band == 5u && api.ap_channel == 36u &&
+           api.ap_bw_mhz == 80u && api.ap_sec == 2u && api.ap_err == 0);
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
+    /* Tick Core Wi-Fi UI: MUST yield STA (wifi_en=0), release Core's refcount, and NOT send MODE_STOP! */
+    s5_wifi_ui_on_poll_tick(50u);
+    assert(s5_wifi_ui_is_enabled() == 0);
+    assert(s5_net_is_enabled() == 1); /* lumixlab's refcount keeps s5_net alive */
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 0);
+    /* Releasing lumixlab's refcount must now drop s5_net cleanly to 0-overhead */
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(s5_net_is_enabled() == 0);
+
     s5_ui_shutdown();
     s5_net_shutdown();
 }

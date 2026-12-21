@@ -105,6 +105,7 @@ typedef struct {
     uint8_t          dma_inflight;    /* 1 while CPU3 s5netd is transmitting dma_active_idx */
     uint8_t          dma_active_idx;  /* 0 or 1: buffer currently owned by CPU3 DMA */
     uint8_t          dma_fill_done[2];/* 1 once dma_buf[b] is ready to submit */
+    uint8_t          auth_issued;     /* 1 after first /auth re-seeded token with Linux entropy */
 
     char             auth_token[20];  /* Per-boot 16-char random hex AuthToken */
 
@@ -992,6 +993,17 @@ static void lht_strip_lut_ext(char *fname, uint32_t *io_len) {
     *io_len = flen;
 }
 
+static void lht_gen_auth_token(LabHttpServer *h, uint32_t salt) {
+    static const char k_hex[] = "0123456789ABCDEF";
+    uint8_t tb[8];
+    ltls_rand_bytes(tb, sizeof(tb), salt);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        h->auth_token[i * 2u + 0u] = k_hex[(tb[i] >> 4) & 0xFu];
+        h->auth_token[i * 2u + 1u] = k_hex[tb[i] & 0xFu];
+    }
+    h->auth_token[16] = '\0';
+}
+
 static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
                              const char *path, uint32_t plen,
                              const uint8_t *body, uint32_t blen,
@@ -1001,6 +1013,11 @@ static void lht_dispatch_req(LabHttpServer *h, uint32_t idx,
     h->last_activity_ms = lht_now_ms();
 
     if (lht_streq(path, plen, "/auth")) {
+        /* Refresh AuthToken once on first /auth (after CPU3 s5netd populated /dev/urandom entropy) */
+        if (!h->auth_issued) {
+            h->auth_issued = 1u;
+            lht_gen_auth_token(h, h->rng_salt ^ lht_now_ms() ^ 0xA770E411u);
+        }
         lht_log_kv(h, "[H] ", idx, h->req_count, "/auth");
         uint8_t tmp[128];
         uint32_t p = 0u;
@@ -1383,7 +1400,14 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
     if (!h->running) return;
 
     int idx = lht_find_slot(h, conn_id);
-    if (idx < 0) return;
+    if (idx < 0) {
+        /* Handle async LISTEN_ACK failure or s5netd crash on listener slot */
+        if (ev_type == S5_NET_EV_CLOSED && h->listener_id >= 0 && conn_id == h->listener_id) {
+            h->listener_id = -1;
+            h->running     = 0u;
+        }
+        return;
+    }
 
     if (ev_type == S5_NET_EV_CLOSED) {
         lht_close_slot(h, (uint32_t)idx, 0);
@@ -1449,16 +1473,7 @@ static LabHttpServer *lab_http_start(const S5CoreApi *api, LabGalState *gal, Lab
     /* Seed TLS/token DRBG with per-body eep_adj + SHM /dev/urandom entropy */
     ltls_rng_mix((const void *)(uintptr_t)0x062E0000u, 128u);
 #endif
-    {
-        static const char k_hex[] = "0123456789ABCDEF";
-        uint8_t tb[8];
-        ltls_rand_bytes(tb, sizeof(tb), h->rng_salt ^ 0xA770E411u);
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            h->auth_token[i * 2u + 0u] = k_hex[(tb[i] >> 4) & 0xFu];
-            h->auth_token[i * 2u + 1u] = k_hex[tb[i] & 0xFu];
-        }
-        h->auth_token[16] = '\0';
-    }
+    lht_gen_auth_token(h, h->rng_salt ^ 0xA770E411u);
 
     int32_t lid = api->net_tcp_listen(LAB_HTTP_PORT, lht_on_accept, lht_on_event, h);
     if (lid < 0) {
@@ -1506,6 +1521,10 @@ static void lab_http_stop_ex(LabHttpServer **ph, int allow_wait) {
         h->lut_rx_active = 0u;
         h->lut_rx_slot   = -1;
     }
+    /* If s5_net already went down (e.g. s5netd crash), CPU3 is no longer reading dma_buf[];
+     * skip the 1.5s fence loop so we reclaim the ~3.4 MiB heap slab immediately. */
+    if (h->dma_inflight && h->api && (!h->api->net_is_enabled || !h->api->net_is_enabled()))
+        h->dma_inflight = 0u;
     /* Fence any in-flight CPU3 SEND_PHYS DMA before freeing dma_buf[] (up to 1.5s for slow 2.4G). */
     if (h->dma_inflight && h->api && h->api->net_poll) {
         for (uint32_t w = 0u; w < 300u && h->dma_inflight; ++w) {
