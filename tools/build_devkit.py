@@ -417,7 +417,7 @@ def main() -> None:
     )
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-        "shutoff", "burst", "sdfix",
+        "shutoff", "qsleep", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
@@ -696,6 +696,7 @@ def main() -> None:
             "# menu_bg.s5p\n"
             "# flash.s5p\n"
             "# shutoff.s5p\n"
+            "# qsleep.s5p  # One-press DISP quick sleep (dram_sleep / standby, half-shutter wake)\n"
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
@@ -871,7 +872,7 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-            "shutoff", "burst", "sdfix",
+            "shutoff", "qsleep", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
