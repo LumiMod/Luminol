@@ -5083,6 +5083,26 @@ static void test_lab_gps_geotagging(void) {
     char tiny[6];
     lab_gps_fmt_status(&g, 0u, 0, tiny, sizeof(tiny));
     assert(tiny[5] == '\0');
+
+    /* Localized status formatter (lab_gps_fmt_status_tr): NULL state, OFF, waiting link/fix, NULL fallbacks */
+    lab_gps_fmt_status_tr(NULL, 0u, 0, "未开启", "等待手机定位...", "已开(等待BLE/USB)", fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "未开启") == 0);
+    lab_gps_fmt_status_tr(NULL, 0u, 0, NULL, NULL, NULL, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "Off") == 0);
+
+    LabGpsState g2;
+    lab_gps_init(&g2);
+    lab_gps_fmt_status_tr(&g2, 0u, 0, "Off", "Waiting...", "Connect BLE/USB", fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "Off") == 0);
+    g2.enabled = 1u;
+    lab_gps_fmt_status_tr(&g2, 0u, 0, "未开启", "等待手机定位...", "已开(等待BLE/USB)", fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "已开(等待BLE/USB)") == 0);
+    lab_gps_fmt_status_tr(&g2, 0u, 1, "未开启", "等待手机定位...", "已开(等待BLE/USB)", fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "等待手机定位...") == 0);
+    lab_gps_fmt_status_tr(&g2, 0u, 0, NULL, NULL, NULL, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "On (BLE/USB)") == 0);
+    lab_gps_fmt_status_tr(&g2, 0u, 1, NULL, NULL, NULL, fbuf, sizeof(fbuf));
+    assert(strcmp(fbuf, "Waiting for GPS...") == 0);
 }
 
 static void test_lab_clk_sync(void) {

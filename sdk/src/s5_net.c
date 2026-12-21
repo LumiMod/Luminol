@@ -61,11 +61,13 @@ typedef struct {
     uint8_t       bt_async_pending; /* 1 when BT_CTRL(1) awaits async MT6630 stage 2 */
     uint8_t       bt_async_flags;
     uint8_t       stale_obs_active; /* Non-blocking stale linux_ready observer */
-    uint8_t       pad0[2];
+    uint8_t       mt6630_sync_waiters; /* In-flight synchronous net_mt6630_hw_power_on() callers */
+    uint8_t       pad0;
     uint32_t      mt6630_pwr_ts_ms;
     uint32_t      stale_ticks_snap;
     uint32_t      stale_ticks_ms;
     volatile uint32_t poll_busy;
+    S5TaskMutex   en_lock;  /* Serializes s5_net_set_enabled() across uiTSK & key task */
     S5TaskMutex   tx_lock;
     S5TaskMutex   pwr_lock; /* Serializes async net_mt6630_poll_async vs sync power/BT toggles */
     uint64_t      zc_rx_retained_mask;
@@ -179,37 +181,62 @@ static void net_icc_kick(uint32_t op) {
 #define S5_MMIO_SDIO_DRV_B48     0x7C30AB48u
 
 static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint16_t len);
+static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len);
 
-static void net_mt6630_finish_async_bt_locked(void) {
-    if (!s_net.bt_async_pending) return;
-    s_net.bt_async_pending = 0u;
+/* Push BT_CTRL(1) strictly OUTSIDE pwr_lock so net_icc_kick() (up to 50 ms) never stalls pwr_lock.
+ * If TX ring is temporarily full, re-arm bt_async_pending so net_mt6630_poll_async() retries. */
+static void net_mt6630_flush_async_bt(uint8_t bt_flags) {
     S5BtCtrlReq req;
     req.enable   = 1u;
-    req.flags    = s_net.bt_async_flags;
+    req.flags    = bt_flags;
     req.reserved = 0u;
-    if (net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req)) == S5_NET_OK)
+    if (net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req)) == S5_NET_OK) {
         s_net.bt_status.enabled = 1u;
+    } else {
+        s5_mutex_lock(&s_net.pwr_lock);
+        if (s_net.enabled && s_net.bt_refcnt > 0u && s_net.mt6630_hw_on) {
+            s_net.bt_async_pending = 1u;
+            s_net.bt_async_flags   = bt_flags;
+        }
+        s5_mutex_unlock(&s_net.pwr_lock);
+    }
 }
 
-static void net_mt6630_hw_power_on(void) {
+static int net_mt6630_hw_power_on(void) {
+    int     send_bt  = 0;
+    uint8_t bt_flags = 0u;
 #ifdef S5_HOST_TEST
     s5_mutex_lock(&s_net.pwr_lock);
     if (!s_net.mt6630_hw_on) {
         s_net.mt6630_hw_on     = 1u;
         s_net.mt6630_pwr_stage = 0u;
-        net_mt6630_finish_async_bt_locked();
+    }
+    if (s_net.bt_async_pending) {
+        send_bt  = 1;
+        bt_flags = s_net.bt_async_flags;
+        s_net.bt_async_pending = 0u;
     }
     s5_mutex_unlock(&s_net.pwr_lock);
+    if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+    return S5_NET_OK;
 #else
     s5_mutex_lock(&s_net.pwr_lock);
     if (s_net.mt6630_hw_on) {
+        if (s_net.bt_async_pending) {
+            send_bt  = 1;
+            bt_flags = s_net.bt_async_flags;
+            s_net.bt_async_pending = 0u;
+        }
         s5_mutex_unlock(&s_net.pwr_lock);
-        return;
+        if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+        return S5_NET_OK;
     }
+    if (s_net.mt6630_sync_waiters < 255u) s_net.mt6630_sync_waiters++;
     if (s_net.mt6630_pwr_stage == 0u) {
         if (*(volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u) {
+            if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
             s5_mutex_unlock(&s_net.pwr_lock);
-            return;
+            return S5_NET_ERR_BUSY;
         }
         (void)s5_fw_pmic_gpio_set(0x00010000u, 1u);
         (void)s5_fw_wlan_pwr_rail(1u);
@@ -221,9 +248,21 @@ static void net_mt6630_hw_power_on(void) {
         s5_mutex_unlock(&s_net.pwr_lock);
         (void)s5_fw_rtos_dly_tsk(50u);
         s5_mutex_lock(&s_net.pwr_lock);
-        if (s_net.mt6630_hw_on || s_net.mt6630_pwr_stage == 0u) {
+        if (s_net.mt6630_hw_on) {
+            if (s_net.bt_async_pending) {
+                send_bt  = 1;
+                bt_flags = s_net.bt_async_flags;
+                s_net.bt_async_pending = 0u;
+            }
+            if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
             s5_mutex_unlock(&s_net.pwr_lock);
-            return;
+            if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+            return S5_NET_OK;
+        }
+        if (s_net.mt6630_pwr_stage == 0u) {
+            if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
+            s5_mutex_unlock(&s_net.pwr_lock);
+            return S5_NET_ERR_BUSY;
         }
         if (s_net.mt6630_pwr_stage == 1u) {
             (void)s5_fw_pmic_gpio_set(0x00010000u, 0u);
@@ -235,9 +274,21 @@ static void net_mt6630_hw_power_on(void) {
         s5_mutex_unlock(&s_net.pwr_lock);
         (void)s5_fw_rtos_dly_tsk(155u);
         s5_mutex_lock(&s_net.pwr_lock);
-        if (s_net.mt6630_hw_on || s_net.mt6630_pwr_stage != 2u) {
+        if (s_net.mt6630_hw_on) {
+            if (s_net.bt_async_pending) {
+                send_bt  = 1;
+                bt_flags = s_net.bt_async_flags;
+                s_net.bt_async_pending = 0u;
+            }
+            if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
             s5_mutex_unlock(&s_net.pwr_lock);
-            return;
+            if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+            return S5_NET_OK;
+        }
+        if (s_net.mt6630_pwr_stage != 2u) {
+            if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
+            s5_mutex_unlock(&s_net.pwr_lock);
+            return S5_NET_ERR_BUSY;
         }
         *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_PAD_CTRL &= ~0x7Fu;
         *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
@@ -245,59 +296,100 @@ static void net_mt6630_hw_power_on(void) {
         s_net.mt6630_hw_on     = 1u;
         s_net.mt6630_pwr_stage = 0u;
         S5_LOG("[net] MT6630 HW power ON\n");
-        net_mt6630_finish_async_bt_locked();
+        if (s_net.bt_async_pending) {
+            send_bt  = 1;
+            bt_flags = s_net.bt_async_flags;
+            s_net.bt_async_pending = 0u;
+        }
     }
+    int ok = s_net.mt6630_hw_on ? S5_NET_OK : S5_NET_ERR_BUSY;
+    if (s_net.mt6630_sync_waiters > 0u) s_net.mt6630_sync_waiters--;
     s5_mutex_unlock(&s_net.pwr_lock);
+    if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+    return ok;
 #endif
 }
 
 static void net_mt6630_poll_async(void) {
 #ifndef S5_HOST_TEST
-    if (s_net.mt6630_pwr_stage == 0u) return;
+    if (s_net.mt6630_pwr_stage == 0u && !s_net.bt_async_pending) return;
     /* Strictly non-blocking trylock so uiTSK never stalls behind a key-task toggle */
     if (!s5_mutex_trylock_bounded(&s_net.pwr_lock, 0u)) return;
-    if (s_net.mt6630_pwr_stage == 0u || s_net.mt6630_hw_on) {
+    int     send_bt    = 0;
+    int     abort_busy = 0;
+    uint8_t bt_flags   = 0u;
+    if (s_net.mt6630_hw_on) {
+        /* Retry path if a previous net_tx_push(BT_CTRL) returned S5_NET_ERR_FULL */
+        if (s_net.bt_async_pending) {
+            send_bt  = 1;
+            bt_flags = s_net.bt_async_flags;
+            s_net.bt_async_pending = 0u;
+        }
+        s5_mutex_unlock(&s_net.pwr_lock);
+        if (send_bt) net_mt6630_flush_async_bt(bt_flags);
+        return;
+    }
+    if (s_net.mt6630_pwr_stage == 0u) {
         s5_mutex_unlock(&s_net.pwr_lock);
         return;
     }
     if (*(volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u) {
-        s_net.mt6630_pwr_stage  = 0u;
-        s_net.bt_async_pending  = 0u;
-        s_net.bt_status.enabled = 0u;
-        s_net.bt_status.last_err = S5_BT_ERR_BUSY;
+        abort_busy = (s_net.bt_async_pending || s_net.bt_refcnt > 0u) ? 1 : 0;
+        s_net.mt6630_pwr_stage      = 0u;
+        s_net.bt_async_pending      = 0u;
+        s_net.bt_refcnt             = 0u;
+        s_net.bt_status.enabled     = 0u;
+        s_net.bt_status.ready       = 0u;
+        s_net.bt_status.advertising = 0u;
+        s_net.bt_status.scanning    = 0u;
+        s_net.bt_status.last_err    = S5_BT_ERR_BUSY;
         s5_mutex_unlock(&s_net.pwr_lock);
+        if (abort_busy)
+            bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
         return;
     }
     uint32_t now_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-    if (s_net.mt6630_pwr_stage == 1u) {
-        if (now_ms == 0u || (int32_t)(now_ms - s_net.mt6630_pwr_ts_ms) >= 50) {
-            (void)s5_fw_pmic_gpio_set(0x00010000u, 0u);
-            s_net.mt6630_pwr_stage = 2u;
+    if (now_ms != 0u) {
+        if (s_net.mt6630_pwr_ts_ms == 0u) {
             s_net.mt6630_pwr_ts_ms = now_ms;
-        }
-    } else if (s_net.mt6630_pwr_stage == 2u) {
-        if (now_ms == 0u || (int32_t)(now_ms - s_net.mt6630_pwr_ts_ms) >= 155) {
-            *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_PAD_CTRL &= ~0x7Fu;
-            *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
-            *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B44   = 0x00130700u;
-            s_net.mt6630_hw_on     = 1u;
-            s_net.mt6630_pwr_stage = 0u;
-            S5_LOG("[net] MT6630 HW power ON\n");
-            net_mt6630_finish_async_bt_locked();
+        } else if (s_net.mt6630_pwr_stage == 1u) {
+            if ((int32_t)(now_ms - s_net.mt6630_pwr_ts_ms) >= 50) {
+                (void)s5_fw_pmic_gpio_set(0x00010000u, 0u);
+                s_net.mt6630_pwr_stage = 2u;
+                s_net.mt6630_pwr_ts_ms = now_ms;
+            }
+        } else if (s_net.mt6630_pwr_stage == 2u) {
+            if ((int32_t)(now_ms - s_net.mt6630_pwr_ts_ms) >= 155) {
+                *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_PAD_CTRL &= ~0x7Fu;
+                *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
+                *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B44   = 0x00130700u;
+                s_net.mt6630_hw_on     = 1u;
+                s_net.mt6630_pwr_stage = 0u;
+                S5_LOG("[net] MT6630 HW power ON\n");
+                if (s_net.bt_async_pending) {
+                    send_bt  = 1;
+                    bt_flags = s_net.bt_async_flags;
+                    s_net.bt_async_pending = 0u;
+                }
+            }
         }
     }
     s5_mutex_unlock(&s_net.pwr_lock);
+    if (send_bt) net_mt6630_flush_async_bt(bt_flags);
 #endif
 }
 
 static void net_mt6630_hw_power_off_locked(void) {
-    int had_pwr = (s_net.mt6630_hw_on != 0u || s_net.mt6630_pwr_stage != 0u) ? 1 : 0;
+    uint8_t prev_stage = s_net.mt6630_pwr_stage;
+    int had_pwr = (s_net.mt6630_hw_on != 0u || prev_stage != 0u) ? 1 : 0;
     s_net.mt6630_hw_on     = 0u;
     s_net.mt6630_pwr_stage = 0u;
     s_net.bt_async_pending = 0u;
     if (!had_pwr) return;
 #ifndef S5_HOST_TEST
     if (*(volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK == 0u) {
+        if (prev_stage == 1u)
+            (void)s5_fw_pmic_gpio_set(0x00010000u, 0u);
         (void)s5_fw_wlan_pwr_rail(0u);
         S5_LOG("[net] MT6630 HW power OFF\n");
     }
@@ -444,18 +536,24 @@ int s5_net_set_enabled(int enable) {
     int want = enable ? 1 : 0;
     int async_mode = (enable == S5_NET_ENABLE_ASYNC) ? 1 : 0;
     (void)async_mode;
+    if (async_mode) {
+        if (!s5_mutex_trylock_bounded(&s_net.en_lock, 0u)) return S5_NET_ERR_BUSY;
+    } else {
+        s5_mutex_lock(&s_net.en_lock);
+    }
     if (want) {
         if (s_net.enable_refcnt < 255u) s_net.enable_refcnt++;
-        if (s_net.enabled) return S5_NET_OK;
+        if (s_net.enabled) { s5_mutex_unlock(&s_net.en_lock); return S5_NET_OK; }
     } else {
         if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
-        if (s_net.enable_refcnt > 0u) return S5_NET_OK;
-        if (!s_net.enabled) return S5_NET_OK;
+        if (s_net.enable_refcnt > 0u) { s5_mutex_unlock(&s_net.en_lock); return S5_NET_OK; }
+        if (!s_net.enabled) { s5_mutex_unlock(&s_net.en_lock); return S5_NET_OK; }
     }
 
     volatile uint8_t *shm = net_shm_base();
     if (!shm) {
         if (want && s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+        s5_mutex_unlock(&s_net.en_lock);
         return S5_NET_ERR_IO;
     }
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
@@ -467,6 +565,7 @@ int s5_net_set_enabled(int enable) {
             net_dmb();
             if (!has_marker && hdr->linux_ready == 0u) {
                 if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                s5_mutex_unlock(&s_net.en_lock);
                 return S5_NET_ERR_NO_DAEMON;
             }
             s_net.no_daemon = 0u;
@@ -487,24 +586,28 @@ int s5_net_set_enabled(int enable) {
                 /* Strictly non-blocking (0 dly_tsk): observe frozen linux_ticks across >=80 ms */
                 uint32_t now_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
                 if (stale_sleep_candidate) {
-                    if (s_net.stale_obs_active && s_net.stale_ticks_snap == ticks0 &&
-                        (now_ms == 0u || (int32_t)(now_ms - s_net.stale_ticks_ms) >= 80)) {
+                    if (now_ms != 0u && s_net.stale_obs_active && s_net.stale_ticks_snap == ticks0 &&
+                        s_net.stale_ticks_ms != 0u &&
+                        (int32_t)(now_ms - s_net.stale_ticks_ms) >= 80) {
                         s_net.stale_obs_active = 0u;
                         S5_LOG("[net] recovering stale linux_ready after sleep\n");
                         hdr->linux_ready = 0u;
                         net_dmb();
                     } else {
-                        if (!s_net.stale_obs_active || s_net.stale_ticks_snap != ticks0) {
+                        if (!s_net.stale_obs_active || s_net.stale_ticks_snap != ticks0 ||
+                            s_net.stale_ticks_ms == 0u) {
                             s_net.stale_obs_active = 1u;
                             s_net.stale_ticks_snap = ticks0;
                             s_net.stale_ticks_ms   = now_ms;
                         }
                         if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                        s5_mutex_unlock(&s_net.en_lock);
                         return S5_NET_ERR_BUSY;
                     }
                 } else {
                     s_net.stale_obs_active = 0u;
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                    s5_mutex_unlock(&s_net.en_lock);
                     return S5_NET_ERR_BUSY;
                 }
             } else {
@@ -528,6 +631,7 @@ int s5_net_set_enabled(int enable) {
                     } else {
                         if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                         S5_LOG("[net] enable busy: CPU3 still tearing down\n");
+                        s5_mutex_unlock(&s_net.en_lock);
                         return S5_NET_ERR_BUSY;
                     }
                 }
@@ -594,6 +698,7 @@ int s5_net_set_enabled(int enable) {
                     if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                     s_net.no_daemon = 1u;
                     S5_LOG("[net] REFUSED: CPU3 s5netd absent (requires DEVKIT_NET base)\n");
+                    s5_mutex_unlock(&s_net.en_lock);
                     return S5_NET_ERR_NO_DAEMON;
                 }
             }
@@ -665,8 +770,16 @@ int s5_net_set_enabled(int enable) {
         if (hdr->linux_ready == 0u) {
             net_mt6630_hw_power_off();
         } else {
-            /* Keep mt6630_hw_on intact so a subsequent re-enable knows rail is still powered */
-            S5_LOG("[net] skip MT6630 power-off (CPU3 busy)\n");
+            /* If MT6630 was only mid-async-ramp (mt6630_hw_on==0), neither BT_CTRL(1) nor
+             * WIFI_CTRL(AP) was pushed to CPU3 yet, so cancelling the ramp is safe; otherwise
+             * keep mt6630_hw_on intact so CPU3 teardown never hangs in SDIO/WMT D-state. */
+            s5_mutex_lock(&s_net.pwr_lock);
+            if (!s_net.mt6630_hw_on && s_net.mt6630_pwr_stage != 0u && s_net.mt6630_sync_waiters == 0u) {
+                net_mt6630_hw_power_off_locked();
+            } else {
+                S5_LOG("[net] skip MT6630 power-off (CPU3 busy)\n");
+            }
+            s5_mutex_unlock(&s_net.pwr_lock);
         }
 #else
         net_mt6630_hw_power_off();
@@ -674,6 +787,7 @@ int s5_net_set_enabled(int enable) {
         s_net.fast_shutdown = 0u;
         S5_LOG("[net] disabled (0-overhead)\n");
     }
+    s5_mutex_unlock(&s_net.en_lock);
     return S5_NET_OK;
 }
 
@@ -966,7 +1080,8 @@ int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
         if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u)
             return S5_NET_ERR_BUSY;
 #endif
-        net_mt6630_hw_power_on();
+        int prc = net_mt6630_hw_power_on();
+        if (prc != S5_NET_OK) return prc;
     }
     return net_tx_push(S5_NET_MSG_WIFI_CTRL, 0, req, (uint16_t)sizeof(*req));
 }
@@ -1182,36 +1297,50 @@ static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len) 
 int s5_bt_set_enabled(int enable, uint32_t flags) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     if (enable) {
+        s5_mutex_lock(&s_net.pwr_lock);
 #ifndef S5_HOST_TEST
-        if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u)
+        if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u) {
+            s5_mutex_unlock(&s_net.pwr_lock);
             return S5_NET_ERR_BUSY;
+        }
 #endif
         if (s_net.bt_refcnt > 0u) {
             if (s_net.bt_refcnt < 255u) s_net.bt_refcnt++;
+            int need_sync = (!(flags & S5_BT_FLAG_ASYNC_PWR) && s_net.bt_async_pending) ? 1 : 0;
+            s5_mutex_unlock(&s_net.pwr_lock);
+            if (need_sync) {
+                int prc = net_mt6630_hw_power_on();
+                if (prc != S5_NET_OK) {
+                    s5_mutex_lock(&s_net.pwr_lock);
+                    if (s_net.bt_refcnt > 0u) s_net.bt_refcnt--;
+                    s5_mutex_unlock(&s_net.pwr_lock);
+                    return prc;
+                }
+            }
             return S5_NET_OK;
         }
         if ((flags & S5_BT_FLAG_FORCE_WMT) != 0u) {
 #ifndef S5_HOST_TEST
-            if ((flags & S5_BT_FLAG_ASYNC_PWR) != 0u) {
-                s5_mutex_lock(&s_net.pwr_lock);
-                if (!s_net.mt6630_hw_on) {
-                    if (s_net.mt6630_pwr_stage == 0u) {
-                        (void)s5_fw_pmic_gpio_set(0x00010000u, 1u);
-                        (void)s5_fw_wlan_pwr_rail(1u);
-                        s_net.mt6630_pwr_stage = 1u;
-                        s_net.mt6630_pwr_ts_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-                    }
-                    s_net.bt_async_pending  = 1u;
-                    s_net.bt_async_flags    = (uint8_t)(flags & S5_BT_FLAG_FORCE_WMT);
-                    s_net.bt_refcnt         = 1u;
-                    s_net.bt_status.enabled = 0u; /* Set to 1 once stage 2 pushes BT_CTRL(1) */
-                    s5_mutex_unlock(&s_net.pwr_lock);
-                    return S5_NET_OK;
+            if ((flags & S5_BT_FLAG_ASYNC_PWR) != 0u && !s_net.mt6630_hw_on) {
+                if (s_net.mt6630_pwr_stage == 0u) {
+                    (void)s5_fw_pmic_gpio_set(0x00010000u, 1u);
+                    (void)s5_fw_wlan_pwr_rail(1u);
+                    s_net.mt6630_pwr_stage = 1u;
+                    s_net.mt6630_pwr_ts_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
                 }
+                s_net.bt_async_pending  = 1u;
+                s_net.bt_async_flags    = (uint8_t)(flags & S5_BT_FLAG_FORCE_WMT);
+                s_net.bt_refcnt         = 1u;
+                s_net.bt_status.enabled = 0u; /* Set to 1 once stage 2 pushes BT_CTRL(1) */
                 s5_mutex_unlock(&s_net.pwr_lock);
+                return S5_NET_OK;
             }
 #endif
-            net_mt6630_hw_power_on();
+            s5_mutex_unlock(&s_net.pwr_lock);
+            int prc = net_mt6630_hw_power_on();
+            if (prc != S5_NET_OK) return prc;
+        } else {
+            s5_mutex_unlock(&s_net.pwr_lock);
         }
         S5BtCtrlReq req;
         req.enable   = 1u;
@@ -1219,25 +1348,29 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
         req.reserved = 0u;
         int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
         if (rc == S5_NET_OK) {
+            s5_mutex_lock(&s_net.pwr_lock);
             s_net.bt_refcnt = 1u;
             s_net.bt_status.enabled = 1u;
+            s5_mutex_unlock(&s_net.pwr_lock);
         }
         return rc;
     } else {
+        s5_mutex_lock(&s_net.pwr_lock);
         if (s_net.bt_refcnt > 1u) {
             s_net.bt_refcnt--;
+            s5_mutex_unlock(&s_net.pwr_lock);
             return S5_NET_OK;
         }
-        s5_mutex_lock(&s_net.pwr_lock);
         s_net.bt_refcnt = 0u;
-        if (s_net.bt_async_pending || (!s_net.mt6630_hw_on && s_net.mt6630_pwr_stage != 0u)) {
-            /* Async power-on never pushed BT_CTRL(1) to Linux yet -> cancel rail atomically */
+        if (s_net.bt_async_pending) {
+            /* Async power-on never pushed BT_CTRL(1) to Linux yet -> cancel cleanly without
+             * ever cutting the power rail out from under an in-flight sync Wi-Fi AP ramp! */
             s_net.bt_async_pending      = 0u;
             s_net.bt_status.enabled     = 0u;
             s_net.bt_status.ready       = 0u;
             s_net.bt_status.scanning    = 0u;
             s_net.bt_status.advertising = 0u;
-            if (!s_net.mt6630_hw_on && s_net.mt6630_pwr_stage != 0u)
+            if (!s_net.mt6630_hw_on && s_net.mt6630_pwr_stage != 0u && s_net.mt6630_sync_waiters == 0u)
                 net_mt6630_hw_power_off_locked();
             s5_mutex_unlock(&s_net.pwr_lock);
             return S5_NET_OK;
@@ -1464,15 +1597,22 @@ int s5_net_poll(void) {
                 /* Require real live clock >= 10s so slow NET cold-boot & -M none QEMU never false-trip */
                 if (t_now < 10000u) should_trip = 0;
 #endif
-                if (should_trip) {
+                if (should_trip && s5_mutex_trylock_bounded(&s_net.en_lock, 0u)) {
                     s_net.no_daemon = 1u;
                     s_net.enabled = 0u;
                     s_net.enable_refcnt = 0u;
-                    s_net.bt_refcnt = 0u;
                     s_net.last_linux_ready = 0u;
                     hdr->rtos_enabled = 0u;
                     net_dmb();
-                    net_mt6630_hw_power_off();
+                    /* Non-blocking trylock on uiTSK so no_daemon fuse never stalls behind sync ramp */
+                    if (s5_mutex_trylock_bounded(&s_net.pwr_lock, 0u)) {
+                        s_net.bt_refcnt = 0u;
+                        net_mt6630_hw_power_off_locked();
+                        s5_mutex_unlock(&s_net.pwr_lock);
+                    } else {
+                        s_net.bt_refcnt = 0u;
+                        s_net.bt_async_pending = 0u;
+                    }
                     s_net.bt_status.enabled = 0u;
                     s_net.bt_status.ready = 0u;
                     s_net.bt_status.advertising = 0u;
@@ -1506,6 +1646,7 @@ int s5_net_poll(void) {
                         s_net.udps[i].on_event = 0;
                         s_net.udps[i].ctx = 0;
                     }
+                    s5_mutex_unlock(&s_net.en_lock);
                     bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(s_net.bt_status));
                     s5_ui_toast("CORE.net.need_base", 2600u);
                     __sync_lock_release(&s_net.poll_busy);

@@ -126,6 +126,12 @@ static const S5TrEntry k_lab_tr[] = {
     TRANSLATION("lab.item_ble",           S5_LANG_ZH, "BLE自动配对广播"),
     TRANSLATION("lab.item_clear_pair",    S5_LANG_EN, "Clear Paired Phone"),
     TRANSLATION("lab.item_clear_pair",    S5_LANG_ZH, "清除已配对手机"),
+    TRANSLATION("lab.item_clk",           S5_LANG_EN, "Auto Clock Sync"),
+    TRANSLATION("lab.item_clk",           S5_LANG_ZH, "自动时钟同步"),
+    TRANSLATION("lab.item_gps",           S5_LANG_EN, "Geotagging (GPS)"),
+    TRANSLATION("lab.item_gps",           S5_LANG_ZH, "地理标记(GPS)"),
+    TRANSLATION("lab.item_gps_coord",     S5_LANG_EN, "GPS Location"),
+    TRANSLATION("lab.item_gps_coord",     S5_LANG_ZH, "GPS坐标"),
     TRANSLATION("lab.item_status",        S5_LANG_EN, "Status"),
     TRANSLATION("lab.item_status",        S5_LANG_ZH, "运行状态"),
     TRANSLATION("lab.item_wifi_creds",    S5_LANG_EN, "AP SSID / Password"),
@@ -150,10 +156,18 @@ static const S5TrEntry k_lab_tr[] = {
     TRANSLATION("lab.st_ble_reconn",      S5_LANG_ZH, "BLE等待回连"),
     TRANSLATION("lab.st_ble_reconn_s",    S5_LANG_EN, "BLE Reconn"),
     TRANSLATION("lab.st_ble_reconn_s",    S5_LANG_ZH, "BLE回连"),
+    TRANSLATION("lab.st_ble_restoring",   S5_LANG_EN, "BLE Restoring..."),
+    TRANSLATION("lab.st_ble_restoring",   S5_LANG_ZH, "BLE唤醒恢复中..."),
     TRANSLATION("lab.st_bt_busy",         S5_LANG_EN, "BT Busy"),
     TRANSLATION("lab.st_bt_busy",         S5_LANG_ZH, "蓝牙忙"),
     TRANSLATION("lab.st_bt_starting",     S5_LANG_EN, "BT Starting..."),
     TRANSLATION("lab.st_bt_starting",     S5_LANG_ZH, "蓝牙启动中..."),
+    TRANSLATION("lab.st_gps_off",         S5_LANG_EN, "Off"),
+    TRANSLATION("lab.st_gps_off",         S5_LANG_ZH, "未开启"),
+    TRANSLATION("lab.st_gps_wait_fix",    S5_LANG_EN, "Waiting for phone GPS..."),
+    TRANSLATION("lab.st_gps_wait_fix",    S5_LANG_ZH, "等待手机定位..."),
+    TRANSLATION("lab.st_gps_wait_link",   S5_LANG_EN, "On (Connect BLE/USB)"),
+    TRANSLATION("lab.st_gps_wait_link",   S5_LANG_ZH, "已开(等待BLE/USB)"),
     TRANSLATION("lab.st_idle_pfx",        S5_LANG_EN, "Idle | "),
     TRANSLATION("lab.st_idle_pfx",        S5_LANG_ZH, "待机 | "),
     TRANSLATION("lab.st_off",             S5_LANG_EN, "Off"),
@@ -182,14 +196,24 @@ static const S5TrEntry k_lab_tr[] = {
     TRANSLATION("lab.toast_ble_off",      S5_LANG_ZH, "BLE广播已关闭"),
     TRANSLATION("lab.toast_ble_pair_on",  S5_LANG_EN, "BLE pairing ON (discoverable)"),
     TRANSLATION("lab.toast_ble_pair_on",  S5_LANG_ZH, "BLE配对广播已开(App可搜索)"),
-    TRANSLATION("lab.toast_ble_reconn_on", S5_LANG_EN, "BLE reconnect ON (clear for new phone)"),
-    TRANSLATION("lab.toast_ble_reconn_on", S5_LANG_ZH, "BLE回连已开(新手机请清除配对)"),
+    TRANSLATION("lab.toast_ble_reconn_on", S5_LANG_EN, "BLE reconnect ON (auto-restores on wake)"),
+    TRANSLATION("lab.toast_ble_reconn_on", S5_LANG_ZH, "BLE回连已开(休眠唤醒自动恢复)"),
+    TRANSLATION("lab.toast_clk_off",      S5_LANG_EN, "Auto Clock Sync OFF"),
+    TRANSLATION("lab.toast_clk_off",      S5_LANG_ZH, "自动时钟同步已关闭"),
+    TRANSLATION("lab.toast_clk_on",       S5_LANG_EN, "Auto Clock Sync ON"),
+    TRANSLATION("lab.toast_clk_on",       S5_LANG_ZH, "自动时钟同步已开"),
     TRANSLATION("lab.toast_clr_ble_fail", S5_LANG_EN, "Cleared; BLE start failed"),
     TRANSLATION("lab.toast_clr_ble_fail", S5_LANG_ZH, "已清除配对，BLE启动失败"),
     TRANSLATION("lab.toast_clr_ble_on",   S5_LANG_EN, "Pairing cleared, BLE pairing ON"),
     TRANSLATION("lab.toast_clr_ble_on",   S5_LANG_ZH, "已清除配对，BLE配对广播中"),
     TRANSLATION("lab.toast_clr_busy",     S5_LANG_EN, "Cleared; disable stock Wi-Fi/BT"),
     TRANSLATION("lab.toast_clr_busy",     S5_LANG_ZH, "已清除配对，请关原厂Wi-Fi/蓝牙"),
+    TRANSLATION("lab.toast_gps_off",      S5_LANG_EN, "Geotagging OFF"),
+    TRANSLATION("lab.toast_gps_off",      S5_LANG_ZH, "地理标记已关闭"),
+    TRANSLATION("lab.toast_gps_on_link",  S5_LANG_EN, "Geotagging ON (connect BLE/USB-C)"),
+    TRANSLATION("lab.toast_gps_on_link",  S5_LANG_ZH, "地理标记已开(请连BLE或USB-C)"),
+    TRANSLATION("lab.toast_gps_on_wait",  S5_LANG_EN, "Geotagging ON (waiting for GPS)"),
+    TRANSLATION("lab.toast_gps_on_wait",  S5_LANG_ZH, "地理标记已开(等待手机定位)"),
     TRANSLATION("lab.toast_lab_off",      S5_LANG_EN, "Restored stock USB/DevLink"),
     TRANSLATION("lab.toast_lab_off",      S5_LANG_ZH, "已恢复原厂USB/DevLink"),
     TRANSLATION("lab.toast_lab_on",       S5_LANG_EN, "LUMIX Lab ON (replug USB)"),
@@ -912,25 +936,20 @@ static void lab_finish_small_data_out(void) {
             if (vlen >= 2u && vlen <= len - 8u) {
                 uint8_t en = (s5_rd_u16le(pay + 8u) != 0u) ? 1u : 0u;
                 lab_gps_set_enabled_state(&s_ble.gps, en, s_ble.ble_connected ? 1u : 0u, 1u);
-                if (s_api && s_api->log_str)
-                    s_api->log_str(en ? "[lab] PTP GPS:ON\n" : "[lab] PTP GPS:OFF\n");
+                S5_API_LOG(s_api, en ? "[lab] PTP GPS:ON\n" : "[lab] PTP GPS:OFF\n");
             }
         } else if (p1 == LAB_CLK_PTP_PROP_TIME) {
             int crc = lab_clk_stage_ptp_time20(&s_ble.clk, pay, len, lab_now_ms());
-            if (s_api && s_api->log_str) {
-                if (crc == 0)
-                    s_api->log_str("[lab] PTP CLK:time\n");
-                else if (crc != -5 && s_ble.clk.drop_count <= 3u)
-                    s_api->log_str("[lab] PTP CLK:drop\n");
-            }
+            if (crc == 0)
+                S5_API_LOG(s_api, "[lab] PTP CLK:time\n");
+            else if (crc != -5 && s_ble.clk.drop_count <= 3u)
+                S5_API_LOG(s_api, "[lab] PTP CLK:drop\n");
         } else if (p1 == LAB_CLK_PTP_PROP_HOME) {
             int crc = lab_clk_stage_ptp_home12(&s_ble.clk, pay, len);
-            if (s_api && s_api->log_str) {
-                if (crc == 0)
-                    s_api->log_str("[lab] PTP CLK:home\n");
-                else if (crc != -5 && s_ble.clk.drop_count <= 3u)
-                    s_api->log_str("[lab] PTP CLK:drop\n");
-            }
+            if (crc == 0)
+                S5_API_LOG(s_api, "[lab] PTP CLK:home\n");
+            else if (crc != -5 && s_ble.clk.drop_count <= 3u)
+                S5_API_LOG(s_api, "[lab] PTP CLK:drop\n");
         }
         /* Always return OK (by design) so LUMIX Lab USB-C handshake never aborts if en_clk==0 */
         lab_reply_now(S5_PTP_RC_OK, 0, 0u);
@@ -940,12 +959,10 @@ static void lab_finish_small_data_out(void) {
         /* LumixSendGPSData: 0x01000021 GpsChangeNotification (30B LE) */
         if (p1 == LAB_GPS_PTP_TAG_CHANGE && s_ble.gps.enabled) {
             int grc = lab_gps_stage_ptp30(&s_ble.gps, pay, len, lab_now_ms());
-            if (s_api && s_api->log_str) {
-                if (grc == 0 && s_ble.gps.rx_count <= 3u)
-                    s_api->log_str("[lab] PTP GPS:rx\n");
-                else if (grc != 0 && s_ble.gps.drop_count <= 3u)
-                    s_api->log_str("[lab] PTP GPS:drop\n");
-            }
+            if (grc == 0 && s_ble.gps.rx_count <= 3u)
+                S5_API_LOG(s_api, "[lab] PTP GPS:rx\n");
+            else if (grc != 0 && s_ble.gps.drop_count <= 3u)
+                S5_API_LOG(s_api, "[lab] PTP GPS:drop\n");
         }
         lab_reply_now(S5_PTP_RC_OK, 0, 0u);
         return;
@@ -1620,9 +1637,14 @@ static void lab_ble_retry_open(uint32_t hw) {
     s_ble_retry_ms = hw;
     s_ble_retries++;
     /* Drop our prior failed bt_refcnt before re-enabling so s5_bt_set_enabled() actually
-     * transmits a fresh S5_NET_MSG_BT_CTRL(enable=1) without leaking bt_refcnt! */
+     * transmits a fresh S5_NET_MSG_BT_CTRL(enable=1) without leaking bt_refcnt!
+     * Use S5_BT_FLAG_ASYNC_PWR so uiTSK never sleeps 205 ms under s_lab_state_lock. */
     (void)s_api->bt_set_enabled(0, 0u);
-    (void)s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+    if (s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT | S5_BT_FLAG_ASYNC_PWR) == 0) {
+        S5BtStatus st2;
+        if (s_api->bt_get_status(&st2) == 0 && !st2.enabled)
+            s_ble.adv_deferred = 1u;
+    }
 }
 
 static void lab_timer_cb(void *ctx, uint32_t now_ms) {
@@ -1636,25 +1658,24 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
 
     uint32_t hw = lab_now_ms();
 
-    /* Apply pending Auto Clock Sync OUTSIDE s_lab_state_lock (RTC driver uses inter-core
-     * hw spinlock #17; sole uiTSK consumer avoids blocking usbTSK and guarantees single-writer RTC). */
+    /* Apply pending Auto Clock Sync & Geotagging OUTSIDE s_lab_state_lock (RTC driver uses
+     * inter-core hw spinlock #17 and GPS apply triggers OSD redraw; sole uiTSK consumer avoids
+     * blocking usbTSK/key task and guarantees single-writer hardware updates). */
     if (clk_work) {
         uint32_t clk_did = lab_clk_service_pending_on_ui(&s_ble.clk, hw);
         if (clk_did != 0u) {
-            if (s_api && s_api->log_str) s_api->log_str("[lab] CLK sync OK\n");
+            S5_API_LOG(s_api, "[lab] CLK sync OK\n");
             if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                 s_api->ui_invalidate();
         }
     }
-
-    /* Non-blocking bounded trylock so uiTSK never stalls behind a USB-C PTP transfer */
-    if (!lab_state_trylock(32u)) return;
-
-    /* Single-writer DC-S5 GPS/EXIF update (<10 ms latency from BLE, USB-C PTP, or UI toggle) */
     if (lab_gps_service_pending_on_ui(&s_ble.gps, hw)) {
         if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
             s_api->ui_invalidate();
     }
+
+    /* Non-blocking bounded trylock so uiTSK never stalls behind a USB-C PTP transfer */
+    if (!lab_state_trylock(32u)) return;
     /* BLE GPS_ACTION_NOTIFICATION & TIME_ACTION_NOTIFICATION queues */
     if (s_ble.ble_connected) {
         uint8_t ntf = 0u;
@@ -1787,7 +1808,7 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         lab_gps_unlock(&s_ble.gps, gfl);
         if (do_expire) {
             (void)lab_gps_service_pending_on_ui(&s_ble.gps, now_wd);
-            if (s_api && s_api->log_str) s_api->log_str("[lab] GPS stale -> clear\n");
+            S5_API_LOG(s_api, "[lab] GPS stale -> clear\n");
             if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                 s_api->ui_invalidate();
         } else if (do_refresh) {
@@ -1795,15 +1816,25 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         }
     }
     /* Deferred Auto-Sleep wake BLE restore (strictly non-blocking <= 1 ms on uiTSK:
-     * 0 dly_tsk via S5_NET_ENABLE_ASYNC + S5_BT_FLAG_ASYNC_PWR, 0 VFS probe via S5LB cached sd2) */
+     * 0 dly_tsk via S5_NET_ENABLE_ASYNC + S5_BT_FLAG_ASYNC_PWR, 0 VFS probe via S5LB cached sd2).
+     * Never fires once shutdown/sleep has started (between core_pre_power_off_flush and dram_sleep). */
     if (s_ble_wake.pending) {
+        uint32_t poff_rsn = lab_read_poff_reason();
+        uint32_t pwr_sw   = lab_read_phys_pwr_sw();
+        int key_gate_shut = 0;
+#ifndef S5_HOST_TEST
+        typedef int (*phys_key_gate_fn)(void);
+        key_gate_shut = (((phys_key_gate_fn)(uintptr_t)(VA_FW_PHYS_KEY_GATE | 1u))() != 0) ? 1 : 0;
+#endif
         if (s_ble.bt_active) {
             s_ble_manual = 1u;
             lab_ble_wake_reset(&s_ble_wake);
+        } else if (poff_rsn != 0u || (pwr_sw & LAB_PHYS_PWR_SW_ON_BIT) == 0u || key_gate_shut) {
+            /* Shutdown/sleep already in progress: stay silent and let lab_restore_all handle S5LB */
         } else if (lab_ble_wake_due(&s_ble_wake, hw)) {
             if (lab_stock_radio_busy()) {
                 lab_ble_wake_reset(&s_ble_wake);
-                if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake skipped (stock BT/WiFi)\n");
+                S5_API_LOG(s_api, "[lab] BLE wake skipped (stock BT/WiFi)\n");
             } else {
                 s_ble.wifi_5g_en  = s_ap_5g ? 1u : 0u;
                 uint8_t pair_mode = s_ble.has_paired_uuid ? 0u : 1u;
@@ -1811,13 +1842,13 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
                 if (wrc == 0) {
                     s_ble_manual = 1u;
                     lab_ble_wake_reset(&s_ble_wake);
-                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake restored\n");
+                    S5_API_LOG(s_api, "[lab] BLE wake restored\n");
                 } else if (wrc == S5_NET_ERR_NO_DAEMON) {
                     lab_ble_wake_reset(&s_ble_wake);
                     lab_ble_sleep_clear(s_api);
-                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake skipped (no daemon)\n");
+                    S5_API_LOG(s_api, "[lab] BLE wake skipped (no daemon)\n");
                 } else if (lab_ble_wake_on_fail(&s_ble_wake, hw)) {
-                    if (s_api && s_api->log_str) s_api->log_str("[lab] BLE wake gave up\n");
+                    S5_API_LOG(s_api, "[lab] BLE wake gave up\n");
                 }
             }
             if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
@@ -1842,11 +1873,14 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
                 s_ble_manual      = 0u;
                 lab_ble_wake_reset(&s_ble_wake);
                 lab_ble_sleep_clear(s_api);
-                s_ble.bt_active    = 0u;
-                s_ble.adv_deferred = 0u;
-                s_ble.net_held     = 0u;
-                s_ble.ble_connected = 0u;
-                s_ble.ap_notified   = 0u;
+                s_ble.bt_active        = 0u;
+                s_ble.adv_deferred     = 0u;
+                s_ble.ra_step          = 0u;
+                s_ble.net_held         = 0u;
+                s_ble.ble_connected    = 0u;
+                s_ble.ap_notified      = 0u;
+                s_ble.gatt.connected   = 0u;
+                s_ble.gatt.conn_handle = 0xFFFFu;
                 lab_gps_stage_clear(&s_ble.gps, LAB_GPS_SRC_BLE);
                 (void)lab_gps_service_pending_on_ui(&s_ble.gps, hw);
                 {
@@ -1974,7 +2008,7 @@ static void lab_restore_all(int is_poweroff, int remove_owned) {
         uint32_t rsn = lab_read_poff_reason();
         uint32_t sw  = lab_read_phys_pwr_sw();
         int saved = lab_ble_sleep_on_poweroff(s_api, keep_ble, s_ble.sd2_present, rsn, sw);
-        if (keep_ble && s_api && s_api->log_str) {
+        if (keep_ble && S5_API_LOG_ENABLED(s_api) && s_api->log_str) {
             static const char k_hx[] = "0123456789ABCDEF";
             char msg[44];
             msg[0]='['; msg[1]='l'; msg[2]='a'; msg[3]='b'; msg[4]=']'; msg[5]=' ';
@@ -2381,7 +2415,8 @@ static void lab_fmt_status(void *ctx, char *buf, uint32_t cap) {
             lab_append_str(buf, &p, cap, S5_API_TR(s_api, "lab.st_ble_pairing"));
         }
     } else if (s_ble_wake.pending) {
-        lab_append_str(buf, &p, cap, p ? " | BLE唤醒恢复中..." : "BLE唤醒恢复中...");
+        if (p) lab_append_str(buf, &p, cap, " | ");
+        lab_append_str(buf, &p, cap, S5_API_TR(s_api, "lab.st_ble_restoring"));
     } else if (s_ble.paired_phone[0]) {
         lab_append_str(buf, &p, cap, p ? " | " : "");
         lab_append_str(buf, &p, cap, s_ble.paired_phone);
@@ -2410,11 +2445,11 @@ static void lab_set_gps(void *ctx, int32_t new_val) {
     if (from_ui) {
         s_api->ui_invalidate();
         if (!want) {
-            s_api->ui_toast("地理标记已关闭", 1400u);
+            s_api->ui_toast("lab.toast_gps_off", 1400u);
         } else if (s_ble.ble_connected || s_enable_lab) {
-            s_api->ui_toast("地理标记已开(等待手机定位)", 1600u);
+            s_api->ui_toast("lab.toast_gps_on_wait", 1600u);
         } else {
-            s_api->ui_toast("地理标记已开(请连BLE或USB-C)", 1800u);
+            s_api->ui_toast("lab.toast_gps_on_link", 1800u);
         }
     }
 }
@@ -2422,7 +2457,11 @@ static void lab_set_gps(void *ctx, int32_t new_val) {
 static void lab_fmt_gps(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     int ready = (s_ble.ble_connected || s_enable_lab) ? 1 : 0;
-    lab_gps_fmt_status(&s_ble.gps, lab_now_ms(), ready, buf, cap);
+    lab_gps_fmt_status_tr(&s_ble.gps, lab_now_ms(), ready,
+                          S5_API_TR(s_api, "lab.st_gps_off"),
+                          S5_API_TR(s_api, "lab.st_gps_wait_fix"),
+                          S5_API_TR(s_api, "lab.st_gps_wait_link"),
+                          buf, cap);
 }
 
 static int32_t lab_get_clk(void *ctx) {
@@ -2450,11 +2489,17 @@ static void lab_set_clk(void *ctx, int32_t new_val) {
     }
     if (from_ui) {
         s_api->ui_invalidate();
-        s_api->ui_toast(want ? "自动时钟同步已开" : "自动时钟同步已关闭", 1400u);
+        s_api->ui_toast(want ? "lab.toast_clk_on" : "lab.toast_clk_off", 1400u);
     }
 }
 
 static void lab_do_clear_pair(void) {
+    if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_del) {
+        (void)s_api->kv_del(s_kv, "pair_uuid");
+        (void)s_api->kv_del(s_kv, "pair_name");
+        if (s_api->kv_flush) (void)s_api->kv_flush();
+    }
+    lab_state_lock_task();
     s_ble.has_paired_uuid = 0u;
     s_ble.wpa2_requested  = 0u;
     s_ble.step_mask       = 0u;
@@ -2464,12 +2509,6 @@ static void lab_do_clear_pair(void) {
     s_kv_dirty_pair  = 0u;
     s_saved_phone[0] = '\0';
     for (uint32_t i = 0u; i < 16u; ++i) s_saved_uuid[i] = 0u;
-    if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_del) {
-        (void)s_api->kv_del(s_kv, "pair_uuid");
-        (void)s_api->kv_del(s_kv, "pair_name");
-        if (s_api->kv_flush) (void)s_api->kv_flush();
-    }
-    lab_state_lock_task();
     lab_ble_wake_reset(&s_ble_wake);
     s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
     int rc = lab_ble_set_active(&s_ble, 1, 1u);
@@ -2650,21 +2689,21 @@ static int lab_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 9u, .kind = S5_UI_TOGGLE,
             /* Persisted via "en_gps" KV so BLE/USB/UI share one SSOT */
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "地理标记(GPS)",
+            .label = "lab.item_gps",
             .ctx = 0, .get_val = lab_get_gps, .set_val = lab_set_gps,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 10u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 1000u,
-            .label = "GPS坐标",
+            .label = "lab.item_gps_coord",
             .format_val = lab_fmt_gps,
         },
         {
             .plugin_fourcc = FOURCC_LLAB, .item_id = 11u, .kind = S5_UI_TOGGLE,
             /* Enabled by default (persisted via "en_clk" KV) so LUMIX Lab Auto Clock Sync works out of the box */
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "自动时钟同步",
+            .label = "lab.item_clk",
             .ctx = 0, .get_val = lab_get_clk, .set_val = lab_set_clk,
         },
         {
@@ -2689,7 +2728,7 @@ static int lab_on_register(const S5PluginCtx *ctx) {
     if (lab_ble_sleep_consume_on_boot(api, lab_read_phys_pwr_sw(), &wake_sd2)) {
         s_ble.sd2_present = wake_sd2;
         lab_ble_wake_arm(&s_ble_wake, lab_now_ms());
-        if (api->log_str) api->log_str("[lab] BLE wake restore armed\n");
+        S5_API_LOG(api, "[lab] BLE wake restore armed\n");
     }
     if (api->trace_push) api->trace_push('X');
     S5_API_LOG(api, "[lumixlab] init ok (USB-C + BLE + 5GHz AP)\n");

@@ -1328,27 +1328,77 @@ def main() -> None:
             adv_w = [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW]
             assert len(adv_w) >= 1, "Async BLE wake failed to flush deferred BT_ADV_RAW after Stage 3!"
 
-            # 8E. Stock BT busy (0x08CC5F00 bit 1 == 1) on wake MUST skip BLE restore cleanly!
+            # 8E. Mid-ramp Stage-1 BLE OFF cancel MUST release reset GPIO (0) BEFORE cutting rail (0)!
             g.wmem(VA_POFF_RSN, struct.pack("<I", 0x0008))
             g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
             vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0x424C3553
             g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
             g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
-            g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00083)) # Stock BT ON!
             g.wmem(VA_SHM + 12, struct.pack("<I", 0))
-            g.wmem(0x08AB6394,  struct.pack("<I", 210000))
+            g.wmem(0x08AB6394,  struct.pack("<I", 208000))
             shm_pop_tx(g)
             mt6630_ops.clear()
             g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            g.wmem(0x08AB6394, struct.pack("<I", 213000))
+            hb_fn3 = decode_hb_fn()
+            # Trigger Stage 1 (gpio=1, pwr=1)
+            g.wmem(0x08AB6394, struct.pack("<I", 210500))
+            vq.run_thumb(g, hb_fn3, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert mt6630_ops == [("gpio", 0x10000, 1), ("pwr", 1)], f"Expected Stage 1, got {mt6630_ops}"
+            # User toggles BLE OFF in menu mid-Stage-1 -> MUST release gpio=0 before pwr=0!
+            mt6630_ops.clear()
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key(0)
+            send_key(0x08)   # Row 1: BLE toggle
+            send_key(0)
+            send_key(K_SET)  # Toggle BLE OFF mid-Stage-1!
+            send_key(0)
+            send_key(0x2000) # Close menu
+            assert mt6630_ops == [("gpio", 0x10000, 0), ("pwr", 0)], (
+                f"Mid-Stage-1 cancel must release reset GPIO before cutting rail! got {mt6630_ops}"
+            )
+            # Re-enable BLE manually so 8F can test Auto-Sleep -> Stock BT skip cleanly
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            send_key(0)
+            send_key(0x08)
+            send_key(0)
+            send_key(K_SET)
+            send_key(0)
+            send_key(0x2000)
+
+            # 8F. Pre-poweroff window guard (poff_reason != 0 while s_ble_wake due) & Stock BT busy skip
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x0008))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert struct.unpack("<I", g.rmem(VA_LAB_SLEEP, 4))[0] == 0x424C3553
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(VA_SHM + 12, struct.pack("<I", 0))
+            g.wmem(0x08AB6394,  struct.pack("<I", 212000))
+            shm_pop_tx(g)
+            mt6630_ops.clear()
+            g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            # Simulate Power Switch OFF mid-shutdown (after core_pre_power_off_flush, before dram_sleep)
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x01))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x00))
+            g.wmem(0x08AB6394,  struct.pack("<I", 215000))
+            vq.run_thumb(g, decode_hb_fn(), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert not mt6630_ops and not [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW], (
+                "s_ble_wake fired during shutdown window!"
+            )
+            # Now clear shutdown flags & assert Stock BT ON -> s_ble_wake must skip cleanly!
+            g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
+            g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
+            g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00083)) # Stock BT ON!
+            g.wmem(0x08AB6394,  struct.pack("<I", 216000))
             vq.run_thumb(g, decode_hb_fn(), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert not mt6630_ops and not [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW], (
                 "BLE wake did not skip when stock BT was ON!"
             )
 
-            # 8F. Physical Power Switch OFF (reason=0x01, phys_sw=0) MUST clear 0x07200040 -> BLE stays OFF!
+            # 8G. Physical Power Switch OFF (reason=0x01, phys_sw=0) MUST clear 0x07200040 -> BLE stays OFF!
             g.wmem(VA_STOCK_BT, struct.pack("<I", 0x0BF00081))
             g.wmem(VA_POFF_RSN, struct.pack("<I", 0x01))
             g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x00))
@@ -1358,17 +1408,17 @@ def main() -> None:
 
             g.wmem(VA_POFF_RSN, struct.pack("<I", 0x00))
             g.wmem(VA_PHYS_SW,  struct.pack("<I", 0x01))
-            g.wmem(0x08AB6394,  struct.pack("<I", 215000))
+            g.wmem(0x08AB6394,  struct.pack("<I", 219000))
             shm_pop_tx(g)
             mt6630_ops.clear()
             g.wmem(0x0A003000,  struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
-            g.wmem(0x08AB6394, struct.pack("<I", 219000))
+            g.wmem(0x08AB6394, struct.pack("<I", 223000))
             vq.run_thumb(g, decode_hb_fn(), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert not mt6630_ops and not [p for t, _hh, p in shm_pop_tx(g) if t == MSG_BT_ADV_RAW], (
                 "BLE resurrected after Physical Power-Off!"
             )
-            print("[PASS] QEMU Test 8 (BLE Auto-Sleep Zero-Blocking Async Wake vs Physical Power-Off & Stock BT Guard): AP OFF preserves BLE, 0 dly_tsk 3-step async MT6630 OK, S5HP canary intact, Stock BT skipped, Power Switch OFF stays OFF!")
+            print("[PASS] QEMU Test 8 (BLE Auto-Sleep Zero-Blocking Async Wake vs Cancel, Shutdown Window, Stock BT & Power-Off): AP OFF preserves BLE, 0 dly_tsk 3-step async MT6630 OK, Stage-1 cancel releases GPIO->rail, shutdown window silent, S5HP canary intact, Stock BT skipped, Power Switch OFF stays OFF!")
 
     print(f"[DONE] ALL 8/8 LUMIX Lab (lumixlab.s5p) Route B + Route C Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 

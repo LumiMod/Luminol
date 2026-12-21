@@ -440,13 +440,20 @@ static inline void lab_gps_fmt_append_deg4(char *dst, uint32_t *p, uint32_t cap,
     if (*p + 1u < cap) { dst[(*p)++] = hemi; dst[*p] = '\0'; }
 }
 
-static inline void lab_gps_fmt_status(LabGpsState *g, uint32_t now_ms,
-                                      int transport_ready, char *buf, uint32_t cap) {
+static inline void lab_gps_fmt_status_tr(LabGpsState *g, uint32_t now_ms,
+                                         int transport_ready,
+                                         const char *str_off,
+                                         const char *str_wait_fix,
+                                         const char *str_wait_link,
+                                         char *buf, uint32_t cap) {
     if (!buf || cap < 2u) return;
+    if (!str_off)       str_off       = "Off";
+    if (!str_wait_fix)  str_wait_fix  = "Waiting for GPS...";
+    if (!str_wait_link) str_wait_link = "On (BLE/USB)";
     uint32_t p = 0u;
     buf[0] = '\0';
     if (!g) {
-        lab_gps_fmt_append_str(buf, &p, cap, "未开启");
+        lab_gps_fmt_append_str(buf, &p, cap, str_off);
         return;
     }
 
@@ -460,11 +467,11 @@ static inline void lab_gps_fmt_status(LabGpsState *g, uint32_t now_ms,
     lab_gps_unlock(g, fl);
 
     if (!enabled) {
-        lab_gps_fmt_append_str(buf, &p, cap, "未开启");
+        lab_gps_fmt_append_str(buf, &p, cap, str_off);
         return;
     }
     if (!has_fix) {
-        lab_gps_fmt_append_str(buf, &p, cap, transport_ready ? "等待手机定位..." : "已开(等待BLE/USB)");
+        lab_gps_fmt_append_str(buf, &p, cap, transport_ready ? str_wait_fix : str_wait_link);
         return;
     }
     lab_gps_fmt_append_deg4(buf, &p, cap, lat_1e7, LAB_GPS_LAT_MAX_1E7, 'N', 'S');
@@ -478,6 +485,11 @@ static inline void lab_gps_fmt_status(LabGpsState *g, uint32_t now_ms,
         lab_gps_fmt_append_u32(buf, &p, cap, age_s);
         lab_gps_fmt_append_str(buf, &p, cap, "s");
     }
+}
+
+static inline void lab_gps_fmt_status(LabGpsState *g, uint32_t now_ms,
+                                      int transport_ready, char *buf, uint32_t cap) {
+    lab_gps_fmt_status_tr(g, now_ms, transport_ready, 0, 0, 0, buf, cap);
 }
 
 #endif /* S5_LAB_GPS_H */
