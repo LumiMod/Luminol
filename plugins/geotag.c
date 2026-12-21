@@ -1,6 +1,7 @@
 /* Lightweight BLE Geotag & Auto Clock Sync Plugin: geotag.s5p (strict FAT32 8.3)
  *
- * Ultra-low-power standalone BLE GATT peripheral for the Luminol iOS companion app:
+ * Ultra-low-power standalone BLE GATT peripheral for the Luminol iOS companion app
+ * (https://github.com/LumiMod/Luminol-iOS):
  *   - Strict zero overhead when disabled (default OFF): no BT/net refcount, no timers.
  *   - Runs ONLY MT6630 BLE (/dev/stpbt) — Wi-Fi stays completely OFF (0 Wi-Fi power).
  *   - Places full 128-bit Service UUID inside the 31B ADV_IND primary packet so iOS
