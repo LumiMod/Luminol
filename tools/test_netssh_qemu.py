@@ -273,13 +273,13 @@ def main() -> None:
     qemu_bin = vq.resolve_qemu_bin(args.qemu)
     fw_bin = args.firmware
     mod_bin = args.mod_bin
-    netssh_bin = args.mods_dir / "netssh.s5p"
     lut17_bin = args.mods_dir / "lut17.s5p"
     vpatch_bin = args.mods_dir / "v_patch.s5p"
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     poll_tick_addr = int(exp["s5_ui_on_poll_tick"], 16)
+    ssh_set_en_addr = int(exp["s5_ssh_core_set_enabled"], 16)
 
     dl_fixture = bytes(((i * 41 + 7) & 0xFF) for i in range(4096))
     up_fixture = bytes(((i * 73 + 91) & 0xFF) for i in range(4096))
@@ -301,13 +301,11 @@ def main() -> None:
         ]
 
         # ======================================================================
-        # Run A: Standalone netssh.s5p (Tests 1..5)
+        # Run A: Core Built-In Network -> Debug SSH (0 standalone .s5p plugins!)
         # ======================================================================
         sd: dict[str, bytes] = {
             "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
             "A:\\S5_UD_A.BIN":      vq.make_debug_kv_bytes(1),
-            "A:\\MODS\\LIST.TXT":   b"netssh.s5p\n",
-            "A:\\MODS\\netssh.s5p": netssh_bin.read_bytes(),
             "A:\\TESTDL.BIN":       dl_fixture,
         }
 
@@ -433,14 +431,13 @@ def main() -> None:
                 vq.run_thumb(g, poll_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=20, lr=RET_TRAP)
 
             # ------------------------------------------------------------------
-            # Test 1: Boot netssh.s5p (Default OFF) -> Strict Zero-Overhead Check
+            # Test 1: Boot Core Debug SSH (Default OFF) -> Strict Zero-Overhead Check
             # ------------------------------------------------------------------
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)  # flush deferred S5_DK.LOG
             led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 1 and led["records"][0]["name"] == "netssh.s5p", f"Load failed: {led}"
-            assert led["trace"] == "N", f"Expected trace 'N', got {led['trace']!r}"
+            assert led["loaded_count"] == 0, f"Expected 0 standalone plugins, got: {led}"
 
             for _ in range(10):
                 pump_tick()
@@ -451,15 +448,15 @@ def main() -> None:
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak on netssh OFF UI!"
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak on Core Debug SSH OFF UI!"
             canvas.save_png(DEVKIT_ROOT / "out" / "netssh_ui_off.png")
             print("[PASS] QEMU Test 1 (Zero-Overhead Disabled): 0 ICC kicks, 0x87A00000 untouched, UI rendered -> out/netssh_ui_off.png")
 
             # ------------------------------------------------------------------
-            # Test 2: Enable Network Layer via UI -> Real ssh.exe `get_file`
+            # Test 2: Enable Core Debug SSH (Network -> Debug SSH) -> Wire v2.0 `get_file`
             # ------------------------------------------------------------------
-            key(0)      # release open guard
-            key(K_SET)  # Row 0 ("网络层总开关") -> ON!
+            _, ssh_en_rc = vq.run_thumb(g, ssh_set_en_addr, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
+            assert ssh_en_rc == 0, f"s5_ssh_core_set_enabled(1) failed: rc={ssh_en_rc}"
             assert len(c3_boots) >= 1, f"Missing CPU3 Stage-2 launch doorbell on 0xC002: c3_boots={c3_boots}"
             assert struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0] == 1, "Expected s5ldr status=1 (RUNNING) after 0xC002 boot!"
             if not sae_verified:
@@ -578,7 +575,7 @@ def main() -> None:
 
             # 4) Persistent ring log (`log`), unified SD log (`log_file dk`), legacy per-plugin reject, Debug-OFF gate, `crc32`, `toast`, `status`
             r_lg, o_lg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log"], ssh_env, cid=0)
-            assert r_lg == 0 and b"[netssh] init ok" in o_lg, f"log: {r_lg} {o_lg!r}"
+            assert r_lg == 0 and b"[ssh] core ready" in o_lg, f"log: {r_lg} {o_lg!r}"
             r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
             assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
             r_lfb, _, e_lfb = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file ui"], ssh_env, cid=1)
@@ -760,16 +757,15 @@ def main() -> None:
             print("[PASS] QEMU Test 5 (Live Wire v2.0 -> Safe Cold Reboot): OK sent, ICC_DISABLE sent, 0x70029CF4=0, 0x06878F74 hit!")
 
         # ======================================================================
-        # Run B: 3-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p])
+        # Run B: Plugin Coexistence ([lut17.s5p, v_patch.s5p] + Built-in Core SSH)
         # ======================================================================
-        coex_names = ["lut17.s5p", "v_patch.s5p", "netssh.s5p"]
+        coex_names = ["lut17.s5p", "v_patch.s5p"]
         sd_multi = {
             "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
             "A:\\MODS\\lut17.s5p":   lut17_bin.read_bytes(),
             "A:\\MODS\\v_patch.s5p": vpatch_bin.read_bytes(),
-            "A:\\MODS\\netssh.s5p":  netssh_bin.read_bytes(),
         }
-        exp_trace = "VN"
+        exp_trace = "V"
         sd_multi["A:\\MODS\\LIST.TXT"] = ("\n".join(coex_names) + "\n").encode("ascii")
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_coex") as qb2:
             g2 = qb2.gdb

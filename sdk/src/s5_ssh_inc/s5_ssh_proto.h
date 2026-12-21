@@ -40,7 +40,8 @@ typedef enum {
     SSH_CMD_GET_FILE,
     SSH_CMD_SEND_FILE,
     SSH_CMD_MEM_DUMP,
-    SSH_CMD_REBOOT_PENDING
+    SSH_CMD_REBOOT_PENDING,
+    SSH_CMD_EXT_STREAM
 } SshCmdMode;
 
 struct SshServer;
@@ -56,6 +57,9 @@ typedef struct {
     void   (*on_reboot)(void *ctx);
     void   (*log_str)(void *ctx, const char *msg);
     int    (*exec_ext)(void *ctx, struct SshServer *srv, const char *verb, const char *arg, int from_shell);
+    void   (*ext_on_data)(void *ctx, struct SshServer *srv, const uint8_t *data, uint32_t len);
+    void   (*ext_on_eof)(void *ctx, struct SshServer *srv);
+    void   (*ext_on_abort)(void *ctx, struct SshServer *srv);
 } SshBackend;
 
 typedef struct {
@@ -98,6 +102,7 @@ typedef struct SshServer {
     uint8_t    pad_lock[3];
     uint8_t    wire_io_chunk[S5_WIRE_IO_CHUNK];
     uint8_t    rx_pay[S5_WIRE_MAX_PAYLOAD];
+    char       exec_cmd_buf[1024];
 } SshServer;
 
 static inline uint32_t ssh_now_ms(void) {
@@ -198,7 +203,8 @@ static void ssh_abort_session(SshServer *srv) {
     if (!s->active) return;
     int32_t cid = s->conn_id;
     /* Never trigger deferred reboot on forced abort / disable / plugin unload */
-    s->cmd_mode = SSH_CMD_NONE;
+    if (s->cmd_mode == SSH_CMD_REBOOT_PENDING)
+        s->cmd_mode = SSH_CMD_NONE;
     s->pending_exit_valid = 0u;
     srv->backend.tcp_close(srv->backend.ctx, cid);
     ssh_server_on_close(srv, cid);
@@ -256,6 +262,11 @@ static void ssh_finish_channel(SshServer *srv, uint32_t exit_code) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
     }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
+    }
     if (s->cmd_mode != SSH_CMD_REBOOT_PENDING)
         s->cmd_mode = SSH_CMD_NONE;
     s->pending_len = 0u;
@@ -299,10 +310,15 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline) {
     const char *arg = cmdline + vn;
     while (*arg == ' ' || *arg == '\t') arg++;
 
-    /* Clean any previous file handle */
+    /* Clean any previous file handle or external stream */
     if (s->file_open_flag) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
+    }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
     }
     s->pending_len = 0u;
     s->pending_eof = 0u;
@@ -545,15 +561,14 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     }
 
     if (type == S5_FRM_EXEC) {
-        char cbuf[256];
-        if (len >= sizeof(cbuf)) {
+        if (len >= sizeof(srv->exec_cmd_buf)) {
             ssh_send_chan_str(srv, "ERR command too long\n", 1);
             ssh_finish_channel(srv, 1u);
             return;
         }
-        ssh_memcpy(cbuf, pay, len);
-        cbuf[len] = '\0';
-        ssh_exec_command(srv, cbuf);
+        ssh_memcpy(srv->exec_cmd_buf, pay, len);
+        srv->exec_cmd_buf[len] = '\0';
+        ssh_exec_command(srv, srv->exec_cmd_buf);
         ssh_server_tick(srv);
     } else if (type == S5_FRM_DATA && s->cmd_mode == SSH_CMD_SEND_FILE && s->file_open_flag) {
         uint32_t wn = 0u;
@@ -576,6 +591,10 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
         okm[p++] = '\n'; okm[p] = '\0';
         ssh_send_chan_str(srv, okm, 0);
         ssh_finish_channel(srv, 0u);
+    } else if (type == S5_FRM_DATA && s->cmd_mode == SSH_CMD_EXT_STREAM && srv->backend.ext_on_data) {
+        srv->backend.ext_on_data(srv->backend.ctx, srv, pay, len);
+    } else if (type == S5_FRM_EOF && s->cmd_mode == SSH_CMD_EXT_STREAM && srv->backend.ext_on_eof) {
+        srv->backend.ext_on_eof(srv->backend.ctx, srv);
     }
 }
 
@@ -608,6 +627,11 @@ static void ssh_server_on_close(SshServer *srv, int32_t conn_id) {
     if (s->file_open_flag) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
+    }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
     }
     if (s->cmd_mode == SSH_CMD_REBOOT_PENDING && srv->backend.on_reboot) {
         s->cmd_mode = SSH_CMD_NONE;

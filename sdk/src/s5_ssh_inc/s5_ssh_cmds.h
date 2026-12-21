@@ -18,7 +18,7 @@
 #include "s5_plugin_abi.h"
 #include "generated/s5_redlines.h"
 #include "generated/s5_fw_api.h"
-#include "../../loader/s5_devkit_abi.h"
+#include "s5_devkit_abi.h"
 #include "s5_ssh_proto.h"
 
 #define SSH_PATCH_MAX_RECORDS 32u
@@ -48,9 +48,20 @@ typedef struct {
     uint8_t  patched[SSH_PATCH_MAX_BYTES];
 } SshPatchRec;
 
-static SshPatchRec s_ssh_patches[SSH_PATCH_MAX_RECORDS];
-static uint32_t    s_ssh_next_patch_id = 1u;
-static char        s_cmd_out[1024];
+typedef struct {
+    SshPatchRec items[SSH_PATCH_MAX_RECORDS];
+} SshPatchesBox;
+
+typedef struct {
+    char buf[1024];
+} SshCmdOutBox;
+
+static SshPatchesBox *s_ssh_patches_box   = 0;
+static uint32_t       s_ssh_next_patch_id = 1u;
+static SshCmdOutBox  *s_cmd_out_box       = 0;
+
+#define s_ssh_patches (s_ssh_patches_box->items)
+#define s_cmd_out     (s_cmd_out_box->buf)
 
 /* ========================= TINY PARSING & FORMAT HELPERS ================= */
 
@@ -143,10 +154,12 @@ static void sb_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
     if (cap > 0u) buf[*pos] = '\0';
 }
 
+#ifndef S5_HOST_TEST
 static void sb_u32_pad2(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
     if (v < 10u) sb_ch(buf, pos, cap, '0');
     sb_u32(buf, pos, cap, v);
 }
+#endif
 
 static void sb_hex2(char *buf, uint32_t *pos, uint32_t cap, uint8_t v) {
     static const char H[] = "0123456789ABCDEF";
@@ -330,6 +343,13 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  call <0xTHUMB> [r0..r3]      - Live firmware Thumb-2 RPC\n"
         "  udp_echo <port|off|status>   - Live UDP echo server (RTT/MTU/KCP test)\n"
         "  bootguard [status|reset] / mem_map - BootGuard & DC-S5 address cheat sheet\n"
+        " [Zero-Reboot Hot-Run & Live Modules]\n"
+        "  c3_sh <cmd>                  - Run /bin/bash -c on CPU3 Linux (alias: c3)\n"
+        "  mod_list                     - List loaded RTOS plugins & RWX arena usage\n"
+        "  mod_unload <name>            - Hot-unload RTOS plugin (refuses netssh)\n"
+        "  mod_reload <name>            - Hot-reload RTOS plugin from A:\\MODS\\\n"
+        "  mod_push <name>              - Stream .s5p on stdin & hot-load in RAM\n"
+        "  hotrun [arg]                 - Run one-shot S5P3 snippet in RAM (0 SD write)\n"
         " [Bluetooth (MT6630 Direct HCI & Discovery)]\n"
         "  bt_on [wmt] / bt_off / bt_status - Power on/off /dev/stpbt & inspect BD_ADDR\n"
         "  bt_scan <start|stop|list|clear> [ble|classic|dual] - BLE/Classic discovery\n"
@@ -401,6 +421,7 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
     cmd_finish(srv, from_shell, 0u);
 }
 
+#ifndef S5_HOST_TEST
 /* Binary-verified DC-S5 V2.90 PhotoStyle ID table (0x0708B90C, 28 entries) */
 static const char *cmd_photo_style_name(uint8_t ps) {
     switch (ps) {
@@ -436,10 +457,16 @@ static const char *cmd_photo_style_name(uint8_t ps) {
         default: return "Other";
     }
 }
+#endif
 
 __attribute__((noinline))
 static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_shell) {
     (void)api;
+#ifdef S5_HOST_TEST
+    ssh_send_chan_str(srv, "model       : Panasonic Lumix DC-S5 (host-mock)\n", 0);
+    cmd_finish(srv, from_shell, 0u);
+    return;
+#else
     uint16_t fw_bcd  = *(const volatile uint16_t *)(uintptr_t)0x063B0000u;
     uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)0x08AA047Au;
@@ -530,6 +557,7 @@ static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_s
     sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
     ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);
+#endif
 }
 
 __attribute__((noinline))
@@ -914,7 +942,7 @@ static void cmd_handle_patch_list(SshServer *srv, int from_shell) {
 
 static uint32_t cmd_undo_all_patches(const S5CoreApi *api) {
     uint32_t undone = 0u;
-    if (!api) return 0u;
+    if (!api || !s_ssh_patches_box) return 0u;
     /* Restore in strictly reverse chronological order (highest id first) */
     for (;;) {
         int best = -1;
@@ -1246,6 +1274,7 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
 
 #include "s5_ssh_debug.h"
 #include "s5_ssh_bt.h"
+#include "s5_ssh_hotrun.h"
 
 __attribute__((noinline))
 static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
@@ -1283,6 +1312,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "beep"))       { cmd_handle_beep(srv, arg, from_shell); return 1; }
     if (s5_ssh_exec_debug(api, srv, verb, arg, from_shell)) return 1;
     if (s5_ssh_exec_bt(api, srv, verb, arg, from_shell)) return 1;
+    if (s5_ssh_exec_hotrun(api, srv, verb, arg, from_shell)) return 1;
     return 0;
 }
 

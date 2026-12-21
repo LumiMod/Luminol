@@ -956,6 +956,8 @@ static void wifi_dbg_dump_fail(volatile uint8_t *shm, int8_t err) {
     wifi_dbg_str(shm, "[w] --end--\n", 1);
 }
 
+static void wifi_apply_sdio_hs(int enable);
+
 static void wifi_sta_teardown(void) {
     s_sta_state      = S5_NET_STA_IDLE;
     s_sta_err        = 0;
@@ -970,6 +972,7 @@ static void wifi_sta_teardown(void) {
     s_sta_hs_fails   = 0u;
     s_sta_last_wst[0] = '\0';
     if (!s_wifi_sta_owned) return;
+    wifi_apply_sdio_hs(0);
     wifi_sta_stop_dhcp();
     wifi_kill_pidfile(S5_WIFI_WPA_PID);
     char *av_z[5] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", "down", 0 };
@@ -1106,8 +1109,22 @@ typedef struct {
 } WifiScanBssCache;
 
 static WifiScanBssCache s_scan_bss[S5_NET_WIFI_SCAN_MAX];
-static uint32_t         s_scan_bss_cnt  = 0u;
-static uint8_t          s_sta_ps_enable = 0u; /* Default 0 = CAM (Power Save OFF) */
+static uint32_t         s_scan_bss_cnt   = 0u;
+static uint8_t          s_sta_ps_enable  = 0u; /* Default 0 = CAM (Power Save OFF) */
+static uint8_t          s_sta_sdio_hs    = 0u; /* Default 0 = Stock 24.75 MHz (SDIO HS OFF) */
+
+static void wifi_apply_sdio_hs(int enable) {
+    if (enable && !bt_file_exists("/proc/s5_sdio_hs")) {
+        if (wifi_resolve_sae_ko_path() != 0)
+            (void)wifi_ensure_sae_module();
+    }
+    int fd = sys_open("/proc/s5_sdio_hs", O_WRONLY | O_CLOEXEC, 0);
+    if (fd >= 0) {
+        char v = enable ? '1' : '0';
+        (void)sys_write(fd, &v, 1u);
+        (void)sys_close(fd);
+    }
+}
 
 static void wifi_sta_apply_ps(int enable) {
     /* Binary-verified on DC-S5 wlan_gen3.ko (ZERO RF TX-power / current / clock changes):
@@ -1457,6 +1474,8 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
     k_strncpy(s_sta_ssid, req->ssid, sizeof(s_sta_ssid));
     s_sta_static_ip = req->ipv4_be;
     s_sta_ps_enable = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
+    s_sta_sdio_hs   = (req->flags & S5_NET_WIFI_F_SDIO_HS) ? 1u : 0u;
+    wifi_apply_sdio_hs(0); /* Always associate at stock 24.75 MHz; elevate only after CONNECTED */
     s_sta_state     = S5_NET_STA_CONNECTING;
     s_sta_err       = 0;
     s_sta_rssi      = 0;
@@ -1697,6 +1716,7 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             s_sta_state = S5_NET_STA_CONNECTED;
             s_sta_err   = 0;
             wifi_sta_apply_ps((int)s_sta_ps_enable);
+            if (s_sta_sdio_hs) wifi_apply_sdio_hs(1);
             wifi_sta_poll_signal();
             wifi_sta_publish_shm(hdr);
             probe_wifi_status(shm, 1);
@@ -1747,6 +1767,14 @@ static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req)
         if (s_wifi_sta_owned &&
             (s_sta_state == S5_NET_STA_CONNECTED || s_sta_state == S5_NET_STA_DHCP)) {
             wifi_sta_apply_ps((int)s_sta_ps_enable);
+        }
+        return;
+    } else if (req->mode == S5_NET_WIFI_MODE_SDIO_HS) {
+        s_sta_sdio_hs = (req->flags & S5_NET_WIFI_F_SDIO_HS) ? 1u : 0u;
+        if (!s_sta_sdio_hs) {
+            wifi_apply_sdio_hs(0);
+        } else if (s_wifi_sta_owned && s_sta_state == S5_NET_STA_CONNECTED) {
+            wifi_apply_sdio_hs(1);
         }
         return;
     }

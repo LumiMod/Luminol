@@ -26,6 +26,8 @@
 #define __NR_kill         37
 #define __NR_mkdir        39
 #define __NR_ioctl        54
+#define __NR_dup2         63
+#define __NR_setsid       66
 #define __NR_munmap       91
 #define __NR_syslog       103
 #define __NR_wait4        114
@@ -33,6 +35,7 @@
 #define __NR_poll         168
 #define __NR_rt_sigaction 174
 #define __NR_mmap2        192
+#define __NR_getdents64   217
 #define __NR_fcntl64      221
 #define __NR_clock_gettime 263
 #define __NR_socket       281
@@ -91,6 +94,9 @@
 #define SO_SNDBUF         7
 #define SO_RCVBUF         8
 #define SO_KEEPALIVE      9
+#define SO_PRIORITY       12
+#define IPPROTO_IP        0
+#define IP_TOS            1
 #define IPPROTO_TCP       6
 #define TCP_NODELAY       1
 #define TCP_KEEPIDLE      4
@@ -224,7 +230,12 @@ static inline int32_t sys_kill(int32_t pid, int sig) { return sys2(__NR_kill, pi
 static inline int32_t sys_read(int fd, void *buf, uint32_t n) { return sys3(__NR_read, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_write(int fd, const void *buf, uint32_t n) { return sys3(__NR_write, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_ioctl(int fd, uint32_t req, void *arg) { return sys3(__NR_ioctl, fd, (int32_t)req, (int32_t)(uintptr_t)arg); }
+static inline int32_t sys_dup2(int oldfd, int newfd) { return sys2(__NR_dup2, oldfd, newfd); }
+static inline int32_t sys_setsid(void) { return sys1(__NR_setsid, 0); }
 static inline int32_t sys_fcntl(int fd, int cmd, int arg) { return sys3(__NR_fcntl64, fd, cmd, arg); }
+static inline int32_t sys_getdents64(int fd, void *dirp, uint32_t count) {
+    return sys3(__NR_getdents64, fd, (int32_t)(uintptr_t)dirp, (int32_t)count);
+}
 static inline int32_t sys_pipe2(int fds[2], int flags) { return sys2(__NR_pipe2, (int32_t)(uintptr_t)fds, flags); }
 static inline int32_t sys_poll(struct linux_pollfd *fds, uint32_t nfds, int timeout_ms) { return sys3(__NR_poll, (int32_t)(uintptr_t)fds, (int32_t)nfds, timeout_ms); }
 static inline int32_t sys_munmap(void *addr, uint32_t len) { return sys2(__NR_munmap, (int32_t)(uintptr_t)addr, (int32_t)len); }

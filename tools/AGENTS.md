@@ -20,6 +20,10 @@ Applies when editing build, deployment, verification, or QEMU harness scripts un
    - Remember v3 deferred boot hydration: plugins hydrate heavy SD assets via `s5_sched` on the `0x06475E62` heartbeat (`run_thumb(..., 0x06475E62, ..., {0x06475E66}, h)`).
    - Register every new L2 plugin test in `tools/run_qemu_suite.py` and keep `tools/test_all_plugins_qemu.py` passing with all plugins co-loaded.
 5. **Documentation Integrity (`check_docs.py`)**: Keep `SCOPE_GLOBS`, orphan checks, and retired-fact anti-drift rules synchronized whenever docs are added or moved.
+6. **Live Wi-Fi Zero-Reboot Debug (`tools/s5_ssh_dev.py`)**: When a live camera is reachable via Core's built-in **Network → Debug SSH** (`:2222`, default OFF, optional `S5_SSH_HOST`/`S5_SSH_PASS` env), prefer zero-reboot iteration over full reboot cycles:
+   - `python3 tools/s5_ssh_dev.py --host <IP> c3 "<cmd>"` — run `/bin/bash -c` on CPU3 Linux via `s5netd` ICC (15 s timeout, stdout+stderr+rc).
+   - `python3 tools/s5_ssh_dev.py --host <IP> mod list | unload <name> | reload <name> | push <name> [--build]` — hot-reload/push any RTOS `.s5p` plugin in RAM (0 SD writes, 0 reboot).
+   - `python3 tools/s5_ssh_dev.py --host <IP> hotrun [<file.c> | -c "<inline C>"] [--arg <str>]` — locally compiles & Gate-3-audits a `FLAG_HOTRUN` `S5P3` snippet (`s5_hotrun_main(S5HotRunCtx *ctx)`) and runs it once in RTOS RWX arena RAM (0 SD writes, immediately zeroed & freed).
 
 ## Mandatory Verification After Tooling Edits
 

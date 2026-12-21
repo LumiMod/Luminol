@@ -188,6 +188,9 @@ typedef struct {
 /* 0x0020..0x002F reserved for s5_bt_abi.h (Bluetooth HCI/Scan/Adv) */
 #define S5_NET_MSG_ZC_TX          0x0030u /* payload: S5NetZcDesc (16B zero-copy TX descriptor) */
 #define S5_NET_MSG_SEND_PHYS      0x0031u /* payload: S5NetSendPhysDesc (24B Plan B zero-copy) */
+#define S5_NET_MSG_C3_EXEC_REQ    0x0032u /* payload: ASCII bash command (1..1024 B), handle = seq */
+#define S5_NET_MSG_C3_EXEC_ABORT  0x0033u /* payload: empty, handle = seq (kills running c3_sh) */
+#define S5_NET_MSG_RECV_PHYS      0x0034u /* payload: S5NetRecvPhysDesc (16B Plan B zero-copy RX) */
 
 /* Linux -> RTOS ring message types */
 #define S5_NET_MSG_WIFI_STATUS    0x8001u /* payload: S5NetWifiStatusPayload */
@@ -203,6 +206,9 @@ typedef struct {
 /* 0x8020..0x802F reserved for s5_bt_abi.h */
 #define S5_NET_MSG_ZC_RX          0x8030u /* payload: S5NetZcDesc (16B zero-copy RX descriptor) */
 #define S5_NET_MSG_SEND_PHYS_DONE 0x8031u /* payload: S5NetSendPhysDone (8B completion) */
+#define S5_NET_MSG_C3_EXEC_OUT    0x8032u /* payload: stdout/stderr chunk, handle = seq */
+#define S5_NET_MSG_C3_EXEC_DONE   0x8033u /* payload: int32_t exit_code (4B), handle = seq */
+#define S5_NET_MSG_RECV_PHYS_DONE 0x8034u /* payload: S5NetRecvPhysDone (8B zero-copy RX done) */
 
 /* Standalone Wi-Fi AP & STA control modes (does NOT start stock lighttpd/mtkbt) */
 #define S5_NET_WIFI_MODE_STOP     0u
@@ -210,6 +216,7 @@ typedef struct {
 #define S5_NET_WIFI_MODE_STA      2u /* Connect wlan0 to external AP (wpa_supplicant + dhcpcd) */
 #define S5_NET_WIFI_MODE_SCAN     3u /* Trigger wlan0 active Wi-Fi scan */
 #define S5_NET_WIFI_MODE_STA_PS   4u /* Live toggle wlan0 STA 802.11 Power Save (flags bit1) */
+#define S5_NET_WIFI_MODE_SDIO_HS  5u /* Live toggle SDIO0 49.5 MHz High Speed (flags bit2, default OFF) */
 
 /* STA connection states (S5NetShmHdr.sta_state) */
 #define S5_NET_STA_IDLE           0u
@@ -256,6 +263,7 @@ typedef struct {
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
 #define S5_NET_WIFI_F_STA_PS      (1u << 1)  /* STA 802.11 Power Save ON (0 = CAM / PS OFF, default) */
+#define S5_NET_WIFI_F_SDIO_HS     (1u << 2)  /* Opt-in SDIO0 49.5 MHz High Speed (0 = stock 24.75 MHz, default) */
 
 typedef struct {
     uint8_t  mode;          /* S5_NET_WIFI_MODE_* */
@@ -294,6 +302,19 @@ typedef struct {
     uint8_t  proto;         /* S5_NET_ZC_PROTO_TCP or S5_NET_ZC_PROTO_UDP */
     uint8_t  reserved[3];
 } S5NetSendPhysDone;
+
+/* Symmetric Plan B zero-copy RX (CPU3 -> RTOS physical DRAM via WBWA /proc/s5_dma) */
+typedef struct {
+    uint32_t phys_addr;     /* Bank-0/Bank-1 safe DRAM phys addr (32B aligned) */
+    uint32_t max_len;       /* 1..S5_NET_SEND_PHYS_MAX_LEN */
+    uint32_t token;         /* Caller completion token echoed in RECV_PHYS_DONE */
+    uint32_t flags;         /* Reserved, 0 */
+} S5NetRecvPhysDesc;
+
+typedef struct {
+    uint32_t token;
+    int32_t  bytes_or_err;  /* >=0 bytes received into DRAM, <0 error */
+} S5NetRecvPhysDone;
 
 typedef struct {
     uint16_t slot_id;      /* 0..63 index into TX or RX zero-copy pool */
@@ -360,6 +381,7 @@ typedef struct {
 #define S5_NET_EV_TICK            4u /* Fired per poll tick ONLY for active TCP/UDP sockets when enabled */
 #define S5_NET_EV_UDP_RECV        5u /* Datagram received on UDP socket with sender IP & port */
 #define S5_NET_EV_PHYS_DONE       6u /* Plan B SEND_PHYS completed (data = S5NetSendPhysDone *) */
+#define S5_NET_EV_RECV_PHYS_DONE  7u /* Plan B RECV_PHYS completed (data = S5NetRecvPhysDone *) */
 
 typedef void (*s5_net_accept_cb)(void *ctx, int32_t listener_id, int32_t conn_id,
                                  uint32_t peer_ipv4_be, uint16_t peer_port);
@@ -369,6 +391,8 @@ typedef void (*s5_net_udp_cb)(void *ctx, int32_t udp_id, uint32_t ev_type,
                               uint32_t peer_ipv4_be, uint16_t peer_port,
                               const uint8_t *data, uint32_t len);
 typedef void (*s5_net_wifi_scan_cb)(void *ctx, const S5NetWifiScanResult *res);
+typedef void (*s5_net_c3_exec_cb)(void *ctx, uint32_t seq, int is_done, int32_t exit_code,
+                                  const uint8_t *data, uint32_t len);
 
 /* Core runtime API (implemented in sdk/src/s5_net.c) */
 void s5_net_init(void);
@@ -393,6 +417,9 @@ int   s5_net_udp_close(int32_t udp_id);
 uint16_t s5_net_udp_get_port(int32_t udp_id);
 int   s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req);
 int   s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc);
+int   s5_net_recv_phys(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+int   s5_net_c3_exec(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
+void  s5_net_c3_exec_abort(uint32_t seq);
 /* Plan A: Fixed-Slot Zero-Copy Packet Pool API (64 x 2 KiB TX + 64 x 2 KiB RX) */
 void *s5_net_zc_tx_alloc(int32_t *out_slot);
 void  s5_net_zc_tx_free(int32_t slot_id);

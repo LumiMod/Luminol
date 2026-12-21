@@ -10,6 +10,7 @@
  *     and Camera -> PC (ZC TX) throughput + RTT right on the camera LCD.
  */
 #include "s5_wifi_ui.h"
+#include "s5_ssh_core.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
@@ -22,6 +23,7 @@
 #define S5_WIFI_KV_PROFILES  "wifi.profiles"
 #define S5_WIFI_KV_AUTO      "wifi.auto"
 #define S5_WIFI_KV_PS        "wifi.ps"
+#define S5_WIFI_KV_SDIO_HS   "wifi.sdio_hs"
 #define S5_WIFI_KV_BAND      "wifi.band"
 #define S5_WIFI_BENCH_MAX_B      (256u * 1024u * 1024u)
 #define S5_WIFI_BENCH_PHYS_SZ    (256u * 1024u)
@@ -62,6 +64,7 @@ typedef struct {
     uint8_t  sta_want;
     uint8_t  auto_connect;
     uint8_t  power_save;     /* 0=OFF (CAM, default low-latency/fast), 1=ON (Fast PS) */
+    uint8_t  sdio_hs;        /* 0=OFF (stock 24.75 MHz, default), 1=ON (49.5 MHz SDIO0 HS) */
     uint8_t  band_pref;      /* S5_WIFI_BAND_AUTO=0 (default), 5G=1, 2.4G=2 */
     uint8_t  boot_auto_pending;
     uint8_t  auto_scan_connecting;
@@ -219,6 +222,7 @@ static void wifi_kv_load(void) {
     s_wctx->store.magic = S5_WIFI_PROF_MAGIC;
     s_wctx->auto_connect = 0u;
     s_wctx->power_save   = 0u; /* Default OFF (CAM) for low latency & high throughput */
+    s_wctx->sdio_hs      = 0u; /* Default OFF (stock 24.75 MHz SDIO0) */
     s_wctx->band_pref    = S5_WIFI_BAND_AUTO; /* Default Auto (prefer 5G, fallback 2.4G) */
 
     if (s_wctx->kv != S5_KV_INVALID_HANDLE) {
@@ -243,6 +247,9 @@ static void wifi_kv_load(void) {
         int32_t ps = 0;
         if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_PS, &ps) == S5_KV_OK)
             s_wctx->power_save = ps ? 1u : 0u;
+        int32_t shs = 0;
+        if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_SDIO_HS, &shs) == S5_KV_OK)
+            s_wctx->sdio_hs = shs ? 1u : 0u;
         int32_t bp = 0;
         if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_BAND, &bp) == S5_KV_OK &&
             bp >= (int32_t)S5_WIFI_BAND_AUTO && bp <= (int32_t)S5_WIFI_BAND_2G)
@@ -353,6 +360,26 @@ int s5_wifi_ui_get_power_save(void) {
     return s_wctx ? (int)s_wctx->power_save : 0;
 }
 
+int s5_wifi_ui_set_sdio_hs(int enable) {
+    if (!wifi_ensure_ctx()) return -1;
+    s_wctx->sdio_hs = enable ? 1u : 0u;
+    if (s_wctx->kv != S5_KV_INVALID_HANDLE)
+        (void)s5_kv_set_i32(s_wctx->kv, S5_WIFI_KV_SDIO_HS, (int32_t)s_wctx->sdio_hs);
+    s5_ui_mark_cfg_dirty();
+    if (s_wctx->net_held && s_wctx->sta_want && s5_net_is_enabled()) {
+        S5NetWifiCtrlReq req;
+        w_zero(&req, (uint32_t)sizeof(req));
+        req.mode  = S5_NET_WIFI_MODE_SDIO_HS;
+        req.flags = s_wctx->sdio_hs ? S5_NET_WIFI_F_SDIO_HS : 0u;
+        (void)s5_net_wifi_ctrl(&req);
+    }
+    return 0;
+}
+
+int s5_wifi_ui_get_sdio_hs(void) {
+    return s_wctx ? (int)s_wctx->sdio_hs : 0;
+}
+
 static uint8_t wifi_band_pref_to_ch(void) {
     if (!s_wctx) return 0u;
     if (s_wctx->band_pref == S5_WIFI_BAND_5G) return 5u;
@@ -429,7 +456,8 @@ static int wifi_dispatch_sta_connect(void) {
     w_zero(&req, (uint32_t)sizeof(req));
     req.mode    = S5_NET_WIFI_MODE_STA;
     req.channel = s_wctx->target_band; /* 0=auto(prefer 5G), 2=2.4G, 5=5G */
-    req.flags   = s_wctx->power_save ? S5_NET_WIFI_F_STA_PS : 0u;
+    req.flags   = (uint16_t)((s_wctx->power_save ? S5_NET_WIFI_F_STA_PS : 0u) |
+                             (s_wctx->sdio_hs    ? S5_NET_WIFI_F_SDIO_HS : 0u));
     w_strcpy(req.ssid, s_wctx->target_ssid, sizeof(req.ssid));
     w_strcpy(req.psk,  s_wctx->target_psk,  sizeof(req.psk));
     return s5_net_wifi_ctrl(&req);
@@ -1062,6 +1090,16 @@ static void ui_set_power_save(void *ctx, int32_t v) {
     (void)s5_wifi_ui_set_power_save(v ? 1 : 0);
 }
 
+static int32_t ui_get_sdio_hs(void *ctx) {
+    (void)ctx;
+    return s5_wifi_ui_get_sdio_hs();
+}
+
+static void ui_set_sdio_hs(void *ctx, int32_t v) {
+    (void)ctx;
+    (void)s5_wifi_ui_set_sdio_hs(v ? 1 : 0);
+}
+
 static const char *const k_wifi_band_labels[3] = {
     "CORE.net.band_auto",
     "CORE.net.band_5g",
@@ -1442,6 +1480,7 @@ void s5_wifi_ui_init(void) {
         if (s5_kv_exists(kv, S5_WIFI_KV_PROFILES, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_AUTO, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_PS, 0, 0) == S5_KV_OK ||
+            s5_kv_exists(kv, S5_WIFI_KV_SDIO_HS, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_BAND, 0, 0) == S5_KV_OK)
             has_kv = 1;
     }
@@ -1490,6 +1529,12 @@ void s5_wifi_ui_register_ui(void) {
         it.enum_count  = 3u;
         it.get_val = ui_get_band_pref;
         it.set_val = ui_set_band_pref;
+        (void)s5_ui_register_item(l2_wifi, &it);
+
+        w_zero(&it, (uint32_t)sizeof(it));
+        it.plugin_fourcc = S5_WIFI_FOURCC;
+        it.item_id = 9u; it.kind = S5_UI_TOGGLE; it.flags = S5_UI_FLAG_HIGHLIGHT_ON;
+        it.label = "CORE.net.sdio_hs"; it.get_val = ui_get_sdio_hs; it.set_val = ui_set_sdio_hs;
         (void)s5_ui_register_item(l2_wifi, &it);
 
         w_zero(&it, (uint32_t)sizeof(it));
@@ -1564,9 +1609,13 @@ void s5_wifi_ui_register_ui(void) {
         it.label = "CORE.bench.stats"; it.refresh_ms = 250u; it.format_val = ui_fmt_bench_stats;
         (void)s5_ui_register_item(l2_bench, &it);
     }
+
+    /* L2 Tab 4: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
+    s5_ssh_core_register_ui(l1_net);
 }
 
 void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
+    s5_ssh_core_on_poll_tick(elapsed_ms);
     if (!s_wctx || !s_wctx->inited) return;
 
     if (s_wctx->deferred_release) {
@@ -1660,6 +1709,7 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
 }
 
 void s5_wifi_ui_shutdown(void) {
+    s5_ssh_core_shutdown();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;
@@ -1682,6 +1732,7 @@ void s5_wifi_ui_shutdown(void) {
 
 void s5_wifi_ui_shutdown_poweroff(void) {
     /* Pure-RAM dram_sleep path: zero FS, zero mutex, zero heap_free */
+    s5_ssh_core_shutdown_poweroff();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;

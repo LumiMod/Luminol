@@ -11,6 +11,7 @@
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_wifi_ui.h"
+#include "s5_ssh_core.h"
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
@@ -5010,11 +5011,14 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_save_profile("Home_5G", "homepass99", S5_NET_WIFI_SEC_WPA2) >= 0);
     assert(s5_wifi_ui_saved_count() == 2u);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
+    assert(s5_wifi_ui_get_sdio_hs() == 0); /* Opt-in SDIO 49.5 MHz High Speed MUST default OFF */
+    assert(s5_wifi_ui_set_sdio_hs(1) == 0);
+    assert(s5_wifi_ui_get_sdio_hs() == 1);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_5G) == 0);
     assert(s5_wifi_ui_set_auto_connect(1) == 0);
     assert(s5_kv_flush() == S5_KV_OK);
 
-    /* Simulate reboot: re-init KV + UI -> profiles, auto_connect & band_pref MUST survive! */
+    /* Simulate reboot: re-init KV + UI -> profiles, auto_connect, sdio_hs & band_pref MUST survive! */
     s5_ui_shutdown();
     s5_net_shutdown();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -5026,6 +5030,9 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_find_profile("Home_5G") >= 0);
     assert(s5_wifi_ui_find_profile("Cafe_2G") >= 0);
     assert(s5_wifi_ui_get_auto_connect() == 1);
+    assert(s5_wifi_ui_get_sdio_hs() == 1);
+    assert(s5_wifi_ui_set_sdio_hs(0) == 0);
+    assert(s5_wifi_ui_get_sdio_hs() == 0);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_5G);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_AUTO) == 0);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
@@ -5139,6 +5146,17 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_is_enabled() == 1 && s5_net_is_enabled() == 1); /* Switch stays ON even with 0 APs */
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
     assert(s5_wifi_ui_is_enabled() == 0 && s5_net_is_enabled() == 0);
+
+    /* Core built-in Debug SSH (Network -> Debug SSH): MUST default OFF (0 overhead),
+     * acquire s5_net ref when ON, release & free heap when OFF, and persist in KV. */
+    assert(s5_ssh_core_is_enabled() == 0);
+    assert(s5_ssh_core_get_port() == 2222);
+    assert(s5_ssh_core_set_enabled(1) == S5_NET_OK);
+    assert(s5_ssh_core_is_enabled() == 1 && s5_net_is_enabled() == 1);
+    assert(s5_ssh_core_set_port(2223) == S5_OK && s5_ssh_core_get_port() == 2223);
+    assert(s5_ssh_core_set_enabled(0) == S5_NET_OK);
+    assert(s5_ssh_core_is_enabled() == 0 && s5_net_is_enabled() == 0);
+    assert(s5_ssh_core_set_port(2222) == S5_OK);
 
     s5_ui_shutdown();
     s5_net_shutdown();
@@ -5753,12 +5771,93 @@ static void test_cpu3_bundle_and_hotload(void) {
     s5_cpu3_host_reset();
 }
 
+typedef struct {
+    char     out[128];
+    uint32_t out_len;
+    int      done;
+    int32_t  rc;
+    uint32_t last_seq;
+} MockC3ExecRec;
+
+static void mock_c3_exec_cb(void *ctx, uint32_t seq, int is_done, int32_t exit_code,
+                            const uint8_t *data, uint32_t len) {
+    MockC3ExecRec *r = (MockC3ExecRec *)ctx;
+    r->last_seq = seq;
+    if (data && len > 0u) {
+        uint32_t room = (r->out_len + 1u < sizeof(r->out)) ? ((uint32_t)sizeof(r->out) - 1u - r->out_len) : 0u;
+        uint32_t cp = (len < room) ? len : room;
+        if (cp > 0u) {
+            memcpy(r->out + r->out_len, data, cp);
+            r->out_len += cp;
+            r->out[r->out_len] = '\0';
+        }
+    }
+    if (is_done) {
+        r->done = 1;
+        r->rc   = exit_code;
+    }
+}
+
+static void test_c3_exec_bridge(void) {
+    s5_net_shutdown();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    MockC3ExecRec rec;
+    memset(&rec, 0, sizeof(rec));
+    uint32_t seq = 0u;
+
+    /* Disabled guard */
+    assert(s5_net_c3_exec("echo hi", mock_c3_exec_cb, &rec, &seq) == S5_NET_ERR_DISABLED);
+
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    hdr->linux_ready = 1u;
+
+    /* Invalid arg guards */
+    assert(s5_net_c3_exec("", mock_c3_exec_cb, &rec, &seq) == S5_NET_ERR_INVAL);
+    assert(s5_net_c3_exec("echo hi", 0, &rec, &seq) == S5_NET_ERR_INVAL);
+
+    /* Submit command -> verify TX frame & single-slot BUSY guard */
+    assert(s5_net_c3_exec("echo hi", mock_c3_exec_cb, &rec, &seq) == S5_NET_OK && seq != 0u);
+    assert(s5_net_c3_exec("echo dup", mock_c3_exec_cb, &rec, 0) == S5_NET_ERR_BUSY);
+
+    S5NetFrameHdr fh;
+    uint8_t pay[64];
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_C3_EXEC_REQ && fh.handle == (int32_t)seq && fh.len == 7u);
+    assert(memcmp(pay, "echo hi", 7u) == 0);
+
+    /* Stale seq chunk MUST be ignored; matching seq output + done delivered cleanly */
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_C3_EXEC_OUT, (int32_t)(seq + 99u), "BAD", 3u);
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_C3_EXEC_OUT, (int32_t)seq, "hi\n", 3u);
+    int32_t rc_done = 7;
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_C3_EXEC_DONE, (int32_t)seq, &rc_done, 4u);
+    assert(s5_net_poll() > 0);
+    assert(rec.done == 1 && rec.rc == 7 && strcmp(rec.out, "hi\n") == 0);
+
+    /* Slot is free again -> start new cmd & abort cleanly */
+    uint32_t seq2 = 0u;
+    assert(s5_net_c3_exec("sleep 10", mock_c3_exec_cb, &rec, &seq2) == S5_NET_OK && seq2 != seq);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_C3_EXEC_REQ);
+    s5_net_c3_exec_abort(seq2);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_C3_EXEC_ABORT && fh.handle == (int32_t)seq2);
+    /* Slot immediately reusable after abort */
+    uint32_t seq3 = 0u;
+    assert(s5_net_c3_exec("id", mock_c3_exec_cb, &rec, &seq3) == S5_NET_OK);
+
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    s5_net_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
     test_i18n();
     test_kv_service();
     test_net_and_stream_fs();
+    test_c3_exec_bridge();
     test_cpu3_bundle_and_hotload();
     test_wifi_ui_osk_and_bench();
     test_fs_v2_ops();

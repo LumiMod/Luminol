@@ -46,19 +46,23 @@ static void core_cold_reboot(void);
  * ============================================================================ */
 
 static const S5SysSvc g_svc_sys = {
-    .version          = 2u,
-    .struct_size      = (uint32_t)sizeof(S5SysSvc),
-    .dcache_clean     = s5_dcache_clean,
-    .dcache_clean_inv = s5_dcache_clean_inv,
-    .icache_sync_smp  = s5_icache_sync_smp,
-    .yield_ms         = s5_yield_ms,
-    .tick_ms          = s5_sys_tick_ms,
-    .log_str          = s5_log_str,
-    .trace_push       = s5_plugin_trace_push,
-    .fw_sha256        = s5_fw_sha256,
-    .hw_cold_reboot   = core_cold_reboot,
-    .log_is_enabled   = s5_log_is_enabled,
-    .log_flush        = s5_log_flush_sd,
+    .version           = 3u,
+    .struct_size       = (uint32_t)sizeof(S5SysSvc),
+    .dcache_clean      = s5_dcache_clean,
+    .dcache_clean_inv  = s5_dcache_clean_inv,
+    .icache_sync_smp   = s5_icache_sync_smp,
+    .yield_ms          = s5_yield_ms,
+    .tick_ms           = s5_sys_tick_ms,
+    .log_str           = s5_log_str,
+    .trace_push        = s5_plugin_trace_push,
+    .fw_sha256         = s5_fw_sha256,
+    .hw_cold_reboot    = core_cold_reboot,
+    .log_is_enabled    = s5_log_is_enabled,
+    .log_flush         = s5_log_flush_sd,
+    .plugin_hot_load   = s5_plugin_hot_load,
+    .plugin_unload     = s5_plugin_unload,
+    .plugin_hot_run    = s5_plugin_hot_run,
+    .plugin_get_ledger = s5_plugin_get_ledger,
 };
 
 static const S5SchedSvc g_svc_sched = {
@@ -189,31 +193,33 @@ static const S5PhotoSvc g_svc_photo = {
 };
 
 static const S5NetSvc g_svc_net = {
-    .version        = 1u,
-    .struct_size    = (uint32_t)sizeof(S5NetSvc),
-    .set_enabled    = s5_net_set_enabled,
-    .is_enabled     = s5_net_is_enabled,
-    .get_status     = s5_net_get_status,
-    .tcp_listen     = s5_net_tcp_listen,
-    .tcp_unlisten   = s5_net_tcp_unlisten,
-    .tcp_connect    = s5_net_tcp_connect,
-    .tcp_send       = s5_net_tcp_send,
-    .tcp_close      = s5_net_tcp_close,
-    .poll           = s5_net_poll,
-    .udp_open       = s5_net_udp_open,
-    .udp_sendto     = s5_net_udp_sendto,
-    .udp_close      = s5_net_udp_close,
-    .udp_get_port   = s5_net_udp_get_port,
-    .zc_tx_alloc    = s5_net_zc_tx_alloc,
-    .zc_tx_free     = s5_net_zc_tx_free,
-    .zc_tx_send_tcp = s5_net_zc_tx_send_tcp,
-    .zc_tx_send_udp = s5_net_zc_tx_send_udp,
-    .zc_rx_retain   = s5_net_zc_rx_retain,
-    .zc_rx_release  = s5_net_zc_rx_release,
+    .version                = 2u,
+    .struct_size            = (uint32_t)sizeof(S5NetSvc),
+    .set_enabled            = s5_net_set_enabled,
+    .is_enabled             = s5_net_is_enabled,
+    .get_status             = s5_net_get_status,
+    .tcp_listen             = s5_net_tcp_listen,
+    .tcp_unlisten           = s5_net_tcp_unlisten,
+    .tcp_connect            = s5_net_tcp_connect,
+    .tcp_send               = s5_net_tcp_send,
+    .tcp_close              = s5_net_tcp_close,
+    .poll                   = s5_net_poll,
+    .udp_open               = s5_net_udp_open,
+    .udp_sendto             = s5_net_udp_sendto,
+    .udp_close              = s5_net_udp_close,
+    .udp_get_port           = s5_net_udp_get_port,
+    .zc_tx_alloc            = s5_net_zc_tx_alloc,
+    .zc_tx_free             = s5_net_zc_tx_free,
+    .zc_tx_send_tcp         = s5_net_zc_tx_send_tcp,
+    .zc_tx_send_udp         = s5_net_zc_tx_send_udp,
+    .zc_rx_retain           = s5_net_zc_rx_retain,
+    .zc_rx_release          = s5_net_zc_rx_release,
     .wifi_ctrl              = s5_net_wifi_ctrl,
     .send_phys              = s5_net_send_phys,
     .wifi_bench_set_enabled = s5_wifi_ui_set_bench_enabled,
     .wifi_bench_is_enabled  = s5_wifi_ui_is_bench_enabled,
+    .c3_exec                = s5_net_c3_exec,
+    .c3_exec_abort          = s5_net_c3_exec_abort,
 };
 
 static const S5BtSvc g_svc_bt = {
@@ -242,7 +248,7 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_UI,    g_svc_ui.version, &g_svc_ui);
     (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
     (void)s5_service_register(S5_SVC_PHOTO, 1u, &g_svc_photo);
-    (void)s5_service_register(S5_SVC_NET,   1u, &g_svc_net);
+    (void)s5_service_register(S5_SVC_NET,   g_svc_net.version, &g_svc_net);
     (void)s5_service_register(S5_SVC_BT,    1u, &g_svc_bt);
 }
 

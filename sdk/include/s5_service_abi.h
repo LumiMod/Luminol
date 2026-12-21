@@ -35,7 +35,9 @@
 #define S5_SVC_NET         0x3354454Eu /* "NET3" */
 #define S5_SVC_BT          0x20335442u /* "BT3 " */
 
-/* --- 1. System / Cache / Clock / Logging / Crypto (v2 adds unified debug-log control) --- */
+struct S5PluginLedger;
+
+/* --- 1. System / Cache / Clock / Logging / Crypto / Plugin Ops --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -52,6 +54,13 @@ typedef struct {
     int      (*log_is_enabled)(void);
     /* Task-context ONLY (performs heap alloc & SD I/O): NEVER call from ISR or S5_DEINIT_POWER_OFF! */
     int      (*log_flush)(void);
+    /* v3 extensions (runtime plugin hot-load / unload / one-shot RAM hot-run) */
+    int      (*plugin_hot_load)(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                                uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
+    int      (*plugin_unload)(const char *name);
+    int      (*plugin_hot_run)(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
+                               char *out_buf, uint32_t out_cap, int32_t *out_rc);
+    const struct S5PluginLedger *(*plugin_get_ledger)(void);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */
@@ -221,6 +230,9 @@ typedef struct {
     int      (*send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
     int      (*wifi_bench_set_enabled)(int enable);
     int      (*wifi_bench_is_enabled)(void);
+    /* v2 extensions (CPU3 Linux instant shell exec over ICC) */
+    int      (*c3_exec)(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
+    void     (*c3_exec_abort)(uint32_t seq);
 } S5NetSvc;
 
 /* --- 11. Cross-CPU Bluetooth Layer (HCI / Scan / BLE Adv) --- */

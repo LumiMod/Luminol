@@ -583,6 +583,7 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_ssh_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
     ]
@@ -709,6 +710,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_ssh_core.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
@@ -794,7 +796,6 @@ def main() -> None:
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
-            "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
@@ -841,7 +842,7 @@ def main() -> None:
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
-                    "s5_net_set_enabled", "s5_net_poll",
+                    "s5_net_set_enabled", "s5_net_poll", "s5_ssh_core_set_enabled",
                     "s5_log_is_enabled", "s5_log_set_enabled", "s5_log_flush_sd",
                 )
                 if k in mod_syms

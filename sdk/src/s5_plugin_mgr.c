@@ -65,9 +65,14 @@ static inline void plg_cat_write_end(void) {
 #define S5_HOST_ARENA_BYTES 65536u
 static uint8_t s_host_arena_buf[S5_HOST_ARENA_BYTES] __attribute__((aligned(128)));
 static s5_host_plugin_resolver_fn s_host_resolver = 0;
+static s5_host_hotrun_resolver_fn s_host_hotrun_resolver = 0;
 
 void s5_plugin_host_set_resolver(s5_host_plugin_resolver_fn fn) {
     s_host_resolver = fn;
+}
+
+void s5_plugin_host_set_hotrun_resolver(s5_host_hotrun_resolver_fn fn) {
+    s_host_hotrun_resolver = fn;
 }
 
 static uint8_t *plg_mem_ptr(uint32_t load_base) {
@@ -568,6 +573,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
 
     if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
         hdr.abi_major != S5_PLUGIN_ABI_MAJOR ||
+        (hdr.flags & S5_PLG_HDR_FLAG_HOTRUN) != 0u ||
         hdr.payload_size == 0u ||
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
@@ -1039,6 +1045,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
     if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
         hdr.abi_major != S5_PLUGIN_ABI_MAJOR ||
+        (hdr.flags & S5_PLG_HDR_FLAG_HOTRUN) != 0u ||
         hdr.payload_size == 0u ||
         (hdr.payload_size & 3u) != 0u ||
         hdr.entry_off >= hdr.payload_size ||
@@ -1254,6 +1261,166 @@ int s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_le
     s5_ui_request_system_refresh();
     s5_ui_invalidate();
     return rc;
+}
+
+const S5PluginLedger *s5_plugin_get_ledger(void) {
+    return &g_plugin_ledger;
+}
+
+static void hotrun_out_str(S5HotRunCtx *ctx, const char *s) {
+    if (!ctx || !s || !ctx->out_buf || ctx->out_cap <= 1u)
+        return;
+    uint32_t lim = ctx->out_cap - 1u;
+    while (*s && ctx->out_len < lim)
+        ctx->out_buf[ctx->out_len++] = *s++;
+    ctx->out_buf[ctx->out_len] = '\0';
+}
+
+static void hotrun_out_u32(S5HotRunCtx *ctx, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0u && n < 10u) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        for (uint32_t i = 0u; i < n / 2u; ++i) {
+            char t = tmp[i];
+            tmp[i] = tmp[n - 1u - i];
+            tmp[n - 1u - i] = t;
+        }
+    }
+    tmp[n] = '\0';
+    hotrun_out_str(ctx, tmp);
+}
+
+static void hotrun_out_hex(S5HotRunCtx *ctx, uint32_t v) {
+    static const char kHex[16] = "0123456789ABCDEF";
+    char tmp[11];
+    tmp[0] = '0';
+    tmp[1] = 'x';
+    for (uint32_t i = 0u; i < 8u; ++i)
+        tmp[2u + i] = kHex[(v >> (28u - i * 4u)) & 0xFu];
+    tmp[10] = '\0';
+    hotrun_out_str(ctx, tmp);
+}
+
+static int32_t plg_invoke_hotrun(S5HotRunCtx *ctx, uint32_t load_base, uint32_t entry_off) {
+#ifdef S5_HOST_TEST
+    (void)entry_off;
+    return s_host_hotrun_resolver ? s_host_hotrun_resolver(ctx, load_base) : 0;
+#else
+    s5_hotrun_entry_fn entry_fn = (s5_hotrun_entry_fn)(uintptr_t)(load_base + entry_off);
+    return entry_fn(ctx);
+#endif
+}
+
+int s5_plugin_hot_run(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
+                      char *out_buf, uint32_t out_cap, int32_t *out_rc) {
+    if (out_rc) *out_rc = 0;
+    if (out_buf && out_cap > 0u) out_buf[0] = '\0';
+
+    if (!s5p_buf || s5p_len < (uint32_t)sizeof(S5PluginHeader))
+        return (int)S5_PLG_ERR_HDR;
+
+    S5PluginHeader hdr;
+    __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
+    if (hdr.magic != S5_PLUGIN_HDR_MAGIC ||
+        hdr.abi_major != S5_PLUGIN_ABI_MAJOR ||
+        hdr.flags != S5_PLG_HDR_FLAG_HOTRUN ||
+        hdr.payload_size == 0u ||
+        (hdr.payload_size & 3u) != 0u ||
+        hdr.entry_off >= hdr.payload_size ||
+        !(hdr.entry_off & 1u) ||
+        hdr.reloc_count > 4096u) {
+        return (int)S5_PLG_ERR_HDR;
+    }
+
+    uint32_t reloc_bytes = hdr.reloc_count * 4u;
+    if (hdr.payload_size > S5_PLUGIN_ARENA_TOTAL_SIZE ||
+        hdr.bss_size > S5_PLUGIN_ARENA_TOTAL_SIZE - hdr.payload_size ||
+        s5p_len - (uint32_t)sizeof(S5PluginHeader) < hdr.payload_size + reloc_bytes) {
+        return (int)S5_PLG_ERR_HDR;
+    }
+
+    const uint8_t *src_payload = s5p_buf + sizeof(S5PluginHeader);
+    const uint8_t *src_relocs  = src_payload + hdr.payload_size;
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = plg_crc32_update(crc, src_payload, hdr.payload_size);
+    if (reloc_bytes > 0u)
+        crc = plg_crc32_update(crc, src_relocs, reloc_bytes);
+    crc = ~crc;
+    if (crc != hdr.crc32)
+        return (int)S5_PLG_ERR_CRC;
+
+    for (uint32_t i = 0u; i < hdr.reloc_count; ++i) {
+        uint32_t r_off = 0u;
+        __builtin_memcpy(&r_off, src_relocs + i * 4u, 4u);
+        if ((r_off & 3u) != 0u || r_off + 4u > hdr.payload_size)
+            return (int)S5_PLG_ERR_RELOC;
+    }
+
+    uint32_t image_bytes = hdr.payload_size + hdr.bss_size;
+    uint32_t need_bytes  = (image_bytes + 127u) & ~127u;
+    uint32_t load_base   = 0u;
+    uint32_t alloc_size  = 0u;
+    uint8_t  seg_idx     = 0u;
+
+    s5_mutex_lock(&s_plg_lock);
+    int alloc_rc = plg_arena_alloc(need_bytes, &load_base, &seg_idx, &alloc_size);
+    if (alloc_rc >= 0)
+        plg_recalc_ledger_counts();
+    s5_mutex_unlock(&s_plg_lock);
+    if (alloc_rc < 0)
+        return (int)S5_PLG_ERR_OOM;
+
+    uint8_t *dst = plg_mem_ptr(load_base);
+    if (!dst) {
+        s5_mutex_lock(&s_plg_lock);
+        plg_arena_free(load_base, alloc_size, seg_idx);
+        plg_recalc_ledger_counts();
+        s5_mutex_unlock(&s_plg_lock);
+        return (int)S5_PLG_ERR_OOM;
+    }
+
+    __builtin_memcpy(dst, src_payload, hdr.payload_size);
+    for (uint32_t i = 0u; i < hdr.reloc_count; ++i) {
+        uint32_t r_off = 0u;
+        __builtin_memcpy(&r_off, src_relocs + i * 4u, 4u);
+        uint32_t w = 0u;
+        __builtin_memcpy(&w, dst + r_off, 4u);
+        w += load_base;
+        __builtin_memcpy(dst + r_off, &w, 4u);
+    }
+    if (hdr.bss_size > 0u)
+        __builtin_memset(dst + hdr.payload_size, 0, hdr.bss_size);
+    s5_icache_sync_smp(load_base, image_bytes);
+
+    S5HotRunCtx hctx;
+    hctx.abi_major     = S5_PLUGIN_ABI_MAJOR;
+    hctx.arg           = arg ? arg : "";
+    hctx.out_buf       = out_buf;
+    hctx.out_cap       = out_cap;
+    hctx.out_len       = 0u;
+    hctx.query_service = s5_service_query;
+    hctx.out_str       = hotrun_out_str;
+    hctx.out_u32       = hotrun_out_u32;
+    hctx.out_hex       = hotrun_out_hex;
+
+    int32_t rc = plg_invoke_hotrun(&hctx, load_base, hdr.entry_off);
+
+    __builtin_memset(dst, 0, alloc_size);
+    s5_icache_sync_smp(load_base, alloc_size);
+
+    s5_mutex_lock(&s_plg_lock);
+    plg_arena_free(load_base, alloc_size, seg_idx);
+    plg_recalc_ledger_counts();
+    s5_mutex_unlock(&s_plg_lock);
+
+    if (out_rc) *out_rc = rc;
+    return (int)S5_PLG_OK;
 }
 
 /* ============================================================================

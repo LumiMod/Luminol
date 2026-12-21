@@ -73,19 +73,29 @@ typedef struct {
     uint32_t new_val;
 } SshWatchEvent;
 
-static SshTraceSlot  s_trace_slots[SSH_TRACE_MAX_SLOTS];
-static SshTraceEvent s_trace_ring[SSH_TRACE_RING_CAP];
-static uint32_t      s_trace_seq     = 0u;
-static uint32_t      s_trace_next_id = 1u;
+typedef struct {
+    SshTraceEvent items[SSH_TRACE_RING_CAP];
+} SshTraceRingBox;
 
-static uint8_t      *s_snap_buf  = 0; /* Lazily allocated via api->heap_alloc(16 KiB, 64) */
-static uint32_t      s_snap_addr = 0u;
-static uint32_t      s_snap_len  = 0u;
+typedef struct {
+    SshWatchEvent items[SSH_WATCH_RING_CAP];
+} SshWatchRingBox;
 
-static SshWatchSlot  s_watch_slots[SSH_WATCH_MAX_SLOTS];
-static SshWatchEvent s_watch_ring[SSH_WATCH_RING_CAP];
-static uint32_t      s_watch_seq     = 0u;
-static uint32_t      s_watch_next_id = 1u;
+static SshTraceSlot     s_trace_slots[SSH_TRACE_MAX_SLOTS];
+static SshTraceRingBox *s_trace_ring_box = 0;
+static uint32_t         s_trace_seq      = 0u;
+static uint32_t         s_trace_next_id  = 1u;
+#define s_trace_ring    (s_trace_ring_box->items)
+
+static uint8_t         *s_snap_buf  = 0; /* Lazily allocated via api->heap_alloc(16 KiB, 64) */
+static uint32_t         s_snap_addr = 0u;
+static uint32_t         s_snap_len  = 0u;
+
+static SshWatchSlot     s_watch_slots[SSH_WATCH_MAX_SLOTS];
+static SshWatchRingBox *s_watch_ring_box = 0;
+static uint32_t         s_watch_seq      = 0u;
+static uint32_t         s_watch_next_id  = 1u;
+#define s_watch_ring    (s_watch_ring_box->items)
 
 static int32_t       s_udp_echo_id    = -1;
 static uint16_t      s_udp_echo_port  = 0u;
@@ -103,18 +113,21 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
     uint32_t ret = next ? next(r0, r1, r2, r3) : 0u;
 
     __sync_fetch_and_add(&sl->hits, 1u);
-    uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
-    SshTraceEvent *ev = &s_trace_ring[seq % SSH_TRACE_RING_CAP];
-    ev->seq     = seq + 1u;
-    ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-    ev->slot_id = sl->id;
-    ev->addr    = sl->addr;
-    ev->r0      = r0;
-    ev->r1      = r1;
-    ev->r2      = r2;
-    ev->r3      = r3;
-    ev->lr      = lr;
-    ev->ret     = ret;
+    SshTraceRingBox *rb = s_trace_ring_box;
+    if (rb) {
+        uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
+        SshTraceEvent *ev = &rb->items[seq % SSH_TRACE_RING_CAP];
+        ev->seq     = seq + 1u;
+        ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+        ev->slot_id = sl->id;
+        ev->addr    = sl->addr;
+        ev->r0      = r0;
+        ev->r1      = r1;
+        ev->r2      = r2;
+        ev->r3      = r3;
+        ev->lr      = lr;
+        ev->ret     = ret;
+    }
     return ret;
 }
 
@@ -157,13 +170,15 @@ static uint32_t ssh_watch_sample(uint32_t addr, uint8_t width) {
 }
 
 static void s5_ssh_watch_tick(void) {
+    SshWatchRingBox *wb = s_watch_ring_box;
+    if (!wb) return;
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i) {
         SshWatchSlot *w = &s_watch_slots[i];
         if (!w->active) continue;
         uint32_t cur = ssh_watch_sample(w->addr, w->width);
         if (cur != w->last_val) {
             uint32_t seq = s_watch_seq++;
-            SshWatchEvent *ev = &s_watch_ring[seq % SSH_WATCH_RING_CAP];
+            SshWatchEvent *ev = &wb->items[seq % SSH_WATCH_RING_CAP];
             ev->seq      = seq + 1u;
             ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
             ev->watch_id = w->id;
@@ -177,7 +192,7 @@ static void s5_ssh_watch_tick(void) {
 }
 
 /* Called when user turns OFF network layer -> ensures zero residual hooks/watches! */
-static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
+static void s5_ssh_debug_cleanup_ex(const S5CoreApi *api, int poweroff) {
     if (!api) return;
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
         if (s_trace_slots[i].active) {
@@ -189,16 +204,22 @@ static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i)
         s_watch_slots[i].active = 0u;
     if (s_udp_echo_id >= 0) {
-        (void)api->net_udp_close(s_udp_echo_id);
+        if (!poweroff)
+            (void)api->net_udp_close(s_udp_echo_id);
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
     if (s_snap_buf) {
-        if (api->heap_free) api->heap_free(s_snap_buf);
+        if (!poweroff && api->heap_free)
+            api->heap_free(s_snap_buf);
         s_snap_buf = 0;
         s_snap_addr = 0u;
         s_snap_len = 0u;
     }
+}
+
+static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
+    s5_ssh_debug_cleanup_ex(api, 0);
 }
 
 /* ========================= TRACE COMMAND HANDLERS ======================== */

@@ -15,6 +15,7 @@ Applies when editing CPU3 Linux components (`linux/s5netd/*`, `linux/s5_sae/*`, 
    - `DEVKIT_NET` firmware packing (`tools/build_net_firmware.py`) modifies ONLY `[3] program` and `[30] rootfs1` (46/48 partitions 0-byte diff vs official V2.90) and MUST pass Safe-Updater v2.1 `--strict`.
 4. **Host Safety**: Never modify host Wi-Fi interfaces or system network configuration during testing.
 5. **Debug Logging TODO**: `linux/s5_sae.c` (`28` kernel `printk` sites -> CPU3 `dmesg` only, zero SD writes) is intentionally untouched to avoid reflashing `[30] rootfs1`; on the next `DEVKIT_NET` base rebuild, propagate the RTOS Global Settings debug-log flag via `0x87A00000` SHM to gate `s5_sae.ko` `printk`.
+6. **Zero-Reboot CPU3 Live Shell (`c3_sh`)**: `s5netd` supports authenticated one-shot `/bin/bash -c` execution via `S5_NET_MSG_C3_EXEC_REQ/ABORT/OUT/DONE` (`0x0032/0x0033/0x8032/0x8033`, single active slot, 15 s timeout, `O_CLOEXEC` + FD `3..63` closed before `execve`). Use `python3 tools/s5_ssh_dev.py --host <IP> c3 "<cmd>"` to inspect `/proc`, `iwpriv`, `dmesg`, `wpa_cli`, etc. live on CPU3 without rebooting.
 
 ## Verification
 

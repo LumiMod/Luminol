@@ -99,6 +99,7 @@ def _compile_nolibc_arm_elf(
         gcc,
         "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+        "-ffunction-sections", "-fdata-sections",
         "-Os", "-Wall", "-Wextra", "-Werror",
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
         "-nostdlib", "-static",
@@ -140,6 +141,7 @@ def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
 def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     nm = resolve_arm_tool(arm_bin, "arm-none-eabi-nm")
+    strip = resolve_arm_tool(arm_bin, "arm-none-eabi-strip")
     src = DEVKIT_ROOT / "linux" / "s5_sae.c"
     out_ko.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -151,6 +153,8 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
         "-c", str(src), "-o", str(out_ko),
     ]
     subprocess.run(cmd, check=True)
+    # Strip unreferenced local symbols (Linux kbuild INSTALL_MOD_STRIP=1)
+    subprocess.run([strip, "--strip-unneeded", str(out_ko)], check=True)
     raw = out_ko.read_bytes()
     _require(raw[:4] == b"\x7fELF", "s5_sae.ko not an ELF!")
     _require(b"vermagic=3.18.18 SMP mod_unload ARMv7 \x00" in raw, "s5_sae.ko missing exact Linux 3.18.18 vermagic!")
