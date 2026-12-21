@@ -437,8 +437,54 @@ def main() -> None:
                 f"heap {hs_both['used_bytes']:,} -> {hs_after['used_bytes']:,} B (1.17 MiB freed, sfx intact)!"
             )
 
+            # ------------------------------------------------------------------
+            # Test 6: Just-in-Time Wake Load (First MENU open BEFORE 350 ms deferred timer!)
+            #   Simulates real-HW Auto-Sleep -> Wake where MENU triggers Stage-1 boot and
+            #   immediately invokes 0x072895F8 at +5 ms (< 350 ms deferred timer).
+            # ------------------------------------------------------------------
+            vq.run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", 17_460))
+            g.wmem(0x0A003000, struct.pack("<II", 3, 1))
+            vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
+            # Confirm deferred boot did NOT synchronously allocate 1.17 MiB on s5_devkit_main
+            hs_pre_jit = read_heap_stats()
+            assert hs_pre_jit["used_bytes"] < BG_BYTES, (
+                f"menu_bg loaded synchronously during boot instead of deferring: {hs_pre_jit}"
+            )
+            # Immediately open official dark menu at +5 ms (< 350 ms!) -> MUST blend frame #1!
+            g.wmem(VA_RTOS_SYSTIM_MS, struct.pack("<I", 17_465))
+            g.wmem(VA_DISP_ACTIVE_IDX, struct.pack("<I", 0))
+            g.wmem(VA_PAGE_STRUCT + 0x18, struct.pack("<II", BG_W, BG_H))
+            g.wmem(VA_PAGE_STRUCT + 0x74, struct.pack("<I", 0xFF010101))
+            g.wmem(VA_PAGE_STRUCT + 0x7C, struct.pack("<I", 0xFF010101))
+            g.wmem(VA_SURF_STRUCT + 0x0E, struct.pack("<H", 0))
+            g.wmem(FB0_PA, bytes(build_official_menu_fb()))
+            vq.run_thumb(g, VA_PB1_COMP_0, 0x0A002FF0, {VA_PB1_COMP_0 + 4}, h, r0=VA_PAGE_STRUCT, r1=0, r2=0, r3=0)
+            tr_w = unpack_rgb(fb_pixel(g, FB0_PA, 700, 200))
+            bl_w = unpack_rgb(fb_pixel(g, FB0_PA, 200, 500))
+            br_w = unpack_rgb(fb_pixel(g, FB0_PA, 700, 500))
+            assert (fb_pixel(g, FB0_PA, 700, 200) & 0xFF) == 0xFE, "First menu open after wake not tagged 0xFE!"
+            assert tr_w[1] > tr_w[0] + 30 and bl_w[2] > bl_w[0] + 30 and br_w[0] > br_w[2] + 35, (
+                f"First menu open after wake missed A:\\BG\\01.S5B wallpaper: TR={tr_w} BL={bl_w} BR={br_w}"
+            )
+            hs_post_jit = read_heap_stats()
+            assert hs_post_jit["used_bytes"] >= BG_BYTES, f"JIT load did not allocate wallpaper: {hs_post_jit}"
+            # Fire 350 ms deferred jobs afterwards -> menu_bg deferred job must be a clean no-op
+            # (sfx.s5p's own ~10 KiB deferred WAV preload also fires on beat_ui, matching hs_both!)
+            beat_ui(18_000)
+            hs_post_def = read_heap_stats()
+            assert hs_post_def["used_bytes"] == hs_both["used_bytes"], (
+                f"Deferred job double-allocated after JIT load: expected={hs_both['used_bytes']}, got={hs_post_def}"
+            )
+            beat_ui(18_500)
+            assert read_heap_stats()["used_bytes"] == hs_post_def["used_bytes"]
+            print(
+                f"[PASS] QEMU Test 6 (Just-in-Time Wake Load <350ms): First MENU frame blended "
+                f"TR={tr_w} BL={bl_w} BR={br_w}, deferred job clean no-op!"
+            )
+
     dt = round(time.perf_counter() - t0, 2)
-    print(f"[DONE] ALL 5/5 Official-Menu menu_bg.s5p + Toast Auto-Dismiss QEMU TESTS PASSED in {dt}s!")
+    print(f"[DONE] ALL 6/6 Official-Menu menu_bg.s5p + Toast Auto-Dismiss QEMU TESTS PASSED in {dt}s!")
 
 
 if __name__ == "__main__":
