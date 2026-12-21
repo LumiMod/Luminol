@@ -60,6 +60,7 @@ typedef struct {
     void   (*ext_on_data)(void *ctx, struct SshServer *srv, const uint8_t *data, uint32_t len);
     void   (*ext_on_eof)(void *ctx, struct SshServer *srv);
     void   (*ext_on_abort)(void *ctx, struct SshServer *srv);
+    void   (*yield_ms)(void *ctx, uint32_t ms);
 } SshBackend;
 
 typedef struct {
@@ -236,12 +237,21 @@ static int ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, in
         uint32_t chunk = (len > S5_WIRE_MAX_PAYLOAD) ? S5_WIRE_MAX_PAYLOAD : len;
         int rc = wire_send_frame(srv, ftype, p, chunk);
         if (rc == -3) {
-            /* Brief bounded yield retry when TX ring is momentarily full */
-            for (uint32_t tries = 0u; tries < 20u && rc == -3; ++tries) {
+            /* Bounded sleep backoff so CPU3 s5netd can drain the 56 KiB SHM TX ring over Wi-Fi */
+            for (uint32_t tries = 0u; tries < 250u && rc == -3 && srv->sess.active; ++tries) {
+                if (srv->backend.yield_ms) {
+                    srv->backend.yield_ms(srv->backend.ctx, 2u);
+                } else {
 #ifndef S5_HOST_TEST
-                __asm__ volatile("yield" ::: "memory");
+                    __asm__ volatile("yield" ::: "memory");
 #endif
+                }
                 rc = wire_send_frame(srv, ftype, p, chunk);
+            }
+            if (rc == -3 && srv->sess.active) {
+                /* Never silently drop output and later emit EXIT(0) */
+                ssh_abort_session(srv);
+                return -1;
             }
         }
         if (rc != 0) return rc;

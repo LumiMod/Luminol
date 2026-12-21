@@ -404,13 +404,23 @@ int s5_cpu3_has_stage2_buf(void) {
     return (s_cpu3.stage2_buf != 0) ? 1 : 0;
 }
 
+void s5_cpu3_note_status(int32_t st) {
+    if (st == S5_C3_ST_RUNNING || st < 0) {
+        s5_mutex_lock(&s_cpu3_lock);
+        s_cpu3.launch_in_flight = 0u;
+        s5_mutex_unlock(&s_cpu3_lock);
+    }
+}
+
 int s5_cpu3_is_launch_in_flight(void) {
     s5_mutex_lock(&s_cpu3_lock);
     int in_flight = 0;
     if (s_cpu3.launch_in_flight && s_cpu3.stage2_buf != 0) {
         int32_t st = s5_cpu3_get_status();
-        if (st == S5_C3_ST_IDLE &&
-            (uint32_t)(s5_sys_tick_ms() - s_cpu3.launch_tick_ms) < 2500u) {
+        if (st == S5_C3_ST_RUNNING || st < 0) {
+            s_cpu3.launch_in_flight = 0u;
+        } else if (st == S5_C3_ST_IDLE &&
+                   (uint32_t)(s5_sys_tick_ms() - s_cpu3.launch_tick_ms) < 2500u) {
             in_flight = 1;
         }
     }
@@ -426,6 +436,7 @@ void s5_cpu3_clear_marker(void) {
     }
 #else
     *(volatile uint32_t *)(uintptr_t)S5_C3_MARKER_PHYS = 0u;
+    cpu3_dmb();
     *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS  = S5_C3_ST_IDLE;
     cpu3_dmb();
 #endif
@@ -681,7 +692,9 @@ void s5_cpu3_shutdown(void) {
 }
 
 void s5_cpu3_shutdown_poweroff(void) {
-    /* Strictly pure-RAM teardown for dram_sleep: ZERO heap/sched locks or SD I/O */
+    /* Strictly pure-RAM teardown for dram_sleep: ZERO heap/sched locks or SD I/O.
+     * Clear retained-DRAM C3LD marker + status so next warm power-on does not see stale state. */
+    s5_cpu3_clear_marker();
     s_cpu3.stage2_buf         = 0;
     s_cpu3.autostart_timer    = S5_SCHED_INVALID_HANDLE;
     s_cpu3.initialized        = 0u;

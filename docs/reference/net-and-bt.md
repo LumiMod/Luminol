@@ -1,7 +1,7 @@
 # Luminol DC-S5 (MC801 V2.9) 跨核 Wi-Fi / 蓝牙（`s5_net` + `s5_bt`）与轻量级网络调试插件技术与安全白皮书
 
-> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），统一对外底座 `out/S5___V29_DEVKIT_NET.bin`（基于内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 注入 `[30] rootfs1`；`S5_NET_SHM_VERSION = 2`，含 `s5netd` v2：TCP 12 槽 / UDP 6 槽 + 实际绑定端口回传 / Plan A+B 零拷贝 / MT6630 原始 BLE 广播 / 独立 `ap0` 5 GHz WPA3-SAE & WPA2-PSK AP 控制 + `s5_sae.ko` 内核补丁模块）。  
-> **安全定位声明（Wire v2.0 明文调试协议）**：`netssh.s5p` 采用极简帧化明文 TCP 协议 **S5Wire v2.0**（非 SSH-2.0，不含加密传输层，零密码学膨胀），配合全局跨会话失败退避熔断（5 次失败锁定 30s，10+ 次锁定 120s），**仅限相机独立热点或受信局域网内的开发者高速远程调试使用**（通过配套工具 [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 连接）。  
+> **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），统一对外底座 `out/S5___V29_DEVKIT_NET.bin`（基于内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 向 `[30] rootfs1` 注入纯 Stage-1 加载器 `/usr/pvc/bin/s5ldr` + `/etc/init.d/S99-s5ldr`；业务侧 `s5netd` + `s5_sae.ko` 打包进 `A:\S5_DK.BIN` 尾部 `S5BD` 统一容器，由 `s5_cpu3` 按需热加载至 CPU3；`S5_NET_SHM_VERSION = 2`，含 TCP 12 槽 / UDP 6 槽 / Plan A+B 零拷贝 / Wi-Fi STA & 5 GHz AP / 蓝牙 HCI / Core 内置 Wire v2.0 SSH）。  
+> **安全定位声明（Wire v2.0 明文调试协议）**：Core 内置远程调试服务（`s5_ssh_core.c`）采用极简帧化明文 TCP 协议 **S5Wire v2.0**（非 SSH-2.0，不含加密传输层，零密码学膨胀），**仅限相机独立热点或受信局域网内的开发者高速远程调试使用**（通过配套工具 [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 连接）。  
 > **验证等级标注**：本文所有硬件地址、内核机制、协议行为均显式标注证据等级——`[反汇编]`（基于原厂 V2.9 固件/驱动静态反汇编实证）、`[QEMU]`（Cortex-A7 QEMU 端到端实测）、`[Host]`（宿主机原生单测实测）、`[实机验证]`（已在真实 DC-S5 机身完成验证）。
 
 ---
@@ -13,10 +13,10 @@ Panasonic Lumix DC-S5 采用非对称 **3+1 核 ARMv7-A Cortex-A7 (`panasonic,pv
 - **CPU3（`MPIDR=3`）**：独立运行 **ARM Linux 3.18.18 SMP**（`29_zimage.bin` + `[30] rootfs1` 3 MiB + `[31] rootfs2` 10 MiB LZO SquashFS 4.0），独占 **MT6630 Wi-Fi/BT (`wlan_gen3.ko`)** 与完整 Linux TCP/IP 栈（`vmlinux` 内置 `ip_tables` `0xC0465090` 且 `rootfs2` 含 40+ `ipt_*/xt_*/nf_*` 模块，因默认表策略为空 `ACCEPT` 故直接放行流量），但**无法直接访问 RTOS 独占的 SD 卡与机身控制逻辑**。
 
 为此，本方案确立了四项硬约束：
-1. **一次性超薄底包 + SD 卡热插拔业务**：仅向 `[30] rootfs1` 一次性注入 **4 个独立文件**（`s5netd` 约 28 KiB 零 glibc 静态守护进程、`S99-s5netd` 启动脚本、`s5_sae.ko` 按需加载 WPA3-SAE + DMA 辅助模块、`hostapd_sae`），0 个原厂文件被修改；所有业务插件（`netssh.s5p`、`lumixlab.s5p` 等）全部驻留 SD 卡（`S5_DK.BIN` + `A:\MODS\*.s5p`），无需重刷固件即可热更新。
-2. **显式关闭时严格零开销**：网络层默认关闭；关闭状态下 RTOS 侧零 ICC 通信、零共享内存访问，CPU3 Linux 侧 `s5netd` 阻塞睡眠在内核 `read(/dev/icc2)`，0% CPU、0 个打开的 socket、0 个 `/dev/mem` 映射，按需卸载 `s5_sae.ko` 并回收 1 MiB DMA 缓冲。
-3. **极简轻量 Wire v2.0 远程调试服务（`netssh.s5p`）**：采用无膨胀的二进制帧协议（`AUTH` / `EXEC` / `DATA` / `EXIT` / `ERR`），配备全局跨会话密码失败退避熔断与 `s5_ssh_dev.py` 命令行前端，支持免拔卡文件收发、热加载/卸载插件、动态函数追踪、内存快照差分与安全冷重启，专为受控 AP / 受信局域网开发者调试设计。
-4. **通用网络与蓝牙底座复用**：`s5_net` + `s5_bt` 作为 `S5CoreApi` 一等公民暴露事件驱动 TCP/UDP/零拷贝/蓝牙/独立 AP 接口，支撑 `netssh.s5p`、`lumixlab.s5p`（含独立 TLS 1.2 + HTTPS + BLE GATT 服务器）及未来任意插件共享复用。
+1. **一次性超薄底包 + SD 卡热插拔业务**：向 `[30] rootfs1` 仅一次性注入 **2 个极简 Stage-1 文件**（`/usr/pvc/bin/s5ldr` 零 glibc 静态加载器 + `/etc/init.d/S99-s5ldr` 启动脚本），0 个原厂文件被修改；所有 CPU3 网络守护进程（`s5netd`、`s5_sae.ko`）与 RTOS 业务（Core 内置 Wi-Fi/SSH + `A:\MODS\*.s5p` 插件）均驻留 SD 卡（`S5_DK.BIN` 尾部 `S5BD` 容器 + `MODS`），无需重刷固件即可热更新。
+2. **显式关闭时严格零开销**：网络层默认关闭；关闭状态下 RTOS 侧零 ICC 通信、零共享内存访问，CPU3 Linux 侧 `s5ldr` 阻塞睡眠在内核 `read(/dev/icc2)`，0% CPU、0 个打开的 socket、0 个 `/dev/mem` 映射，按需退出 `s5netd` 并卸载 `s5_sae.ko`。
+3. **极简轻量 Wire v2.0 远程调试服务（Core 内置）**：采用无膨胀的二进制帧协议（`AUTH` / `EXEC` / `DATA` / `EXIT` / `ERR`）与 `s5_ssh_dev.py` 命令行前端，支持免拔卡文件收发、热加载/卸载插件、`hotrun`、动态函数追踪、内存快照差分与安全冷重启，专为受控 AP / 受信局域网开发者调试设计。
+4. **通用网络与蓝牙底座复用**：`s5_net` + `s5_bt` 作为 `S5CoreApi` 一等公民暴露事件驱动 TCP/UDP/零拷贝/蓝牙/独立 AP 接口，支撑 Core 内置 Wi-Fi/SSH、`lumixlab.s5p`（含独立 TLS 1.2 + HTTPS + BLE GATT 服务器）及未来任意插件共享复用。
 
 ---
 

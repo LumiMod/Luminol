@@ -99,7 +99,11 @@ static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint3
         uint32_t seq = s_ssh_bt_hci_seq++;
         SshBtHciEntry *e = &bb->hci_ring[seq % SSH_BT_HCI_RING];
         e->seq     = seq + 1u;
+#ifdef S5_HOST_TEST
+        e->tick_ms = s5_sys_tick_ms();
+#else
         e->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
         e->len     = (uint16_t)len;
         uint32_t cpy = (len > SSH_BT_HCI_MAX_LOG) ? SSH_BT_HCI_MAX_LOG : len;
         e->cap_len = (uint16_t)cpy;
@@ -330,7 +334,7 @@ static int s5_ssh_exec_bt(const S5CoreApi *api, SshServer *srv,
         uint32_t fl = (cmd_next_tok(&ap, tok, sizeof(tok)) && cmd_streq(tok, "wmt"))
                       ? S5_BT_FLAG_FORCE_WMT : S5_BT_FLAG_NONE;
         if (s_ssh_bt_power_held) {
-            ssh_send_chan_str(srv, "OK bt already enabled by netssh\n", 0);
+            ssh_send_chan_str(srv, "OK bt already enabled\n", 0);
             cmd_finish(srv, from_shell, 0u);
             return 1;
         }

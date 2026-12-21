@@ -231,6 +231,7 @@ static void cmd_handle_mod_unload(const S5CoreApi *api, SshServer *srv, const ch
         return;
     }
     char raw[32], name[S5_PLUGIN_NAME_MAX];
+    ssh_memset(name, 0u, (uint32_t)sizeof(name));
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_unload <plugin[.s5p]>\n", 1);
@@ -264,6 +265,7 @@ static void cmd_handle_mod_reload(const S5CoreApi *api, SshServer *srv, const ch
         return;
     }
     char raw[32], name[S5_PLUGIN_NAME_MAX];
+    ssh_memset(name, 0u, (uint32_t)sizeof(name));
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_reload <plugin[.s5p]>\n", 1);
@@ -336,6 +338,7 @@ static void cmd_handle_mod_push(const S5CoreApi *api, SshServer *srv, const char
         return;
     }
     char raw[32], name[S5_PLUGIN_NAME_MAX];
+    ssh_memset(name, 0u, (uint32_t)sizeof(name));
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_push <plugin[.s5p]> (stream .s5p on stdin)\n", 1);
@@ -477,7 +480,9 @@ static void s5_ssh_hr_on_eof(const S5CoreApi *api, SshServer *srv) {
         ssh_finish_channel(srv, 1u);
         return;
     }
-    uint32_t out_len = ssh_strlen(out);
+    uint32_t out_len = 0u;
+    while (out_len < SSH_HOTRUN_OUT_CAP && out[out_len] != '\0')
+        out_len++;
     if (out_len > 0u)
         (void)ssh_send_chan_data(srv, out, out_len, 0);
     api->heap_free(out);

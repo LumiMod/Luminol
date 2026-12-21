@@ -997,6 +997,10 @@ void s5_ui_ensure_cjk_font(void) {
 #endif
 }
 
+static S5UiDialogView s_render_dlg_snap;
+static S5UiOskView    s_render_osk_snap;
+static char           s_render_toast_snap[S5_UI_TOAST_MAX];
+
 void s5_ui_render_reset(void) {
     s_render_closed = 0u;
     s5_dmb_sy();
@@ -1027,6 +1031,9 @@ void s5_ui_render_shutdown(void) {
     s_sc_reopen_skip_calls       = 0u;
     s5_dmb_sy();
 #endif
+    /* Wipe any cached plaintext OSK input on shutdown/power-off */
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+        ((volatile char *)s_render_osk_snap.text)[i] = '\0';
 }
 
 /* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units */
@@ -2067,21 +2074,12 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 
 /* ========================= EGL SWAP ENTRYPOINT (COMPLETE STATE SAVE/RESTORE) ========================= */
 
-static S5UiDialogView s_render_dlg_snap;
-static S5UiOskView    s_render_osk_snap;
-static char           s_render_toast_snap[S5_UI_TOAST_MAX];
-
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (s_render_closed)
         return;
-    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
-    int has_osk   = s5_ui_snapshot_osk(&s_render_osk_snap);
-    if (!has_osk && s_render_osk_snap.text[0] != '\0') {
-        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
-            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
-    }
-    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
-    if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
+    /* Read-only fast-path check BEFORE acquiring s_render_busy (NEVER mutate static snapshots here!) */
+    if (!g_ui_state.visible && !g_ui_state.dialog_open && !s5_ui_is_osk_open() &&
+        !s5_ui_has_active_huds() && !s5_ui_get_active_toast())
         return;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
@@ -2101,6 +2099,16 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
 #endif
     s5_dmb_sy();
     if (s_render_closed || s5_ui_is_mutating())
+        goto out_unlock;
+
+    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
+    int has_osk   = s5_ui_snapshot_osk(&s_render_osk_snap);
+    if (!has_osk && s_render_osk_snap.text[0] != '\0') {
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
+    }
+    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
+    if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();

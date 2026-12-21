@@ -40,6 +40,7 @@ MODE_CPU3_UDP_TX = 16  # Pure UDP CPU3 Linux -> PC blast
 MODE_CPU3_BUDP_RX = 17  # Reliable Bulk-UDP + Sparse Bitmap SACK PC -> CPU3
 MODE_CPU3_BUDP_TX = 18  # Reliable Bulk-UDP + Sparse Bitmap SACK CPU3 -> PC
 S5_BUDP_PAY_SZ = 1464
+S5_BENCH_UDP_PKT_SZ = S5_BUDP_PAY_SZ + 8
 S5_BUDP_SACK_MAGIC = 0x4B434153  # "SACK"
 S5_BUDP_WIN = 256
 
@@ -363,8 +364,13 @@ def run_budp_upload(
             rtx_cnt = 0
             t0 = time.perf_counter()
             last_sack = t0
-            sent_bytes_paced = 0
-            pace_bps = 72_000_000.0 / 8.0  # Smooth 72 Mbps ceiling so 1GbE PC never overflows AP Wi-Fi queue
+            pace_mbps = 72.0  # Adaptive token-bucket pacing: ramps 72 -> 120 Mbps on 0-rtx, backs off on loss
+            last_tok_t = t0
+            tokens = 12.0 * S5_BENCH_UDP_PKT_SZ
+            max_burst = 16.0 * S5_BENCH_UDP_PKT_SZ
+            last_step_t = t0
+            last_step_rtx = 0
+            last_step_nxt = 0
             while base < total_pkts:
                 if (time.perf_counter() - t0) > timeout:
                     raise TimeoutError(f"BUDP UP timeout at base={base}/{total_pkts}")
@@ -387,6 +393,16 @@ def run_budp_upload(
                 if base >= total_pkts:
                     break
                 now = time.perf_counter()
+                tokens = min(max_burst, tokens + (now - last_tok_t) * (pace_mbps * 1_000_000.0 / 8.0))
+                last_tok_t = now
+                if (now - last_step_t) >= 0.15:
+                    if rtx_cnt > last_step_rtx:
+                        pace_mbps = max(56.0, pace_mbps * 0.90)
+                    elif nxt >= last_step_nxt + 64:
+                        pace_mbps = min(120.0, pace_mbps + 8.0)
+                    last_step_t = now
+                    last_step_rtx = rtx_cnt
+                    last_step_nxt = nxt
                 rto_due = (now - last_sack) >= 0.040
                 if got_sack or rto_due:
                     hi = min(nxt, base + S5_BUDP_WIN)
@@ -411,7 +427,7 @@ def run_budp_upload(
                             struct.pack_into("<II", pkt_buf, 0, seq, dlen)
                             us.sendto(memoryview(pkt_buf)[: 8 + dlen], (host, bound_port))
                             tx_t[seq & (S5_BUDP_WIN - 1)] = now
-                            sent_bytes_paced += 8 + dlen
+                            tokens = max(0.0, tokens - (8 + dlen))
                             rtx_cnt += 1
                             rtx_b += 1
                             if rtx_b >= 24:
@@ -419,17 +435,18 @@ def run_budp_upload(
                 # Blast paced fresh packets inside sliding window
                 sent_b = 0
                 while nxt < total_pkts and nxt < base + S5_BUDP_WIN and sent_b < 24:
-                    if (sent_bytes_paced / pace_bps) > (time.perf_counter() - t0) + 0.001:
-                        break
                     dlen = min(S5_BUDP_PAY_SZ, total_bytes - nxt * S5_BUDP_PAY_SZ)
+                    plen = 8 + dlen
+                    if tokens < plen:
+                        break
                     struct.pack_into("<II", pkt_buf, 0, nxt, dlen)
-                    us.sendto(memoryview(pkt_buf)[: 8 + dlen], (host, bound_port))
-                    tx_t[nxt & (S5_BUDP_WIN - 1)] = time.perf_counter()
-                    sent_bytes_paced += 8 + dlen
+                    us.sendto(memoryview(pkt_buf)[:plen], (host, bound_port))
+                    tx_t[nxt & (S5_BUDP_WIN - 1)] = now
+                    tokens -= plen
                     nxt += 1
                     sent_b += 1
                 if sent_b == 0:
-                    time.sleep(0.001)
+                    time.sleep(0.0005)
             wall_dt = max(time.perf_counter() - t0, 1e-6)
         finally:
             us.close()
@@ -441,7 +458,7 @@ def run_budp_upload(
             mibs = cam_bytes / (1024.0 * 1024.0) / wall_dt
             mbps = (cam_bytes * 8.0) / (wall_dt * 1_000_000.0)
             print(
-                f"[BUDP UP]   100% lossless ({cam_pkts:,}/{total_pkts:,} pkts, rtx={rtx_cnt:,}) "
+                f"[BUDP UP]   100% lossless ({cam_pkts:,}/{total_pkts:,} pkts, rtx={rtx_cnt:,}, pace={pace_mbps:.0f}M) "
                 f"wall={mibs:6.2f} MiB/s ({mbps:5.1f} Mbps, cam={cam_bytes/(1024*1024)/cam_s:.2f} MiB/s)"
             )
             return mibs
@@ -618,7 +635,7 @@ def parse_proc_threads(txt: str) -> dict[str, tuple[str, int, int]]:
     out: dict[str, tuple[str, int, int]] = {}
     for ln in txt.splitlines():
         p = ln.split()
-        if len(p) == 4 and p[0].isdigit() and p[2].isdigit() and p[3].isdigit():
+        if len(p) >= 4 and p[0].isdigit() and p[2].isdigit() and p[3].isdigit():
             out[p[0]] = (p[1], int(p[2]), int(p[3]))
     return out
 
@@ -741,6 +758,9 @@ def main() -> int:
     ap.add_argument("--ssh-port", type=int, default=2222, help="SSH Wire v2.0 port for --ssh-auto (default: 2222)")
     ap.add_argument("--ssh-pass", default="lumixs5", help="SSH Wire v2.0 password for --ssh-auto (default: lumixs5)")
     args = ap.parse_args()
+    if args.size <= 0:
+        print("[ERROR] --size must be > 0", file=sys.stderr)
+        return 2
 
     do_up = (not args.download) or args.both
     do_down = args.download or args.both
@@ -788,28 +808,51 @@ def main() -> int:
                     return out.decode("utf-8", errors="replace").strip()
 
             rows: list[tuple[str, float, float, float, float, float, float]] = []
+            coal_rows: list[tuple[int, float, float, float]] = []
             try:
                 configs = [
-                    ("1. 24.75M Stock-EDCA", "echo 0 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0x00),
-                    ("2. 49.5M AC_VI (AP)",  "echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0xA0),
-                    ("3. 49.5M EDCA-5ms",    "echo 1 > /proc/s5_sdio_hs; echo '1 3 7 156 2' > /proc/s5_edca", 0xA0),
+                    ("1. 24.75M Stock-EDCA", "echo 0 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0x00, False),
+                    ("2. 49.5M AC_VI (AP)",  "echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0xA0, True),
+                    ("3. 49.5M EDCA-5ms",    "echo 1 > /proc/s5_sdio_hs; echo '1 3 7 156 2' > /proc/s5_edca; echo '12 1000' > /proc/s5_tx_coal", 0xA0, False),
                 ]
-                for name, sh_cmd, pc_tos in configs:
+                for name, sh_cmd, pc_tos, do_prof in configs:
                     print(f"\n================ {name} ================")
                     c3_set(sh_cmd)
                     rtt = run_ping(args.host, args.port, 10, args.timeout, cpu3=True)
                     t_up = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
                     t_dn = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
+                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
                     b_up = run_budp_upload(args.host, args.port, args.size, args.timeout, tos=pc_tos)
+                    d1 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
+                    if do_prof:
+                        print_profile_delta("49.5M BUDP UP", d0, d1)
                     b_dn = run_budp_download(args.host, args.port, args.size, args.timeout)
+                    d2 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
+                    if do_prof:
+                        print_profile_delta("49.5M BUDP DOWN", d1, d2)
+                        secs = parse_diag_sections(d2)
+                        for k in ("NF_CONNTRACK", "PROC_MODULES"):
+                            if k in secs and secs[k].strip():
+                                print(f"[{k}]\n{secs[k].strip()}")
                     u_dn = run_udp_download(args.host, args.port, args.size, args.timeout)
                     rows.append((name, rtt, t_up, t_dn, b_up, b_dn, u_dn))
+                print("\n================ 3b. tx_coal Batch Sweep (49.5M AC_VI AP) ================")
+                c3_set("echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca")
+                for cb in (12, 16, 20, 24):
+                    c3_set(f"echo '{cb} 1000' > /proc/s5_tx_coal")
+                    cr = run_ping(args.host, args.port, 6, args.timeout, cpu3=True)
+                    ct = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
+                    cd = run_budp_download(args.host, args.port, args.size, args.timeout)
+                    coal_rows.append((cb, cr, ct, cd))
+                    print(f"  [TX_COAL batch={cb:2d}] RTT={cr:.2f}ms  TCP_DN={ct:.2f} MiB/s  BUDP_DN={cd:.2f} MiB/s")
+                c3_set("echo '12 1000' > /proc/s5_tx_coal; echo '1 3 7 156 2' > /proc/s5_edca")
                 print("\n================ 4. RTOS End-to-End (49.5M EDCA-5ms) ================")
                 r_rtt = run_ping(args.host, args.port, 10, args.timeout, cpu3=False)
                 r_up = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=False)
                 r_dn = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=False)
                 print(f"[RTOS SUMMARY] RTT={r_rtt:.2f}ms  UP={r_up:.2f} MiB/s  DOWN={r_dn:.2f} MiB/s")
                 print("\n================ 5. 3x Repeat Stability & Anti-Starvation ================")
+                c3_set("echo 0 > /proc/s5_edca")
                 for rep in range(1, 4):
                     sr = run_ping(args.host, args.port, 5, args.timeout, cpu3=True)
                     sb = run_budp_download(args.host, args.port, args.size, args.timeout)
@@ -817,7 +860,7 @@ def main() -> int:
                 print(c3_set("dmesg | grep s5_sae; dmesg | grep HAL"))
             finally:
                 try:
-                    c3_set("echo 0 > /proc/s5_edca; echo 0 > /proc/s5_sdio_hs")
+                    c3_set("echo '12 1000' > /proc/s5_tx_coal; echo 0 > /proc/s5_edca; echo 0 > /proc/s5_sdio_hs")
                 except Exception:
                     pass
             print("\n==================== ONE-SHOT EXTREME SUITE SUMMARY ====================")
@@ -825,6 +868,10 @@ def main() -> int:
             print("-" * 82)
             for name, rtt, t_up, t_dn, b_up, b_dn, u_dn in rows:
                 print(f"{name:24s} | {rtt:5.2f}m | {t_up:6.2f}M | {t_dn:6.2f}M | {b_up:6.2f}M | {b_dn:6.2f}M | {u_dn:6.2f}M")
+            if coal_rows:
+                print("\n--- tx_coal Batch Sweep (49.5M AC_VI AP) ---")
+                for cb, cr, ct, cd in coal_rows:
+                    print(f"  batch={cb:2d}: RTT={cr:5.2f}ms | TCP_DN={ct:5.2f} MiB/s | BUDP_DN={cd:5.2f} MiB/s")
             return 0
         if args.bulk_udp:
             print(f"\n=== Reliable Bulk-UDP + Sparse Bitmap SACK (100% lossless, tos={args.tos:#x}) ===")

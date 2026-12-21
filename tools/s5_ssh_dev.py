@@ -228,13 +228,19 @@ class S5WireClient:
                 off += len(chunk)
             out_pkt.extend(pack_frame(S5_FRM_EOF))
 
+        write_err: OSError | None = None
         try:
             self.sock.sendall(out_pkt)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            write_err = exc
 
         if need_auth_reply:
-            ftype, pay = self.recv_frame()
+            try:
+                ftype, pay = self.recv_frame()
+            except EOFError:
+                if write_err is not None:
+                    raise write_err
+                raise
             if ftype != S5_FRM_AUTH:
                 self.close()
                 raise PermissionError(pay.decode("utf-8", errors="replace").strip() or "auth failed")
@@ -243,7 +249,12 @@ class S5WireClient:
         stdout = bytearray()
         stderr = bytearray()
         while True:
-            ftype, pay = self.recv_frame()
+            try:
+                ftype, pay = self.recv_frame()
+            except EOFError:
+                if write_err is not None:
+                    raise write_err
+                raise
             if ftype == S5_FRM_DATA:
                 stdout.extend(pay)
             elif ftype == S5_FRM_STDERR:

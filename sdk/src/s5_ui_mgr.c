@@ -142,6 +142,7 @@ static char     s_toast_msg[S5_UI_TOAST_MAX];
 static uint32_t s_toast_expire_ms = 0u;
 static volatile uint8_t s_toast_commit_req = 0u;
 static volatile uint32_t s_toast_seq = 0u;
+static S5TaskMutex s_toast_lock = S5_TASK_MUTEX_INIT;
 
 static S5UiDialogView s_dialog;
 static volatile uint32_t s_dialog_seq = 0u;
@@ -152,6 +153,13 @@ static S5UiOskView    s_osk;
 static volatile uint32_t s_osk_seq = 0u;
 static void          *s_osk_ctx = 0;
 static void         (*s_osk_cb)(void *ctx, int32_t ok, const char *text) = 0;
+
+static void ui_osk_wipe_text_locked(void) {
+    volatile char *p = (volatile char *)s_osk.text;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+        p[i] = '\0';
+    s_osk.len = 0u;
+}
 
 #define S5_TR_PREFIX_MAX        8u
 
@@ -1449,6 +1457,8 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
+    if (s_osk.active)
+        s5_ui_close_osk();
     if (g_ui_state.dialog_open)
         s5_ui_close_dialog();
 
@@ -1733,7 +1743,8 @@ void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
         s5_dmb_sy();
         (void)s5_atomic_fetch_add_u32(&s_ui_tr_depth, 0xFFFFFFFFu);
     }
-    /* Seqlock-style atomic update (odd=writing, even=stable) so EGL never reads torn bytes */
+    /* Serialized seqlock update (odd=writing, even=stable) so EGL never reads torn bytes */
+    s5_mutex_lock(&s_toast_lock);
     (void)s5_atomic_fetch_add_u32(&s_toast_seq, 1u);
     s5_dmb_sy();
     if (!has_msg) {
@@ -1741,6 +1752,7 @@ void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
         s_toast_expire_ms = 0u;
         s5_dmb_sy();
         (void)s5_atomic_fetch_add_u32(&s_toast_seq, 1u);
+        s5_mutex_unlock(&s_toast_lock);
         return;
     }
     ui_strcpy_lim(s_toast_msg, ttmp, sizeof(s_toast_msg));
@@ -1749,6 +1761,7 @@ void s5_ui_toast(const char *utf8_msg, uint16_t duration_ms) {
     if (s_toast_expire_ms == 0u) s_toast_expire_ms = 1u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_toast_seq, 1u);
+    s5_mutex_unlock(&s_toast_lock);
 #ifdef S5_HOST_TEST
     ui_commit_now(1);
 #else
@@ -1902,6 +1915,7 @@ void s5_ui_close_osk(void) {
     s_osk.active = 0u;
     s_osk_ctx    = 0;
     s_osk_cb     = 0;
+    ui_osk_wipe_text_locked();
     g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
@@ -1985,6 +1999,7 @@ void s5_ui_close(int save_cfg) {
     s_osk.active = 0u;
     s_osk_ctx = 0;
     s_osk_cb = 0;
+    ui_osk_wipe_text_locked();
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
@@ -2309,6 +2324,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_osk.active = 0u;
             s_osk_ctx = 0;
             s_osk_cb = 0;
+            ui_osk_wipe_text_locked();
             g_ui_state.dialog_open = 0u;
             s5_dmb_sy();
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
@@ -2330,6 +2346,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_osk.active = 0u;
             s_osk_ctx = 0;
             s_osk_cb = 0;
+            ui_osk_wipe_text_locked();
             g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
             s5_dmb_sy();
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
@@ -2434,6 +2451,7 @@ int s5_ui_handle_key(uint32_t key) {
             s_osk.active = 0u;
             s_osk_ctx    = 0;
             s_osk_cb     = 0;
+            ui_osk_wipe_text_locked();
             g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
         }
         s5_dmb_sy();
@@ -2447,6 +2465,11 @@ int s5_ui_handle_key(uint32_t key) {
             cb(ctx, finish_ok, finish_ok ? result_copy : "");
             s5_dmb_sy();
             s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+        }
+        if (do_finish) {
+            volatile char *rp = (volatile char *)result_copy;
+            for (uint32_t i = 0u; i < (uint32_t)sizeof(result_copy); ++i)
+                rp[i] = '\0';
         }
         ui_commit_now(1);
         return 1;
@@ -2669,13 +2692,23 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
         }
     }
 
-    /* 1. Toast expiration check (wrap-safe signed delta; forces immediate repaint!) */
+    /* 1. Toast expiration check (wrap-safe signed delta; serialized under s_toast_lock + s_toast_seq) */
     if (s_toast_msg[0] && s_toast_expire_ms != 0u &&
         (int32_t)(g_ui_state.now_ms - s_toast_expire_ms) >= 0) {
-        s_toast_msg[0] = '\0';
-        s_toast_expire_ms = 0u;
-        need_redraw = 1;
-        force_redraw = 1;
+        if (s5_mutex_trylock_bounded(&s_toast_lock, 0)) {
+            if (s_toast_msg[0] && s_toast_expire_ms != 0u &&
+                (int32_t)(g_ui_state.now_ms - s_toast_expire_ms) >= 0) {
+                (void)s5_atomic_fetch_add_u32(&s_toast_seq, 1u);
+                s5_dmb_sy();
+                s_toast_msg[0] = '\0';
+                s_toast_expire_ms = 0u;
+                s5_dmb_sy();
+                (void)s5_atomic_fetch_add_u32(&s_toast_seq, 1u);
+                need_redraw = 1;
+                force_redraw = 1;
+            }
+            s5_mutex_unlock(&s_toast_lock);
+        }
     }
 
     /* 2. Pending throttled L2 ui_invalidate() flush */
@@ -4368,7 +4401,7 @@ static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
     s5_ui_on_egl_context_lost(dpy, 0u, 1);
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
-    if (g_ui_state.visible || g_ui_state.dialog_open) {
+    if (g_ui_state.visible || g_ui_state.dialog_open || s_osk.active) {
         (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
         s5_dmb_sy();
         g_ui_state.visible     = 0u;
@@ -4378,6 +4411,15 @@ static uint32_t ui_hook_egl_terminate(uint32_t dpy) {
         s_dialog_cb            = 0;
         s5_dmb_sy();
         (void)s5_atomic_fetch_add_u32(&s_dialog_seq, 1u);
+
+        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
+        s5_dmb_sy();
+        s_osk.active = 0u;
+        s_osk_ctx    = 0;
+        s_osk_cb     = 0;
+        ui_osk_wipe_text_locked();
+        s5_dmb_sy();
+        (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     }
     s_plg_mgr_entered = 0u;
     if (s_plg_list_dirty || s_plg_list_retry)
@@ -4457,10 +4499,12 @@ void s5_ui_init(void) {
     s_toast_expire_ms = 0u;
     s_toast_commit_req = 0u;
     s_toast_seq = 0u;
+    s5_mutex_init(&s_toast_lock);
     s_dialog_seq = 0u;
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
     s_osk.active = 0u;
+    ui_osk_wipe_text_locked();
     s_osk_seq = 0u;
     s_osk_ctx = 0;
     s_osk_cb = 0;
@@ -4544,12 +4588,27 @@ void s5_ui_flush_pre_poweroff(void) {
 }
 
 void s5_ui_shutdown(void) {
+    /* 1. Hide UI & halt EGL renderer FIRST so no active frame can read s_wctx/s_rt/s_items */
+    g_ui_state.visible     = 0u;
+    g_ui_state.dialog_open = 0u;
+    s_dialog.active        = 0u;
+    s_dialog_ctx           = 0;
+    s_dialog_cb            = 0;
+    s_osk.active           = 0u;
+    s_osk_ctx              = 0;
+    s_osk_cb               = 0;
+    ui_osk_wipe_text_locked();
+    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
+    s5_dmb_sy();
+#ifndef S5_HOST_TEST
+    s5_ui_render_shutdown();
+    for (uint32_t w = 0u; w < 50u && (s5_ui_is_rendering() || s5_ui_is_cb_active()); ++w)
+        s5_yield_ms(2u);
+#endif
+    /* 2. Now safe to tear down Wi-Fi/SSH UI slab, log callbacks, and UI heap tables */
     s5_wifi_ui_shutdown();
     s5_log_register_ui_cb(0);
     s5_log_drain_flushes();
-#ifndef S5_HOST_TEST
-    s5_ui_render_shutdown();
-#endif
     s_sys_refresh_pending = 0u;
     s_plg_scan_pending    = 0u;
     s_plg_list_dirty      = 0u;
@@ -4557,23 +4616,27 @@ void s5_ui_shutdown(void) {
     s_plg_list_due_now    = 0u;
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
-    g_ui_state.visible = 0u;
-    g_ui_state.dialog_open = 0u;
-    s_dialog.active = 0u;
-    s_dialog_ctx = 0;
-    s_dialog_cb = 0;
-    s_osk.active = 0u;
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
-    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     ui_release_heap_tables();
 }
 
 void s5_ui_shutdown_poweroff(void) {
+    /* dram_sleep fast RAM-only path: close renderer & wipe OSK credentials BEFORE tearing down s_wctx */
+    g_ui_state.visible     = 0u;
+    g_ui_state.dialog_open = 0u;
+    s_dialog.active        = 0u;
+    s_dialog_ctx           = 0;
+    s_dialog_cb            = 0;
+    s_osk.active           = 0u;
+    s_osk_ctx              = 0;
+    s_osk_cb               = 0;
+    ui_osk_wipe_text_locked();
+    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
+    s5_dmb_sy();
+#ifndef S5_HOST_TEST
+    s5_ui_render_shutdown();
+#endif
     s5_wifi_ui_shutdown_poweroff();
     s5_log_register_ui_cb(0);
-    /* dram_sleep fast RAM-only path: skip yield_ms(2) & s5_heap_free() (Core frees the
-     * entire heap slab in s5_heap_shutdown_poweroff() immediately afterwards). */
     s_sys_refresh_pending = 0u;
     s_plg_scan_pending    = 0u;
     s_plg_list_dirty      = 0u;
@@ -4581,15 +4644,6 @@ void s5_ui_shutdown_poweroff(void) {
     s_plg_list_due_now    = 0u;
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
-    g_ui_state.visible = 0u;
-    g_ui_state.dialog_open = 0u;
-    s_dialog.active = 0u;
-    s_dialog_ctx = 0;
-    s_dialog_cb = 0;
-    s_osk.active = 0u;
-    s_osk_ctx = 0;
-    s_osk_cb = 0;
-    for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
     s5_dmb_sy();
@@ -4719,14 +4773,13 @@ int s5_ui_get_item_spec_copy(S5UiHandle item, S5UiItemSpec *out_spec) {
     return 0;
 }
 
+/* Strictly read-only: expiration clearing is owned exclusively by s5_ui_on_poll_tick() */
 const char *s5_ui_get_active_toast(void) {
     if (!s_toast_msg[0]) return 0;
     ui_sync_clock_ms(0u);
-    if (s_toast_expire_ms != 0u && (int32_t)(g_ui_state.now_ms - s_toast_expire_ms) >= 0) {
-        s_toast_msg[0] = '\0';
-        s_toast_expire_ms = 0u;
+    uint32_t exp = s_toast_expire_ms;
+    if (exp != 0u && (int32_t)(g_ui_state.now_ms - exp) >= 0)
         return 0;
-    }
     return s_toast_msg;
 }
 
@@ -4740,11 +4793,8 @@ int s5_ui_snapshot_toast(char *out_buf, uint32_t max_len) {
         if (!s_toast_msg[0]) return 0;
         ui_sync_clock_ms(0u);
         uint32_t exp = s_toast_expire_ms;
-        if (exp != 0u && (int32_t)(g_ui_state.now_ms - exp) >= 0) {
-            s_toast_msg[0] = '\0';
-            s_toast_expire_ms = 0u;
+        if (exp != 0u && (int32_t)(g_ui_state.now_ms - exp) >= 0)
             return 0;
-        }
         ui_strcpy_lim(out_buf, s_toast_msg, max_len);
         s5_dmb_sy();
         if (s_toast_seq == seq1)

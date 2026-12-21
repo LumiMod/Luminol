@@ -164,11 +164,11 @@ static int validate_elf32_arm_static(const uint8_t *buf, uint32_t buf_len, uint3
     return has_load;
 }
 
-static void copy_from_iomem(uint8_t *dst, const uint8_t *src, uint32_t len) {
+static void copy_from_iomem(uint8_t *dst, const volatile uint8_t *src, uint32_t len) {
     uint32_t i = 0u;
     if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0u) {
         uint32_t *dw = (uint32_t *)(void *)dst;
-        const uint32_t *sw = (const uint32_t *)(const void *)src;
+        const volatile uint32_t *sw = (const volatile uint32_t *)(const volatile void *)src;
         uint32_t nwords = len >> 2;
         for (uint32_t w = 0u; w < nwords; ++w) dw[w] = sw[w];
         i = nwords << 2;
@@ -269,7 +269,10 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
         return;
     }
 
-    /* 4. Fork + reset signals + close FDs 3..63 + direct execve (zero shell) + self-pipe supervision */
+    /* 4. Publish RUNNING before fork() so single-core child cannot set linux_ready=1 while IDLE */
+    publish_status(S5_C3_ST_RUNNING);
+
+    /* Fork + reset signals + close FDs 3..63 + direct execve (zero shell) + self-pipe supervision */
     int32_t pid = sys_fork();
     if (pid < 0) {
         (void)sys_unlink(S5_C3_TMP_PATH);
@@ -292,8 +295,6 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
         (void)sys_execve(S5_C3_TMP_PATH, argv, envp);
         sys_exit(127);
     }
-
-    publish_status(S5_C3_ST_RUNNING);
 
     int32_t wstatus = 0;
     int reaped = 0;

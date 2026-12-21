@@ -195,6 +195,11 @@ static void be_ext_on_abort(void *ctx, SshServer *srv) {
     s5_ssh_hr_on_abort(&s_rt->api, srv);
 }
 
+static void be_yield_ms(void *ctx, uint32_t ms) {
+    (void)ctx;
+    s5_yield_ms(ms);
+}
+
 /* ========================= RUNTIME SLAB LIFECYCLE ======================== */
 
 static void sshc_bind_core_api(S5CoreApi *out) {
@@ -229,6 +234,13 @@ static void sshc_bind_core_api(S5CoreApi *out) {
     out->log_flush           = s5_log_flush_sd;
     out->fw_sha256           = s5_fw_sha256;
     out->hw_cold_reboot      = sshc_cold_reboot;
+#ifndef S5_HOST_TEST
+    out->plugin_hot_load     = s5_plugin_hot_load;
+    out->plugin_unload       = s5_plugin_unload;
+    out->plugin_hot_run      = s5_plugin_hot_run;
+    out->plugin_get_ledger   = s5_plugin_get_ledger;
+#endif
+    out->ui_tr               = s5_ui_tr;
     out->file_read_all       = s5_file_read_all;
     out->file_write_all      = s5_file_write_all;
     out->file_open           = s5_file_open;
@@ -310,11 +322,14 @@ static void sshc_reset_ring_counters(void) {
 static void sshc_free_runtime(void) {
     s_ssh_patches_box = 0;
     s_cmd_out_box     = 0;
-    s_trace_ring_box  = 0;
+    __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
     s_watch_ring_box  = 0;
     s_ssh_bt_box      = 0;
     s5_dmb_sy();
-    if (s_rt) {
+    /* Wait for any SMP core mid-write inside ssh_trace_dispatch() before freeing s_rt */
+    for (uint32_t w = 0u; w < 50u && __atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) != 0u; ++w)
+        s5_yield_ms(2u);
+    if (s_rt && __atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) == 0u) {
         s5_heap_free(s_rt);
         s_rt = 0;
     }
@@ -326,6 +341,11 @@ static void sshc_teardown_active(int drop_net_ref) {
     int had_hooks = 0;
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i)
         if (s_trace_slots[i].active) had_hooks = 1;
+    /* Detach ring-box pointers BEFORE waiting so returning trace hooks never touch s_rt */
+    __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
+    s_watch_ring_box = 0;
+    s_ssh_bt_box     = 0;
+    s5_dmb_sy();
     if (s_rt) {
         s5_ssh_hr_on_abort(&s_rt->api, &s_rt->srv);
         (void)cmd_undo_all_patches(&s_rt->api);
@@ -362,7 +382,7 @@ static int sshc_ensure_runtime(void) {
             0, be_tcp_send, be_tcp_close,
             be_file_open, be_file_read, be_file_write, be_file_close,
             be_on_reboot, be_log_str, be_exec_ext,
-            be_ext_on_data, be_ext_on_eof, be_ext_on_abort
+            be_ext_on_data, be_ext_on_eof, be_ext_on_abort, be_yield_ms
         };
         ssh_server_init(&s_rt->srv, &be, s_cfg_pass);
         s_srv_inited = 1u;
@@ -471,6 +491,10 @@ int s5_ssh_core_set_port(int32_t port) {
     if (s_ssh_enable && s_net_held) {
         sshc_stop_listener();
         s_listener_id = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
+        if (s_listener_id < 0) {
+            S5_LOG("[ssh] tcp_listen rebind failed\n");
+            return s_listener_id;
+        }
     }
     return S5_OK;
 }

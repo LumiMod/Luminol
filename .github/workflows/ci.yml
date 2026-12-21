@@ -299,15 +299,8 @@ jobs:
 
       - name: Build Unified NET Base ROM + Safe-Updater --strict + Gate 5 Core QEMU
         if: steps.fw.outputs.available == 'true'
-        env:
-          S5_HOSTAPD_SAE_URL: ${{ secrets.S5_HOSTAPD_SAE_URL }}
-          S5_HOSTAPD_SAE_SHA256: ${{ secrets.S5_HOSTAPD_SAE_SHA256 }}
         run: |
-          EXTRA_ARGS=()
-          if [ -z "${S5_HOSTAPD_SAE_URL:-}" ]; then
-            EXTRA_ARGS+=(--no-hostapd-sae)
-          fi
-          python3 tools/build_devkit.py --official /tmp/S5___V29.bin --sanitize-host "${EXTRA_ARGS[@]}"
+          python3 tools/build_devkit.py --official /tmp/S5___V29.bin --sanitize-host
           node safe-updater/tools/verify_s5_v29_flash_safety.mjs build/S5___V29_DEVKIT_BASE.bin --strict
           node safe-updater/tools/verify_s5_v29_flash_safety.mjs out/S5___V29_DEVKIT_NET.bin --strict --allow-partition rootfs1
 

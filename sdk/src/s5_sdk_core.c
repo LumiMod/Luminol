@@ -214,28 +214,50 @@ void s5_file_mkdir_parents(const char *path) {
 }
 
 /* Red Line #2 hardware guard: NEVER allow creating MC801E.UPD (factory mode skips
- * Phase C calibration preservation). Allows A:\S5_DK.BIN, A:\MC801.UPD, and normal 8.3 paths. */
+ * Phase C calibration preservation). Rejects drive-relative "A:MC801E.UPD", leading/trailing
+ * spaces or dots, and FAT32 space-padded "MC801E .UPD". Allows A:\S5_DK.BIN and A:\MC801.UPD. */
 static int s5_file_is_mc801e_upd(const char *path) {
     if (!path) return 0;
     const char *p = path;
-    if (p[0] && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) p += 3;
+    if (p[0] && p[1] == ':') {
+        p += 2;
+        while (*p == '\\' || *p == '/') p++;
+    }
     while (*p) {
         const char *seg = p;
         while (*p && *p != '\\' && *p != '/') p++;
-        uint32_t slen = (uint32_t)(p - seg);
-        while (slen > 0u && (seg[slen - 1u] == ' ' || seg[slen - 1u] == '.'))
-            slen--;
-        if (slen == 10u) {
-            static const char k_mc801e[10] = { 'M','C','8','0','1','E','.','U','P','D' };
-            int eq = 1;
-            for (uint32_t i = 0u; i < 10u; ++i) {
-                char c = seg[i];
-                if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
-                if (c != k_mc801e[i]) { eq = 0; break; }
-            }
-            if (eq) return 1;
+        uint32_t s = 0u;
+        uint32_t e = (uint32_t)(p - seg);
+        while (s < e && seg[s] == ' ') s++;
+        while (e > s && (seg[e - 1u] == ' ' || seg[e - 1u] == '.')) e--;
+        /* Locate dot separating stem and extension (if any) */
+        uint32_t dot = e;
+        for (uint32_t k = s; k < e; ++k) {
+            if (seg[k] == '.') { dot = k; break; }
         }
-        if (*p == '\\' || *p == '/') p++;
+        if (dot > s && dot + 1u < e) {
+            uint32_t stem_end = dot;
+            while (stem_end > s && seg[stem_end - 1u] == ' ') stem_end--;
+            uint32_t ext_start = dot + 1u;
+            while (ext_start < e && seg[ext_start] == ' ') ext_start++;
+            if (stem_end - s == 6u && e - ext_start == 3u) {
+                static const char k_stem[6] = { 'M','C','8','0','1','E' };
+                static const char k_ext[3]  = { 'U','P','D' };
+                int eq = 1;
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    char c = seg[s + i];
+                    if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                    if (c != k_stem[i]) { eq = 0; break; }
+                }
+                for (uint32_t i = 0u; eq && i < 3u; ++i) {
+                    char c = seg[ext_start + i];
+                    if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                    if (c != k_ext[i]) { eq = 0; break; }
+                }
+                if (eq) return 1;
+            }
+        }
+        while (*p == '\\' || *p == '/') p++;
     }
     return 0;
 }
@@ -370,10 +392,11 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
         uint32_t stat[2] = { 0u, 0u };
         if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
             break;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, stat[1]);
-        __builtin_memcpy(out + off, s_dma_buf, stat[1]);
-        off += stat[1];
-        if (stat[1] < chunk) break;
+        uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
+        __builtin_memcpy(out + off, s_dma_buf, got);
+        off += got;
+        if (got < chunk) break;
     }
     fs_io_unlock();
     return off;
@@ -448,10 +471,11 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
             eof = 1u;
             break;
         }
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, stat[1]);
-        __builtin_memcpy(out + total, s_dma_buf, stat[1]);
-        total += stat[1];
-        if (stat[1] < chunk) {
+        uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
+        __builtin_memcpy(out + total, s_dma_buf, got);
+        total += got;
+        if (got < chunk) {
             eof = 1u;
             break;
         }
@@ -897,6 +921,27 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
     }
     log_lock_release(irq_flags);
     return n;
+}
+
+void s5_log_clear(void) {
+    uint32_t irq_flags = log_lock_acquire();
+#ifdef S5_HOST_TEST
+    volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
+    volatile uint8_t *body = (volatile uint8_t *)(s_host_ring + sizeof(S5RingLogHdr));
+#else
+    volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
+    volatile uint8_t *body = (volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(S5RingLogHdr));
+#endif
+    for (uint32_t i = 0u; i < S5_RING_LOG_CAP; ++i)
+        body[i] = 0u;
+    hdr->head = 0u;
+    hdr->capacity = S5_RING_LOG_CAP;
+    hdr->seq = 0u;
+    hdr->magic = S5_RING_LOG_MAGIC;
+#ifndef S5_HOST_TEST
+    s5_dcache_clean(S5_PERSIST_LOG_ADDR, (uint32_t)sizeof(S5RingLogHdr) + S5_RING_LOG_CAP);
+#endif
+    log_lock_release(irq_flags);
 }
 
 int s5_log_flush_sd(void) {

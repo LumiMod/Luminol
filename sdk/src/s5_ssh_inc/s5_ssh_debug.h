@@ -102,6 +102,7 @@ static uint16_t      s_udp_echo_port  = 0u;
 static uint32_t      s_udp_echo_pkts  = 0u;
 static uint32_t      s_udp_echo_bytes = 0u;
 static const S5CoreApi *s_udp_echo_api = 0;
+static volatile uint32_t s_trace_ring_users = 0u;
 
 /* ========================= DYNAMIC HOOK TRAMPOLINES ====================== */
 
@@ -113,12 +114,17 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
     uint32_t ret = next ? next(r0, r1, r2, r3) : 0u;
 
     __sync_fetch_and_add(&sl->hits, 1u);
-    SshTraceRingBox *rb = s_trace_ring_box;
+    __atomic_add_fetch(&s_trace_ring_users, 1u, __ATOMIC_ACQ_REL);
+    SshTraceRingBox *rb = __atomic_load_n(&s_trace_ring_box, __ATOMIC_ACQUIRE);
     if (rb) {
         uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
         SshTraceEvent *ev = &rb->items[seq % SSH_TRACE_RING_CAP];
         ev->seq     = seq + 1u;
+#ifdef S5_HOST_TEST
+        ev->tick_ms = s5_sys_tick_ms();
+#else
         ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
         ev->slot_id = sl->id;
         ev->addr    = sl->addr;
         ev->r0      = r0;
@@ -128,6 +134,7 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
         ev->lr      = lr;
         ev->ret     = ret;
     }
+    __atomic_sub_fetch(&s_trace_ring_users, 1u, __ATOMIC_RELEASE);
     return ret;
 }
 
@@ -180,7 +187,11 @@ static void s5_ssh_watch_tick(void) {
             uint32_t seq = s_watch_seq++;
             SshWatchEvent *ev = &wb->items[seq % SSH_WATCH_RING_CAP];
             ev->seq      = seq + 1u;
+#ifdef S5_HOST_TEST
+            ev->tick_ms  = s5_sys_tick_ms();
+#else
             ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
             ev->watch_id = w->id;
             ev->addr     = w->addr;
             ev->old_val  = w->last_val;
@@ -209,6 +220,7 @@ static void s5_ssh_debug_cleanup_ex(const S5CoreApi *api, int poweroff) {
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
+    s_udp_echo_api = 0;
     if (s_snap_buf) {
         if (!poweroff && api->heap_free)
             api->heap_free(s_snap_buf);
@@ -807,10 +819,17 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
         return;
     }
 
-    uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#ifdef S5_HOST_TEST
+    uint32_t ret = 0u;
+    uint32_t dt  = 0u;
+    (void)a;
+#else
+    uint32_t t0 = s5_sys_tick_ms();
     ssh_thumb4_fn fn = (ssh_thumb4_fn)(uintptr_t)(aligned | 1u);
     uint32_t ret = fn(a[0], a[1], a[2], a[3]);
-    uint32_t dt  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u - t0;
+    uint32_t t1 = s5_sys_tick_ms();
+    uint32_t dt  = t1 - t0;
+#endif
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK call 0x");
@@ -830,7 +849,12 @@ __attribute__((noinline))
 static void dbg_handle_bootguard(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char tok[16];
     const char *ap = arg;
+#ifdef S5_HOST_TEST
+    static S5BootGuard s_host_bg = { S5_BOOT_GUARD_MAGIC, 0u, 0u, 0u };
+    volatile S5BootGuard *bg = &s_host_bg;
+#else
     volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
+#endif
     if (cmd_next_tok(&ap, tok, sizeof(tok)) && cmd_streq(tok, "reset")) {
         bg->magic            = S5_BOOT_GUARD_MAGIC;
         bg->consecutive_fail = 0u;
@@ -948,6 +972,7 @@ static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char
             s_udp_echo_id = -1;
             s_udp_echo_port = 0u;
         }
+        s_udp_echo_api = 0;
         ssh_send_chan_str(srv, "OK udp_echo stopped\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;

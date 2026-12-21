@@ -19,6 +19,8 @@
 #include "generated/s5_redlines.h"
 #include "generated/s5_fw_api.h"
 #include "s5_devkit_abi.h"
+#include "s5_memmap.h"
+#include "s5_sdk.h"
 #include "s5_ssh_proto.h"
 
 #define SSH_PATCH_MAX_RECORDS 32u
@@ -221,7 +223,7 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked by Safe-Updater / Ch4 hardware redline firewall";
         return 0;
     }
-    if (cmd_ranges_overlap(low_addr, low_end, 0x070DD000u, 0x07267000u)) {
+    if (cmd_ranges_overlap(low_addr, low_end, S5_MM_PROG_CAVE_LO, S5_MM_PROG_CAVE_HI)) {
         *out_reason = "blocked: Luminol Core & plugin arena (0x070DD000..0x07266FFF)";
         return 0;
     }
@@ -233,9 +235,8 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked: BootGuard / persistent ring log (0x07202000..0x07203FFF)";
         return 0;
     }
-    if (cmd_ranges_overlap(low_addr, low_end, S5_NET_SHM_PHYS_ADDR - 0x80000000u,
-                           (S5_NET_SHM_PHYS_ADDR - 0x80000000u) + S5_NET_SHM_SIZE)) {
-        *out_reason = "blocked: live s5_net shared-memory ring (0x87A00000 / 0x07A00000)";
+    if (cmd_ranges_overlap(low_addr, low_end, S5_MM_PB3_CAVE_LO, S5_MM_PB3_CAVE_HI)) {
+        *out_reason = "blocked: Luminol PB3 trampolines / CPU3 loader / s5_net shared-memory / PB3 heap (0x079F7900..0x07EE6FFF)";
         return 0;
     }
     if (cmd_ranges_overlap(low_addr, low_end, 0x0F000000u, 0x0FA00000u)) {
@@ -346,7 +347,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         " [Zero-Reboot Hot-Run & Live Modules]\n"
         "  c3_sh <cmd>                  - Run /bin/bash -c on CPU3 Linux (alias: c3)\n"
         "  mod_list                     - List loaded RTOS plugins & RWX arena usage\n"
-        "  mod_unload <name>            - Hot-unload RTOS plugin (refuses netssh)\n"
+        "  mod_unload <name>            - Hot-unload RTOS plugin\n"
         "  mod_reload <name>            - Hot-reload RTOS plugin from A:\\MODS\\\n"
         "  mod_push <name>              - Stream .s5p on stdin & hot-load in RAM\n"
         "  hotrun [arg]                 - Run one-shot S5P3 snippet in RAM (0 SD write)\n"
@@ -362,10 +363,19 @@ __attribute__((noinline))
 static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_shell) {
     S5NetStatus ns;
     (void)api->net_get_status(&ns);
+    uint32_t tick_ms = api->tick_ms ? api->tick_ms() : 0u;
+#ifdef S5_HOST_TEST
+    static const S5BootstrapEnv s_mock_env = { 0 };
+    static const S5BootGuard    s_mock_bg  = { 0 };
+    static const S5NetShmHdr    s_mock_shm = { 0 };
+    const volatile S5BootstrapEnv *env = &s_mock_env;
+    const volatile S5BootGuard    *bg  = &s_mock_bg;
+    const volatile S5NetShmHdr    *shm = &s_mock_shm;
+#else
     const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     const volatile S5BootGuard    *bg  = (const volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     const volatile S5NetShmHdr    *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
 
     uint32_t active_patches = 0u;
     for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i)
@@ -655,12 +665,17 @@ static void cmd_handle_cam_set(const S5CoreApi *api, SshServer *srv, const char 
         return;
     }
 
+#ifdef S5_HOST_TEST
+    uint8_t old_v = 0u;
+    (void)api;
+#else
     volatile uint8_t *ptr = (volatile uint8_t *)(uintptr_t)addr;
     uint8_t old_v = *ptr;
     *ptr = (uint8_t)val;
     api->dcache_clean(addr, 1u);
     if (cmd_streq(key, "photo_style") && api->fw_commit_ui)
         api->fw_commit_ui();
+#endif
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK ");
@@ -1023,37 +1038,19 @@ static void cmd_handle_log(const S5CoreApi *api, SshServer *srv, const char *arg
         if (want_tail > SSH_RING_LOG_CAP) want_tail = SSH_RING_LOG_CAP;
     }
 
-    const volatile SshRingLogHdr *hdr = (const volatile SshRingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
-    const volatile uint8_t *body = (const volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(SshRingLogHdr));
-    if (hdr->magic != SSH_RING_LOG_MAGIC || hdr->capacity != SSH_RING_LOG_CAP || hdr->seq == 0u) {
+    uint32_t seq = 0u;
+    uint32_t cap = (want_tail < sizeof(s_cmd_out)) ? want_tail : (uint32_t)sizeof(s_cmd_out);
+    uint32_t total = s5_log_read_linear(s_cmd_out, cap, &seq);
+    if (total == 0u || seq == 0u) {
         ssh_send_chan_str(srv, "(ring log empty)\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
     }
-
-    uint32_t head = hdr->head % SSH_RING_LOG_CAP;
-    /* hdr->seq counts log calls (not bytes). Because s5_log_str writes non-zero ASCII
-     * into zero-initialized memory, body[head] != 0 indicates the ring has wrapped. */
-    uint32_t total = (body[head] != 0u) ? SSH_RING_LOG_CAP : head;
-    if (total == 0u) {
-        ssh_send_chan_str(srv, "(ring log empty)\n", 0);
-        cmd_finish(srv, from_shell, 0u);
-        return;
+    for (uint32_t i = 0u; i < total; ++i) {
+        uint8_t c = (uint8_t)s_cmd_out[i];
+        s_cmd_out[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
     }
-    uint32_t show  = (want_tail < total) ? want_tail : total;
-    uint32_t start = (head + SSH_RING_LOG_CAP - show) % SSH_RING_LOG_CAP;
-
-    uint32_t sent = 0u;
-    while (sent < show) {
-        uint32_t chunk = show - sent;
-        if (chunk > sizeof(s_cmd_out) - 1u) chunk = (uint32_t)sizeof(s_cmd_out) - 1u;
-        for (uint32_t i = 0u; i < chunk; ++i) {
-            uint8_t c = body[(start + sent + i) % SSH_RING_LOG_CAP];
-            s_cmd_out[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
-        }
-        (void)ssh_send_chan_data(srv, s_cmd_out, chunk, 0);
-        sent += chunk;
-    }
+    (void)ssh_send_chan_data(srv, s_cmd_out, total, 0);
     cmd_finish(srv, from_shell, 0u);
 }
 
@@ -1064,14 +1061,7 @@ static void cmd_handle_log_clear(const S5CoreApi *api, SshServer *srv, int from_
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    volatile SshRingLogHdr *hdr = (volatile SshRingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
-    volatile uint8_t *body = (volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(SshRingLogHdr));
-    for (uint32_t i = 0u; i < SSH_RING_LOG_CAP; ++i) body[i] = 0u;
-    hdr->head     = 0u;
-    hdr->capacity = SSH_RING_LOG_CAP;
-    hdr->seq      = 0u;
-    hdr->magic    = SSH_RING_LOG_MAGIC;
-    api->dcache_clean(S5_PERSIST_LOG_ADDR, (uint32_t)(sizeof(SshRingLogHdr) + SSH_RING_LOG_CAP));
+    s5_log_clear();
     ssh_send_chan_str(srv, "OK ring log cleared\n", 0);
     cmd_finish(srv, from_shell, 0u);
 }
@@ -1259,9 +1249,11 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
             return;
         }
     }
+#ifndef S5_HOST_TEST
     typedef void (*audio_play_ex_fn)(uint32_t id, uint32_t arg);
     audio_play_ex_fn fn = (audio_play_ex_fn)(uintptr_t)(0x0647994Cu | 1u);
     fn(sid, 0u);
+#endif
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK beep id=");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), sid);

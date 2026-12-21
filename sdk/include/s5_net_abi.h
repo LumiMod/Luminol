@@ -305,7 +305,7 @@ typedef struct {
 
 /* Symmetric Plan B zero-copy RX (CPU3 -> RTOS physical DRAM via WBWA /proc/s5_dma) */
 typedef struct {
-    uint32_t phys_addr;     /* Bank-0/Bank-1 safe DRAM phys addr (32B aligned) */
+    uint32_t phys_addr;     /* Bank-0/Bank-1 safe writable DRAM phys addr (64B aligned) */
     uint32_t max_len;       /* 1..S5_NET_SEND_PHYS_MAX_LEN */
     uint32_t token;         /* Caller completion token echoed in RECV_PHYS_DONE */
     uint32_t flags;         /* Reserved, 0 */

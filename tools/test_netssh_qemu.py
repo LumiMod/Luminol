@@ -89,7 +89,10 @@ MSG_UDP_CLOSE   = 0x0012
 MSG_UDP_ACK     = 0x8010
 MSG_UDP_RECV    = 0x8011
 MSG_ZC_TX       = 0x0030
+MSG_C3_EXEC_REQ = 0x0032
 MSG_ZC_RX       = 0x8030
+MSG_C3_EXEC_OUT = 0x8032
+MSG_C3_EXEC_DON = 0x8033
 ZC_PROTO_TCP    = 1
 ZC_PROTO_UDP    = 2
 MSG_BT_CTRL     = 0x0020
@@ -246,6 +249,10 @@ def run_ssh_with_qemu_bridge(
                     elif mtype == MSG_CLOSE_CONN and hnd == cid and cli is not None:
                         cli.close()
                         cli = None
+                    elif mtype == MSG_C3_EXEC_REQ:
+                        # Simulated CPU3 Linux /bin/bash -c bridge for c3_sh E2E test
+                        shm_push_rx(g, MSG_C3_EXEC_OUT, hnd, b"c3_echo:" + pay + b"\n")
+                        shm_push_rx(g, MSG_C3_EXEC_DON, hnd, struct.pack("<i", 0))
             else:
                 time.sleep(0.005)
 
@@ -744,6 +751,54 @@ def main() -> None:
             r_boff, o_boff, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bt_off"], ssh_env, cid=1)
             assert r_boff == 0 and b"OK bt_off" in o_boff, f"bt_off: {r_boff} {o_boff!r}"
             print("[PASS] QEMU Test 4E (First-Class Bluetooth Layer): bt_on/status + BLE & Classic discovery + bt_adv + raw HCI tx/rx + bt_off ALL PASS!")
+
+            # ------------------------------------------------------------------
+            # Test 4F: PB3 Cave Firewall + Hot-Run / Mod Push / Unload / c3_sh / bench
+            # ------------------------------------------------------------------
+            # 1) PB3 cave & CPU3 loader & PB3 heap addresses MUST be blocked by patch firewall
+            for bad_va in ("0x879F7900", "0x879FFFF8", "0x87A60000"):
+                r_pb, _, e_pb = run_ssh_with_qemu_bridge(g, pump_tick, [f"patch {bad_va} 0000"], ssh_env, cid=2)
+                assert r_pb != 0 and b"blocked:" in e_pb, f"PB3 firewall failed for {bad_va}: {r_pb} {e_pb!r}"
+
+            # 2) mod_list baseline
+            r_ml, o_ml, e_ml = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_list"], ssh_env, cid=3)
+            assert r_ml == 0 and b"arena=" in o_ml, f"mod_list: {r_ml} {o_ml!r} {e_ml!r}"
+
+            # 3) mod_push with wraparound reloc (r_off = 0xFFFFFFFC) MUST be rejected cleanly
+            bad_pay = b"\x00\xbf\x70\x47\x00\x00\x00\x00" + struct.pack("<I", 0xFFFFFFFC)
+            bad_crc = zlib.crc32(bad_pay) & 0xFFFFFFFF
+            bad_s5p = struct.pack("<IIIIIIII", 0x33503553, 3, 1, 8, 0, 1, bad_crc, 0) + bad_pay
+            r_mpb, _, e_mpb = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_push badreloc.s5p"], ssh_env, stdin_bytes=bad_s5p, cid=0)
+            assert r_mpb != 0 and b"ERR" in e_mpb, f"mod_push wraparound reloc not rejected: {r_mpb} {e_mpb!r}"
+
+            # 4) mod_push valid real lut17.s5p -> mod_list shows it -> mod_unload cleans it up
+            lut17_bytes = lut17_bin.read_bytes()
+            r_mp, o_mp, e_mp = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_push lut17.s5p"], ssh_env, stdin_bytes=lut17_bytes, cid=1)
+            assert r_mp == 0 and b"OK" in o_mp, f"mod_push lut17.s5p: {r_mp} {o_mp!r} {e_mp!r}"
+            r_ml2, o_ml2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_list"], ssh_env, cid=2)
+            assert r_ml2 == 0 and b"lut17.s5p" in o_ml2, f"mod_list after push: {r_ml2} {o_ml2!r}"
+            r_mu, o_mu, e_mu = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_unload lut17.s5p"], ssh_env, cid=3)
+            assert r_mu == 0 and b"OK" in o_mu, f"mod_unload lut17.s5p: {r_mu} {o_mu!r} {e_mu!r}"
+
+            # 5) hotrun: 4-byte Thumb-2 snippet (`movs r0, #42; bx lr` = 2a 20 70 47) -> returns rc=42
+            hr_code = bytes([0x2A, 0x20, 0x70, 0x47])
+            hr_crc = zlib.crc32(hr_code) & 0xFFFFFFFF
+            hr_s5p = struct.pack("<IIIIIIII", 0x33503553, 3, 1, 4, 0, 0, hr_crc, 1) + hr_code
+            r_hr, o_hr, e_hr = run_ssh_with_qemu_bridge(g, pump_tick, ["hotrun ping"], ssh_env, stdin_bytes=hr_s5p, cid=0)
+            assert r_hr == 42, f"hotrun expected rc=42, got {r_hr} out={o_hr!r} err={e_hr!r}"
+
+            # 6) c3_sh bridge over MSG_C3_EXEC_REQ/OUT/DONE
+            r_c3, o_c3, e_c3 = run_ssh_with_qemu_bridge(g, pump_tick, ["c3_sh uname -a"], ssh_env, cid=1)
+            assert r_c3 == 0 and b"c3_echo:uname -a" in o_c3, f"c3_sh: {r_c3} {o_c3!r} {e_c3!r}"
+
+            # 7) Hidden Wi-Fi bench service toggle via SSH (`bench on` / `bench status` / `bench off`)
+            r_bon2, o_bon2, e_bon2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench on"], ssh_env, cid=2)
+            assert r_bon2 == 0 and b"OK" in o_bon2, f"bench on: {r_bon2} {o_bon2!r} {e_bon2!r}"
+            r_bst2, o_bst2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bench status"], ssh_env, cid=3)
+            assert r_bst2 == 0 and (b"ON" in o_bst2 or b"enabled=1" in o_bst2 or b"2224" in o_bst2), f"bench status: {r_bst2} {o_bst2!r}"
+            r_boff2, o_boff2, e_boff2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench off"], ssh_env, cid=0)
+            assert r_boff2 == 0 and b"OK" in o_boff2, f"bench off: {r_boff2} {o_boff2!r} {e_boff2!r}"
+            print("[PASS] QEMU Test 4F (PB3 Firewall + Hot-Run / Mod Push / Unload / c3_sh / bench) ALL PASS!")
 
             # ------------------------------------------------------------------
             # Test 5: Real ssh.exe `reboot` -> Safe KV Flush + ICC Disable + Warm Flag Clear + 0x06878F74!

@@ -5906,14 +5906,27 @@ static void test_review_hardening_guards(void) {
      *    while A:\S5_DK.BIN and A:\MC801.UPD remain writable! */
     uint32_t fd = 0u;
     assert(s5_file_stream_open("A:\\MC801E.UPD", 0, &fd) == S5_ERR_INVAL);
+    assert(s5_file_stream_open("A:MC801E.UPD", 0, &fd) == S5_ERR_INVAL);
     assert(s5_file_stream_open("b:/mc801e.upd ", 0, &fd) == S5_ERR_INVAL);
     assert(s5_file_stream_open("A:\\SUB\\mc801E.upd.", 0, &fd) == S5_ERR_INVAL);
+    assert(s5_file_stream_open("A:\\MC801E  .UPD", 0, &fd) == S5_ERR_INVAL);
     assert(s5_file_stream_open("A:\\S5_DK.BIN", 0, &fd) == S5_OK);
     s5_file_stream_close(fd);
     assert(s5_file_stream_open("A:\\MC801.UPD", 0, &fd) == S5_OK);
     s5_file_stream_close(fd);
 
-    /* 2. Zero-copy RECV_PHYS: require 64B alignment + single-in-flight BUSY guard + clean completion */
+    /* 1b. Locked log clear */
+    s5_log_set_enabled(1);
+    s5_log_str("hardening-log-sentinel");
+    s5_log_clear();
+    {
+        char lbuf[64];
+        uint32_t seq = 0u;
+        assert(s5_log_read_linear(lbuf, sizeof(lbuf), &seq) == 0u);
+    }
+    s5_log_set_enabled(0);
+
+    /* 2. Zero-copy RECV_PHYS: require 64B alignment + s5_heap-only write bounds + token match + BUSY guard */
     s5_net_shutdown();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
     s5_net_init();
@@ -5936,7 +5949,13 @@ static void test_review_hardening_guards(void) {
     rd.token     = 1u;
     assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_INVAL);
 
-    rd.phys_addr = 0x10000040u; /* 64B-aligned Bank-0 VA -> OK */
+    rd.phys_addr = 0x0F000000u; /* 20_osdover read-only region -> MUST reject! */
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_INVAL);
+
+    rd.phys_addr = 0x08AB6380u; /* RTOS kernel RAM outside s5_heap -> MUST reject! */
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_INVAL);
+
+    rd.phys_addr = 0x07B00000u; /* 64B-aligned inside s5_heap PB3 -> OK */
     assert(s5_net_recv_phys(cid, &rd) == S5_NET_OK);
     assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
     assert(fh.type == S5_NET_MSG_RECV_PHYS && fh.handle == cid);
@@ -5945,7 +5964,14 @@ static void test_review_hardening_guards(void) {
     rd.token = 2u;
     assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_BUSY);
 
-    /* Deliver RECV_PHYS_DONE -> clears in-flight state and invokes callback */
+    /* Stale/mismatched token RECV_PHYS_DONE MUST be ignored and NOT free active slot */
+    S5NetRecvPhysDone stale_done = { 99u, 512 };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_PHYS_DONE, cid, &stale_done, (uint16_t)sizeof(stale_done));
+    assert(s5_net_poll() > 0);
+    assert(s_rx_phys_done_cnt == 0u);
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_BUSY);
+
+    /* Matching RECV_PHYS_DONE -> clears in-flight state and invokes callback */
     S5NetRecvPhysDone done = { 1u, 1024 };
     mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_PHYS_DONE, cid, &done, (uint16_t)sizeof(done));
     assert(s5_net_poll() > 0);

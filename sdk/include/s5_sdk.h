@@ -88,6 +88,7 @@ void     s5_log_drain_flushes(void);
 void     s5_log_shutdown(void);
 void     s5_log_shutdown_poweroff(void);
 uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq);
+void     s5_log_clear(void);
 void     s5_heap_log_init_status(void);
 
 /* Unified Core/SDK debug log macros (zero-overhead short-circuit when Global Settings -> Debug Log is OFF) */

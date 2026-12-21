@@ -178,14 +178,15 @@ static fn_kalSetEvent_t                 p_kalSetTxEvent2Rx;
 static u32                              g_rx_napi[24]; /* Linux 3.18.18 struct napi_struct (44 B; +0x10 gro_count, +0x18 dev, +0x1c gro_list) */
 static u64                              g_rx_gro_timer[8]; /* sizeof(struct hrtimer) == 48 on Linux 3.18.18 ARM */
 static void                            *g_rx_gro_glue;
-static volatile u8                      g_rx_in_thread;
+static volatile ulong                   g_rx_thread_ti;
 static volatile u8                      g_rx_gro_enabled  = 1u;
 static volatile u32                     g_rx_gro_max_pkts = 32u;
 static volatile u32                     g_rx_gro_hold_us  = 1800u;
 static volatile u32                     g_rx_gro_held_pkts;
 static volatile u8                      g_rx_gro_armed;
 static volatile u8                      g_rx_gro_flush_req;
-static u8                               g_rx_gro_tmr_inited;
+static volatile u8                      g_rx_gro_tmr_inited;
+static volatile u8                      g_timers_stopping;
 static u8                               g_rx_gro_ready;
 static u32                              g_rx_gro_pkts;
 static u32                              g_rx_gro_flushes;
@@ -199,7 +200,8 @@ static fn_hrtimer_cancel_t              p_hrtimer_try_to_cancel;
 static u64                              g_tx_coal_timer[8]; /* sizeof(struct hrtimer) == 48 on Linux 3.18.18 ARM */
 static void                            *g_tx_coal_glue;
 static volatile u8                      g_tx_coal_armed;
-static u8                               g_tx_coal_inited;
+static volatile u8                      g_tx_coal_inited;
+static volatile u32                     g_sdio_hs_lock;
 static volatile u32                     g_tx_coal_since_wake;
 static volatile u32                     g_tx_coal_batch = 12u;
 static volatile u32                     g_tx_coal_us    = 1000u;
@@ -554,10 +556,12 @@ static void revert_all_patches(void)
     }
     if (g_live_wiphy_feat_ptr && g_live_bss_sym && g_live_wiphy) {
         /* Guard against UAF if ap0/wiphy was already destroyed before rmmod s5_sae */
+        if (p_rtnl_lock) p_rtnl_lock();
         void *prP2pInfo = *(void **)(g_live_bss_sym + 4u);
         void *cur_wiphy = prP2pInfo ? *(void **)prP2pInfo : NULL;
         if (cur_wiphy == g_live_wiphy)
             *g_live_wiphy_feat_ptr = g_live_wiphy_feat_orig;
+        if (p_rtnl_unlock) p_rtnl_unlock();
     }
     g_live_wiphy_feat_ptr = NULL;
     g_live_wiphy = NULL;
@@ -567,7 +571,11 @@ static void revert_all_patches(void)
         g_proc_sdio_hs_created = 0u;
     }
     if (g_sdio_hs_enabled) {
-        (void)s5_sdio_hs_apply(0);
+        u32 tries;
+        for (tries = 0u; tries < 3u; ++tries) {
+            if (s5_sdio_hs_apply(0) != -16) break;
+            if (p_msleep) p_msleep(5u);
+        }
     }
     if (g_hal_dbg_saved && g_hal_dbg_ptr) {
         g_hal_dbg_ptr[1] = g_hal_dbg_orig;
@@ -608,8 +616,19 @@ static void revert_all_patches(void)
             g_patches[i].applied = 0;
         }
     }
-    /* Cancel RX GRO and TX coalescing hrtimers AFTER code patches are reverted so no
-     * new timer can be armed, then flush any remaining queued TX packets cleanly. */
+    /* Freeze timer arming under IRQ-disable AFTER code patches are reverted; actual
+     * hrtimer_cancel() MUST run strictly AFTER s5_drain_active_hooks() so no in-flight
+     * hook can re-arm a timer into freed module memory! */
+    {
+        ulong flags;
+        __asm__ __volatile__("mrs %0, cpsr\n\tcpsid i" : "=r"(flags) :: "memory");
+        g_timers_stopping = 1u;
+        __asm__ __volatile__("msr cpsr_c, %0" :: "r"(flags) : "memory");
+    }
+}
+
+static void s5_cancel_timers_after_drain(void)
+{
     if (g_rx_gro_tmr_inited && p_hrtimer_cancel) {
         (void)p_hrtimer_cancel((void *)g_rx_gro_timer);
         g_rx_gro_armed      = 0u;
@@ -625,7 +644,8 @@ static void revert_all_patches(void)
     if (g_tx_coal_glue && p_orig_kalSetEvent) {
         void *glue = g_tx_coal_glue;
         g_tx_coal_glue = NULL;
-        if ((*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
+        if (p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue &&
+            (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
             p_orig_kalSetEvent(glue);
     }
 }
@@ -1111,8 +1131,10 @@ static void s5_check_akm_stub(void)
 __attribute__((used))
 static u32 s5_log_bip_key(u32 key_idx)
 {
+    __sync_fetch_and_add(&g_active_hooks, 1);
     g_bip_key_cnt++;
     printk(KERN_INFO "[s5_sae] AddP2PKey: key_idx=0x%08x -> CIPHER_SUITE_BIP (6)\n", key_idx);
+    __sync_fetch_and_sub(&g_active_hooks, 1);
     return 6u;
 }
 
@@ -1446,14 +1468,28 @@ static void s5_rsn_gen_ie_hook(void *prAdapter, void *prMsduInfo)
 /* /proc/s5_dma: true WBWA cached Bank-0/Bank-1 DRAM read via __arm_ioremap(MT_DEVICE_CACHED)
  * + ARMv7 DCCIMVAC (L1+L2 clean+invalidate to PoC) + __copy_to_user().
  * Cuts single-core CPU3 s5netd copy load by ~80% vs uncached /dev/mem! */
-static int s5_dma_phys_allowed(u32 pa, u32 len)
+static int s5_dma_phys_allowed(u32 pa, u32 len, u32 dir)
 {
     u32 end;
-    if (len == 0u || len > 0x200000u || (pa & 31u) != 0u) return 0;
+    if (len == 0u || len > 0x200000u) return 0;
+    if (dir == 0u) {
+        if ((pa & 31u) != 0u) return 0;
+    } else {
+        /* Writes MUST be 64B-aligned so DCCIMVAC never false-shares adjacent RTOS words */
+        if ((pa & 63u) != 0u) return 0;
+    }
     end = pa + len;
     if (end <= pa) return 0;
+    /* Red Line #3: NEVER touch 20_osdover (0x0F000000..0x0F9FFFFF -> phys 0x8F000000..0x8F9FFFFF) */
+    if (pa < 0x8FA00000u && end > 0x8F000000u) return 0;
     if (pa >= 0x87A60000u && end <= 0x87EE7000u) return 1;
-    if (pa >= 0x88A67000u && end <= 0xC0000000u) return 1;
+    if (dir == 0u) {
+        if (pa >= 0x88A67000u && end <= 0x8F000000u) return 1;
+        if (pa >= 0x8FA00000u && end <= 0xC0000000u) return 1;
+    } else {
+        /* Writes strictly restricted to s5_heap PB3 cave + managed Bank-0 DRAM (>= 0x8FC00000) + Bank-1 */
+        if (pa >= 0x8FC00000u && end <= 0xC0000000u) return 1;
+    }
     if (pa >= 0xC0000000u && end <= 0xFFFE0000u) return 1;
     return 0;
 }
@@ -1475,7 +1511,7 @@ static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos
     len = req[1];
     uva = req[2];
     dir = req[3]; /* 0 = phys->user (SEND_PHYS), 1 = user->phys (RECV_PHYS) */
-    if (dir > 1u || !s5_dma_phys_allowed(pa, len)) return -22;
+    if (dir > 1u || !s5_dma_phys_allowed(pa, len, dir)) return -22;
     if (uva < 0x10000u || uva >= 0xbf000000u || uva + len <= uva ||
         uva + len >= 0xbf000000u)
         return -22;
@@ -1531,16 +1567,22 @@ static int s5_sdio_hs_apply(int enable)
 {
     volatile u32 *regs;
     u32 attempt;
+    int rc = -16; /* -EBUSY */
+
+    if (__sync_lock_test_and_set(&g_sdio_hs_lock, 1u) != 0u)
+        return -16; /* -EBUSY */
 
     if (!p_arm_ioremap || !p_arm_iounmap) {
         if (!enable) g_sdio_hs_enabled = 0u;
         printk(KERN_ERR "[s5_sae] sdio_hs=%d missing ioremap/iounmap\n", enable ? 1 : 0);
+        __sync_lock_release(&g_sdio_hs_lock);
         return -19; /* -ENODEV */
     }
     regs = (volatile u32 *)p_arm_ioremap(0x7C304000u, 0x1000u, 0u /* MT_DEVICE */);
     if (!regs) {
         if (!enable) g_sdio_hs_enabled = 0u;
         printk(KERN_ERR "[s5_sae] sdio_hs=%d ioremap(0x7C304000) failed\n", enable ? 1 : 0);
+        __sync_lock_release(&g_sdio_hs_lock);
         return -12; /* -ENOMEM */
     }
 
@@ -1574,18 +1616,26 @@ static int s5_sdio_hs_apply(int enable)
         __asm__ __volatile__("dsb sy" ::: "memory");
 
         if (enable) {
+            if ((clk & 0x0400u) != 0u && g_sdio_hs_enabled) {
+                __asm__ __volatile__("msr cpsr_c, %0" :: "r"(flags) : "memory");
+                p_arm_iounmap((void *)regs);
+                __sync_lock_release(&g_sdio_hs_lock);
+                return 0;
+            }
             /* Guard: only enable 1:1 bypass when mmc0 is already in steady div=0 + SDCLK_EN=1
              * state (never touch 400 kHz card enumeration clock). */
             if ((clk & 0x01FFu) != 0x0100u) {
                 __asm__ __volatile__("msr cpsr_c, %0" :: "r"(flags) : "memory");
                 p_arm_iounmap((void *)regs);
                 printk(KERN_ERR "[s5_sae] sdio_hs=1 rejected clk=0x%08x\n", clk);
+                __sync_lock_release(&g_sdio_hs_lock);
                 return -22; /* -EINVAL */
             }
         } else {
             if ((clk & 0x0400u) == 0u && !g_sdio_hs_enabled) {
                 __asm__ __volatile__("msr cpsr_c, %0" :: "r"(flags) : "memory");
                 p_arm_iounmap((void *)regs);
+                __sync_lock_release(&g_sdio_hs_lock);
                 return 0;
             }
         }
@@ -1634,12 +1684,15 @@ static int s5_sdio_hs_apply(int enable)
         g_sdio_hs_enabled = enable ? 1u : 0u;
         printk(KERN_INFO "[s5_sae] sdio_hs=%u clk=0x%08x->0x%08x phase=0x%08x->0x%08x\n",
                (u32)g_sdio_hs_enabled, clk, clk_on, ph, new_ph);
-        return 0;
+        rc = 0;
+        __sync_lock_release(&g_sdio_hs_lock);
+        return rc;
     }
 
     p_arm_iounmap((void *)regs);
     printk(KERN_ERR "[s5_sae] sdio_hs=%d busy timeout (CBSY=1)\n", enable ? 1 : 0);
-    return -16; /* -EBUSY */
+    __sync_lock_release(&g_sdio_hs_lock);
+    return rc;
 }
 
 static s32 s5_proc_sdio_hs_write(void *file, const void *ubuf, u32 count, void *ppos)
@@ -1696,14 +1749,21 @@ static void s5_rx_gro_cancel_timer_locked(void)
     g_rx_gro_flush_req = 0u;
 }
 
+static inline ulong s5_current_ti(void)
+{
+    ulong sp_val;
+    __asm__ __volatile__("mov %0, sp" : "=r"(sp_val));
+    return sp_val & ~8191UL;
+}
+
 static void s5_rx_gro_arm_timer(void)
 {
     ulong flags;
     u32 us = g_rx_gro_hold_us;
-    if (!g_rx_gro_tmr_inited || !p_hrtimer_start || !g_rx_gro_glue || us == 0u)
+    if (!g_rx_gro_tmr_inited || g_timers_stopping || !p_hrtimer_start || !g_rx_gro_glue || us == 0u)
         return;
     flags = s5_irq_save();
-    if (!g_rx_gro_armed) {
+    if (!g_timers_stopping && g_rx_gro_tmr_inited && !g_rx_gro_armed) {
         if (us < 50u) us = 50u;
         if (us > 4000u) us = 4000u;
         g_rx_gro_armed = 1u;
@@ -1719,7 +1779,7 @@ static int s5_rx_gro_timer_cb(void *timer)
     g_rx_gro_armed     = 0u;
     g_rx_gro_flush_req = 1u;
     g_rx_gro_tmr_cnt++;
-    if (glue && p_kalSetTxEvent2Rx) {
+    if (glue && p_kalSetTxEvent2Rx && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue) {
         u32 flag = *(volatile u32 *)((u8 *)glue + 0xd8u);
         if ((flag & 1u) == 0u)
             p_kalSetTxEvent2Rx(glue);
@@ -1765,19 +1825,19 @@ static int s5_rx_ind_batch_hook(void *prGlueInfo, void *prSwRfb, void *prNext)
     int rc = 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
     g_rx_gro_glue   = prGlueInfo;
-    g_rx_in_thread  = 1u;
+    g_rx_thread_ti  = s5_current_ti();
     g_rx_batch_more = (prNext != NULL) ? 1u : 0u;
     if (p_orig_kalRxIndicateOnePkt)
         rc = p_orig_kalRxIndicateOnePkt(prGlueInfo, prSwRfb);
     if (!g_rx_batch_more && *(void **)((u8 *)g_rx_napi + 0x1cu) != NULL) {
-        if (!g_rx_gro_enabled || g_rx_gro_hold_us == 0u || !g_rx_gro_tmr_inited ||
+        if (!g_rx_gro_enabled || g_rx_gro_hold_us == 0u || !g_rx_gro_tmr_inited || g_timers_stopping ||
             g_rx_gro_held_pkts >= g_rx_gro_max_pkts)
             s5_rx_gro_flush_if_needed();
         else
             s5_rx_gro_arm_timer();
     }
     g_rx_batch_more = 0u;
-    g_rx_in_thread  = 0u;
+    g_rx_thread_ti  = 0UL;
     __sync_fetch_and_sub(&g_active_hooks, 1);
     return rc;
 }
@@ -1786,7 +1846,8 @@ static int s5_netif_rx_batch_hook(void *skb)
 {
     int rc = 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
-    if (g_rx_in_thread && g_rx_gro_ready && g_rx_gro_enabled && skb &&
+    if (g_rx_thread_ti != 0UL && g_rx_thread_ti == s5_current_ti() &&
+        g_rx_gro_ready && g_rx_gro_enabled && skb &&
         p_napi_gro_receive && p_napi_gro_flush && p_local_bh_enable_ip) {
         void *dev = *(void **)((u8 *)skb + 0x14u); /* skb->dev */
         if (dev) {
@@ -1858,6 +1919,7 @@ static s32 s5_proc_rx_gro_write(void *file, const void *ubuf, u32 count, void *p
     kbuf[n] = 0u;
     while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
     while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+        if (en > 100000u) return -22;
         en = en * 10u + (u32)(kbuf[i] - '0');
         got_en = 1;
         i++;
@@ -1867,6 +1929,7 @@ static s32 s5_proc_rx_gro_write(void *file, const void *ubuf, u32 count, void *p
     if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
         u32 v = 0u;
         while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+            if (v > 100000u) return -22;
             v = v * 10u + (u32)(kbuf[i] - '0');
             i++;
         }
@@ -1877,6 +1940,7 @@ static s32 s5_proc_rx_gro_write(void *file, const void *ubuf, u32 count, void *p
     if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
         u32 v = 0u;
         while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+            if (v > 100000u) return -22;
             v = v * 10u + (u32)(kbuf[i] - '0');
             i++;
         }
@@ -1886,7 +1950,8 @@ static s32 s5_proc_rx_gro_write(void *file, const void *ubuf, u32 count, void *p
     g_rx_gro_enabled  = (u8)en;
     g_rx_gro_max_pkts = mp;
     g_rx_gro_hold_us  = us;
-    if ((!en || us == 0u) && g_rx_gro_glue && p_kalSetTxEvent2Rx) {
+    if ((!en || us == 0u) && g_rx_gro_glue && p_kalSetTxEvent2Rx &&
+        p_wlanGetGlueInfo && p_wlanGetGlueInfo() == g_rx_gro_glue) {
         g_rx_gro_flush_req = 1u;
         if ((*(volatile u32 *)((u8 *)g_rx_gro_glue + 0xd8u) & 1u) == 0u)
             p_kalSetTxEvent2Rx(g_rx_gro_glue);
@@ -1910,7 +1975,7 @@ static int s5_tx_coal_timer_cb(void *timer)
     (void)timer;
     g_tx_coal_armed      = 0u;
     g_tx_coal_since_wake = 0u;
-    if (glue && p_orig_kalSetEvent) {
+    if (glue && p_orig_kalSetEvent && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue) {
         u32 flag = *(volatile u32 *)((u8 *)glue + 0xd8u);
         if ((flag & 1u) == 0u) {
             g_tx_coal_tmr_cnt++;
@@ -1956,7 +2021,8 @@ static void s5_tx_wakeup_hook(void *prGlueInfo)
         /* Idle / low-load link (free_data >= 31 of 39, e.g. ping, SSH, TCP UP ACKs):
          * wake tx_thread immediately with 0 us delay; only coalesce when MT6630's TX
          * ring already has >= 8 packets in flight across all data ACs! */
-        if (free_data >= 31u || (g_tx_coal_since_wake >= batch && free_data >= (batch >> 1))) {
+        if (g_timers_stopping || !g_tx_coal_inited ||
+            free_data >= 31u || (g_tx_coal_since_wake >= batch && free_data >= (batch >> 1))) {
             g_tx_coal_since_wake = 0u;
             if (g_tx_coal_armed && p_hrtimer_try_to_cancel) {
                 g_tx_coal_armed = 0u;
@@ -1964,7 +2030,7 @@ static void s5_tx_wakeup_hook(void *prGlueInfo)
             }
             g_tx_coal_imm_cnt++;
             do_wake = 1;
-        } else if (!g_tx_coal_armed && p_hrtimer_start) {
+        } else if (!g_timers_stopping && g_tx_coal_inited && !g_tx_coal_armed && p_hrtimer_start) {
             u32 us = g_tx_coal_us;
             if (us < 50u) us = 50u;
             if (us > 2000u) us = 2000u;
@@ -2001,7 +2067,7 @@ static void s5_tx_done_wakeup_hook(void *prGlueInfo)
     {
         u8 *ad = *(u8 **)((u8 *)prGlueInfo + 0x6e4u);
         u32 free_data = ad ? s5_tx_free_data_bufs(ad) : batch;
-        if (free_data >= batch) {
+        if (g_timers_stopping || !g_tx_coal_inited || free_data >= batch) {
             g_tx_coal_since_wake = 0u;
             if (g_tx_coal_armed && p_hrtimer_try_to_cancel) {
                 g_tx_coal_armed = 0u;
@@ -2009,7 +2075,7 @@ static void s5_tx_done_wakeup_hook(void *prGlueInfo)
             }
             g_tx_coal_done_imm_cnt++;
             do_wake = 1;
-        } else if (!g_tx_coal_armed && p_hrtimer_start) {
+        } else if (!g_timers_stopping && g_tx_coal_inited && !g_tx_coal_armed && p_hrtimer_start) {
             u32 us = g_tx_coal_us;
             if (us < 50u) us = 50u;
             if (us > 2000u) us = 2000u;
@@ -2039,6 +2105,7 @@ static s32 s5_proc_tx_coal_write(void *file, const void *ubuf, u32 count, void *
     kbuf[n] = 0u;
     while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
     while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+        if (b > 100000u) return -22;
         b = b * 10u + (u32)(kbuf[i] - '0');
         got_b = 1;
         i++;
@@ -2048,6 +2115,7 @@ static s32 s5_proc_tx_coal_write(void *file, const void *ubuf, u32 count, void *
     if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
         u32 v = 0u;
         while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+            if (v > 100000u) return -22;
             v = v * 10u + (u32)(kbuf[i] - '0');
             i++;
         }
@@ -2071,32 +2139,39 @@ static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn)
     u8 *ad, *bss, *vi;
     u8 bss_idx;
     u32 k;
+    int rc = 0;
+    if (p_rtnl_lock) p_rtnl_lock();
     if (!enable) {
         g_edca_enabled = 0u;
     }
     if (!p_wlanGetGlueInfo || !p_nicQmUpdateWmmParms) {
         if (!enable) g_edca_saved = 0u;
-        return -19;
+        rc = -19;
+        goto out;
     }
     glue = p_wlanGetGlueInfo();
     if (!glue || (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) != 0u) { /* GLUE_FLAG_HALT */
         if (!enable) g_edca_saved = 0u;
-        return -19;
+        rc = -19;
+        goto out;
     }
     ad = *(u8 **)((u8 *)glue + 0x6e4u);
     if (!ad) {
         if (!enable) g_edca_saved = 0u;
-        return -19;
+        rc = -19;
+        goto out;
     }
     bss = *(u8 **)(ad + 0x24u); /* prAdapter->prAisBssInfo */
     if (!bss || bss[0x19u] == 0u) { /* !fgIsNetActive */
         if (!enable) g_edca_saved = 0u;
-        return -19;
+        rc = -19;
+        goto out;
     }
     bss_idx = bss[0x1au];
     if (bss_idx >= 4u) {
         if (!enable) g_edca_saved = 0u;
-        return -22;
+        rc = -22;
+        goto out;
     }
     vi = bss + 0xbeu; /* arACQueParms[WMM_AC_VI=2] = +0xaa + 20 */
     if (!enable) {
@@ -2108,7 +2183,8 @@ static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn)
                    (u32)*(u16 *)(vi + 0u), (u32)*(u16 *)(vi + 2u),
                    (u32)*(u16 *)(vi + 4u), (u32)*(u16 *)(vi + 6u));
         }
-        return 0;
+        rc = 0;
+        goto out;
     }
     if (!g_edca_saved) {
         for (k = 0u; k < 10u; ++k) g_edca_orig_vi[k] = vi[k];
@@ -2122,7 +2198,9 @@ static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn)
     p_nicQmUpdateWmmParms(ad, bss_idx);
     printk(KERN_INFO "[s5_sae] edca=1 AC_VI turbo: cw=%u/%u txop=%u(%uus) aifsn=%u bss=%u\n",
            (u32)cwmin, (u32)cwmax, (u32)txop, (u32)txop * 32u, (u32)aifsn, (u32)bss_idx);
-    return 0;
+out:
+    if (p_rtnl_unlock) p_rtnl_unlock();
+    return rc;
 }
 
 static s32 s5_proc_edca_write(void *file, const void *ubuf, u32 count, void *ppos)
@@ -2144,6 +2222,7 @@ static s32 s5_proc_edca_write(void *file, const void *ubuf, u32 count, void *ppo
         {
             u32 v = 0u;
             while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
+                if (v > 100000u) return -22;
                 v = v * 10u + (u32)(kbuf[i] - '0');
                 i++;
             }
@@ -2245,6 +2324,7 @@ static int s5_stop_ap_hook(void *wiphy, void *dev)
         __sync_fetch_and_sub(&g_active_hooks, 1);
         return rc;
     }
+    s5_rx_gro_flush_if_needed();
     s5_clear_ap_ies();
     s5_sta_mfp_clear_all();
     if (p_orig_stop_ap)
@@ -2655,16 +2735,21 @@ fail_range:
 fail:
     revert_all_patches();
     s5_drain_active_hooks();
+    s5_cancel_timers_after_drain();
     if (g_wlan_mod && p_module_put) { p_module_put(g_wlan_mod); g_wlan_mod = NULL; }
     return -22; /* -EINVAL */
 }
 
 void cleanup_module(void)
 {
+    void *glue = NULL;
     revert_all_patches();
-    /* Drain any in-flight hook/stub calls on other CPUs before kernel frees module .text */
+    /* Drain any in-flight hook/stub calls on other CPUs before canceling hrtimers and freeing .text */
     s5_drain_active_hooks();
-    s5_rx_gro_flush_if_needed();
+    s5_cancel_timers_after_drain();
+    if (p_wlanGetGlueInfo) glue = p_wlanGetGlueInfo();
+    if (glue && (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
+        s5_rx_gro_flush_if_needed();
     g_rx_gro_ready = 0u;
     if (g_wlan_mod && p_module_put) {
         p_module_put(g_wlan_mod);

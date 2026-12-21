@@ -98,7 +98,7 @@ def _compile_nolibc_arm_elf(
     out_elf.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         gcc,
-        "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft",
+        "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft", "-mno-unaligned-access",
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections",
         "-Os", "-Wall", "-Wextra", "-Werror",

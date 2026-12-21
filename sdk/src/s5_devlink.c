@@ -237,6 +237,8 @@ static int dl_validate_sd_path(const char *path, int for_write) {
     }
     if (path[n] != '\0') return 0;
     if (n > 0u && (path[n - 1u] == '.' || path[n - 1u] == '\\')) return 0;
+    if (s5_file_validate_83(path) != S5_OK)
+        return 0;
     if (for_write && dl_ends_with_ci(path, ".UPD"))
         return 0; /* Hardware red line: never allow creating MC801e.upd! */
     return 1;
@@ -665,6 +667,8 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
 
         if (s_phase == DL_PHASE_DATA_OUT) {
             if (!rx) {
+                if (s_active_op == S5_PTP_OP_FILE_WRITE)
+                    dl_close_wr_stream();
                 dl_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
                 return;
             }
@@ -688,7 +692,7 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
             s_rx_chunks++;
 
             if (len > 0u && !s_rx_overflow) {
-                if (!dst || s_rx_off > cap || len > cap - s_rx_off) {
+                if (!dst || !src || s_rx_off > cap || len > cap - s_rx_off) {
                     s_rx_overflow = 1u;
                 } else {
                     __builtin_memcpy(dst + s_rx_off, src, len);
@@ -697,6 +701,12 @@ void s5_devlink_handle_msg(S5PtpMsg *msg) {
             }
 
             if (rx->is_last) {
+                if (!s_rx_overflow && s_rx_expected > 0u && s_rx_off < s_rx_expected) {
+                    if (s_active_op == S5_PTP_OP_FILE_WRITE)
+                        dl_close_wr_stream();
+                    dl_reply_now(S5_PTP_RC_GENERAL_ERROR, 0, 0u);
+                    return;
+                }
                 if (s_rx_expected > 0u && s_rx_off > s_rx_expected)
                     s_rx_off = s_rx_expected;
                 dl_finish_data_out();

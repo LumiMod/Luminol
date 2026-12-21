@@ -50,6 +50,8 @@
 #define __NR_setsockopt   294
 #define __NR_getsockopt   295
 #define __NR_pipe2        359
+#define __NR_recvmmsg     365
+#define __NR_sendmmsg     374
 
 /* Standard flags */
 #define O_RDONLY          0
@@ -152,6 +154,26 @@ struct linux_ifreq {
 struct linux_timespec {
     int32_t tv_sec;
     int32_t tv_nsec;
+};
+
+struct linux_iovec {
+    void    *iov_base;
+    uint32_t iov_len;
+};
+
+struct linux_msghdr {
+    void               *msg_name;
+    uint32_t            msg_namelen;
+    struct linux_iovec *msg_iov;
+    uint32_t            msg_iovlen;
+    void               *msg_control;
+    uint32_t            msg_controllen;
+    uint32_t            msg_flags;
+};
+
+struct linux_mmsghdr {
+    struct linux_msghdr msg_hdr;
+    uint32_t            msg_len;
 };
 
 static inline int32_t sys1(int nr, int32_t a1) {
@@ -282,6 +304,14 @@ static inline int32_t sys_recvfrom(int fd, void *buf, uint32_t n, int flags,
                                    void *src_addr, uint32_t *addrlen) {
     return sys6(__NR_recvfrom, fd, (int32_t)(uintptr_t)buf, (int32_t)n, flags,
                 (int32_t)(uintptr_t)src_addr, (int32_t)(uintptr_t)addrlen);
+}
+static inline int32_t sys_sendmmsg(int fd, struct linux_mmsghdr *msgvec, uint32_t vlen, int flags) {
+    return sys4(__NR_sendmmsg, fd, (int32_t)(uintptr_t)msgvec, (int32_t)vlen, flags);
+}
+static inline int32_t sys_recvmmsg(int fd, struct linux_mmsghdr *msgvec, uint32_t vlen,
+                                   int flags, struct linux_timespec *timeout) {
+    return sys5(__NR_recvmmsg, fd, (int32_t)(uintptr_t)msgvec, (int32_t)vlen, flags,
+                (int32_t)(uintptr_t)timeout);
 }
 static inline void sys_sleep_ms(uint32_t ms) {
     struct linux_timespec ts;

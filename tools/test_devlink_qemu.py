@@ -281,7 +281,7 @@ def main() -> None:
             rc, _, ping_data = drv.transact(s5_dev.OP_PING)
             assert rc == s5_dev.PTP_RC_OK
             info = s5_dev.parse_devlink_info(ping_data)
-            assert info["version"] == 1 and info["core_abi"] == 3 and info["plugin_abi"] == 3
+            assert info["version"] == 2 and info["core_abi"] == 3 and info["plugin_abi"] == 3
             assert info["plugins_loaded"] == 0 and info["ptp_hook_heals"] == 1
             base_hooks = info["hooks_active"]
 

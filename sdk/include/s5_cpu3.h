@@ -40,6 +40,7 @@ int     s5_cpu3_read_entry_dram(const char *name, uint16_t expected_type,
                                 uint32_t *out_crc, void **out_alloc);
 int     s5_cpu3_launch_stage2(const char *name);
 void    s5_cpu3_mark_healthy(void);
+void    s5_cpu3_note_status(int32_t st);
 void    s5_cpu3_cancel_launch(void);
 void    s5_cpu3_release_stage2_buf(void);
 int     s5_cpu3_has_stage2_buf(void);

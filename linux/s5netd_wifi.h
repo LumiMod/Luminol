@@ -184,8 +184,10 @@ static int32_t wifi_read_pidfile(const char *pid_path) {
     buf[n] = '\0';
     int32_t pid = 0;
     for (int32_t i = 0; i < n; ++i) {
-        if (buf[i] >= '0' && buf[i] <= '9') pid = pid * 10 + (buf[i] - '0');
-        else break;
+        if (buf[i] >= '0' && buf[i] <= '9') {
+            if (pid > 1000000) return 0;
+            pid = pid * 10 + (buf[i] - '0');
+        } else break;
     }
     return (pid > 1) ? pid : 0;
 }
@@ -1305,11 +1307,15 @@ static void wifi_apply_sdio_hs(int enable) {
         if (wifi_resolve_sae_ko_path() != 0)
             (void)wifi_ensure_sae_module();
     }
-    int fd = sys_open("/proc/s5_sdio_hs", O_WRONLY | O_CLOEXEC, 0);
-    if (fd >= 0) {
+    int attempts = enable ? 1 : 3;
+    for (int a = 0; a < attempts; ++a) {
+        int fd = sys_open("/proc/s5_sdio_hs", O_WRONLY | O_CLOEXEC, 0);
+        if (fd < 0) break;
         char v = enable ? '1' : '0';
-        (void)sys_write(fd, &v, 1u);
+        int32_t wr = sys_write(fd, &v, 1u);
         (void)sys_close(fd);
+        if (wr == 1 || wr != -16) break;
+        sys_sleep_ms(5u);
     }
 }
 
@@ -1799,6 +1805,9 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             if (s_sta_state == S5_NET_STA_SCANNING) {
                 s_sta_state = S5_NET_STA_IDLE;
                 wifi_sta_publish_shm(hdr);
+            } else if (s_wifi_sta_owned && s_sta_state != S5_NET_STA_IDLE && s_sta_want_band != 0u) {
+                char ack[32];
+                (void)wifi_wpa_cmd(wifi_setband_cmd_for(s_sta_want_band), ack, sizeof(ack), 150u);
             }
         }
     }
@@ -1890,6 +1899,7 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
                     s_sta_err   = -1; /* Wrong password / 4-way handshake failed */
                     wifi_sta_publish_shm(hdr);
                     wifi_dbg_dump_fail(shm, s_sta_err);
+                    wifi_sta_stop_daemons_keep_state();
                     return;
                 }
             }
@@ -1899,6 +1909,7 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             s_sta_err   = s_sta_hs_seen ? -1 : -2; /* Auth fail or AP timeout */
             wifi_sta_publish_shm(hdr);
             wifi_dbg_dump_fail(shm, s_sta_err);
+            wifi_sta_stop_daemons_keep_state();
         }
     } else if (s_sta_state == S5_NET_STA_DHCP) {
         probe_wifi_status(shm, 0);
@@ -1928,6 +1939,7 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             s_sta_err   = -3; /* DHCP timeout */
             wifi_sta_publish_shm(hdr);
             wifi_dbg_dump_fail(shm, s_sta_err);
+            wifi_sta_stop_daemons_keep_state();
         }
     } else if (s_sta_state == S5_NET_STA_CONNECTED) {
         int32_t n = wifi_wpa_cmd("STATUS", s_wpa_resp_buf, sizeof(s_wpa_resp_buf), 150u);
