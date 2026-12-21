@@ -1841,6 +1841,10 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             if (s_sta_state == S5_NET_STA_SCANNING) {
                 s_sta_state = S5_NET_STA_IDLE;
                 wifi_sta_publish_shm(hdr);
+                if (s_wifi_sta_owned) {
+                    char ack[32];
+                    (void)wifi_wpa_cmd("DRIVER SETBAND 0", ack, sizeof(ack), 150u);
+                }
             } else if (s_wifi_sta_owned && s_sta_state != S5_NET_STA_IDLE) {
                 char ack[32];
                 (void)wifi_wpa_cmd(wifi_setband_cmd_for(s_sta_want_band), ack, sizeof(ack), 150u);

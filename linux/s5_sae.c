@@ -522,7 +522,8 @@ static void revert_all_patches(void)
             }
         }
         if (g_sta_adapter_saved && g_sta_prGlueInfo &&
-            g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo) {
+            g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo &&
+            (*(volatile u32 *)((u8 *)g_sta_prGlueInfo + 0xd8u) & 1u) == 0u) {
             void *prAdapter = *(void **)((u8 *)g_sta_prGlueInfo + 0x6e4u);
             if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
                 *((u8 *)prAdapter + 0x31cf7u)             = g_sta_en5g_orig;
@@ -530,9 +531,19 @@ static void revert_all_patches(void)
                 *(u32 *)((u8 *)g_sta_prGlueInfo + 0x428u) = g_sta_rtype_orig;
             }
         }
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        g_sta_5g_patched    = 0;
+        g_sta_adapter_saved = 0;
+        g_sta_prGlueInfo    = NULL;
+        g_sta_band5_sym     = NULL;
+        g_sta_get_glue      = NULL;
+    }
+    if ((g_perf_applied && g_perf_adapter) || (g_perf_tc1_applied && g_perf_tc1_adapter)) {
+        if (p_rtnl_lock) p_rtnl_lock();
+        void *cur_glue = p_wlanGetGlueInfo ? p_wlanGetGlueInfo() : NULL;
+        u8 *cur_ad = (cur_glue && (*(volatile u32 *)((u8 *)cur_glue + 0xd8u) & 1u) == 0u)
+                     ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
         if (g_perf_applied && g_perf_adapter) {
-            void *cur_glue = g_sta_get_glue ? g_sta_get_glue() : NULL;
-            u8 *cur_ad = cur_glue ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
             if (cur_ad == g_perf_adapter) {
                 *(u32 *)(g_perf_adapter + 0x318b0u) = g_perf_orig_rx2os;
                 *(u8  *)(g_perf_adapter + 0x316c4u) = g_perf_orig_rxvhtba;
@@ -541,8 +552,6 @@ static void revert_all_patches(void)
             g_perf_adapter = NULL;
         }
         if (g_perf_tc1_applied && g_perf_tc1_adapter) {
-            void *cur_glue = g_sta_get_glue ? g_sta_get_glue() : NULL;
-            u8 *cur_ad = cur_glue ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
             if (cur_ad == g_perf_tc1_adapter) {
                 *(u32 *)(g_perf_tc1_adapter + 0x31c18u) = g_perf_orig_tc1_minrsv;
                 if (g_perf_orig_qlen_upd)
@@ -552,11 +561,6 @@ static void revert_all_patches(void)
             g_perf_tc1_adapter = NULL;
         }
         if (p_rtnl_unlock) p_rtnl_unlock();
-        g_sta_5g_patched    = 0;
-        g_sta_adapter_saved = 0;
-        g_sta_prGlueInfo    = NULL;
-        g_sta_band5_sym     = NULL;
-        g_sta_get_glue      = NULL;
     }
     if (g_live_wiphy_feat_ptr && g_live_bss_sym && g_live_wiphy) {
         /* Guard against UAF if ap0/wiphy was already destroyed before rmmod s5_sae */
@@ -1791,18 +1795,16 @@ static void s5_rx_gro_flush_if_needed(void)
     ulong flags;
     if (!g_rx_gro_ready || !p_napi_gro_flush || !p_local_bh_enable_ip)
         return;
+    s5_local_bh_disable();
     flags = s5_irq_save();
     s5_rx_gro_cancel_timer_locked();
     s5_irq_restore(flags);
     g_rx_gro_held_pkts = 0u;
     if (*(void **)((u8 *)g_rx_napi + 0x1cu) != NULL) {
-        s5_local_bh_disable();
-        if (*(void **)((u8 *)g_rx_napi + 0x1cu) != NULL) {
-            p_napi_gro_flush((void *)g_rx_napi, 0);
-            g_rx_gro_flushes++;
-        }
-        s5_local_bh_enable((ulong)&s5_rx_gro_flush_if_needed);
+        p_napi_gro_flush((void *)g_rx_napi, 0);
+        g_rx_gro_flushes++;
     }
+    s5_local_bh_enable((ulong)&s5_rx_gro_flush_if_needed);
 }
 
 static int s5_rx_wake_hook(int nr, volatile ulong *addr)

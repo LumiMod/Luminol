@@ -1244,6 +1244,11 @@ static void budp_emit_done(volatile uint8_t *shm, uint32_t bid, int is_rx,
 static void budp_close_slot(volatile uint8_t *shm, uint32_t bid, int notify, int32_t reason) {
     if (bid >= S5_NET_MAX_BUDP) return;
     BudpSlot *b = &s_budps[bid];
+    /* ALWAYS emit aborted BUDP_*_DONE when closing mid-transfer so RTOS can safely drain & free DMA slabs */
+    if (b->mode != 0u && shm) {
+        int32_t abort_rc = (reason < 0) ? reason : -32;
+        budp_emit_done(shm, bid, (b->mode == 2u) ? 1 : 0, abort_rc, 0u, b->rtx_cnt);
+    }
     if (b->fd >= 0) (void)sys_close(b->fd);
     if (b->buf) {
         (void)sys_munmap(b->buf, S5_NET_BUDP_MAX_LEN);
@@ -1254,7 +1259,8 @@ static void budp_close_slot(volatile uint8_t *shm, uint32_t bid, int notify, int
     b->flags        = 0u;
     b->active       = 0u;
     b->mode         = 0u;
-    b->done_pending = 0u;
+    if (!shm)
+        b->done_pending = 0u;
     if (notify && shm)
         (void)shm_push_rx(shm, S5_NET_MSG_BUDP_CLOSED, (int32_t)bid, &reason, (uint16_t)sizeof(reason));
 }
@@ -1293,8 +1299,8 @@ static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
         for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k) {
             s_udp_iov[k].iov_base               = s_budp_sack_rx[k];
             s_udp_iov[k].iov_len                = sizeof(s_budp_sack_rx[k]);
-            s_udp_mmsg[k].msg_hdr.msg_name      = 0;
-            s_udp_mmsg[k].msg_hdr.msg_namelen   = 0u;
+            s_udp_mmsg[k].msg_hdr.msg_name      = &s_udp_mpeer[k];
+            s_udp_mmsg[k].msg_hdr.msg_namelen   = sizeof(s_udp_mpeer[k]);
             s_udp_mmsg[k].msg_hdr.msg_iov       = &s_udp_iov[k];
             s_udp_mmsg[k].msg_hdr.msg_iovlen    = 1u;
             s_udp_mmsg[k].msg_hdr.msg_control   = 0;
@@ -1306,13 +1312,19 @@ static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
         if (nr <= 0) break;
         for (int32_t i = 0; i < nr; ++i) {
             if (s_udp_mmsg[i].msg_len >= S5_NET_BUDP_SACK_SZ &&
+                s_udp_mpeer[i].sin_addr == b->peer_ipv4_be &&
+                htons16(s_udp_mpeer[i].sin_port) == b->peer_port &&
                 s_budp_sack_rx[i][0] == S5_NET_BUDP_SACK_MAGIC &&
                 s_budp_sack_rx[i][1] == b->token) {
                 uint32_t nb = s_budp_sack_rx[i][2];
                 if (nb > b->total_pkts) nb = b->total_pkts;
-                if (nb >= b->base) {
+                if (nb > b->base) {
                     b->base = nb;
                     for (uint32_t k = 0u; k < 8u; ++k) b->mask[k] = s_budp_sack_rx[i][3u + k];
+                    if (b->next < b->base) b->next = b->base;
+                    got_sack = 1;
+                } else if (nb == b->base) {
+                    for (uint32_t k = 0u; k < 8u; ++k) b->mask[k] |= s_budp_sack_rx[i][3u + k];
                     got_sack = 1;
                 }
             }
@@ -1446,7 +1458,6 @@ static void budp_rx_drain(volatile uint8_t *shm, int mem_fd, uint32_t bid) {
         }
         int32_t nr = sys_recvmmsg(b->fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
         if (nr <= 0) break;
-        rx_any = 1;
         for (int32_t i = 0; i < nr; ++i) {
             uint32_t mlen = s_udp_mmsg[i].msg_len;
             if (mlen < S5_NET_BUDP_HDR_SZ) continue;
@@ -1458,6 +1469,7 @@ static void budp_rx_drain(volatile uint8_t *shm, int mem_fd, uint32_t bid) {
             k_memcpy(&dlen, pkt + 8u, 4u);
             if (xid != b->token) continue;
             if (dlen > S5_NET_BUDP_PAY_SZ || dlen > mlen - S5_NET_BUDP_HDR_SZ) continue;
+            rx_any = 1;
             if (b->peer_ipv4_be == 0u) b->peer_ipv4_be = s_udp_mpeer[i].sin_addr;
             if (b->peer_port == 0u)    b->peer_port    = htons16(s_udp_mpeer[i].sin_port);
             if (seq >= b->base && seq < b->base + S5_NET_BUDP_WIN && seq < b->total_pkts) {
@@ -1490,8 +1502,9 @@ static void budp_rx_drain(volatile uint8_t *shm, int mem_fd, uint32_t bid) {
             uint32_t now = sys_mono_ms();
             b->last_io_ms = now;
             s_last_io_ms  = now;
-            budp_slot_send_sack(b, 3);
             int wrc = s5_dma_write_phys(mem_fd, b->phys_addr, b->buf, b->len);
+            if (wrc == 0)
+                budp_slot_send_sack(b, 3);
             uint32_t dt = (uint32_t)(now - b->t0_ms);
             budp_emit_done(shm, bid, 1, (wrc < 0) ? wrc : (int32_t)b->len, dt ? dt : 1u, b->rtx_cnt);
             return;
@@ -1621,11 +1634,9 @@ static void handle_budp_xfer(volatile uint8_t *shm, int mem_fd, int32_t bid,
             return;
         }
     }
-    /* Flush any stale datagrams queued from a previous xfer_id before starting */
-    for (int f = 0; f < 8; ++f) {
-        uint8_t trash[64];
-        if (sys_recvfrom(b->fd, trash, sizeof(trash), MSG_DONTWAIT, 0, 0) < 0) break;
-    }
+    /* Do NOT blindly discard queued UDP packets here: back-to-back pipelined chunks
+     * may already have packets for x->token in the socket buffer, while stale packets
+     * from earlier tokens are already filtered strictly by xid == b->token. */
     uint32_t now = sys_mono_ms();
     uint32_t tmo = x->timeout_ms ? x->timeout_ms : 10000u;
     if (tmo < 500u) tmo = 500u;
@@ -2070,7 +2081,7 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
         handle_budp_xfer(shm, mem_fd, fh->handle, &x, 1);
     } else if (fh->type == S5_NET_MSG_BUDP_CLOSE) {
         if (fh->handle >= 0 && (uint32_t)fh->handle < S5_NET_MAX_BUDP)
-            budp_close_slot(0, (uint32_t)fh->handle, 0, 0);
+            budp_close_slot(shm, (uint32_t)fh->handle, 0, -32);
     } else if (fh->type == S5_NET_MSG_C3_EXEC_REQ) {
         c3sh_start(shm, fh->handle, payload, fh->len);
     } else if (fh->type == S5_NET_MSG_C3_EXEC_ABORT) {

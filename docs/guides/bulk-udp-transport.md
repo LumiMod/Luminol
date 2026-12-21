@@ -193,9 +193,9 @@ static void start_next_chunk(FastSender *s) {
         /* CPU3 已接管 buf[cur] 并拷入 Linux 暂存区；立即异步预读另一槽 buf[cur ^ 1]！ */
         uint8_t nxt = cur ^ 1u;
         if (!s->eof && s->filled[nxt] == 0u) {
-            int n = s->api->file_read(s->fd, s->buf[nxt], CHUNK_SZ);
-            if (n > 0) s->filled[nxt] = (uint32_t)n;
-            else       s->eof = 1u;
+            uint32_t n = s->api->file_read(s->fd, s->buf[nxt], CHUNK_SZ);
+            if (n > 0u) s->filled[nxt] = n;
+            else        s->eof = 1u;
         }
     }
 }
@@ -281,7 +281,7 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
                     if (not rto and age >= 0.025) or (rto and age >= 0.040):
                         off = seq * PAY_SZ
                         chunk = data[off : off + PAY_SZ]
-                        sock.sendto(struct.pack("<III", xfer_id, seq, len(chunk)) + chunk, dst)
+                        sock.sendto(struct.pack("<III", xfer_id, seq, len(chunk)) + bytes(chunk), dst)
                         tx_ts[seq] = now
                         rtx_cnt += 1
                         sent_rtx += 1
@@ -306,7 +306,7 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
         while nxt < wend and tokens >= 1472.0 and sent < 32:
             off = nxt * PAY_SZ
             chunk = data[off : off + PAY_SZ]
-            sock.sendto(struct.pack("<III", xfer_id, nxt, len(chunk)) + chunk, dst)
+            sock.sendto(struct.pack("<III", xfer_id, nxt, len(chunk)) + bytes(chunk), dst)
             tx_ts[nxt] = now
             nxt += 1
             tokens -= 1472.0
@@ -316,7 +316,7 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
     return rtx_cnt
 ```
 
-PC 侧从相机下载（`Camera → PC`）时，相机端硬件自然限速在 SDIO 出口，PC 端只需设置 `SO_RCVBUF = 4 MiB`、循环非阻塞 `recvfrom` 写入 `bytearray(total_len)` 对应偏移 `seq * 1460`，并按 **每 64 包或 6 ms 发 1 帧 SACK，收齐连发 3 帧 SACK** 即可跑满 `~8.5 MiB/s`。完整参考实现可参见 [tools/wifi_bench.py](../../tools/wifi_bench.py) 中的 `run_budp_upload` / `run_budp_download`。
+PC 侧从相机下载（`Camera → PC`）时，相机端硬件自然限速在 SDIO 出口，PC 端只需设置 `SO_RCVBUF = 4 MiB`、循环非阻塞 `recvfrom` 写入 `bytearray(total_len)` 对应偏移 `seq * 1460`，并按 **每 64 包或 6 ms 发 1 帧 SACK，收齐连发 3 帧 SACK** 即可跑满 `~8.5 MiB/s`。调速与 SACK 窗口循环算法可参考 [tools/wifi_bench.py](../../tools/wifi_bench.py) 中的 `run_budp_upload` / `run_budp_download`（注意：`wifi_bench.py` 走的是专用基准测试 8 B 头 / 1464 B 载荷 / 40 B SACK 无 `xfer_id` 格式，对接生产 `S5NetSvc v3` BUDP 时须按上文 12 B 头 / 1460 B 载荷 / 44 B SACK 携带 `xfer_id`）。
 
 ---
 

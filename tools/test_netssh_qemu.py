@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-r"""Real Cortex-A7 QEMU End-to-End Verification for s5_net + s5_bt + netssh.s5p (Wire v2.0).
+r"""Real Cortex-A7 QEMU End-to-End Verification for s5_net + s5_bt + Core Debug SSH (Wire v2.0).
 
-Runs the REAL compiled ARMv7 Thumb-2 `S5_DK.BIN` + `netssh.s5p` inside QEMU
+Runs the REAL compiled ARMv7 Thumb-2 `S5_DK.BIN` (Core built-in `s5_ssh_core.c`) inside QEMU
 (`-M none -cpu cortex-a7`) with live MMU, real FAT32 8.3 FS stubs, and a live
 Python s5netd bridge over `0x87A00000` (384 KiB shared-memory ring + Plan A ZC
 pool) driven by the real S5Wire v2.0 binary client (`S5WireClient`).
 
 Tests:
   1. Strict Zero-Overhead Disabled Mode:
-     - Boot netssh.s5p (default OFF), run 10 poll ticks.
+     - Boot Core built-in SSH (default OFF), run 10 poll ticks.
      - Assert 0 ICC writes, 0x87A00000 SHM 100% untouched (0xA5), OpenVG UI renders
        `out/netssh_ui_off.png` with 0 OpenVG state leaks.
   2. UI Toggle ON + Live S5Wire v2.0 -> ARMv7 `get_file A:\S5_DK.LOG`:
-     - Toggle "网络层总开关" ON via Luminol UI -> verifies S5_NET_ICC_ENABLE doorbell +
+     - Toggle "调试服务(明文)" ON via Core SSH API -> verifies S5_NET_ICC_ENABLE doorbell +
        S5_NET_MSG_LISTEN_REQ(port=2222), renders `out/netssh_ui_on.png`.
      - Downloads A:\S5_DK.LOG & 4,096 binary bytes bit-exact!
   3. Live S5Wire v2.0 -> ARMv7 `send_file A:\MODS\PUSH.S5P`:
      - Streams 4,096 binary bytes -> written to virtual SD via DMA-aligned FAT32 8.3
        FS stubs -> verifies exact CRC32 + byte-exact SD file!
-  4. FAT32 8.3 Path Enforcement + Extended Camera/Memory/Patch/Debug/ZC/BT Commands:
+  4. FAT32 8.3 Path Enforcement + Extended Camera/Memory/Patch/Debug/ZC/BT/HotRun Commands:
      - `get_file A:\ILLEGAL_LONG_NAME.CUBE` cleanly rejected with rc != 0.
-     - `cam_info`/`cam_set`, `mem_read`/`peek`/`mem_dump`, 49-redline `patch`/`undo`,
+     - `cam_info`/`cam_set`, `mem_read`/`peek`/`mem_dump`, 68-redline `patch`/`undo`,
        `trace_add`/`call`/`mem_find`/`mem_snap`/`mem_diff`/`watch`, Plan A ZC + UDP,
-       and `bt_on`/`bt_scan`/`bt_adv`/`bt_hci`/`bt_off`.
+       `bt_on`/`bt_scan`/`bt_adv`/`bt_hci`/`bt_off`, and PB3 firewall + `mod_push`/`hotrun`/`c3_sh`/`bench`.
   5. Live S5Wire v2.0 -> Safe Cold `reboot`:
      - Receives "OK rebooting camera..." (rc=0), S5_NET_ICC_DISABLE doorbell sent,
        hooks torn down, SRAM warm-boot flag 0x70029CF4 cleared to 0, and native
        0x06878F74 (s5_fw_hw_reboot) invoked!
-  6. Multi-Plugin Coexistence ([lut17.s5p, v_patch.s5p, netssh.s5p]):
-     - Verifies all 3 plugins load cleanly inside the plugin arena (trace='VN').
+  6. Multi-Plugin Coexistence ([lut17.s5p, v_patch.s5p] + Core Built-in SSH):
+     - Verifies plugins coexist cleanly inside the plugin arena (trace='VN').
 """
 
 from __future__ import annotations
@@ -240,7 +240,7 @@ def run_ssh_with_qemu_bridge(
                         cli = None
                     elif chunk:
                         shm_push_rx(g, MSG_RECV_DATA, cid, chunk)
-                # 2. Pump real ARMv7 Cortex-A7 s5_ui_on_poll_tick() -> s5_net_poll() -> netssh.s5p!
+                # 2. Pump real ARMv7 Cortex-A7 s5_ui_on_poll_tick() -> s5_net_poll() -> s5_ssh_core!
                 pump_tick_fn()
                 # 3. Drain QEMU TX ring -> send back to S5WireClient!
                 for mtype, hnd, pay in shm_pop_tx(g):
@@ -273,7 +273,7 @@ def run_ssh_with_qemu_bridge(
 
 
 def main() -> None:
-    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for s5_net + netssh.s5p"))
+    ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for s5_net + Core Debug SSH"))
     args = ap.parse_args()
     t0 = time.perf_counter()
 

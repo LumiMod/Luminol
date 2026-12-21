@@ -2268,10 +2268,12 @@ out_restore:
     (void)ui_check_vg_err(S5_UI_VG_STAGE_RESTORE, cur_ctx, surf);
 
 out_unlock:
-    /* Never leave plaintext OSK input (e.g. Wi-Fi PSK) lingering in static .bss after any frame */
-    if (has_osk || s_render_osk_snap.text[0] != '\0') {
+    /* Unconditionally volatile-wipe 64 B OSK snapshot buffer after any render frame so
+     * plaintext Wi-Fi PSK bytes (even after a torn seqlock copy) never linger in static .bss */
+    {
+        volatile char *op = (volatile char *)s_render_osk_snap.text;
         for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
-            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
+            op[i] = '\0';
     }
 #ifndef S5_HOST_TEST
     s5_dmb_sy();

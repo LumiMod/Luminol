@@ -558,8 +558,12 @@ void s5_ssh_core_shutdown(void) {
 }
 
 void s5_ssh_core_shutdown_poweroff(void) {
-    /* Pure-RAM dram_sleep path: restore live patches & remove trace hooks;
+    /* Pure-RAM dram_sleep path: detach trace ring pointer atomically BEFORE removing hooks;
      * zero heap_free, zero blocking ICC/SD I/O. */
+    __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
+    s_watch_ring_box      = 0;
+    s_ssh_bt_box          = 0;
+    s5_dmb_sy();
     if (s_rt) {
         (void)cmd_undo_all_patches(&s_rt->api);
         s5_ssh_debug_cleanup_ex(&s_rt->api, 1);
@@ -569,9 +573,6 @@ void s5_ssh_core_shutdown_poweroff(void) {
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cfg_pass); ++i) zp[i] = '\0';
     s_ssh_patches_box     = 0;
     s_cmd_out_box         = 0;
-    s_trace_ring_box      = 0;
-    s_watch_ring_box      = 0;
-    s_ssh_bt_box          = 0;
     s_rt                  = 0;
     s_srv_inited          = 0u;
     s_listener_id         = -1;

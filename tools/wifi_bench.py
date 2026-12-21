@@ -271,8 +271,8 @@ def run_udp_download(host: str, port: int, total_bytes: int, timeout: float) -> 
         local_port = us.getsockname()[1]
         us.settimeout(0.02)
         with connect_cam(host, port, timeout) as ctrl:
-            ctrl.setblocking(False)
             ctrl.sendall(struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_CPU3_UDP_TX, 0, local_port, total_bytes))
+            ctrl.setblocking(False)
             rx_bytes = 0
             rx_pkts = 0
             t0 = None
@@ -475,8 +475,8 @@ def run_budp_download(host: str, port: int, total_bytes: int, timeout: float) ->
         local_port = us.getsockname()[1]
         us.setblocking(False)
         with connect_cam(host, port, timeout) as ctrl:
-            ctrl.setblocking(False)
             ctrl.sendall(struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_CPU3_BUDP_TX, 0, local_port, total_bytes))
+            ctrl.setblocking(False)
             base = 0
             mask = [0] * 8
             rx_bytes = 0
@@ -542,13 +542,19 @@ def run_budp_download(host: str, port: int, total_bytes: int, timeout: float) ->
                         ch = ctrl.recv(16 - len(ctrl_buf))
                         if ch:
                             ctrl_buf.extend(ch)
-                    except (BlockingIOError, OSError):
+                        elif ch == b"":
+                            if base >= total_pkts:
+                                break
+                            raise OSError(f"BUDP DOWN control socket closed early at base={base}/{total_pkts}")
+                    except BlockingIOError:
                         pass
                 if base >= total_pkts and len(ctrl_buf) >= 16:
                     break
                 if not got_any:
                     time.sleep(0.001)
             wall_dt = max(time.perf_counter() - (t0 or t_start), 1e-6)
+        if len(ctrl_buf) < 16:
+            raise OSError(f"BUDP DOWN truncated control response ({len(ctrl_buf)}/16 B)")
         magic, cam_bytes, cam_ms, rtx_cnt = struct.unpack("<IIII", bytes(ctrl_buf[:16]))
         if magic == S5_BENCH_RSP_MAGIC:
             mibs = rx_bytes / (1024.0 * 1024.0) / wall_dt

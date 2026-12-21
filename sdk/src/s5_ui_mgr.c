@@ -4886,15 +4886,25 @@ int s5_ui_snapshot_dialog(S5UiDialogView *out_dlg) {
 
 int s5_ui_snapshot_osk(S5UiOskView *out_osk) {
     if (!out_osk) return 0;
+    int copied = 0;
     for (uint32_t tries = 0u; tries < 4u; ++tries) {
         uint32_t seq1 = s_osk_seq;
         if (seq1 & 1u) continue;
         s5_dmb_sy();
-        if (!s_osk.active) return 0;
+        if (!s_osk.active) break;
+        copied = 1;
         *out_osk = s_osk;
         s5_dmb_sy();
-        if (s_osk_seq == seq1)
-            return out_osk->active ? 1 : 0;
+        if (s_osk_seq == seq1) {
+            if (out_osk->active) return 1;
+            break;
+        }
+    }
+    if (copied) {
+        volatile char *p = (volatile char *)out_osk->text;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(out_osk->text); ++i)
+            p[i] = '\0';
+        out_osk->len = 0u;
     }
     return 0;
 }

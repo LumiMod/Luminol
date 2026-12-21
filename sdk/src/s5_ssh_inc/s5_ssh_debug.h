@@ -355,14 +355,15 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
         if (cmd_streq(tok, "--clear") || cmd_streq(tok, "clear")) do_clear = 1;
         else (void)cmd_parse_u32(tok, &want);
     }
-    uint32_t total = (s_trace_seq < SSH_TRACE_RING_CAP) ? s_trace_seq : SSH_TRACE_RING_CAP;
+    uint32_t cur_seq = __atomic_load_n(&s_trace_seq, __ATOMIC_ACQUIRE);
+    uint32_t total = (cur_seq < SSH_TRACE_RING_CAP) ? cur_seq : SSH_TRACE_RING_CAP;
     if (total == 0u) {
         ssh_send_chan_str(srv, "(no trace events captured yet)\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
     }
     if (want == 0u || want > total) want = total;
-    uint32_t start = s_trace_seq - want;
+    uint32_t start = cur_seq - want;
     for (uint32_t k = 0u; k < want; ++k) {
         const SshTraceEvent *ev = &s_trace_ring[(start + k) % SSH_TRACE_RING_CAP];
         uint32_t p = 0u;
@@ -387,7 +388,7 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
         ssh_send_chan_str(srv, s_cmd_out, 0);
     }
-    if (do_clear) s_trace_seq = 0u;
+    if (do_clear) __atomic_store_n(&s_trace_seq, 0u, __ATOMIC_RELEASE);
     cmd_finish(srv, from_shell, 0u);
 }
 

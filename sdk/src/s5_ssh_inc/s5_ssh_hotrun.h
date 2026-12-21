@@ -466,10 +466,20 @@ static void s5_ssh_hr_poll_deferred(const S5CoreApi *api, SshServer *srv) {
     }
 
     if (mode == SSH_HR_MODE_PEND_PUSH) {
+        /* Detach cmd_mode & staging buffer BEFORE plugin_hot_load() so any nested net_poll()
+         * disconnect/abort during old plugin on_deinit() cannot free buf while hot_load reads it. */
+        srv->sess.cmd_mode = SSH_CMD_NONE;
+        uint8_t *buf = s_hr.buf;
+        uint32_t len = s_hr.len;
+        s_hr.buf      = 0;
+        s_hr.len      = 0u;
+        s_hr.cap      = 0u;
+        s_hr.overflow = 0u;
+
         uint32_t slot = 0u, base = 0u;
         int32_t init_rc = 0;
-        int rc = api->plugin_hot_load(s_hr.name, s_hr.buf, s_hr.len, &slot, &base, &init_rc);
-        hr_free_buf(api);
+        int rc = buf ? api->plugin_hot_load(s_hr.name, buf, len, &slot, &base, &init_rc) : (int)S5_PLG_ERR_HDR;
+        if (buf && api->heap_free) api->heap_free(buf);
 
         uint32_t p = 0u;
         if (rc == (int)S5_PLG_OK) {
@@ -499,16 +509,24 @@ static void s5_ssh_hr_poll_deferred(const S5CoreApi *api, SshServer *srv) {
     }
 
     /* SSH_HR_MODE_PEND_HOTRUN */
+    srv->sess.cmd_mode = SSH_CMD_NONE;
+    uint8_t *buf = s_hr.buf;
+    uint32_t len = s_hr.len;
+    s_hr.buf      = 0;
+    s_hr.len      = 0u;
+    s_hr.cap      = 0u;
+    s_hr.overflow = 0u;
+
     char *out = (char *)api->heap_alloc(SSH_HOTRUN_OUT_CAP, 16u);
     if (!out) {
-        hr_free_buf(api);
+        if (buf && api->heap_free) api->heap_free(buf);
         ssh_send_chan_str(srv, "ERR heap_alloc failed for hotrun output\n", 1);
         ssh_finish_channel(srv, 1u);
         return;
     }
     int32_t user_rc = 0;
-    int rc = api->plugin_hot_run(s_hr.buf, s_hr.len, s_hr.arg, out, SSH_HOTRUN_OUT_CAP, &user_rc);
-    hr_free_buf(api);
+    int rc = buf ? api->plugin_hot_run(buf, len, s_hr.arg, out, SSH_HOTRUN_OUT_CAP, &user_rc) : (int)S5_PLG_ERR_HDR;
+    if (buf && api->heap_free) api->heap_free(buf);
 
     if (rc != (int)S5_PLG_OK) {
         api->heap_free(out);
