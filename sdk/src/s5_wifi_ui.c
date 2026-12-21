@@ -80,6 +80,7 @@ typedef struct {
 
 static S5WifiUiCtx *s_wctx            = 0;
 static S5UiHandle   s_l2_wifi_pg      = S5_UI_INVALID_HANDLE;
+static S5UiHandle   s_l2_nearby_pg    = S5_UI_INVALID_HANDLE;
 static S5UiHandle   s_l2_saved_pg     = S5_UI_INVALID_HANDLE;
 static S5TryLock    s_wifi_tick_lock  = S5_TRYLOCK_INIT;
 static S5TaskMutex  s_wifi_ctx_lock   = S5_TASK_MUTEX_INIT;
@@ -481,9 +482,12 @@ static void wifi_stop_sta(void) {
     s_wctx->wifi_en              = 0u;
     s_wctx->sta_want             = 0u;
     s_wctx->scan_active          = 0u;
+    s_wctx->scan.count           = 0u;
     s_wctx->auto_scan_connecting = 0u;
     s_wctx->pending_op           = WIFI_PEND_NONE;
     s_wctx->last_sta_state       = S5_NET_STA_IDLE;
+    if (!s_wifi_shutting_down)
+        wifi_sync_scan_ui_items();
     if (s_wctx->net_held && s5_net_is_enabled() && !wifi_is_ap_active()) {
         S5NetWifiCtrlReq req;
         w_zero(&req, (uint32_t)sizeof(req));
@@ -821,6 +825,42 @@ static void ui_fmt_wifi_ip(void *ctx, char *buf, uint32_t cap) {
     }
 }
 
+static void ui_fmt_scan_btn(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    uint8_t lang = s5_ui_get_lang();
+    if (wifi_is_ap_active()) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.st_ap", lang));
+        return;
+    }
+    if (s_wctx && s_wctx->scan_active) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.scanning", lang));
+        return;
+    }
+    if (s_wctx && s_wctx->scan.count > 0u) {
+        w_append_u32(buf, &pos, cap, s_wctx->scan.count);
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.scan_cnt_suf", lang));
+        return;
+    }
+    w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.press_scan", lang));
+}
+
+static int ui_no_nearby_visible(void *ctx) {
+    (void)ctx;
+    return (!s_wctx || s_wctx->scan.count == 0u) ? 1 : 0;
+}
+
+static void ui_fmt_no_nearby(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    uint32_t pos = 0u;
+    uint8_t lang = s5_ui_get_lang();
+    if (s_wctx && s_wctx->scan_active) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.scanning", lang));
+        return;
+    }
+    buf[0] = '\0';
+}
+
 static void ui_action_scan(void *ctx) {
     (void)ctx;
     if (!wifi_ensure_ctx()) return;
@@ -846,18 +886,48 @@ static int ui_scan_slot_visible(void *ctx) {
             s_wctx->scan_labels[idx][0] != '\0') ? 1 : 0;
 }
 
+static int32_t ui_scan_slot_is_conn(void *ctx) {
+    uint32_t idx = (uint32_t)(uintptr_t)ctx;
+    if (!s_wctx || idx >= s_wctx->scan.count) return 0;
+    const S5NetWifiScanEntry *e = &s_wctx->scan.entries[idx];
+    S5NetStaInfo si;
+    if (s5_net_get_sta_info(&si) == S5_NET_OK &&
+        si.sta_state == S5_NET_STA_CONNECTED &&
+        w_streq(si.sta_ssid, e->ssid) &&
+        (si.sta_band == 0u || si.sta_band == e->band))
+        return 1;
+    return 0;
+}
+
 static void ui_scan_slot_fmt_val(void *ctx, char *buf, uint32_t cap) {
     uint32_t idx = (uint32_t)(uintptr_t)ctx;
     uint32_t pos = 0u;
+    uint8_t lang = s5_ui_get_lang();
     if (!s_wctx || idx >= s_wctx->scan.count) { buf[0] = '\0'; return; }
     const S5NetWifiScanEntry *e = &s_wctx->scan.entries[idx];
-    if (s5_wifi_ui_find_profile(e->ssid) >= 0)
-        w_append_str(buf, &pos, cap, "* ");
-    w_append_str(buf, &pos, cap, (e->band == 5u) ? "5G " : "2.4G ");
-    w_append_i32(buf, &pos, cap, (int32_t)e->rssi);
-    w_append_str(buf, &pos, cap, "dBm");
-    if (e->sec == S5_NET_WIFI_SEC_OPEN)
-        w_append_str(buf, &pos, cap, " Open");
+    const char *band_s = (e->band == 5u) ? "5G" : "2.4G";
+
+    if (ui_scan_slot_is_conn(ctx)) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.st_conn", lang));
+        w_append_str(buf, &pos, cap, " \xC2\xB7 ");
+        w_append_str(buf, &pos, cap, band_s);
+        return;
+    }
+
+    if (s5_wifi_ui_find_profile(e->ssid) >= 0) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.saved_tag", lang));
+        w_append_str(buf, &pos, cap, " \xC2\xB7 ");
+    } else if (e->sec == S5_NET_WIFI_SEC_OPEN) {
+        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.net.sec_open", lang));
+        w_append_str(buf, &pos, cap, " \xC2\xB7 ");
+    }
+
+    w_append_str(buf, &pos, cap, band_s);
+    w_append_str(buf, &pos, cap, " \xC2\xB7 ");
+    const char *sig_key = (e->rssi >= -60) ? "CORE.net.sig_strong"
+                        : (e->rssi >= -75) ? "CORE.net.sig_good"
+                                           : "CORE.net.sig_weak";
+    w_append_str(buf, &pos, cap, s5_ui_tr_lang(sig_key, lang));
 }
 
 static void ui_scan_slot_action(void *ctx) {
@@ -900,6 +970,17 @@ static int ui_saved_slot_visible(void *ctx) {
     return (s_wctx && idx < S5_WIFI_MAX_SAVED &&
             s_wctx->store.items[idx].used &&
             s_wctx->saved_labels[idx][0] != '\0') ? 1 : 0;
+}
+
+static int32_t ui_saved_slot_is_conn(void *ctx) {
+    uint32_t idx = (uint32_t)(uintptr_t)ctx;
+    if (!s_wctx || idx >= S5_WIFI_MAX_SAVED || !s_wctx->store.items[idx].used) return 0;
+    S5NetStaInfo si;
+    if (s5_net_get_sta_info(&si) == S5_NET_OK &&
+        si.sta_state == S5_NET_STA_CONNECTED &&
+        w_streq(si.sta_ssid, s_wctx->store.items[idx].ssid))
+        return 1;
+    return 0;
 }
 
 static void ui_saved_slot_fmt_val(void *ctx, char *buf, uint32_t cap) {
@@ -985,7 +1066,7 @@ static S5WifiUiCtx *wifi_ensure_ctx(void) {
 }
 
 static void wifi_sync_scan_ui_items(void) {
-    if (!s_wctx || s_l2_wifi_pg < 0) return;
+    if (!s_wctx || s_l2_nearby_pg < 0) return;
     uint32_t vis = s_wctx->scan.count;
     if (vis > S5_WIFI_SCAN_UI_MAX) vis = S5_WIFI_SCAN_UI_MAX;
     for (uint32_t i = 0u; i < S5_WIFI_SCAN_UI_MAX; ++i) {
@@ -996,12 +1077,15 @@ static void wifi_sync_scan_ui_items(void) {
                 it.plugin_fourcc = S5_WIFI_FOURCC;
                 it.item_id       = (uint16_t)(0x100u + i);
                 it.kind          = S5_UI_ACTION;
+                it.flags         = S5_UI_FLAG_LIVE | S5_UI_FLAG_HIGHLIGHT_ON;
+                it.refresh_ms    = 500u;
                 it.label         = s_wctx->scan_labels[i];
                 it.ctx           = (void *)(uintptr_t)i;
                 it.is_visible    = ui_scan_slot_visible;
+                it.get_val       = ui_scan_slot_is_conn;
                 it.format_val    = ui_scan_slot_fmt_val;
                 it.on_action     = ui_scan_slot_action;
-                s_wctx->scan_handles[i] = s5_ui_register_item(s_l2_wifi_pg, &it);
+                s_wctx->scan_handles[i] = s5_ui_register_item(s_l2_nearby_pg, &it);
             }
         } else if (s_wctx->scan_handles[i] >= 0) {
             (void)s5_ui_unregister_item(s_wctx->scan_handles[i]);
@@ -1020,11 +1104,12 @@ static void wifi_sync_saved_ui_items(void) {
                 it.plugin_fourcc = S5_WIFI_FOURCC;
                 it.item_id       = (uint16_t)(0x210u + i);
                 it.kind          = S5_UI_ACTION;
-                it.flags         = S5_UI_FLAG_LIVE;
+                it.flags         = S5_UI_FLAG_LIVE | S5_UI_FLAG_HIGHLIGHT_ON;
                 it.refresh_ms    = 500u;
                 it.label         = s_wctx->saved_labels[i];
                 it.ctx           = (void *)(uintptr_t)i;
                 it.is_visible    = ui_saved_slot_visible;
+                it.get_val       = ui_saved_slot_is_conn;
                 it.format_val    = ui_saved_slot_fmt_val;
                 it.on_action     = ui_saved_slot_action;
                 s_wctx->saved_handles[i] = s5_ui_register_item(s_l2_saved_pg, &it);
@@ -1054,15 +1139,27 @@ void s5_wifi_ui_init(void) {
         s_wctx->boot_auto_pending = 1u;
 }
 
+void s5_wifi_ui_on_page_entered(int32_t page) {
+    if (s_wifi_shutting_down || s_l2_nearby_pg < 0 || page != (int32_t)s_l2_nearby_pg)
+        return;
+    if (wifi_is_ap_active())
+        return;
+    if (!wifi_ensure_ctx())
+        return;
+    if (s_wctx->scan.count == 0u && !s_wctx->scan_active)
+        wifi_begin_scan(0, 0);
+}
+
 void s5_wifi_ui_register_ui(void) {
-    s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
-    s_l2_saved_pg = S5_UI_INVALID_HANDLE;
+    s_l2_wifi_pg   = S5_UI_INVALID_HANDLE;
+    s_l2_nearby_pg = S5_UI_INVALID_HANDLE;
+    s_l2_saved_pg  = S5_UI_INVALID_HANDLE;
     s5_wifi_ui_init();
 
     S5UiHandle l1_net = s5_ui_add_l1_tab("CORE.net.tab", S5_UI_FOURCC_SYS_NET);
     if (l1_net < 0) return;
 
-    /* L2 Tab 1: Wi-Fi Connection & Scan (only 6 static items; scanned AP rows added dynamically!) */
+    /* L2 Tab 1: Wi-Fi Connection & Status (5 clean items, zero scrolling on 7-row LCD) */
     S5UiHandle l2_wifi = s5_ui_add_l2_tab(l1_net, "CORE.net.wifi_tab");
     s_l2_wifi_pg = l2_wifi;
     if (l2_wifi >= 0) {
@@ -1093,18 +1190,32 @@ void s5_wifi_ui_register_ui(void) {
 
         w_zero(&it, (uint32_t)sizeof(it));
         it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 5u; it.kind = S5_UI_ACTION;
-        it.label = "CORE.net.scan"; it.on_action = ui_action_scan;
-        (void)s5_ui_register_item(l2_wifi, &it);
-
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
         it.item_id = 6u; it.kind = S5_UI_ACTION;
         it.label = "CORE.net.add_manual"; it.on_action = ui_action_add_manual;
         (void)s5_ui_register_item(l2_wifi, &it);
     }
 
-    /* L2 Tab 2: Saved Networks (persisted in KV; saved rows added dynamically!) */
+    /* L2 Tab 2: Nearby Networks (dedicated scan results page; auto-scans on entry) */
+    S5UiHandle l2_nearby = s5_ui_add_l2_tab(l1_net, "CORE.net.nearby_tab");
+    s_l2_nearby_pg = l2_nearby;
+    if (l2_nearby >= 0) {
+        S5UiItemSpec it;
+        w_zero(&it, (uint32_t)sizeof(it));
+        it.plugin_fourcc = S5_WIFI_FOURCC;
+        it.item_id = 5u; it.kind = S5_UI_ACTION; it.flags = S5_UI_FLAG_LIVE;
+        it.refresh_ms = 500u;
+        it.label = "CORE.net.scan"; it.format_val = ui_fmt_scan_btn; it.on_action = ui_action_scan;
+        (void)s5_ui_register_item(l2_nearby, &it);
+
+        w_zero(&it, (uint32_t)sizeof(it));
+        it.plugin_fourcc = S5_WIFI_FOURCC;
+        it.item_id = 0x180u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
+        it.refresh_ms = 500u;
+        it.label = "CORE.net.no_nearby"; it.is_visible = ui_no_nearby_visible; it.format_val = ui_fmt_no_nearby;
+        (void)s5_ui_register_item(l2_nearby, &it);
+    }
+
+    /* L2 Tab 3: Saved Networks (persisted in KV; saved rows added dynamically!) */
     S5UiHandle l2_saved = s5_ui_add_l2_tab(l1_net, "CORE.net.saved_tab");
     s_l2_saved_pg = l2_saved;
     if (l2_saved >= 0) {
@@ -1302,8 +1413,9 @@ void s5_wifi_ui_shutdown(void) {
     s_wifi_shutting_down = 1u;
     s5_dmb_sy();
     s5_net_set_wifi_scan_cb(0, 0);
-    s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
-    s_l2_saved_pg = S5_UI_INVALID_HANDLE;
+    s_l2_wifi_pg   = S5_UI_INVALID_HANDLE;
+    s_l2_nearby_pg = S5_UI_INVALID_HANDLE;
+    s_l2_saved_pg  = S5_UI_INVALID_HANDLE;
     S5WifiUiCtx *p = s_wctx;
     if (!p) return;
     for (uint32_t i = 0u; i < S5_WIFI_SCAN_UI_MAX; ++i) {
@@ -1354,8 +1466,9 @@ void s5_wifi_ui_shutdown_poweroff(void) {
     s_wifi_shutting_down = 1u;
     s5_dmb_sy();
     s5_net_set_wifi_scan_cb(0, 0);
-    s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
-    s_l2_saved_pg = S5_UI_INVALID_HANDLE;
+    s_l2_wifi_pg   = S5_UI_INVALID_HANDLE;
+    s_l2_nearby_pg = S5_UI_INVALID_HANDLE;
+    s_l2_saved_pg  = S5_UI_INVALID_HANDLE;
     S5WifiUiCtx *p = s_wctx;
     s_wctx = 0;
     s5_dmb_sy();

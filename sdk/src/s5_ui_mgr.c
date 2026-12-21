@@ -376,22 +376,32 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.manage",          S5_LANG_ZH, "管理/改密"),
     TRANSLATION("CORE.net.manage_msg",      S5_LANG_EN, "Edit saved password or\nforget this Wi-Fi network?"),
     TRANSLATION("CORE.net.manage_msg",      S5_LANG_ZH, "修改该网络密码，或从已保存\n列表中忘记该 Wi-Fi？"),
+    TRANSLATION("CORE.net.nearby_tab",      S5_LANG_EN, "Nearby Wi-Fi"),
+    TRANSLATION("CORE.net.nearby_tab",      S5_LANG_ZH, "附近网络"),
     TRANSLATION("CORE.net.need_base",       S5_LANG_EN, "Needs NET base FW (no s5netd)"),
     TRANSLATION("CORE.net.need_base",       S5_LANG_ZH, "需要NET底座固件(未检测到s5netd)"),
     TRANSLATION("CORE.net.net_busy",        S5_LANG_EN, "Network closing, retry shortly"),
     TRANSLATION("CORE.net.net_busy",        S5_LANG_ZH, "网络正在释放，请稍后再试"),
+    TRANSLATION("CORE.net.no_nearby",       S5_LANG_EN, "No Nearby Networks"),
+    TRANSLATION("CORE.net.no_nearby",       S5_LANG_ZH, "暂无扫描结果"),
     TRANSLATION("CORE.net.no_saved",        S5_LANG_EN, "No Saved Networks"),
     TRANSLATION("CORE.net.no_saved",        S5_LANG_ZH, "暂无已保存网络"),
     TRANSLATION("CORE.net.pass_len_err",    S5_LANG_EN, "WPA2 pass needs 8..63 chars"),
     TRANSLATION("CORE.net.pass_len_err",    S5_LANG_ZH, "WPA2 密码需 8..63 位"),
     TRANSLATION("CORE.net.pass_saved",      S5_LANG_EN, "Password saved"),
     TRANSLATION("CORE.net.pass_saved",      S5_LANG_ZH, "密码已保存"),
+    TRANSLATION("CORE.net.press_scan",      S5_LANG_EN, "Press SET"),
+    TRANSLATION("CORE.net.press_scan",      S5_LANG_ZH, "按 SET 扫描"),
     TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_EN, "Connect to this Wi-Fi or\nmanage saved credentials?"),
     TRANSLATION("CORE.net.saved_act_msg",   S5_LANG_ZH, "立即连接此 Wi-Fi，或进入\n管理/修改密码？"),
     TRANSLATION("CORE.net.saved_tab",       S5_LANG_EN, "Saved Wi-Fi"),
     TRANSLATION("CORE.net.saved_tab",       S5_LANG_ZH, "已保存网络"),
-    TRANSLATION("CORE.net.scan",            S5_LANG_EN, "Scan Nearby Wi-Fi"),
-    TRANSLATION("CORE.net.scan",            S5_LANG_ZH, "扫描附近 Wi-Fi"),
+    TRANSLATION("CORE.net.saved_tag",       S5_LANG_EN, "Saved"),
+    TRANSLATION("CORE.net.saved_tag",       S5_LANG_ZH, "已保存"),
+    TRANSLATION("CORE.net.scan",            S5_LANG_EN, "Rescan"),
+    TRANSLATION("CORE.net.scan",            S5_LANG_ZH, "重新扫描"),
+    TRANSLATION("CORE.net.scan_cnt_suf",    S5_LANG_EN, " found"),
+    TRANSLATION("CORE.net.scan_cnt_suf",    S5_LANG_ZH, " 个网络"),
     TRANSLATION("CORE.net.scan_done",       S5_LANG_EN, "Wi-Fi scan complete"),
     TRANSLATION("CORE.net.scan_done",       S5_LANG_ZH, "Wi-Fi 扫描完成"),
     TRANSLATION("CORE.net.scan_empty",      S5_LANG_EN, "No Wi-Fi networks found"),
@@ -400,6 +410,12 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.scanning",        S5_LANG_ZH, "正在扫描..."),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_EN, "Open"),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_ZH, "开放"),
+    TRANSLATION("CORE.net.sig_good",        S5_LANG_EN, "Good"),
+    TRANSLATION("CORE.net.sig_good",        S5_LANG_ZH, "中"),
+    TRANSLATION("CORE.net.sig_strong",      S5_LANG_EN, "Strong"),
+    TRANSLATION("CORE.net.sig_strong",      S5_LANG_ZH, "强"),
+    TRANSLATION("CORE.net.sig_weak",        S5_LANG_EN, "Weak"),
+    TRANSLATION("CORE.net.sig_weak",        S5_LANG_ZH, "弱"),
     TRANSLATION("CORE.net.st_ap",           S5_LANG_EN, "SoftAP (ap0)"),
     TRANSLATION("CORE.net.st_ap",           S5_LANG_ZH, "热点运行中 (ap0)"),
     TRANSLATION("CORE.net.st_conn",         S5_LANG_EN, "Connected"),
@@ -2503,8 +2519,10 @@ int s5_ui_handle_key(uint32_t key) {
             s_l2_sel = (uint8_t)((s_l2_sel + 1u >= l2_cnt) ? 0u : (s_l2_sel + 1u));
             ui_sync_active_content_page(1);
         } else if (key == S5_UI_KEY_RIGHT || key == S5_UI_KEY_SET || key == S5_UI_KEY_CENTER) {
-            if (s5_ui_collect_visible_items(s_nav[0].page, 0, S5_UI_MAX_ITEMS) > 0u)
+            if (s5_ui_collect_visible_items(s_nav[0].page, 0, S5_UI_MAX_ITEMS) > 0u) {
                 s_focus_zone = S5_UI_FOCUS_LIST;
+                s5_wifi_ui_on_page_entered((int32_t)s_nav[0].page);
+            }
         } else if (key == S5_UI_KEY_LEFT) {
             s_focus_zone = S5_UI_FOCUS_L1;
         } else if (key == S5_UI_KEY_DISP) {

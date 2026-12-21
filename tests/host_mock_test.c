@@ -5112,9 +5112,9 @@ static void test_wifi_ui_and_osk(void) {
     S5NetWifiScanResult sres;
     memset(&sres, 0, sizeof(sres));
     sres.count = 3u;
-    strcpy(sres.entries[0].ssid, "Random_Strong"); sres.entries[0].rssi = -40; sres.entries[0].band = 5u;
-    strcpy(sres.entries[1].ssid, "Cafe_2G");       sres.entries[1].rssi = -50; sres.entries[1].band = 2u;
-    strcpy(sres.entries[2].ssid, "Home_5G");       sres.entries[2].rssi = -54; sres.entries[2].band = 5u;
+    strcpy(sres.entries[0].ssid, "Random_Strong"); sres.entries[0].rssi = -40; sres.entries[0].band = 5u; sres.entries[0].sec = S5_NET_WIFI_SEC_WPA2;
+    strcpy(sres.entries[1].ssid, "Cafe_2G");       sres.entries[1].rssi = -65; sres.entries[1].band = 2u; sres.entries[1].sec = S5_NET_WIFI_SEC_WPA2;
+    strcpy(sres.entries[2].ssid, "Home_5G");       sres.entries[2].rssi = -54; sres.entries[2].band = 5u; sres.entries[2].sec = S5_NET_WIFI_SEC_WPA2;
     mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_WIFI_SCAN_RES, 0, &sres, (uint16_t)sizeof(sres));
     assert(s5_net_poll() > 0);
 
@@ -5125,7 +5125,7 @@ static void test_wifi_ui_and_osk(void) {
     assert(strcmp(wreq.ssid, "Home_5G") == 0);
     assert(strcmp(wreq.psk, "homepass99") == 0);
 
-    /* Simulate STA connected telemetry */
+    /* Simulate STA connected telemetry & verify Nearby Wi-Fi concise label formatting */
     hdr->sta_state = S5_NET_STA_CONNECTED;
     hdr->sta_band  = 5u;
     hdr->sta_rssi  = -52;
@@ -5134,6 +5134,34 @@ static void test_wifi_ui_and_osk(void) {
     assert(s5_net_get_sta_info(&si) == S5_NET_OK);
     assert(si.sta_state == S5_NET_STA_CONNECTED && si.sta_band == 5u && si.sta_rssi == -52);
     assert(strcmp(si.sta_ssid, "Home_5G") == 0);
+    {
+        /* Locate L2 "Nearby Wi-Fi" tab and verify 4 visible items (Rescan + 3 APs) in EN & ZH */
+        (void)s5_ui_set_lang_mode(S5_LANG_MODE_EN);
+        S5UiHandle nearby_pg = S5_UI_INVALID_HANDLE;
+        for (int32_t p = 1; p < (int32_t)S5_UI_MAX_PAGES; ++p) {
+            if (strcmp(s5_ui_get_page_title(p), "Nearby Wi-Fi") == 0) {
+                nearby_pg = p;
+                break;
+            }
+        }
+        assert(nearby_pg != S5_UI_INVALID_HANDLE);
+        S5UiHandle vis[16];
+        uint32_t vn = s5_ui_collect_visible_items(nearby_pg, vis, 16u);
+        assert(vn == 4u); /* Rescan + 3 scanned APs (no_nearby hidden) */
+        char vbuf[64]; int act = 0;
+        s5_ui_format_item_value(vis[0], vbuf, sizeof(vbuf), &act);
+        assert(strcmp(vbuf, "3 found") == 0);
+        s5_ui_format_item_value(vis[1], vbuf, sizeof(vbuf), &act);
+        assert(strcmp(vbuf, "5G \xC2\xB7 Strong") == 0 && act == 0);
+        s5_ui_format_item_value(vis[2], vbuf, sizeof(vbuf), &act);
+        assert(strcmp(vbuf, "Saved \xC2\xB7 2.4G \xC2\xB7 Good") == 0 && act == 0);
+        s5_ui_format_item_value(vis[3], vbuf, sizeof(vbuf), &act);
+        assert(strcmp(vbuf, "Connected \xC2\xB7 5G") == 0 && act == 1);
+        (void)s5_ui_set_lang_mode(S5_LANG_MODE_ZH);
+        s5_ui_format_item_value(vis[3], vbuf, sizeof(vbuf), &act);
+        assert(strcmp(vbuf, "\xE5\xB7\xB2\xE8\xBF\x9E\xE6\x8E\xA5 \xC2\xB7 5G") == 0 && act == 1);
+        (void)s5_ui_set_lang_mode(S5_LANG_MODE_AUTO);
+    }
 
     /* 4. Direct S5_NET_EV_LISTEN_CLOSED vs conn_id=0 S5_NET_EV_CLOSED isolation */
     s_lclose_conn_closed = 0;

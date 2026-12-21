@@ -18,6 +18,7 @@
 /* Lifecycle hooks called by Core UI & Core Main */
 void s5_wifi_ui_init(void);
 void s5_wifi_ui_register_ui(void);
+void s5_wifi_ui_on_page_entered(int32_t page);
 void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms);
 void s5_wifi_ui_prepare_shutdown(void);
 void s5_wifi_ui_shutdown(void);
