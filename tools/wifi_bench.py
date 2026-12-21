@@ -34,7 +34,6 @@ MODE_PING = 3
 MODE_CPU3_RX = 11  # PC -> CPU3 Linux only (bypasses RTOS SHM/poll)
 MODE_CPU3_TX = 12  # CPU3 Linux -> PC only (bypasses RTOS SHM/poll)
 MODE_CPU3_PING = 13
-MODE_CPU3_DIAG = 14  # Read-only CPU3 /proc/stat + /proc/interrupts + SDIO0 regs + dmesg
 MODE_CPU3_UDP_RX = 15  # Pure UDP PC -> CPU3 Linux sink
 MODE_CPU3_UDP_TX = 16  # Pure UDP CPU3 Linux -> PC blast
 MODE_CPU3_BUDP_RX = 17  # Reliable Bulk-UDP + Sparse Bitmap SACK PC -> CPU3
@@ -579,180 +578,9 @@ def run_budp_download(host: str, port: int, total_bytes: int, timeout: float) ->
         us.close()
 
 
-def fetch_cpu3_diag(host: str, port: int, timeout: float) -> str:
-    """Fetch read-only CPU3 Linux diagnostic snapshot (SDIO regs, /proc/stat, interrupts, dmesg)."""
-    with connect_cam(host, port, timeout) as s:
-        hdr = struct.pack("<IBBHI", S5_BENCH_REQ_MAGIC, MODE_CPU3_DIAG, 0, 0, 0)
-        s.sendall(hdr)
-        rsp_hdr = recv_exact(s, 8)
-        if len(rsp_hdr) != 8:
-            raise RuntimeError(f"Short CPU3 diag header ({len(rsp_hdr)} B)")
-        magic, plen = struct.unpack("<II", rsp_hdr)
-        if magic != S5_BENCH_RSP_MAGIC:
-            raise RuntimeError(f"Bad CPU3 diag magic 0x{magic:08x}")
-        payload = recv_exact(s, plen)
-        return payload.decode("utf-8", errors="replace")
-
-
-def parse_diag_sections(text: str) -> dict[str, str]:
-    secs: dict[str, list[str]] = {}
-    cur = ""
-    for line in text.splitlines():
-        if line.startswith("[") and line.endswith("]") and len(line) > 2:
-            cur = line[1:-1]
-            secs.setdefault(cur, [])
-        elif cur:
-            secs[cur].append(line)
-    return {k: "\n".join(v) for k, v in secs.items()}
-
-
-def parse_proc_stat_cpu(stat_txt: str) -> list[int]:
-    for line in stat_txt.splitlines():
-        if line.startswith("cpu "):
-            return [int(x) for x in line.split()[1:8]]
-    return []
-
-
-def parse_pvsdio_irqs(intr_txt: str) -> dict[str, int]:
-    res: dict[str, int] = {}
-    for line in intr_txt.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[0].endswith(":"):
-            try:
-                cnt = int(parts[1])
-            except ValueError:
-                continue
-            label = " ".join(parts[2:])
-            res[f"{parts[0]} {label}"] = cnt
-    return res
-
-
-def parse_wlan0_dev(dev_txt: str) -> dict[str, int]:
-    for line in dev_txt.splitlines():
-        if "wlan0:" in line:
-            vals = [int(x) for x in line.split("wlan0:", 1)[1].split()]
-            if len(vals) >= 12:
-                return {
-                    "rx_bytes": vals[0], "rx_pkts": vals[1], "rx_errs": vals[2], "rx_drop": vals[3],
-                    "tx_bytes": vals[8], "tx_pkts": vals[9], "tx_errs": vals[10], "tx_drop": vals[11],
-                }
-    return {}
-
-
-def parse_mono_ms(meta_txt: str) -> int:
-    for tok in meta_txt.split():
-        if tok.startswith("mono_ms="):
-            return int(tok.split("=", 1)[1])
-    return 0
-
-
-def parse_proc_threads(txt: str) -> dict[str, tuple[str, int, int]]:
-    out: dict[str, tuple[str, int, int]] = {}
-    for ln in txt.splitlines():
-        p = ln.split()
-        if len(p) >= 4 and p[0].isdigit() and p[2].isdigit() and p[3].isdigit():
-            out[p[0]] = (p[1], int(p[2]), int(p[3]))
-    return out
-
-
-def parse_tcp_snmp(txt: str) -> dict[str, int]:
-    lines = [ln for ln in txt.splitlines() if ln.startswith("Tcp:")]
-    if len(lines) >= 2:
-        keys = lines[0].split()[1:]
-        vals = lines[1].split()[1:]
-        if len(keys) == len(vals):
-            return {k: int(v) for k, v in zip(keys, vals) if v.lstrip("-").isdigit()}
-    return {}
-
-
-def parse_softnet(txt: str) -> tuple[int, int, int]:
-    for ln in txt.splitlines():
-        p = ln.split()
-        if len(p) >= 3:
-            try:
-                return int(p[0], 16), int(p[1], 16), int(p[2], 16)
-            except ValueError:
-                pass
-    return (0, 0, 0)
-
-
-def print_profile_delta(label: str, before_txt: str, after_txt: str) -> None:
-    b = parse_diag_sections(before_txt)
-    a = parse_diag_sections(after_txt)
-    dt_ms = max(parse_mono_ms(a.get("META", "")) - parse_mono_ms(b.get("META", "")), 1)
-    dt_s = dt_ms / 1000.0
-    cb = parse_proc_stat_cpu(b.get("PROC_STAT", ""))
-    ca = parse_proc_stat_cpu(a.get("PROC_STAT", ""))
-    tot_jiff = 1
-    print(f"--- [CPU3 Profile: {label}] (dt={dt_s:.2f}s) ---")
-    if len(cb) >= 7 and len(ca) >= 7:
-        d = [ca[i] - cb[i] for i in range(7)]
-        tot_jiff = max(sum(d), 1)
-        user, nice, sys_t, idle, iow, irq, sirq = [x * 100.0 / tot_jiff for x in d]
-        busy = 100.0 - idle - iow
-        print(
-            f"  CPU3 load : busy={busy:5.1f}%  (user={user:4.1f}%  sys={sys_t:4.1f}%  "
-            f"irq={irq:4.1f}%  softirq={sirq:4.1f}%  idle={idle:4.1f}%)"
-        )
-    tb = parse_proc_threads(b.get("PROC_THREADS", ""))
-    ta = parse_proc_threads(a.get("PROC_THREADS", ""))
-    tdeltas: list[tuple[str, int, int]] = []
-    for pid, (comm, ua, sa) in ta.items():
-        _, ub, sb = tb.get(pid, (comm, 0, 0))
-        du, ds = max(ua - ub, 0), max(sa - sb, 0)
-        if du + ds > 0:
-            tdeltas.append((f"{comm}({pid})", du, ds))
-    tdeltas.sort(key=lambda x: -(x[1] + x[2]))
-    if tdeltas:
-        top_t = ", ".join(
-            f"{nm}={(du+ds)*100.0/tot_jiff:.1f}%(u:{du}/s:{ds})" for nm, du, ds in tdeltas[:6]
-        )
-        print(f"  Threads   : {top_t}")
-    ib = parse_pvsdio_irqs(b.get("PROC_INTERRUPTS", ""))
-    ia = parse_pvsdio_irqs(a.get("PROC_INTERRUPTS", ""))
-    irq_deltas = sorted(
-        ((k, ia[k] - ib.get(k, 0)) for k in ia if ia[k] - ib.get(k, 0) > 0),
-        key=lambda kv: -kv[1],
-    )
-    if irq_deltas:
-        top = ", ".join(f"{k}=+{v} ({v/dt_s:.0f}/s)" for k, v in irq_deltas[:4])
-        print(f"  Top IRQs  : {top}")
-    nb = parse_wlan0_dev(b.get("PROC_NET_DEV", ""))
-    na = parse_wlan0_dev(a.get("PROC_NET_DEV", ""))
-    if nb and na:
-        drx_p = na["rx_pkts"] - nb["rx_pkts"]
-        dtx_p = na["tx_pkts"] - nb["tx_pkts"]
-        drx_e = (na["rx_errs"] - nb["rx_errs"]) + (na["rx_drop"] - nb["rx_drop"])
-        dtx_e = (na["tx_errs"] - nb["tx_errs"]) + (na["tx_drop"] - nb["tx_drop"])
-        print(
-            f"  wlan0     : rx_pkts=+{drx_p} ({drx_p/dt_s:.0f}/s, err/drop={drx_e})  "
-            f"tx_pkts=+{dtx_p} ({dtx_p/dt_s:.0f}/s, err/drop={dtx_e})"
-        )
-    sb_tcp = parse_tcp_snmp(b.get("PROC_NET_SNMP", ""))
-    sa_tcp = parse_tcp_snmp(a.get("PROC_NET_SNMP", ""))
-    snb = parse_softnet(b.get("SOFTNET_STAT", ""))
-    sna = parse_softnet(a.get("SOFTNET_STAT", ""))
-    if sb_tcp and sa_tcp:
-        din = sa_tcp.get("InSegs", 0) - sb_tcp.get("InSegs", 0)
-        dout = sa_tcp.get("OutSegs", 0) - sb_tcp.get("OutSegs", 0)
-        dret = sa_tcp.get("RetransSegs", 0) - sb_tcp.get("RetransSegs", 0)
-        derr = sa_tcp.get("InErrs", 0) - sb_tcp.get("InErrs", 0)
-        print(
-            f"  TCP/Net   : InSegs=+{din}  OutSegs=+{dout}  Retrans=+{dret}  InErrs=+{derr}  "
-            f"softnet(proc=+{sna[0]-snb[0]}, drop=+{sna[1]-snb[1]}, sqz=+{sna[2]-snb[2]})"
-        )
-    db_lines = b.get("DMESG_SDIO", "").splitlines()
-    da_lines = a.get("DMESG_SDIO", "").splitlines()
-    if len(da_lines) > len(db_lines):
-        new_lns = da_lines[len(db_lines):]
-        print(f"  New dmesg : +{len(new_lns)} lines (showing up to 12):")
-        for ln in new_lns[:12]:
-            print("    " + ln)
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Luminol DC-S5 Wi-Fi Throughput Benchmark (port 2224)")
-    ap.add_argument("--host", required=True, help="Camera IPv4 address (shown in Luminol Network -> Benchmark)")
+    ap.add_argument("--host", required=True, help="Camera IPv4 address")
     ap.add_argument("--port", type=int, default=2224, help="Benchmark TCP port (default: 2224)")
     ap.add_argument("--size", type=parse_size, default=16 * 1024 * 1024, help="Transfer size, e.g. 8M, 16M, 32M (default: 16M)")
     ap.add_argument("--chunk", type=int, default=65536, help="Socket chunk size in bytes (default: 65536)")
@@ -762,11 +590,10 @@ def main() -> int:
     ap.add_argument("--cpu3", action="store_true", help="Run pure CPU3 Linux benchmark (bypasses RTOS SHM/poll)")
     ap.add_argument("--udp", action="store_true", help="Run pure CPU3 Linux UDP benchmark (measures raw Wi-Fi/SDIO ceiling without TCP ACKs)")
     ap.add_argument("--bulk-udp", action="store_true", help="Run reliable Bulk-UDP + Sparse Bitmap SACK benchmark (100%% lossless)")
-    ap.add_argument("--suite", action="store_true", help="Run complete one-shot extreme benchmark matrix (requires --ssh-auto)")
+    ap.add_argument("--suite", action="store_true", help="Run Stock vs High Speed benchmark matrix (requires --ssh-auto)")
     ap.add_argument("--tos", type=lambda x: int(x, 0), default=0, help="PC TX socket IP_TOS (e.g. 0xA0 for WMM AC_VI, 0xC0 for AC_VO)")
     ap.add_argument("--udp-mbps", type=float, default=0.0, help="Optional PC->Camera UDP pacing rate in Mbps (0=unpaced blast)")
     ap.add_argument("--compare", action="store_true", help="Run both RTOS end-to-end and pure CPU3 Linux back-to-back")
-    ap.add_argument("--profile", action="store_true", help="Capture read-only CPU3 /proc/stat, /proc/interrupts, SDIO0 regs & dmesg around transfer")
     ap.add_argument("--repeat", type=int, default=1, help="Number of benchmark iterations (default: 1)")
     ap.add_argument("--timeout", type=float, default=30.0, help="Socket timeout in seconds (default: 30)")
     ap.add_argument("--ssh-auto", action="store_true", help="Auto-start/stop camera bench server via SSH Wire v2.0 (:2222)")
@@ -802,18 +629,6 @@ def main() -> int:
     mode_str = "compare (RTOS + CPU3)" if args.compare else ("CPU3 Linux only" if args.cpu3 else "RTOS end-to-end")
     print(f"Luminol Wi-Fi Benchmark -> {args.host}:{args.port} (size={args.size/(1024*1024):.2f} MiB, mode={mode_str})")
     try:
-        if args.profile:
-            init_diag = fetch_cpu3_diag(args.host, args.port, args.timeout)
-            secs = parse_diag_sections(init_diag)
-            print("\n=== CPU3 Hardware & SDIO0 Snapshot ===")
-            for k in ("META", "SDIO0_REGS", "WLAN0_TXQLEN", "TCP_CC", "PROC_CPUINFO"):
-                if k in secs and secs[k].strip():
-                    print(f"[{k}]\n{secs[k]}")
-            if secs.get("DMESG_SDIO", "").strip():
-                lines = secs["DMESG_SDIO"].splitlines()
-                print(f"[DMESG_SDIO] ({len(lines)} lines, showing last 30)")
-                for ln in lines[-30:]:
-                    print("  " + ln)
         if args.suite:
             from s5_ssh_dev import S5WireClient  # type: ignore
 
@@ -823,70 +638,41 @@ def main() -> int:
                     return out.decode("utf-8", errors="replace").strip()
 
             rows: list[tuple[str, float, float, float, float, float, float]] = []
-            coal_rows: list[tuple[int, float, float, float]] = []
             try:
                 configs = [
-                    ("1. Stock (24.75M)",    "echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0x00, False),
-                    ("2. High Speed (AC_VI)", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca", 0xA0, True),
-                    ("3. High Speed + EDCA", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs; echo '1 3 7 156 2' > /proc/s5_edca", 0xA0, False),
+                    ("1. Stock (24.75M)",     "echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs", 0x00),
+                    ("2. High Speed (49.5M)", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs", 0xA0),
                 ]
-                for name, sh_cmd, pc_tos, do_prof in configs:
+                for name, sh_cmd, pc_tos in configs:
                     print(f"\n================ {name} ================")
                     c3_set(sh_cmd)
                     rtt = run_ping(args.host, args.port, 10, args.timeout, cpu3=True)
                     t_up = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
                     t_dn = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
                     b_up = run_budp_upload(args.host, args.port, args.size, args.timeout, tos=pc_tos)
-                    d1 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
-                    if do_prof:
-                        print_profile_delta("49.5M BUDP UP", d0, d1)
                     b_dn = run_budp_download(args.host, args.port, args.size, args.timeout)
-                    d2 = fetch_cpu3_diag(args.host, args.port, args.timeout) if do_prof else ""
-                    if do_prof:
-                        print_profile_delta("49.5M BUDP DOWN", d1, d2)
-                        secs = parse_diag_sections(d2)
-                        for k in ("NF_CONNTRACK", "PROC_MODULES"):
-                            if k in secs and secs[k].strip():
-                                print(f"[{k}]\n{secs[k].strip()}")
                     u_dn = run_udp_download(args.host, args.port, args.size, args.timeout)
                     rows.append((name, rtt, t_up, t_dn, b_up, b_dn, u_dn))
-                print("\n================ 3b. tx_coal Batch Sweep (49.5M AC_VI AP) ================")
-                c3_set("echo 1 > /proc/s5_sdio_hs; echo 0 > /proc/s5_edca")
-                for cb in (12, 16, 20, 24):
-                    c3_set(f"echo '{cb} 1000' > /proc/s5_tx_coal")
-                    cr = run_ping(args.host, args.port, 6, args.timeout, cpu3=True)
-                    ct = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=True)
-                    cd = run_budp_download(args.host, args.port, args.size, args.timeout)
-                    coal_rows.append((cb, cr, ct, cd))
-                    print(f"  [TX_COAL batch={cb:2d}] RTT={cr:.2f}ms  TCP_DN={ct:.2f} MiB/s  BUDP_DN={cd:.2f} MiB/s")
-                c3_set("echo '12 1000' > /proc/s5_tx_coal; echo '1 3 7 156 2' > /proc/s5_edca")
-                print("\n================ 4. RTOS End-to-End (49.5M EDCA-5ms) ================")
+                print("\n================ 3. RTOS End-to-End (High Speed) ================")
                 r_rtt = run_ping(args.host, args.port, 10, args.timeout, cpu3=False)
                 r_up = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=False)
                 r_dn = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=False)
                 print(f"[RTOS SUMMARY] RTT={r_rtt:.2f}ms  UP={r_up:.2f} MiB/s  DOWN={r_dn:.2f} MiB/s")
-                print("\n================ 5. 3x Repeat Stability & Anti-Starvation ================")
-                c3_set("echo 0 > /proc/s5_edca")
+                print("\n================ 4. 3x Repeat Stability ================")
                 for rep in range(1, 4):
                     sr = run_ping(args.host, args.port, 5, args.timeout, cpu3=True)
                     sb = run_budp_download(args.host, args.port, args.size, args.timeout)
                     print(f"  [STABILITY {rep}/3] RTT={sr:.2f}ms  BUDP_DN={sb:.2f} MiB/s")
-                print(c3_set("dmesg | grep s5_sae; dmesg | grep HAL"))
             finally:
                 try:
-                    c3_set("echo 0 > /proc/s5_perf; echo 0 > /proc/s5_edca; echo 0 > /proc/s5_sdio_hs")
+                    c3_set("echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs")
                 except Exception:
                     pass
-            print("\n==================== ONE-SHOT EXTREME SUITE SUMMARY ====================")
+            print("\n==================== SUITE SUMMARY ====================")
             print(f"{'Profile':24s} | {'RTT':>6s} | {'TCP UP':>7s} | {'TCP DN':>7s} | {'BUDP UP':>7s} | {'BUDP DN':>7s} | {'UDP DN':>7s}")
             print("-" * 82)
             for name, rtt, t_up, t_dn, b_up, b_dn, u_dn in rows:
                 print(f"{name:24s} | {rtt:5.2f}m | {t_up:6.2f}M | {t_dn:6.2f}M | {b_up:6.2f}M | {b_dn:6.2f}M | {u_dn:6.2f}M")
-            if coal_rows:
-                print("\n--- tx_coal Batch Sweep (49.5M AC_VI AP) ---")
-                for cb, cr, ct, cd in coal_rows:
-                    print(f"  batch={cb:2d}: RTT={cr:5.2f}ms | TCP_DN={ct:5.2f} MiB/s | BUDP_DN={cd:5.2f} MiB/s")
             return 0
         if args.bulk_udp:
             print(f"\n=== Reliable Bulk-UDP + Sparse Bitmap SACK (100% lossless, tos={args.tos:#x}) ===")
@@ -894,17 +680,9 @@ def main() -> int:
                 if args.repeat > 1:
                     print(f"--- Bulk-UDP Run {r}/{args.repeat} ---")
                 if do_up:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     run_budp_upload(args.host, args.port, args.size, args.timeout, tos=args.tos)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("BUDP UP", d0, d1)
                 if do_down:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     run_budp_download(args.host, args.port, args.size, args.timeout)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("BUDP DOWN", d0, d1)
             return 0
         if args.udp:
             print(f"\n=== Pure CPU3 Linux UDP ({'unpaced' if args.udp_mbps <= 0 else f'{args.udp_mbps:.0f} Mbps paced'}, tos={args.tos:#x}) ===")
@@ -912,17 +690,9 @@ def main() -> int:
                 if args.repeat > 1:
                     print(f"--- UDP Run {r}/{args.repeat} ---")
                 if do_up:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     run_udp_upload(args.host, args.port, args.size, args.timeout, rate_mbps=args.udp_mbps, tos=args.tos)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("UDP UP", d0, d1)
                 if do_down:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     run_udp_download(args.host, args.port, args.size, args.timeout)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("UDP DOWN", d0, d1)
             return 0
         phases = [False, True] if args.compare else [args.cpu3]
         summary: dict[bool, dict[str, float]] = {}
@@ -936,17 +706,9 @@ def main() -> int:
                 if args.repeat > 1:
                     print(f"--- Run {r}/{args.repeat} ---")
                 if do_up:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     res["up"] = run_upload(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=is_cpu3)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("CPU3 UP" if is_cpu3 else "RTOS UP", d0, d1)
                 if do_down:
-                    d0 = fetch_cpu3_diag(args.host, args.port, args.timeout) if args.profile else ""
                     res["down"] = run_download(args.host, args.port, args.size, args.chunk, args.timeout, cpu3=is_cpu3)
-                    if args.profile:
-                        d1 = fetch_cpu3_diag(args.host, args.port, args.timeout)
-                        print_profile_delta("CPU3 DOWN" if is_cpu3 else "RTOS DOWN", d0, d1)
             summary[is_cpu3] = res
         if args.compare and False in summary and True in summary:
             rt, c3 = summary[False], summary[True]
@@ -959,7 +721,7 @@ def main() -> int:
                 print(f"  DOWN : RTOS={rt['down']:.2f} MiB/s vs  CPU3={c3['down']:.2f} MiB/s")
     except OSError as exc:
         print(f"[ERROR] Connection failed to {args.host}:{args.port}: {exc}", file=sys.stderr)
-        print("        Ensure camera is connected to Wi-Fi and 'Network -> Benchmark -> Bench Server' is ON (or pass --ssh-auto).", file=sys.stderr)
+        print("        Ensure camera is connected to Wi-Fi and bench is ON (via SSH 'bench on' or --ssh-auto).", file=sys.stderr)
         return 1
     finally:
         if ssh_started_bench:

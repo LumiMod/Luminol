@@ -64,11 +64,6 @@ int      s5_wifi_ui_set_auto_connect(int enable);
 int      s5_wifi_ui_get_auto_connect(void);
 int      s5_wifi_ui_set_perf_mode(int mode);
 int      s5_wifi_ui_get_perf_mode(void);
-/* Backward-compatible wrappers mapped to s5_wifi_ui_set_perf_mode() */
-int      s5_wifi_ui_set_power_save(int enable);
-int      s5_wifi_ui_get_power_save(void);
-int      s5_wifi_ui_set_sdio_hs(int enable);
-int      s5_wifi_ui_get_sdio_hs(void);
 int      s5_wifi_ui_set_band_pref(int mode);
 int      s5_wifi_ui_get_band_pref(void);
 int      s5_wifi_ui_set_bench_enabled(int enable);

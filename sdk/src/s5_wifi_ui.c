@@ -24,7 +24,6 @@
 #define S5_WIFI_KV_PROFILES  "wifi.profiles"
 #define S5_WIFI_KV_AUTO      "wifi.auto"
 #define S5_WIFI_KV_PERF      "wifi.perf"
-#define S5_WIFI_KV_SDIO_HS   "wifi.sdio_hs" /* Legacy migration key (read-only) */
 #define S5_WIFI_KV_BAND      "wifi.band"
 #define S5_WIFI_BENCH_MAX_B      (256u * 1024u * 1024u)
 #define S5_WIFI_BENCH_PHYS_SZ    (256u * 1024u)
@@ -241,14 +240,8 @@ static void wifi_kv_load(void) {
         if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_AUTO, &ac) == S5_KV_OK)
             s_wctx->auto_connect = ac ? 1u : 0u;
         int32_t pm = 0;
-        if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_PERF, &pm) == S5_KV_OK) {
+        if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_PERF, &pm) == S5_KV_OK)
             s_wctx->perf_mode = (pm == (int32_t)S5_WIFI_PERF_FAST) ? S5_WIFI_PERF_FAST : S5_WIFI_PERF_STOCK;
-        } else {
-            /* Migrate legacy wifi.sdio_hs=1 to High Speed; otherwise default Stock */
-            int32_t shs = 0;
-            if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_SDIO_HS, &shs) == S5_KV_OK && shs != 0)
-                s_wctx->perf_mode = S5_WIFI_PERF_FAST;
-        }
         int32_t bp = 0;
         if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_BAND, &bp) == S5_KV_OK &&
             bp >= (int32_t)S5_WIFI_BAND_AUTO && bp <= (int32_t)S5_WIFI_BAND_2G)
@@ -383,22 +376,6 @@ int s5_wifi_ui_get_perf_mode(void) {
     return s_wctx ? (int)s_wctx->perf_mode : (int)S5_WIFI_PERF_STOCK;
 }
 
-int s5_wifi_ui_set_power_save(int enable) {
-    return s5_wifi_ui_set_perf_mode(enable ? (int)S5_WIFI_PERF_STOCK : (int)S5_WIFI_PERF_FAST);
-}
-
-int s5_wifi_ui_get_power_save(void) {
-    return (s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_STOCK) ? 1 : 0;
-}
-
-int s5_wifi_ui_set_sdio_hs(int enable) {
-    return s5_wifi_ui_set_perf_mode(enable ? (int)S5_WIFI_PERF_FAST : (int)S5_WIFI_PERF_STOCK);
-}
-
-int s5_wifi_ui_get_sdio_hs(void) {
-    return (s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_FAST) ? 1 : 0;
-}
-
 static uint8_t wifi_band_pref_to_ch(void) {
     if (!s_wctx) return 0u;
     if (s_wctx->band_pref == S5_WIFI_BAND_5G) return 5u;
@@ -487,9 +464,7 @@ static int wifi_dispatch_sta_connect(void) {
     w_zero(&req, (uint32_t)sizeof(req));
     req.mode    = S5_NET_WIFI_MODE_STA;
     req.channel = s_wctx->target_band; /* 0=auto(prefer 5G), 2=2.4G, 5=5G */
-    req.flags   = (uint16_t)((s_wctx->perf_mode == S5_WIFI_PERF_FAST)
-                             ? (S5_NET_WIFI_F_HIGH_SPEED | S5_NET_WIFI_F_SDIO_HS)
-                             : S5_NET_WIFI_F_STA_PS);
+    req.flags   = (uint16_t)((s_wctx->perf_mode == S5_WIFI_PERF_FAST) ? S5_NET_WIFI_F_HIGH_SPEED : 0u);
     w_strcpy(req.ssid, s_wctx->target_ssid, sizeof(req.ssid));
     w_strcpy(req.psk,  s_wctx->target_psk,  sizeof(req.psk));
     int rc = s5_net_wifi_ctrl(&req);
@@ -1469,7 +1444,6 @@ void s5_wifi_ui_init(void) {
         if (s5_kv_exists(kv, S5_WIFI_KV_PROFILES, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_AUTO, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_PERF, 0, 0) == S5_KV_OK ||
-            s5_kv_exists(kv, S5_WIFI_KV_SDIO_HS, 0, 0) == S5_KV_OK ||
             s5_kv_exists(kv, S5_WIFI_KV_BAND, 0, 0) == S5_KV_OK)
             has_kv = 1;
     }

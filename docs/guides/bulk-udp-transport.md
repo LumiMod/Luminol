@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | **802.11 STA 省电（`set_power_mode`）** | `1`（Fast PS 开启，待机更省电） | `0`（CAM 持续激活，无 Beacon 唤醒抖动） |
 | **SDIO0 总线时钟（`/proc/s5_sdio_hs`）** | `24.75 MHz`（原厂 `/2` 分频） | `49.5 MHz`（`1:1` 旁路 + HS 采样相位 `0x0101`，仅在 `CONNECTED`/AP 就绪后动态切换） |
-| **内核聚合优化（`/proc/s5_perf`）** | 关闭（`rx_gro=0`、`tx_coal=0`、`edca=0`） | 开启：`rx_gro`（`max=32`, `hold=1800 us`）、`tx_coal`（`batch=16`, `1000 us`）、AP 原生 WMM |
+| **内核聚合优化（`/proc/s5_perf`）** | 关闭（`rx_gro=0`、`tx_coal=0`） | 开启：`rx_gro`（`max=32`, `hold=1800 us`）、`tx_coal`（`batch=16`, `1000 us`）、AP 原生 WMM |
 | **`wlan_gen3.ko` 队列/BA 窗口** | 原厂：`rx2os=4`, `vht_rxba=32`, `Tc1MinRsv=1`, `qlen_upd=60` | 调优：`rx2os=32`, `vht_rxba=64`, `Tc1MinRsv=6`（防 AC_BE 饿死）, `qlen_upd=15` |
 | **Linux Socket 缓冲与 TCP 选项** | `rmem/wmem_max = 1 MiB`, `dev_weight = 64`, `tcp_timestamps = 1` | `rmem/wmem_max = 2 MiB`, `dev_weight = 128`, `tcp_timestamps = 0` |
 | **WMM 队列优先级** | `SEND_PHYS` 保持原厂 `AC_BE` | `SEND_PHYS` 与 BUDP 启用 `WMM AC_VI`（`IP_TOS=0xA0`, `SO_PRIORITY=5`） |

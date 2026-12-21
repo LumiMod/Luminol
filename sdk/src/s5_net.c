@@ -2330,6 +2330,92 @@ static void net_ingest_debug_log(const uint8_t *data, uint16_t len, int do_flush
         S5_LOG_FLUSH();
 }
 
+#define NET_ABORT_F_MARK_NO_DAEMON (1u << 0)
+#define NET_ABORT_F_CLEAR_MARKER   (1u << 1)
+#define NET_ABORT_F_CLEAR_LIN_RDY  (1u << 2)
+#define NET_ABORT_F_CANCEL_C3      (1u << 3)
+#define NET_ABORT_F_COND_PWR_OFF   (1u << 4)
+
+static inline void net_cb_publish_locked(const void *cb) {
+    if (cb) {
+        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
+        net_dmb();
+    }
+}
+
+static inline void net_cb_clear(void) {
+    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+}
+
+static void net_copy_from_rx(void *dst, const uint8_t *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (uint32_t i = 0u; i < n; ++i) d[i] = src[i];
+}
+
+static s5_net_event_cb net_take_conn_cb(int32_t cid, int close_slot, void **out_ctx) {
+    s5_net_event_cb cb = 0;
+    void *ctx = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.conns[cid].used) {
+        cb  = s_net.conns[cid].on_event;
+        ctx = s_net.conns[cid].ctx;
+        net_cb_publish_locked((const void *)cb);
+        if (close_slot)
+            s_net.conns[cid].used = 0u;
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+    *out_ctx = ctx;
+    return cb;
+}
+
+static s5_net_udp_cb net_take_udp_cb(int32_t uid, void **out_ctx) {
+    s5_net_udp_cb cb = 0;
+    void *ctx = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.udps[uid].used && s_net.udps[uid].on_event) {
+        cb  = s_net.udps[uid].on_event;
+        ctx = s_net.udps[uid].ctx;
+        net_cb_publish_locked((const void *)cb);
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+    *out_ctx = ctx;
+    return cb;
+}
+
+/* MUST be called while holding s_net.ctrl_lock (and s_net.poll_busy == 1). */
+static void net_abort_session_locked(volatile uint8_t *shm, S5NetShmHdr *hdr,
+                                     int8_t bt_err, uint32_t flags) {
+    int was_launched = (s_net.cpu3_launched != 0u) ? 1 : 0;
+    if (flags & NET_ABORT_F_MARK_NO_DAEMON) s_net.no_daemon = 1u;
+    if (flags & NET_ABORT_F_CLEAR_LIN_RDY) {
+        hdr->linux_ready = 0u;
+        hdr->wifi_up     = 0u;
+    }
+    hdr->rtos_enabled = 0u;
+    net_clear_sae_hdr(hdr);
+    if (flags & NET_ABORT_F_CLEAR_MARKER) {
+        *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
+        net_dmb();
+    }
+    s_net.enabled           = 0u;
+    s_net.enable_refcnt     = 0u;
+    s_net.bt_refcnt         = 0u;
+    s_net.cpu3_launched     = 0u;
+    s_net.cpu3_seen_running = 0u;
+    s_net.pure_shm_compat   = 0u;
+    s_net.last_linux_ready  = 0u;
+    net_zc_rx_mask_clear_all();
+    if (flags & NET_ABORT_F_CANCEL_C3)
+        s5_cpu3_cancel_launch();
+    net_free_staged_assets();
+    net_dmb();
+    if (!(flags & NET_ABORT_F_COND_PWR_OFF) ||
+        (hdr->linux_ready == 0u && (!was_launched || s5_cpu3_get_status() != S5_C3_ST_RUNNING))) {
+        net_mt6630_hw_power_off();
+    }
+    net_detach_slots_locked(&s_net_detached, bt_err, 1);
+}
+
 int s5_net_poll(void) {
     /* Strict zero-overhead early exit when disabled */
     if (!s_net.enabled) return 0;
@@ -2389,18 +2475,7 @@ int s5_net_poll(void) {
                             s_net.launch_tick_ms     = s5_sys_tick_ms();
                             net_icc_kick(S5_NET_ICC_ENABLE);
                         } else {
-                            hdr->rtos_enabled = 0u;
-                            net_clear_sae_hdr(hdr);
-                            net_free_staged_assets();
-                            s_net.enabled             = 0u;
-                            s_net.enable_refcnt       = 0u;
-                            s_net.bt_refcnt           = 0u;
-                            s_net.cpu3_launched       = 0u;
-                            s_net.cpu3_seen_running   = 0u;
-                            s_net.last_linux_ready    = 0u;
-                            net_zc_rx_mask_clear_all();
-                            net_mt6630_hw_power_off();
-                            net_detach_slots_locked(&s_net_detached, S5_BT_ERR_NO_DAEMON, 1);
+                            net_abort_session_locked(shm, hdr, S5_BT_ERR_NO_DAEMON, 0u);
                             launch_failed = 1;
                         }
                         s5_mutex_unlock(&s_net.ctrl_lock);
@@ -2419,19 +2494,7 @@ int s5_net_poll(void) {
                 if (t_now >= 10000u && s5_mutex_trylock_bounded(&s_net.ctrl_lock, 0)) {
                     int did_cleanup = 0;
                     if (s_net.enabled) {
-                        s_net.no_daemon           = 1u;
-                        s_net.enabled             = 0u;
-                        s_net.enable_refcnt       = 0u;
-                        s_net.bt_refcnt           = 0u;
-                        s_net.cpu3_launched       = 0u;
-                        s_net.cpu3_seen_running   = 0u;
-                        s_net.last_linux_ready    = 0u;
-                        net_zc_rx_mask_clear_all();
-                        hdr->rtos_enabled         = 0u;
-                        net_clear_sae_hdr(hdr);
-                        net_free_staged_assets();
-                        net_mt6630_hw_power_off();
-                        net_detach_slots_locked(&s_net_detached, S5_BT_ERR_NO_DAEMON, 1);
+                        net_abort_session_locked(shm, hdr, S5_BT_ERR_NO_DAEMON, NET_ABORT_F_MARK_NO_DAEMON);
                         did_cleanup = 1;
                     }
                     s5_mutex_unlock(&s_net.ctrl_lock);
@@ -2455,20 +2518,7 @@ int s5_net_poll(void) {
                     /* Stage-2 explicitly rejected/crashed during startup -> clean up immediately */
                     int did_cleanup = 0;
                     if (s_net.enabled) {
-                        hdr->rtos_enabled = 0u;
-                        net_clear_sae_hdr(hdr);
-                        *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                        net_dmb();
-                        s_net.enabled             = 0u;
-                        s_net.enable_refcnt       = 0u;
-                        s_net.bt_refcnt           = 0u;
-                        s_net.cpu3_launched       = 0u;
-                        s_net.cpu3_seen_running   = 0u;
-                        s_net.last_linux_ready    = 0u;
-                        net_zc_rx_mask_clear_all();
-                        net_free_staged_assets();
-                        net_mt6630_hw_power_off();
-                        net_detach_slots_locked(&s_net_detached, S5_BT_ERR_NO_DAEMON, 1);
+                        net_abort_session_locked(shm, hdr, S5_BT_ERR_NO_DAEMON, NET_ABORT_F_CLEAR_MARKER);
                         did_cleanup = 1;
                     }
                     s5_mutex_unlock(&s_net.ctrl_lock);
@@ -2501,31 +2551,11 @@ int s5_net_poll(void) {
                         int did_cleanup = 0;
                         int show_toast  = 0;
                         if (s_net.enabled) {
-                            int was_launched = (s_net.cpu3_launched != 0u) ? 1 : 0;
-                            if (!was_launched)
-                                s_net.no_daemon = 1u;
-                            s_net.enabled             = 0u;
-                            s_net.enable_refcnt       = 0u;
-                            s_net.bt_refcnt           = 0u;
-                            s_net.cpu3_launched       = 0u;
-                            s_net.cpu3_seen_running   = 0u;
-                            s_net.pure_shm_compat     = 0u;
-                            s_net.last_linux_ready    = 0u;
-                            net_zc_rx_mask_clear_all();
-                            hdr->rtos_enabled         = 0u;
-                            net_clear_sae_hdr(hdr);
-                            if (was_launched) {
-                                *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                                net_dmb();
-                                s5_cpu3_cancel_launch();
-                            }
-                            net_free_staged_assets();
-                            net_dmb();
-                            if (hdr->linux_ready == 0u &&
-                                (!was_launched || s5_cpu3_get_status() != S5_C3_ST_RUNNING)) {
-                                net_mt6630_hw_power_off();
-                            }
-                            net_detach_slots_locked(&s_net_detached, S5_BT_ERR_NO_DAEMON, 1);
+                            uint32_t af = NET_ABORT_F_COND_PWR_OFF |
+                                (s_net.cpu3_launched
+                                 ? (NET_ABORT_F_CLEAR_MARKER | NET_ABORT_F_CANCEL_C3)
+                                 : NET_ABORT_F_MARK_NO_DAEMON);
+                            net_abort_session_locked(shm, hdr, S5_BT_ERR_NO_DAEMON, af);
                             show_toast  = (s_net.no_daemon != 0u);
                             did_cleanup = 1;
                         }
@@ -2556,23 +2586,7 @@ int s5_net_poll(void) {
                 /* s5netd crashed or exited unexpectedly mid-session: recover cleanly */
                 int did_cleanup = 0;
                 if (s_net.enabled) {
-                    hdr->linux_ready  = 0u;
-                    hdr->rtos_enabled = 0u;
-                    hdr->wifi_up      = 0u;
-                    net_clear_sae_hdr(hdr);
-                    *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                    net_dmb();
-                    s_net.enabled             = 0u;
-                    s_net.enable_refcnt       = 0u;
-                    s_net.bt_refcnt           = 0u;
-                    s_net.cpu3_launched       = 0u;
-                    s_net.cpu3_seen_running   = 0u;
-                    s_net.pure_shm_compat     = 0u;
-                    s_net.last_linux_ready    = 0u;
-                    net_zc_rx_mask_clear_all();
-                    net_free_staged_assets();
-                    net_mt6630_hw_power_off();
-                    net_detach_slots_locked(&s_net_detached, 0, 1);
+                    net_abort_session_locked(shm, hdr, 0, NET_ABORT_F_CLEAR_LIN_RDY | NET_ABORT_F_CLEAR_MARKER);
                     did_cleanup = 1;
                 }
                 s5_mutex_unlock(&s_net.ctrl_lock);
@@ -2611,11 +2625,7 @@ int s5_net_poll(void) {
         if (fh.type == S5_NET_MSG_LISTEN_ACK) {
             int32_t lid = fh.handle;
             int32_t rc = 0;
-            if (fh.len >= 4u) {
-                const uint8_t *s = rx_tmp;
-                uint8_t *d = (uint8_t *)&rc;
-                for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
-            }
+            if (fh.len >= 4u) net_copy_from_rx(&rc, rx_tmp, 4u);
             if (rc != 0 && lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS) {
                 s5_net_event_cb cb = 0;
                 void *ctx = 0;
@@ -2623,24 +2633,18 @@ int s5_net_poll(void) {
                 if (s_net.listeners[lid].used) {
                     cb  = s_net.listeners[lid].on_event;
                     ctx = s_net.listeners[lid].ctx;
-                    __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                    net_dmb();
+                    net_cb_publish_locked((const void *)cb);
                     s_net.listeners[lid].used      = 0u;
                     s_net.listeners[lid].on_accept = 0;
                     s_net.listeners[lid].on_event  = 0;
                     s_net.listeners[lid].ctx       = 0;
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
-                if (cb) {
-                    cb(ctx, lid, S5_NET_EV_CLOSED, 0, 0u);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                if (cb) { cb(ctx, lid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
             }
         } else if (fh.type == S5_NET_MSG_ACCEPT_EV && fh.len >= sizeof(S5NetAcceptEv)) {
             S5NetAcceptEv ev;
-            const uint8_t *s = rx_tmp;
-            uint8_t *d = (uint8_t *)&ev;
-            for (uint32_t i = 0u; i < sizeof(ev); ++i) d[i] = s[i];
+            net_copy_from_rx(&ev, rx_tmp, (uint32_t)sizeof(ev));
 
             int32_t cid = fh.handle;
             int32_t lid = ev.listener_id;
@@ -2656,17 +2660,13 @@ int s5_net_poll(void) {
                     if (s_net.conns[cid].used && s_net.conns[cid].on_event) {
                         prev_cb  = s_net.conns[cid].on_event;
                         prev_ctx = s_net.conns[cid].ctx;
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)prev_cb, __ATOMIC_RELEASE);
-                        net_dmb();
+                        net_cb_publish_locked((const void *)prev_cb);
                         s_net.conns[cid].used = 0u;
                         net_conn_reset_dma_fields(&s_net.conns[cid]);
                     }
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
-                if (prev_cb) {
-                    prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                if (prev_cb) { prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
 
                 if (list_active) {
                     s5_net_accept_cb acc_cb = 0;
@@ -2680,18 +2680,12 @@ int s5_net_poll(void) {
                         net_conn_reset_dma_fields(&s_net.conns[cid]);
                         acc_cb  = s_net.listeners[lid].on_accept;
                         acc_ctx = s_net.listeners[lid].ctx;
-                        if (acc_cb) {
-                            __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)acc_cb, __ATOMIC_RELEASE);
-                            net_dmb();
-                        }
+                        net_cb_publish_locked((const void *)acc_cb);
                         still_listening = 1;
                     }
                     s5_mutex_unlock(&s_net.tx_lock);
                     if (still_listening) {
-                        if (acc_cb) {
-                            acc_cb(acc_ctx, lid, cid, ev.peer_ipv4_be, ev.peer_port);
-                            __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                        }
+                        if (acc_cb) { acc_cb(acc_ctx, lid, cid, ev.peer_ipv4_be, ev.peer_port); net_cb_clear(); }
                     } else {
                         (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
                     }
@@ -2706,77 +2700,29 @@ int s5_net_poll(void) {
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
                 int32_t rc = 0;
-                if (fh.len >= 4u) {
-                    const uint8_t *s = rx_tmp;
-                    uint8_t *d = (uint8_t *)&rc;
-                    for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
-                }
-                s5_net_event_cb cb = 0;
                 void *ctx = 0;
-                int was_used = 0;
-                s5_mutex_lock(&s_net.tx_lock);
-                if (s_net.conns[cid].used) {
-                    was_used = 1;
-                    cb  = s_net.conns[cid].on_event;
-                    ctx = s_net.conns[cid].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
-                    if (rc != 0) {
-                        /* Keep rx_phys_* & phys_tx_inflight intact (matching CONN_CLOSED) */
-                        s_net.conns[cid].used = 0u;
-                    }
-                }
-                s5_mutex_unlock(&s_net.tx_lock);
-                if (was_used && cb) {
+                if (fh.len >= 4u) net_copy_from_rx(&rc, rx_tmp, 4u);
+                /* Keep rx_phys_* & phys_tx_inflight intact on rc!=0 (matching CONN_CLOSED) */
+                s5_net_event_cb cb = net_take_conn_cb(cid, (rc != 0), &ctx);
+                if (cb) {
                     cb(ctx, cid, (rc == 0) ? S5_NET_EV_CONNECTED : S5_NET_EV_CLOSED, 0, 0u);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                    net_cb_clear();
                 }
             }
         } else if (fh.type == S5_NET_MSG_RECV_DATA) {
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                s5_net_event_cb cb = 0;
                 void *ctx = 0;
-                s5_mutex_lock(&s_net.tx_lock);
-                if (s_net.conns[cid].used) {
-                    cb  = s_net.conns[cid].on_event;
-                    ctx = s_net.conns[cid].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
-                }
-                s5_mutex_unlock(&s_net.tx_lock);
-                if (cb) {
-                    cb(ctx, cid, S5_NET_EV_DATA, rx_tmp, fh.len);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
+                if (cb) { cb(ctx, cid, S5_NET_EV_DATA, rx_tmp, fh.len); net_cb_clear(); }
             }
         } else if (fh.type == S5_NET_MSG_CONN_CLOSED) {
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                s5_net_event_cb cb = 0;
                 void *ctx = 0;
-                int was_used = 0;
-                s5_mutex_lock(&s_net.tx_lock);
-                if (s_net.conns[cid].used) {
-                    was_used = 1;
-                    cb  = s_net.conns[cid].on_event;
-                    ctx = s_net.conns[cid].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
-                    /* Keep rx_phys_* & phys_tx_inflight intact so trailing DMA DONE still invalidates cache */
-                    s_net.conns[cid].used = 0u;
-                }
-                s5_mutex_unlock(&s_net.tx_lock);
-                if (was_used && cb) {
-                    cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                /* Keep rx_phys_* & phys_tx_inflight intact so trailing DMA DONE still invalidates cache */
+                s5_net_event_cb cb = net_take_conn_cb(cid, 1, &ctx);
+                if (cb) { cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
             }
         } else if (fh.type == S5_NET_MSG_UDP_ACK) {
             int32_t uid = fh.handle;
@@ -2786,16 +2732,10 @@ int s5_net_poll(void) {
                 int has_bport = 0;
                 if (fh.len >= sizeof(S5NetUdpAck)) {
                     S5NetUdpAck ack;
-                    const uint8_t *s = rx_tmp;
-                    uint8_t *d = (uint8_t *)&ack;
-                    for (uint32_t i = 0u; i < sizeof(ack); ++i) d[i] = s[i];
-                    rc        = ack.rc;
-                    bport     = ack.bound_port;
-                    has_bport = 1;
+                    net_copy_from_rx(&ack, rx_tmp, (uint32_t)sizeof(ack));
+                    rc = ack.rc; bport = ack.bound_port; has_bport = 1;
                 } else if (fh.len >= 4u) {
-                    const uint8_t *s = rx_tmp;
-                    uint8_t *d = (uint8_t *)&rc;
-                    for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
+                    net_copy_from_rx(&rc, rx_tmp, 4u);
                 }
                 s5_net_udp_cb cb = 0;
                 void *ctx = 0;
@@ -2804,10 +2744,7 @@ int s5_net_poll(void) {
                     if (rc != 0) {
                         cb  = s_net.udps[uid].on_event;
                         ctx = s_net.udps[uid].ctx;
-                        if (cb) {
-                            __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                            net_dmb();
-                        }
+                        net_cb_publish_locked((const void *)cb);
                         s_net.udps[uid].used       = 0u;
                         s_net.udps[uid].bound_port = 0u;
                         s_net.udps[uid].on_event   = 0;
@@ -2817,16 +2754,11 @@ int s5_net_poll(void) {
                     }
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
-                if (cb) {
-                    cb(ctx, uid, S5_NET_EV_CLOSED, 0u, 0u, 0, 0u);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                if (cb) { cb(ctx, uid, S5_NET_EV_CLOSED, 0u, 0u, 0, 0u); net_cb_clear(); }
             }
         } else if (fh.type == S5_NET_MSG_SEND_PHYS_DONE && fh.len >= sizeof(S5NetSendPhysDone)) {
             S5NetSendPhysDone done;
-            const uint8_t *s = rx_tmp;
-            uint8_t *d = (uint8_t *)&done;
-            for (uint32_t i = 0u; i < sizeof(done); ++i) d[i] = s[i];
+            net_copy_from_rx(&done, rx_tmp, (uint32_t)sizeof(done));
             int32_t h = fh.handle;
             if (done.proto == S5_NET_ZC_PROTO_TCP) {
                 /* Deliver PHYS_DONE even if the conn closed mid-DMA so owner can safely release buffer */
@@ -2838,15 +2770,11 @@ int s5_net_poll(void) {
                         s_net.conns[h].phys_tx_inflight--;
                     cb  = s_net.conns[h].on_event;
                     ctx = s_net.conns[h].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
+                    net_cb_publish_locked((const void *)cb);
                     s5_mutex_unlock(&s_net.tx_lock);
                     if (cb) {
-                        cb(ctx, h, S5_NET_EV_PHYS_DONE,
-                           (const uint8_t *)&done, (uint32_t)sizeof(done));
-                        __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                        cb(ctx, h, S5_NET_EV_PHYS_DONE, (const uint8_t *)&done, (uint32_t)sizeof(done));
+                        net_cb_clear();
                     }
                 }
             } else if (done.proto == S5_NET_ZC_PROTO_UDP) {
@@ -2857,22 +2785,18 @@ int s5_net_poll(void) {
                     if (s_net.udps[h].on_event) {
                         cb  = s_net.udps[h].on_event;
                         ctx = s_net.udps[h].ctx;
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
+                        net_cb_publish_locked((const void *)cb);
                     }
                     s5_mutex_unlock(&s_net.tx_lock);
                     if (cb) {
-                        cb(ctx, h, S5_NET_EV_PHYS_DONE,
-                           0u, 0u, (const uint8_t *)&done, (uint32_t)sizeof(done));
-                        __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                        cb(ctx, h, S5_NET_EV_PHYS_DONE, 0u, 0u, (const uint8_t *)&done, (uint32_t)sizeof(done));
+                        net_cb_clear();
                     }
                 }
             }
         } else if (fh.type == S5_NET_MSG_RECV_PHYS_DONE && fh.len >= sizeof(S5NetRecvPhysDone)) {
             S5NetRecvPhysDone done;
-            const uint8_t *s = rx_tmp;
-            uint8_t *d = (uint8_t *)&done;
-            for (uint32_t i = 0u; i < sizeof(done); ++i) d[i] = s[i];
+            net_copy_from_rx(&done, rx_tmp, (uint32_t)sizeof(done));
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
                 uint32_t rva = 0u, max_rln = 0u;
@@ -2887,10 +2811,7 @@ int s5_net_poll(void) {
                     max_rln = s_net.conns[cid].rx_phys_len;
                     cb      = s_net.conns[cid].on_event;
                     ctx     = s_net.conns[cid].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
+                    net_cb_publish_locked((const void *)cb);
                     s_net.conns[cid].rx_phys_active = 0u;
                     s_net.conns[cid].rx_phys_va     = 0u;
                     s_net.conns[cid].rx_phys_len    = 0u;
@@ -2906,13 +2827,11 @@ int s5_net_poll(void) {
                     if (rva != 0u && rva < 0x40000000u && rln > 0u)
                         s5_dcache_clean_inv(rva, rln);
 #else
-                    (void)rva;
-                    (void)max_rln;
+                    (void)rva; (void)max_rln;
 #endif
                     if (cb) {
-                        cb(ctx, cid, S5_NET_EV_RECV_PHYS_DONE,
-                           (const uint8_t *)&done, (uint32_t)sizeof(done));
-                        __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                        cb(ctx, cid, S5_NET_EV_RECV_PHYS_DONE, (const uint8_t *)&done, (uint32_t)sizeof(done));
+                        net_cb_clear();
                     }
                 }
             }
@@ -2920,32 +2839,18 @@ int s5_net_poll(void) {
             int32_t uid = fh.handle;
             if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP) {
                 S5NetUdpDgramHdr dh;
-                const uint8_t *s = rx_tmp;
-                uint8_t *d = (uint8_t *)&dh;
-                for (uint32_t i = 0u; i < sizeof(dh); ++i) d[i] = s[i];
-                s5_net_udp_cb cb = 0;
                 void *ctx = 0;
-                s5_mutex_lock(&s_net.tx_lock);
-                if (s_net.udps[uid].used && s_net.udps[uid].on_event) {
-                    cb  = s_net.udps[uid].on_event;
-                    ctx = s_net.udps[uid].ctx;
-                    __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                    net_dmb();
-                }
-                s5_mutex_unlock(&s_net.tx_lock);
+                net_copy_from_rx(&dh, rx_tmp, (uint32_t)sizeof(dh));
+                s5_net_udp_cb cb = net_take_udp_cb(uid, &ctx);
                 if (cb) {
-                    cb(ctx, uid, S5_NET_EV_UDP_RECV,
-                       dh.peer_ipv4_be, dh.peer_port,
-                       rx_tmp + sizeof(dh),
-                       (uint32_t)fh.len - (uint32_t)sizeof(dh));
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                    cb(ctx, uid, S5_NET_EV_UDP_RECV, dh.peer_ipv4_be, dh.peer_port,
+                       rx_tmp + sizeof(dh), (uint32_t)fh.len - (uint32_t)sizeof(dh));
+                    net_cb_clear();
                 }
             }
         } else if (fh.type == S5_NET_MSG_ZC_RX && fh.len >= sizeof(S5NetZcDesc)) {
             S5NetZcDesc desc;
-            const uint8_t *s = rx_tmp;
-            uint8_t *d = (uint8_t *)&desc;
-            for (uint32_t i = 0u; i < sizeof(desc); ++i) d[i] = s[i];
+            net_copy_from_rx(&desc, rx_tmp, (uint32_t)sizeof(desc));
             if (desc.slot_id < S5_NET_ZC_RX_SLOTS) {
                 if (desc.len <= S5_NET_ZC_SLOT_SIZE) {
                     uint8_t *buf = net_zc_rx_ptr(desc.slot_id);
@@ -2958,55 +2863,30 @@ int s5_net_poll(void) {
                     if (desc.proto == S5_NET_ZC_PROTO_TCP) {
                         int32_t cid = fh.handle;
                         if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                            s5_net_event_cb cb = 0;
                             void *ctx = 0;
-                            s5_mutex_lock(&s_net.tx_lock);
-                            if (s_net.conns[cid].used) {
-                                cb  = s_net.conns[cid].on_event;
-                                ctx = s_net.conns[cid].ctx;
-                                if (cb) {
-                                    __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                                    net_dmb();
-                                }
-                            }
-                            s5_mutex_unlock(&s_net.tx_lock);
-                            if (cb) {
-                                cb(ctx, cid, S5_NET_EV_DATA, buf, desc.len);
-                                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                            }
+                            s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
+                            if (cb) { cb(ctx, cid, S5_NET_EV_DATA, buf, desc.len); net_cb_clear(); }
                         }
                     } else if (desc.proto == S5_NET_ZC_PROTO_UDP) {
                         int32_t uid = fh.handle;
                         if (uid >= 0 && (uint32_t)uid < S5_NET_MAX_UDP) {
-                            s5_net_udp_cb cb = 0;
                             void *ctx = 0;
-                            s5_mutex_lock(&s_net.tx_lock);
-                            if (s_net.udps[uid].used && s_net.udps[uid].on_event) {
-                                cb  = s_net.udps[uid].on_event;
-                                ctx = s_net.udps[uid].ctx;
-                                __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                                net_dmb();
-                            }
-                            s5_mutex_unlock(&s_net.tx_lock);
+                            s5_net_udp_cb cb = net_take_udp_cb(uid, &ctx);
                             if (cb) {
-                                cb(ctx, uid, S5_NET_EV_UDP_RECV,
-                                   desc.peer_ipv4_be, desc.peer_port,
-                                   buf, desc.len);
-                                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                                cb(ctx, uid, S5_NET_EV_UDP_RECV, desc.peer_ipv4_be, desc.peer_port, buf, desc.len);
+                                net_cb_clear();
                             }
                         }
                     }
                     s_net.zc_rx_cur_slot = -1;
-                    if (!s_net.zc_rx_cur_retained) {
+                    if (!s_net.zc_rx_cur_retained)
                         net_zc_rx_release_raw((int32_t)desc.slot_id);
-                    }
                 } else {
                     net_zc_rx_release_raw((int32_t)desc.slot_id);
                 }
             }
         } else if (fh.type == S5_NET_MSG_BT_STATUS && fh.len >= sizeof(S5BtStatus)) {
-            uint8_t *d = (uint8_t *)&s_net.bt_status;
-            for (uint32_t i = 0u; i < sizeof(S5BtStatus); ++i) d[i] = rx_tmp[i];
+            net_copy_from_rx(&s_net.bt_status, rx_tmp, (uint32_t)sizeof(S5BtStatus));
             bt_dispatch_event(S5_BT_EV_STATUS, &s_net.bt_status, (uint32_t)sizeof(S5BtStatus));
         } else if (fh.type == S5_NET_MSG_BT_ADV_EV && fh.len >= sizeof(S5BtAdvReport)) {
             bt_dispatch_event(S5_BT_EV_ADV_REPORT, rx_tmp, (uint32_t)sizeof(S5BtAdvReport));
@@ -3026,44 +2906,30 @@ int s5_net_poll(void) {
             if (s_net.c3_exec_cb && (uint32_t)fh.handle == s_net.c3_exec_seq) {
                 cb   = s_net.c3_exec_cb;
                 cctx = s_net.c3_exec_ctx;
-                __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                net_dmb();
+                net_cb_publish_locked((const void *)cb);
             }
             s5_mutex_unlock(&s_net.tx_lock);
-            if (cb) {
-                cb(cctx, (uint32_t)fh.handle, 0, 0, rx_tmp, fh.len);
-                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-            }
+            if (cb) { cb(cctx, (uint32_t)fh.handle, 0, 0, rx_tmp, fh.len); net_cb_clear(); }
         } else if (fh.type == S5_NET_MSG_C3_EXEC_DONE) {
             int32_t rc = 0;
-            if (fh.len >= 4u) {
-                const uint8_t *s = rx_tmp;
-                uint8_t *d = (uint8_t *)&rc;
-                for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
-            }
+            if (fh.len >= 4u) net_copy_from_rx(&rc, rx_tmp, 4u);
             s5_net_c3_exec_cb cb = 0;
             void *cctx = 0;
             s5_mutex_lock(&s_net.tx_lock);
             if (s_net.c3_exec_cb && (uint32_t)fh.handle == s_net.c3_exec_seq) {
                 cb   = s_net.c3_exec_cb;
                 cctx = s_net.c3_exec_ctx;
-                __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                net_dmb();
+                net_cb_publish_locked((const void *)cb);
                 s_net.c3_exec_cb  = 0;
                 s_net.c3_exec_ctx = 0;
             }
             s5_mutex_unlock(&s_net.tx_lock);
-            if (cb) {
-                cb(cctx, (uint32_t)fh.handle, 1, rc, 0, 0u);
-                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-            }
+            if (cb) { cb(cctx, (uint32_t)fh.handle, 1, rc, 0, 0u); net_cb_clear(); }
         } else if (fh.type == S5_NET_MSG_BUDP_OPEN_ACK && fh.len >= sizeof(S5NetUdpAck)) {
             int32_t bid = fh.handle;
             if (bid >= 0 && (uint32_t)bid < S5_NET_MAX_BUDP) {
                 S5NetUdpAck ack;
-                const uint8_t *s = rx_tmp;
-                uint8_t *d = (uint8_t *)&ack;
-                for (uint32_t i = 0u; i < sizeof(ack); ++i) d[i] = s[i];
+                net_copy_from_rx(&ack, rx_tmp, (uint32_t)sizeof(ack));
                 s5_net_budp_cb cb = 0;
                 void *bctx = 0;
                 uint32_t ev = 0u;
@@ -3072,10 +2938,7 @@ int s5_net_poll(void) {
                 if (s_net.budps[bid].used) {
                     cb   = s_net.budps[bid].on_event;
                     bctx = s_net.budps[bid].ctx;
-                    if (cb) {
-                        __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                        net_dmb();
-                    }
+                    net_cb_publish_locked((const void *)cb);
                     if (ack.rc != 0) {
                         s_net.budps[bid].used       = 0u;
                         s_net.budps[bid].bound_port = 0u;
@@ -3088,17 +2951,12 @@ int s5_net_poll(void) {
                     }
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
-                if (ev != 0u && cb) {
-                    cb(bctx, bid, ev, 0);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                if (ev != 0u && cb) { cb(bctx, bid, ev, 0); net_cb_clear(); }
             }
         } else if ((fh.type == S5_NET_MSG_BUDP_TX_DONE || fh.type == S5_NET_MSG_BUDP_RX_DONE) &&
                    fh.len >= sizeof(S5NetBudpDone)) {
             S5NetBudpDone done;
-            const uint8_t *s = rx_tmp;
-            uint8_t *d = (uint8_t *)&done;
-            for (uint32_t i = 0u; i < sizeof(done); ++i) d[i] = s[i];
+            net_copy_from_rx(&done, rx_tmp, (uint32_t)sizeof(done));
             int32_t bid = fh.handle;
             int is_rx = (fh.type == S5_NET_MSG_BUDP_RX_DONE) ? 1 : 0;
             if (bid >= 0 && (uint32_t)bid < S5_NET_MAX_BUDP) {
@@ -3114,8 +2972,7 @@ int s5_net_poll(void) {
                     max_rln = s_net.budps[bid].xfer_len;
                     cb      = s_net.budps[bid].on_event;
                     bctx    = s_net.budps[bid].ctx;
-                    __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                    net_dmb();
+                    net_cb_publish_locked((const void *)cb);
                     s_net.budps[bid].xfer_mode  = 0u;
                     s_net.budps[bid].xfer_va    = 0u;
                     s_net.budps[bid].xfer_len   = 0u;
@@ -3135,12 +2992,12 @@ int s5_net_poll(void) {
                         if (rln > 0u) s5_dcache_clean_inv(rva, rln);
                     }
 #else
-                    (void)rva;
-                    (void)max_rln;
+                    (void)rva; (void)max_rln;
 #endif
-                    if (cb)
+                    if (cb) {
                         cb(bctx, bid, is_rx ? S5_NET_EV_BUDP_RX_DONE : S5_NET_EV_BUDP_TX_DONE, &done);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
+                        net_cb_clear();
+                    }
                 }
             }
         } else if (fh.type == S5_NET_MSG_BUDP_CLOSED) {
@@ -3148,14 +3005,11 @@ int s5_net_poll(void) {
             if (bid >= 0 && (uint32_t)bid < S5_NET_MAX_BUDP) {
                 s5_net_budp_cb cb = 0;
                 void *bctx = 0;
-                int was_used = 0;
                 s5_mutex_lock(&s_net.tx_lock);
                 if (s_net.budps[bid].used) {
-                    was_used = 1;
-                    cb       = s_net.budps[bid].on_event;
-                    bctx     = s_net.budps[bid].ctx;
-                    __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                    net_dmb();
+                    cb   = s_net.budps[bid].on_event;
+                    bctx = s_net.budps[bid].ctx;
+                    net_cb_publish_locked((const void *)cb);
                     s_net.budps[bid].used         = 0u;
                     s_net.budps[bid].open_pending = 0u;
                     s_net.budps[bid].bound_port   = 0u;
@@ -3163,10 +3017,7 @@ int s5_net_poll(void) {
                         net_budp_reset_slot(&s_net.budps[bid]);
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
-                if (was_used) {
-                    if (cb) cb(bctx, bid, S5_NET_EV_BUDP_CLOSED, 0);
-                    __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-                }
+                if (cb) { cb(bctx, bid, S5_NET_EV_BUDP_CLOSED, 0); net_cb_clear(); }
             }
         }
     }
@@ -3174,36 +3025,14 @@ int s5_net_poll(void) {
      * drives KCP ikcp_update() timers on UDP sockets automatically!) */
     if (s_net.enabled) {
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-            s5_net_event_cb cb = 0;
             void *ctx = 0;
-            s5_mutex_lock(&s_net.tx_lock);
-            if (s_net.conns[i].used && s_net.conns[i].on_event) {
-                cb  = s_net.conns[i].on_event;
-                ctx = s_net.conns[i].ctx;
-                __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                net_dmb();
-            }
-            s5_mutex_unlock(&s_net.tx_lock);
-            if (cb) {
-                cb(ctx, (int32_t)i, S5_NET_EV_TICK, 0, 0u);
-                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-            }
+            s5_net_event_cb cb = net_take_conn_cb((int32_t)i, 0, &ctx);
+            if (cb) { cb(ctx, (int32_t)i, S5_NET_EV_TICK, 0, 0u); net_cb_clear(); }
         }
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
-            s5_net_udp_cb cb = 0;
             void *ctx = 0;
-            s5_mutex_lock(&s_net.tx_lock);
-            if (s_net.udps[i].used && s_net.udps[i].on_event) {
-                cb  = s_net.udps[i].on_event;
-                ctx = s_net.udps[i].ctx;
-                __atomic_store_n(&s_net.active_cb_pc, (uintptr_t)cb, __ATOMIC_RELEASE);
-                net_dmb();
-            }
-            s5_mutex_unlock(&s_net.tx_lock);
-            if (cb) {
-                cb(ctx, (int32_t)i, S5_NET_EV_TICK, 0u, 0u, 0, 0u);
-                __atomic_store_n(&s_net.active_cb_pc, 0u, __ATOMIC_RELEASE);
-            }
+            s5_net_udp_cb cb = net_take_udp_cb((int32_t)i, &ctx);
+            if (cb) { cb(ctx, (int32_t)i, S5_NET_EV_TICK, 0u, 0u, 0, 0u); net_cb_clear(); }
         }
     }
     __sync_lock_release(&s_net.poll_busy);

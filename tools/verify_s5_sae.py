@@ -48,7 +48,6 @@ EXPECTED_RESOLVE_SYMS = [
     "p2pFuncProcessP2pProbeRsp",
     "mtk_p2p_cfg80211_set_default_key",
     "wlanGetGlueInfo",
-    "nicQmUpdateWmmParms",
     "kalDevPortRead",
     "rx_thread",
     "kalRxIndicateOnePkt",

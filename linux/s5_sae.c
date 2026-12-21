@@ -140,7 +140,6 @@ typedef void *(*fn_find_module_t)(const char *name);
 typedef int   (*fn_try_module_get_t)(void *mod);
 typedef void  (*fn_module_put_t)(void *mod);
 typedef void *(*fn_wlanGetGlueInfo_t)(void);
-typedef void  (*fn_nicQmUpdateWmmParms_t)(void *prAdapter, u8 ucBssIndex);
 typedef void  (*fn_void_t)(void);
 
 /* Resolved function pointers */
@@ -179,9 +178,10 @@ static u32                              g_rx_napi[24]; /* Linux 3.18.18 struct n
 static u64                              g_rx_gro_timer[8]; /* sizeof(struct hrtimer) == 48 on Linux 3.18.18 ARM */
 static void                            *g_rx_gro_glue;
 static volatile ulong                   g_rx_thread_ti;
+#define S5_RX_GRO_MAX_PKTS 32u
+#define S5_RX_GRO_HOLD_US  1800u
+#define S5_TX_COAL_US      1000u
 static volatile u8                      g_rx_gro_enabled  = 0u; /* Stock default OFF; enabled via /proc/s5_perf 1 */
-static volatile u32                     g_rx_gro_max_pkts = 32u;
-static volatile u32                     g_rx_gro_hold_us  = 1800u;
 static volatile u32                     g_rx_gro_held_pkts;
 static volatile u8                      g_rx_gro_armed;
 static volatile u8                      g_rx_gro_flush_req;
@@ -190,8 +190,6 @@ static volatile u8                      g_timers_stopping;
 static u8                               g_rx_gro_ready;
 static u32                              g_rx_gro_pkts;
 static u32                              g_rx_gro_flushes;
-static u32                              g_rx_gro_tmr_cnt;
-static u8                               g_proc_rx_gro_created;
 static fn_kalSetEvent_t                 p_orig_kalSetEvent;
 static fn_hrtimer_init_t                p_hrtimer_init;
 static fn_hrtimer_start_t               p_hrtimer_start;
@@ -204,11 +202,6 @@ static volatile u8                      g_tx_coal_inited;
 static volatile u32                     g_sdio_hs_lock;
 static volatile u32                     g_tx_coal_since_wake;
 static volatile u32                     g_tx_coal_batch = 0u; /* Stock default OFF; enabled via /proc/s5_perf 1 */
-static volatile u32                     g_tx_coal_us    = 1000u;
-static u32                              g_tx_coal_imm_cnt;
-static u32                              g_tx_coal_done_imm_cnt;
-static u32                              g_tx_coal_tmr_cnt;
-static u8                               g_proc_tx_coal_created;
 static u8                              *g_hal_dbg_ptr;
 static volatile u8                      g_rx_batch_more;
 static u8                              *g_perf_adapter;
@@ -224,11 +217,6 @@ static u8                               g_perf_tc1_applied;
 static u8                               g_perf_enabled;
 static u8                               g_proc_perf_created;
 static fn_wlanGetGlueInfo_t             p_wlanGetGlueInfo;
-static fn_nicQmUpdateWmmParms_t         p_nicQmUpdateWmmParms;
-static u8                               g_edca_orig_vi[10];
-static u8                               g_edca_saved;
-static u8                               g_edca_enabled;
-static u8                               g_proc_edca_created;
 static fn_find_module_t                 p_find_module;
 static fn_try_module_get_t              p_try_module_get;
 static fn_module_put_t                  p_module_put;
@@ -452,7 +440,6 @@ static int apply_patch(int idx, u32 *addr, u32 expected_orig, u32 mask, u32 new_
 }
 
 static int s5_sdio_hs_apply(int enable);
-static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn);
 
 static void revert_all_patches(void)
 {
@@ -596,21 +583,6 @@ static void revert_all_patches(void)
     g_perf_enabled   = 0u;
     g_rx_gro_enabled = 0u;
     g_tx_coal_batch  = 0u;
-    if (g_proc_rx_gro_created && p_remove_proc_entry) {
-        p_remove_proc_entry("s5_rx_gro", NULL);
-        g_proc_rx_gro_created = 0u;
-    }
-    if (g_proc_tx_coal_created && p_remove_proc_entry) {
-        p_remove_proc_entry("s5_tx_coal", NULL);
-        g_proc_tx_coal_created = 0u;
-    }
-    if (g_proc_edca_created && p_remove_proc_entry) {
-        p_remove_proc_entry("s5_edca", NULL);
-        g_proc_edca_created = 0u;
-    }
-    if (g_edca_enabled || g_edca_saved) {
-        (void)s5_edca_apply(0, 0u, 0u, 0u, 0u);
-    }
     g_rx_batch_more = 0u;
     if (g_proc_dma_created && p_remove_proc_entry) {
         p_remove_proc_entry("s5_dma", NULL);
@@ -1555,9 +1527,6 @@ static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos
 
 static void *g_dma_fops[32];
 static void *g_sdio_hs_fops[32];
-static void *g_tx_coal_fops[32];
-static void *g_rx_gro_fops[32];
-static void *g_edca_fops[32];
 static void *g_perf_fops[32];
 
 /* /proc/s5_sdio_hs: Opt-in (default OFF) 49.5 MHz High Speed SDIO0 clock fix.
@@ -1762,15 +1731,12 @@ static inline ulong s5_current_ti(void)
 static void s5_rx_gro_arm_timer(void)
 {
     ulong flags;
-    u32 us = g_rx_gro_hold_us;
-    if (!g_rx_gro_tmr_inited || g_timers_stopping || !p_hrtimer_start || !g_rx_gro_glue || us == 0u)
+    if (!g_rx_gro_tmr_inited || g_timers_stopping || !p_hrtimer_start || !g_rx_gro_glue)
         return;
     flags = s5_irq_save();
     if (!g_timers_stopping && g_rx_gro_tmr_inited && !g_rx_gro_armed) {
-        if (us < 50u) us = 50u;
-        if (us > 4000u) us = 4000u;
         g_rx_gro_armed = 1u;
-        (void)p_hrtimer_start((void *)g_rx_gro_timer, (s64)us * 1000LL, 1u);
+        (void)p_hrtimer_start((void *)g_rx_gro_timer, (s64)S5_RX_GRO_HOLD_US * 1000LL, 1u);
     }
     s5_irq_restore(flags);
 }
@@ -1781,7 +1747,6 @@ static int s5_rx_gro_timer_cb(void *timer)
     (void)timer;
     g_rx_gro_armed     = 0u;
     g_rx_gro_flush_req = 1u;
-    g_rx_gro_tmr_cnt++;
     if (glue && p_kalSetTxEvent2Rx && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue) {
         u32 flag = *(volatile u32 *)((u8 *)glue + 0xd8u);
         if ((flag & 1u) == 0u)
@@ -1831,8 +1796,8 @@ static int s5_rx_ind_batch_hook(void *prGlueInfo, void *prSwRfb, void *prNext)
     if (p_orig_kalRxIndicateOnePkt)
         rc = p_orig_kalRxIndicateOnePkt(prGlueInfo, prSwRfb);
     if (!g_rx_batch_more && *(void **)((u8 *)g_rx_napi + 0x1cu) != NULL) {
-        if (!g_rx_gro_enabled || g_rx_gro_hold_us == 0u || !g_rx_gro_tmr_inited || g_timers_stopping ||
-            g_rx_gro_held_pkts >= g_rx_gro_max_pkts)
+        if (!g_rx_gro_enabled || !g_rx_gro_tmr_inited || g_timers_stopping ||
+            g_rx_gro_held_pkts >= S5_RX_GRO_MAX_PKTS)
             s5_rx_gro_flush_if_needed();
         else
             s5_rx_gro_arm_timer();
@@ -1881,8 +1846,8 @@ static int s5_netif_rx_batch_hook(void *skb)
                 g_rx_gro_held_pkts = held;
                 /* Never delay pure TCP ACKs / small interactive frames (< 512 B) across
                  * bursts so TCP DOWN ACK clocking and ping/SSH keep native ~1.7 ms RTT. */
-                if (held >= g_rx_gro_max_pkts ||
-                    ((skb_len < 512u || g_rx_gro_hold_us == 0u || !g_rx_gro_tmr_inited) && !g_rx_batch_more)) {
+                if (held >= S5_RX_GRO_MAX_PKTS ||
+                    ((skb_len < 512u || !g_rx_gro_tmr_inited) && !g_rx_batch_more)) {
                     ulong flags = s5_irq_save();
                     s5_rx_gro_cancel_timer_locked();
                     s5_irq_restore(flags);
@@ -1906,71 +1871,13 @@ static int s5_netif_rx_batch_hook(void *skb)
     return rc;
 }
 
-/* /proc/s5_rx_gro: "<en> [max_pkts] [hold_us]" (en=0|1, max_pkts=1..44, hold_us=0..2000) */
-static s32 s5_proc_rx_gro_write(void *file, const void *ubuf, u32 count, void *ppos)
-{
-    u8 kbuf[32];
-    u32 n, i = 0u, en = 0u, mp = g_rx_gro_max_pkts, us = g_rx_gro_hold_us;
-    int got_en = 0;
-    (void)file;
-    (void)ppos;
-    if (!p_copy_from_user || !ubuf || count == 0u || count >= sizeof(kbuf) ||
-        (ulong)ubuf > 0xbf000000UL - sizeof(kbuf))
-        return -22;
-    n = count;
-    if (p_copy_from_user(kbuf, ubuf, n) != 0UL) return -14;
-    kbuf[n] = 0u;
-    while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
-    while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-        if (en > 100000u) return -22;
-        en = en * 10u + (u32)(kbuf[i] - '0');
-        got_en = 1;
-        i++;
-    }
-    if (!got_en || en > 1u) return -22;
-    while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
-    if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-        u32 v = 0u;
-        while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-            if (v > 100000u) return -22;
-            v = v * 10u + (u32)(kbuf[i] - '0');
-            i++;
-        }
-        if (v < 1u || v > 44u) return -22;
-        mp = v;
-    }
-    while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
-    if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-        u32 v = 0u;
-        while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-            if (v > 100000u) return -22;
-            v = v * 10u + (u32)(kbuf[i] - '0');
-            i++;
-        }
-        if (v > 4000u) return -22;
-        us = v;
-    }
-    g_rx_gro_enabled  = (u8)en;
-    g_rx_gro_max_pkts = mp;
-    g_rx_gro_hold_us  = us;
-    if ((!en || us == 0u) && g_rx_gro_glue && p_kalSetTxEvent2Rx &&
-        p_wlanGetGlueInfo && p_wlanGetGlueInfo() == g_rx_gro_glue) {
-        g_rx_gro_flush_req = 1u;
-        if ((*(volatile u32 *)((u8 *)g_rx_gro_glue + 0xd8u) & 1u) == 0u)
-            p_kalSetTxEvent2Rx(g_rx_gro_glue);
-    }
-    printk(KERN_INFO "[s5_sae] rx_gro=%u max=%u hold=%uus (pkts=%u flushes=%u tmr=%u)\n",
-           en, mp, us, g_rx_gro_pkts, g_rx_gro_flushes, g_rx_gro_tmr_cnt);
-    return (s32)count;
-}
-
 /* TX SDIO aggregation coalescer:
  * 1) kalHardStartXmit+0x2a8 (s5_tx_wakeup_hook): stock wakes tx_thread (nice=-10)
  *    on EVERY single skb, preempting user/TCP/UDP senders on single-core CPU3.
  * 2) nicProcessTxInterrupt+0xb4 (s5_tx_done_wakeup_hook): stock wakes tx_thread as
  *    soon as 1-2 TC1 buffers free up, causing a 1-packet CMD53 <-> TX_DONE IRQ ping-pong.
- * Coalesce both wakeups until batch pkts / TC1 free buffers >= batch (default 16 of 36)
- * or hrtimer expiry (default 250 us) so nicTxMsduQueue packs ~24 KiB per SDIO CMD53! */
+ * Coalesce both wakeups until batch pkts / TC1 free buffers >= batch (16 of 39)
+ * or hrtimer expiry (1000 us) so nicTxMsduQueue packs ~24 KiB per SDIO CMD53! */
 
 static int s5_tx_coal_timer_cb(void *timer)
 {
@@ -1980,10 +1887,8 @@ static int s5_tx_coal_timer_cb(void *timer)
     g_tx_coal_since_wake = 0u;
     if (glue && p_orig_kalSetEvent && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue) {
         u32 flag = *(volatile u32 *)((u8 *)glue + 0xd8u);
-        if ((flag & 1u) == 0u) {
-            g_tx_coal_tmr_cnt++;
+        if ((flag & 1u) == 0u)
             p_orig_kalSetEvent(glue);
-        }
     }
     return 0; /* HRTIMER_NORESTART */
 }
@@ -2010,7 +1915,6 @@ static void s5_tx_wakeup_hook(void *prGlueInfo)
     }
     batch = g_tx_coal_batch;
     if (batch == 0u || !g_tx_coal_inited) {
-        g_tx_coal_imm_cnt++;
         p_orig_kalSetEvent(prGlueInfo);
         __sync_fetch_and_sub(&g_active_hooks, 1);
         return;
@@ -2031,14 +1935,10 @@ static void s5_tx_wakeup_hook(void *prGlueInfo)
                 g_tx_coal_armed = 0u;
                 (void)p_hrtimer_try_to_cancel((void *)g_tx_coal_timer);
             }
-            g_tx_coal_imm_cnt++;
             do_wake = 1;
         } else if (!g_timers_stopping && g_tx_coal_inited && !g_tx_coal_armed && p_hrtimer_start) {
-            u32 us = g_tx_coal_us;
-            if (us < 50u) us = 50u;
-            if (us > 2000u) us = 2000u;
             g_tx_coal_armed = 1u;
-            (void)p_hrtimer_start((void *)g_tx_coal_timer, (s64)us * 1000LL, 1u);
+            (void)p_hrtimer_start((void *)g_tx_coal_timer, (s64)S5_TX_COAL_US * 1000LL, 1u);
         }
     }
     s5_irq_restore(flags);
@@ -2060,7 +1960,6 @@ static void s5_tx_done_wakeup_hook(void *prGlueInfo)
     batch = g_tx_coal_batch;
     /* Never delay OID / control commands (rCmdQueue.u4NumElem @ +0x768) */
     if (batch == 0u || !g_tx_coal_inited || *(volatile u32 *)((u8 *)prGlueInfo + 0x768u) != 0u) {
-        g_tx_coal_done_imm_cnt++;
         p_orig_kalSetEvent(prGlueInfo);
         __sync_fetch_and_sub(&g_active_hooks, 1);
         return;
@@ -2076,14 +1975,10 @@ static void s5_tx_done_wakeup_hook(void *prGlueInfo)
                 g_tx_coal_armed = 0u;
                 (void)p_hrtimer_try_to_cancel((void *)g_tx_coal_timer);
             }
-            g_tx_coal_done_imm_cnt++;
             do_wake = 1;
         } else if (!g_timers_stopping && g_tx_coal_inited && !g_tx_coal_armed && p_hrtimer_start) {
-            u32 us = g_tx_coal_us;
-            if (us < 50u) us = 50u;
-            if (us > 2000u) us = 2000u;
             g_tx_coal_armed = 1u;
-            (void)p_hrtimer_start((void *)g_tx_coal_timer, (s64)us * 1000LL, 1u);
+            (void)p_hrtimer_start((void *)g_tx_coal_timer, (s64)S5_TX_COAL_US * 1000LL, 1u);
         }
     }
     s5_irq_restore(flags);
@@ -2092,63 +1987,10 @@ static void s5_tx_done_wakeup_hook(void *prGlueInfo)
     __sync_fetch_and_sub(&g_active_hooks, 1);
 }
 
-/* /proc/s5_tx_coal: runtime tuning "<batch> [us]" (batch=0 disables coalescing, 1..32, us=50..2000) */
-static s32 s5_proc_tx_coal_write(void *file, const void *ubuf, u32 count, void *ppos)
-{
-    u8 kbuf[24];
-    u32 n, i = 0u, b = 0u, us = g_tx_coal_us;
-    int got_b = 0;
-    (void)file;
-    (void)ppos;
-    if (!p_copy_from_user || !ubuf || count == 0u || count >= sizeof(kbuf) ||
-        (ulong)ubuf > 0xbf000000UL - sizeof(kbuf))
-        return -22;
-    n = count;
-    if (p_copy_from_user(kbuf, ubuf, n) != 0UL) return -14;
-    kbuf[n] = 0u;
-    while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
-    while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-        if (b > 100000u) return -22;
-        b = b * 10u + (u32)(kbuf[i] - '0');
-        got_b = 1;
-        i++;
-    }
-    if (!got_b || b > 32u) return -22;
-    while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t')) i++;
-    if (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-        u32 v = 0u;
-        while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-            if (v > 100000u) return -22;
-            v = v * 10u + (u32)(kbuf[i] - '0');
-            i++;
-        }
-        if (v < 50u || v > 2000u) return -22;
-        us = v;
-    }
-    g_tx_coal_batch = b;
-    g_tx_coal_us    = us;
-    if (b == 0u) {
-        ulong flags = s5_irq_save();
-        void *glue = g_tx_coal_glue;
-        if (g_tx_coal_armed && p_hrtimer_try_to_cancel) {
-            g_tx_coal_armed = 0u;
-            (void)p_hrtimer_try_to_cancel((void *)g_tx_coal_timer);
-        }
-        g_tx_coal_since_wake = 0u;
-        s5_irq_restore(flags);
-        if (glue && p_orig_kalSetEvent && p_wlanGetGlueInfo && p_wlanGetGlueInfo() == glue &&
-            (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
-            p_orig_kalSetEvent(glue);
-    }
-    printk(KERN_INFO "[s5_sae] tx_coal set: batch=%u us=%u (imm=%u done=%u tmr=%u)\n",
-           b, us, g_tx_coal_imm_cnt, g_tx_coal_done_imm_cnt, g_tx_coal_tmr_cnt);
-    return (s32)count;
-}
-
 /* /proc/s5_perf: Unified Stock (0) / High-Speed (1) wlan_gen3 performance profile.
- *   0 = 100% Stock (rWifiVar rx2os=4/vhtba=32, rQM Tc1MinRsv=1/qlen_upd=60, rx_gro=0, tx_coal=0, edca=0)
+ *   0 = 100% Stock (rWifiVar rx2os=4/vhtba=32, rQM Tc1MinRsv=1/qlen_upd=60, rx_gro=0, tx_coal=0)
  *   1 = Best verified High-Speed (rWifiVar rx2os=32/vhtba=64, rQM Tc1MinRsv=6/qlen_upd=15,
- *       rx_gro=1 max=32 hold=1800us, tx_coal=16/1000us, AP native WMM AC_VI) */
+ *       rx_gro=1 max=32 hold=1800us, tx_coal=16/1000us) */
 static int s5_perf_apply(int enable)
 {
     void *cur_glue;
@@ -2188,15 +2030,13 @@ static int s5_perf_apply(int enable)
                 g_perf_tc1_applied = 1u;
             }
         }
-        g_rx_gro_max_pkts = 32u;
-        g_rx_gro_hold_us  = 1800u;
         g_rx_gro_enabled  = 1u;
-        g_tx_coal_us      = 1000u;
         g_tx_coal_batch   = 16u;
         g_perf_enabled    = 1u;
         if (p_rtnl_unlock) p_rtnl_unlock();
-        printk(KERN_INFO "[s5_sae] perf=%u (HIGH SPEED: rvar=%u rqm=%u gro=32/1800us tx_coal=16/1000us)\n",
-               (u32)g_perf_enabled, (u32)g_perf_applied, (u32)g_perf_tc1_applied);
+        printk(KERN_INFO "[s5_sae] perf=%u (HIGH SPEED: rvar=%u rqm=%u gro=%u/%uus tx_coal=16/%uus)\n",
+               (u32)g_perf_enabled, (u32)g_perf_applied, (u32)g_perf_tc1_applied,
+               S5_RX_GRO_MAX_PKTS, S5_RX_GRO_HOLD_US, S5_TX_COAL_US);
     } else {
         if (g_perf_applied && g_perf_adapter && cur_ad == g_perf_adapter) {
             *(u32 *)(g_perf_adapter + 0x318b0u) = g_perf_orig_rx2os;
@@ -2234,8 +2074,6 @@ static int s5_perf_apply(int enable)
                 (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) == 0u)
                 p_orig_kalSetEvent(glue);
         }
-        if (g_edca_enabled || g_edca_saved)
-            (void)s5_edca_apply(0, 0u, 0u, 0u, 0u);
         printk(KERN_INFO "[s5_sae] perf=0 (STOCK restored)\n");
     }
     return 0;
@@ -2255,113 +2093,6 @@ static s32 s5_proc_perf_write(void *file, const void *ubuf, u32 count, void *ppo
     if (ch != '0' && ch != '1')
         return -22;
     rc = s5_perf_apply(ch == '1' ? 1 : 0);
-    return (rc == 0) ? (s32)count : (s32)rc;
-}
-
-/* /proc/s5_edca: Custom WMM AC_VI EDCA turbo ("<en> [cwmin] [cwmax] [txop] [aifsn]").
- * AC_QUE_PARMS_T (10B, verified in mqmFillAcQueParam/nicQmUpdateWmmParms) @ prBssInfo+0xbe:
- *   +0 u2CWmin, +2 u2CWmax, +4 u2TxopLimit (32us units), +6 u2Aifsn, +8 ucIsACMSet, +9 fgIsACMSet.
- * Default turbo: CWmin=3, CWmax=7, TxopLimit=188 (6.016ms), AIFSN=2 (AC_VO backoff + 2x VI TXOP). */
-static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn)
-{
-    void *glue;
-    u8 *ad, *bss, *vi;
-    u8 bss_idx;
-    u32 k;
-    int rc = 0;
-    if (p_rtnl_lock) p_rtnl_lock();
-    if (!enable) {
-        g_edca_enabled = 0u;
-    }
-    if (!p_wlanGetGlueInfo || !p_nicQmUpdateWmmParms) {
-        if (!enable) g_edca_saved = 0u;
-        rc = -19;
-        goto out;
-    }
-    glue = p_wlanGetGlueInfo();
-    if (!glue || (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) != 0u) { /* GLUE_FLAG_HALT */
-        if (!enable) g_edca_saved = 0u;
-        rc = -19;
-        goto out;
-    }
-    ad = *(u8 **)((u8 *)glue + 0x6e4u);
-    if (!ad) {
-        if (!enable) g_edca_saved = 0u;
-        rc = -19;
-        goto out;
-    }
-    bss = *(u8 **)(ad + 0x24u); /* prAdapter->prAisBssInfo */
-    if (!bss || bss[0x19u] == 0u) { /* !fgIsNetActive */
-        if (!enable) g_edca_saved = 0u;
-        rc = -19;
-        goto out;
-    }
-    bss_idx = bss[0x1au];
-    if (bss_idx >= 4u) {
-        if (!enable) g_edca_saved = 0u;
-        rc = -22;
-        goto out;
-    }
-    vi = bss + 0xbeu; /* arACQueParms[WMM_AC_VI=2] = +0xaa + 20 */
-    if (!enable) {
-        if (g_edca_saved) {
-            for (k = 0u; k < 10u; ++k) vi[k] = g_edca_orig_vi[k];
-            g_edca_saved = 0u;
-            p_nicQmUpdateWmmParms(ad, bss_idx);
-            printk(KERN_INFO "[s5_sae] edca=0 restored AP AC_VI (cw=%u/%u txop=%u aifsn=%u)\n",
-                   (u32)*(u16 *)(vi + 0u), (u32)*(u16 *)(vi + 2u),
-                   (u32)*(u16 *)(vi + 4u), (u32)*(u16 *)(vi + 6u));
-        }
-        rc = 0;
-        goto out;
-    }
-    if (!g_edca_saved) {
-        for (k = 0u; k < 10u; ++k) g_edca_orig_vi[k] = vi[k];
-        g_edca_saved = 1u;
-    }
-    *(u16 *)(vi + 0u) = cwmin;
-    *(u16 *)(vi + 2u) = cwmax;
-    *(u16 *)(vi + 4u) = txop;
-    *(u16 *)(vi + 6u) = aifsn;
-    g_edca_enabled = 1u;
-    p_nicQmUpdateWmmParms(ad, bss_idx);
-    printk(KERN_INFO "[s5_sae] edca=1 AC_VI turbo: cw=%u/%u txop=%u(%uus) aifsn=%u bss=%u\n",
-           (u32)cwmin, (u32)cwmax, (u32)txop, (u32)txop * 32u, (u32)aifsn, (u32)bss_idx);
-out:
-    if (p_rtnl_unlock) p_rtnl_unlock();
-    return rc;
-}
-
-static s32 s5_proc_edca_write(void *file, const void *ubuf, u32 count, void *ppos)
-{
-    u8 kbuf[40];
-    u32 n, i = 0u, vals[5] = { 0u, 3u, 7u, 156u, 2u }, nv = 0u;
-    int rc;
-    (void)file;
-    (void)ppos;
-    if (!p_copy_from_user || !ubuf || count == 0u || count >= sizeof(kbuf) ||
-        (ulong)ubuf > 0xbf000000UL - sizeof(kbuf))
-        return -22;
-    n = count;
-    if (p_copy_from_user(kbuf, ubuf, n) != 0UL) return -14;
-    kbuf[n] = 0u;
-    while (i < n && nv < 5u) {
-        while (i < n && (kbuf[i] == ' ' || kbuf[i] == '\t' || kbuf[i] == '\n' || kbuf[i] == '\r')) i++;
-        if (i >= n || kbuf[i] < '0' || kbuf[i] > '9') break;
-        {
-            u32 v = 0u;
-            while (i < n && kbuf[i] >= '0' && kbuf[i] <= '9') {
-                if (v > 100000u) return -22;
-                v = v * 10u + (u32)(kbuf[i] - '0');
-                i++;
-            }
-            vals[nv++] = v;
-        }
-    }
-    if (nv == 0u || vals[0] > 1u || vals[1] > 15u || vals[2] > 1023u ||
-        vals[1] > vals[2] || vals[3] > 255u || vals[4] < 1u || vals[4] > 15u)
-        return -22;
-    rc = s5_edca_apply((int)vals[0], (u16)vals[1], (u16)vals[2], (u16)vals[3], (u16)vals[4]);
     return (rc == 0) ? (s32)count : (s32)rc;
 }
 
@@ -2711,9 +2442,8 @@ int init_module(void)
         }
     }
 
-    /* Resolve wlanGetGlueInfo / nicQmUpdateWmmParms before applying remaining patches */
-    p_wlanGetGlueInfo     = (fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo");
-    p_nicQmUpdateWmmParms = (fn_nicQmUpdateWmmParms_t)kallsyms_lookup_name("nicQmUpdateWmmParms");
+    /* Resolve wlanGetGlueInfo before applying remaining patches */
+    p_wlanGetGlueInfo = (fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo");
 
     /* 5..11. Remaining pre-validated code patches */
     if (apply_patch(PATCH_AUTH_RX,     (u32 *)(fn_auth_rx + 0xc4u),     0xe1d521bau, 0xffffffffu, insn_auth) < 0 ||
@@ -2820,44 +2550,25 @@ int init_module(void)
                 apply_patch(PATCH_TX_DONE_WAKEUP, (u32 *)(fn_tx_int + 0xb4u), 0xea000000u, 0xff000000u, insn_txdn) == 0)
                 tx_done_coaled = 1;
         }
-        printk(KERN_INFO "[s5_sae] perf rx_batch=%d rx_gro=%u/%d(m=%u,us=%u) tx_coal=%d/%d(b=%u,us=%u) hal_dbg=%p\n",
-               rx_batched, (u32)g_rx_gro_ready, rx_gro_tmr, g_rx_gro_max_pkts, g_rx_gro_hold_us,
-               tx_coaled, tx_done_coaled, g_tx_coal_batch, g_tx_coal_us, g_hal_dbg_ptr);
+        printk(KERN_INFO "[s5_sae] perf rx_batch=%d rx_gro=%u/%d tx_coal=%d/%d hal_dbg=%p\n",
+               rx_batched, (u32)g_rx_gro_ready, rx_gro_tmr, tx_coaled, tx_done_coaled, g_hal_dbg_ptr);
     }
 
     if (p_proc_create_data && p_copy_from_user && p_copy_to_user &&
         p_arm_ioremap && p_arm_iounmap) {
-        u32 k;
-        for (k = 0u; k < 32u; ++k) g_dma_fops[k] = NULL;
-        g_dma_fops[0] = (void *)&__this_module;     /* .owner @ +0x00 */
-        g_dma_fops[3] = (void *)&s5_proc_dma_write; /* .write @ +0x0c */
-        if (p_proc_create_data("s5_dma", 0200u, NULL, g_dma_fops, NULL))
-            g_proc_dma_created = 1u;
-        for (k = 0u; k < 32u; ++k) g_sdio_hs_fops[k] = NULL;
-        g_sdio_hs_fops[0] = (void *)&__this_module;         /* .owner @ +0x00 */
-        g_sdio_hs_fops[3] = (void *)&s5_proc_sdio_hs_write; /* .write @ +0x0c */
-        if (p_proc_create_data("s5_sdio_hs", 0200u, NULL, g_sdio_hs_fops, NULL))
-            g_proc_sdio_hs_created = 1u;
-        for (k = 0u; k < 32u; ++k) g_tx_coal_fops[k] = NULL;
-        g_tx_coal_fops[0] = (void *)&__this_module;         /* .owner @ +0x00 */
-        g_tx_coal_fops[3] = (void *)&s5_proc_tx_coal_write; /* .write @ +0x0c */
-        if (p_proc_create_data("s5_tx_coal", 0200u, NULL, g_tx_coal_fops, NULL))
-            g_proc_tx_coal_created = 1u;
-        for (k = 0u; k < 32u; ++k) g_rx_gro_fops[k] = NULL;
-        g_rx_gro_fops[0] = (void *)&__this_module;        /* .owner @ +0x00 */
-        g_rx_gro_fops[3] = (void *)&s5_proc_rx_gro_write; /* .write @ +0x0c */
-        if (p_proc_create_data("s5_rx_gro", 0200u, NULL, g_rx_gro_fops, NULL))
-            g_proc_rx_gro_created = 1u;
-        for (k = 0u; k < 32u; ++k) g_edca_fops[k] = NULL;
-        g_edca_fops[0] = (void *)&__this_module;        /* .owner @ +0x00 */
-        g_edca_fops[3] = (void *)&s5_proc_edca_write;   /* .write @ +0x0c */
-        if (p_proc_create_data("s5_edca", 0200u, NULL, g_edca_fops, NULL))
-            g_proc_edca_created = 1u;
-        for (k = 0u; k < 32u; ++k) g_perf_fops[k] = NULL;
-        g_perf_fops[0] = (void *)&__this_module;        /* .owner @ +0x00 */
-        g_perf_fops[3] = (void *)&s5_proc_perf_write;   /* .write @ +0x0c */
-        if (p_proc_create_data("s5_perf", 0200u, NULL, g_perf_fops, NULL))
-            g_proc_perf_created = 1u;
+        static const struct { const char *name; void **fops; void *wfn; u8 *flag; } procs[3] = {
+            { "s5_dma",     g_dma_fops,     (void *)&s5_proc_dma_write,     &g_proc_dma_created     },
+            { "s5_sdio_hs", g_sdio_hs_fops, (void *)&s5_proc_sdio_hs_write, &g_proc_sdio_hs_created },
+            { "s5_perf",    g_perf_fops,    (void *)&s5_proc_perf_write,    &g_proc_perf_created    },
+        };
+        u32 p, k;
+        for (p = 0u; p < 3u; ++p) {
+            for (k = 0u; k < 32u; ++k) procs[p].fops[k] = NULL;
+            procs[p].fops[0] = (void *)&__this_module; /* .owner @ +0x00 */
+            procs[p].fops[3] = procs[p].wfn;           /* .write @ +0x0c */
+            if (p_proc_create_data(procs[p].name, 0200u, NULL, procs[p].fops, NULL))
+                *procs[p].flag = 1u;
+        }
     }
 
     /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy AFTER all code patches succeed */

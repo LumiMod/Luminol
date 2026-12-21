@@ -5050,12 +5050,8 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_saved_count() == 2u);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);
     assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_STOCK); /* MUST default to 100% Stock */
-    assert(s5_wifi_ui_get_sdio_hs() == 0);
-    assert(s5_wifi_ui_get_power_save() == 1);
     assert(s5_wifi_ui_set_perf_mode((int)S5_WIFI_PERF_FAST) == 0);
     assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_FAST);
-    assert(s5_wifi_ui_get_sdio_hs() == 1);
-    assert(s5_wifi_ui_get_power_save() == 0);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_5G) == 0);
     assert(s5_wifi_ui_set_auto_connect(1) == 0);
     assert(s5_kv_flush() == S5_KV_OK);
@@ -5073,10 +5069,8 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(s5_wifi_ui_find_profile("Cafe_2G") >= 0);
     assert(s5_wifi_ui_get_auto_connect() == 1);
     assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_FAST);
-    assert(s5_wifi_ui_get_sdio_hs() == 1);
     assert(s5_wifi_ui_set_perf_mode((int)S5_WIFI_PERF_STOCK) == 0);
     assert(s5_wifi_ui_get_perf_mode() == (int)S5_WIFI_PERF_STOCK);
-    assert(s5_wifi_ui_get_sdio_hs() == 0);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_5G);
     assert(s5_wifi_ui_set_band_pref((int)S5_WIFI_BAND_AUTO) == 0);
     assert(s5_wifi_ui_get_band_pref() == (int)S5_WIFI_BAND_AUTO);

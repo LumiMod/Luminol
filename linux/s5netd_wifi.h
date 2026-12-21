@@ -33,7 +33,6 @@
 
 #define S5_WIFI_WPA_BIN           "/usr/pvc/bin/wpa_supplicant"
 #define S5_WIFI_WPA_CONF          "/tmp/s5_wpa.conf"
-#define S5_WIFI_WPA_LOG           "/tmp/s5_wpa.log"
 #define S5_WIFI_WPA_PID           "/tmp/s5_wpa.pid"
 #define S5_WIFI_WPA_CTRL_DIR      "/tmp/s5_wpa_ctrl"
 #define S5_WIFI_WPA_CTRL_IF       "/tmp/s5_wpa_ctrl/wlan0"
@@ -60,9 +59,8 @@ static uint32_t s_sta_t0_ms      = 0u;
 static uint32_t s_sta_scan_t0_ms = 0u;
 static uint32_t s_sta_poll_ms    = 0u;
 static uint8_t  s_sta_want_band  = 0u;
-static char     s_sta_last_wst[28];
-static char     s_wpa_resp_buf[16384];
-static char     s_dbg_scratch[2048];
+static char     s_wpa_resp_buf[8192];
+static char     s_dbg_scratch[256];
 
 static void wifi_append_str(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
     while (s && *s && *pos + 1u < cap) buf[(*pos)++] = *s++;
@@ -993,22 +991,7 @@ static int wifi_dbg_on(void) {
 
 static void wifi_dbg_push(volatile uint8_t *shm, const char *data, uint32_t len, int flush) {
     if (!shm || !data || len == 0u || !wifi_dbg_on()) return;
-    uint32_t off = 0u;
-    while (off < len) {
-        uint32_t n = len - off;
-        if (n > 240u) n = 240u;
-        int is_last = (off + n >= len) ? 1 : 0;
-        (void)shm_push_rx(shm, S5_NET_MSG_DEBUG_LOG, (flush && is_last) ? 1 : 0,
-                          data + off, (uint16_t)n);
-        off += n;
-    }
-}
-
-static void wifi_dbg_str(volatile uint8_t *shm, const char *s, int flush) {
-    if (!s || !wifi_dbg_on()) return;
-    uint32_t n = 0u;
-    while (s[n]) n++;
-    wifi_dbg_push(shm, s, n, flush);
+    (void)shm_push_rx(shm, S5_NET_MSG_DEBUG_LOG, flush ? 1 : 0, data, (uint16_t)(len > 240u ? 240u : len));
 }
 
 static void wifi_dbg_append_i32(char *buf, uint32_t *pos, uint32_t cap, int32_t v) {
@@ -1018,139 +1001,6 @@ static void wifi_dbg_append_i32(char *buf, uint32_t *pos, uint32_t cap, int32_t 
     } else {
         wifi_append_u32(buf, pos, cap, (uint32_t)v);
     }
-}
-
-static void wifi_dbg_trim_oneline(char *dst, uint32_t cap, const char *src, int32_t slen) {
-    uint32_t o = 0u;
-    if (slen < 0) slen = 0;
-    for (int32_t i = 0; i < slen && o + 1u < cap; ++i) {
-        char c = src[i];
-        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-        if (c >= 0x20 && c <= 0x7E) dst[o++] = c;
-    }
-    while (o > 0u && dst[o - 1u] == ' ') o--;
-    dst[o] = '\0';
-}
-
-static void wifi_dbg_log_conf(volatile uint8_t *shm, const char *conf, uint32_t conf_len) {
-    if (!wifi_dbg_on() || !conf || conf_len == 0u) return;
-    uint32_t pos = 0u;
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "[w] conf:\n");
-    uint32_t i = 0u;
-    while (i < conf_len && pos + 8u < sizeof(s_dbg_scratch)) {
-        uint32_t eol = i;
-        while (eol < conf_len && conf[eol] != '\n') eol++;
-        uint32_t ls = i;
-        while (ls < eol && (conf[ls] == ' ' || conf[ls] == '\t')) ls++;
-        if (ls + 4u <= eol &&
-            conf[ls] == 'p' && conf[ls + 1u] == 's' && conf[ls + 2u] == 'k' && conf[ls + 3u] == '=') {
-            wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "  psk=***\n");
-        } else {
-            for (uint32_t k = i; k < eol && pos + 2u < sizeof(s_dbg_scratch); ++k)
-                s_dbg_scratch[pos++] = conf[k];
-            if (pos + 2u < sizeof(s_dbg_scratch)) s_dbg_scratch[pos++] = '\n';
-            s_dbg_scratch[pos] = '\0';
-        }
-        i = (eol < conf_len) ? (eol + 1u) : conf_len;
-    }
-    wifi_dbg_push(shm, s_dbg_scratch, pos, 0);
-}
-
-static int wifi_dbg_dmesg_match(const char *line, uint32_t len) {
-    char tmp[192];
-    uint32_t n = (len < sizeof(tmp) - 1u) ? len : (sizeof(tmp) - 1u);
-    k_memcpy(tmp, line, n);
-    tmp[n] = '\0';
-    return wifi_str_contains(tmp, "s5_sae") ||
-           wifi_str_contains(tmp, "wlan") ||
-           wifi_str_contains(tmp, "mtk") ||
-           wifi_str_contains(tmp, "MTK") ||
-           wifi_str_contains(tmp, "cfg80211") ||
-           wifi_str_contains(tmp, "nl80211") ||
-           wifi_str_contains(tmp, "5G") ||
-           wifi_str_contains(tmp, "AIS") ||
-           wifi_str_contains(tmp, "COUNTRY") ||
-           wifi_str_contains(tmp, "Assoc") ||
-           wifi_str_contains(tmp, "Auth") ||
-           wifi_str_contains(tmp, "Scan") ||
-           wifi_str_contains(tmp, "reg");
-}
-
-static void wifi_dbg_dump_fail(volatile uint8_t *shm, int8_t err) {
-    if (!wifi_dbg_on()) return;
-    uint32_t pos = 0u;
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "[w] FAIL err=");
-    wifi_dbg_append_i32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), (int32_t)err);
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " band=");
-    wifi_append_u32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), s_sta_want_band);
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " hs=");
-    wifi_append_u32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), s_sta_hs_seen);
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "/");
-    wifi_append_u32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), s_sta_hs_fails);
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " ssid=");
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), s_sta_ssid);
-    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "\n");
-    wifi_dbg_push(shm, s_dbg_scratch, pos, 0);
-
-    /* 1. Tail of /tmp/s5_wpa.log (last ~1800 B, aligned to line boundary) */
-    int fd = sys_open(S5_WIFI_WPA_LOG, O_RDONLY | O_CLOEXEC, 0);
-    if (fd >= 0) {
-        int32_t sz = sys_lseek(fd, 0, SEEK_END);
-        int32_t start = (sz > 1800) ? (sz - 1800) : 0;
-        (void)sys_lseek(fd, start, SEEK_SET);
-        int32_t got = sys_read(fd, s_dbg_scratch, sizeof(s_dbg_scratch) - 1u);
-        (void)sys_close(fd);
-        if (got > 0) {
-            s_dbg_scratch[got] = '\0';
-            uint32_t off = 0u;
-            if (start > 0) {
-                while (off < (uint32_t)got && s_dbg_scratch[off] != '\n') off++;
-                if (off < (uint32_t)got) off++;
-            }
-            wifi_dbg_str(shm, "[w] --wpa.log--\n", 0);
-            if (off < (uint32_t)got)
-                wifi_dbg_push(shm, s_dbg_scratch + off, (uint32_t)got - off, 0);
-        }
-    }
-
-    /* 2. Filtered tail of Linux kernel dmesg (last ~1200 B of Wi-Fi/s5_sae lines) */
-    int32_t dn = sys_syslog(SYSLOG_ACTION_READ_ALL, s_wpa_resp_buf, (int)(sizeof(s_wpa_resp_buf) - 1u));
-    if (dn > 0) {
-        s_wpa_resp_buf[dn] = '\0';
-        uint32_t keep_pos = 0u;
-        const char *p = s_wpa_resp_buf;
-        while (*p) {
-            const char *eol = p;
-            while (*eol && *eol != '\n') eol++;
-            uint32_t llen = (uint32_t)(eol - p);
-            if (llen > 0u && wifi_dbg_dmesg_match(p, llen)) {
-                uint32_t need = llen + 1u;
-                if (need < 1200u) {
-                    if (keep_pos + need >= 1200u) {
-                        uint32_t drop = (keep_pos + need) - 1200u + 128u;
-                        if (drop >= keep_pos) {
-                            keep_pos = 0u;
-                        } else {
-                            while (drop < keep_pos && s_dbg_scratch[drop] != '\n') drop++;
-                            if (drop < keep_pos) drop++;
-                            k_memmove(s_dbg_scratch, s_dbg_scratch + drop, keep_pos - drop);
-                            keep_pos -= drop;
-                        }
-                    }
-                    k_memcpy(s_dbg_scratch + keep_pos, p, llen);
-                    keep_pos += llen;
-                    s_dbg_scratch[keep_pos++] = '\n';
-                }
-            }
-            p = (*eol == '\n') ? (eol + 1) : eol;
-        }
-        if (keep_pos > 0u) {
-            wifi_dbg_str(shm, "[w] --dmesg--\n", 0);
-            wifi_dbg_push(shm, s_dbg_scratch, keep_pos, 1);
-            return;
-        }
-    }
-    wifi_dbg_str(shm, "[w] --end--\n", 1);
 }
 
 static void wifi_apply_sdio_hs(int enable);
@@ -1163,7 +1013,6 @@ static void wifi_sta_stop_daemons_keep_state(void) {
     char *av_z[5] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", "down", 0 };
     bt_run_helper("/sbin/ifconfig", av_z, 0);
     (void)sys_unlink(S5_WIFI_WPA_CONF);
-    (void)sys_unlink(S5_WIFI_WPA_LOG);
     (void)sys_unlink(S5_WIFI_WPA_CLI_SOCK);
     s_wifi_sta_owned = 0u;
 }
@@ -1180,54 +1029,47 @@ static void wifi_sta_teardown(void) {
     s_sta_scan_pend  = 0u;
     s_sta_hs_seen    = 0u;
     s_sta_hs_fails   = 0u;
-    s_sta_last_wst[0] = '\0';
     wifi_sta_stop_daemons_keep_state();
+}
+
+static void wifi_sta_fail(volatile uint8_t *shm, S5NetShmHdr *hdr, int8_t err, int stop_daemons) {
+    s_sta_state = S5_NET_STA_FAILED;
+    s_sta_err   = err;
+    wifi_sta_publish_shm(hdr);
+    if (wifi_dbg_on()) {
+        uint32_t pos = 0u;
+        wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "[w] FAIL err=");
+        wifi_dbg_append_i32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), (int32_t)err);
+        wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " band=");
+        wifi_append_u32(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), s_sta_want_band);
+        wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "\n");
+        wifi_dbg_push(shm, s_dbg_scratch, pos, 1);
+    }
+    if (stop_daemons)
+        wifi_sta_stop_daemons_keep_state();
 }
 
 static const char *wifi_setband_cmd_for(uint8_t want_band) {
     /* Verified in wlan_gen3.ko priv_driver_set_band (0x3f8f0):
-     *   "SETBAND 1" -> prAdapter->aePreferBand[ais] = 2 (BAND_5G ONLY)
-     *   "SETBAND 2" -> prAdapter->aePreferBand[ais] = 1 (BAND_2G4 ONLY)
-     *   "SETBAND 0" -> prAdapter->aePreferBand[ais] = 0 (BAND_NULL / AUTO) */
+     *   "SETBAND 1" -> BAND_5G ONLY, "SETBAND 2" -> BAND_2G4 ONLY, "SETBAND 0" -> AUTO */
     if (want_band == 5u) return "DRIVER SETBAND 1";
     if (want_band == 2u) return "DRIVER SETBAND 2";
     return "DRIVER SETBAND 0";
 }
 
-static int wifi_sta_launch_wpa(volatile uint8_t *shm, const char *conf, uint32_t conf_len,
+static int wifi_sta_launch_wpa(const char *conf, uint32_t conf_len,
                                int trigger_reassoc, uint8_t want_band) {
     wifi_kill_pidfile(S5_WIFI_WPA_PID, "wpa_supplicant");
     (void)sys_unlink(S5_WIFI_WPA_CTRL_IF);
-    (void)sys_unlink(S5_WIFI_WPA_LOG);
     (void)sys_mkdir(S5_WIFI_WPA_CTRL_DIR, 0700);
     if (wifi_write_file_mode(S5_WIFI_WPA_CONF, conf, conf_len, 0600) != 0)
         return 0;
 
-    int dbg = wifi_dbg_on();
-    if (dbg && trigger_reassoc)
-        wifi_dbg_log_conf(shm, conf, conf_len);
-
     char *av_wpa[9] = {
-        S5_WIFI_WPA_BIN,
-        "-Dnl80211",
-        "-iwlan0",
-        "-c", S5_WIFI_WPA_CONF,
-        "-B",
-        "-P", S5_WIFI_WPA_PID,
-        0
+        S5_WIFI_WPA_BIN, "-Dnl80211", "-iwlan0",
+        "-c", S5_WIFI_WPA_CONF, "-B", "-P", S5_WIFI_WPA_PID, 0
     };
-    char *av_wpa_dbg[12] = {
-        S5_WIFI_WPA_BIN,
-        "-Dnl80211",
-        "-iwlan0",
-        "-c", S5_WIFI_WPA_CONF,
-        "-B",
-        "-P", S5_WIFI_WPA_PID,
-        "-d",
-        "-f", S5_WIFI_WPA_LOG,
-        0
-    };
-    bt_run_helper(S5_WIFI_WPA_BIN, dbg ? av_wpa_dbg : av_wpa, 1);
+    bt_run_helper(S5_WIFI_WPA_BIN, av_wpa, 1);
 
     for (uint32_t w = 0u; w < 2000u; w += 100u) {
         if (s5netd_should_stop()) return 0;
@@ -1235,28 +1077,11 @@ static int wifi_sta_launch_wpa(volatile uint8_t *shm, const char *conf, uint32_t
             char pong[64];
             if (wifi_wpa_cmd("PING", pong, sizeof(pong), 150u) > 0 &&
                 wifi_str_contains(pong, "PONG")) {
-                /* Program MT6630 firmware regdomain ("US": 2.4G + 5G UNII-1/2/2e/3) & band lock */
-                int32_t cn = wifi_wpa_cmd("DRIVER COUNTRY US", pong, sizeof(pong), 250u);
-                char cc_s[32], sb_s[32], ra_s[32];
-                cc_s[0] = '\0'; sb_s[0] = '\0'; ra_s[0] = '\0';
-                if (dbg) wifi_dbg_trim_oneline(cc_s, sizeof(cc_s), pong, cn);
-                int32_t sn = wifi_wpa_cmd(wifi_setband_cmd_for(want_band), pong, sizeof(pong), 250u);
-                if (dbg) wifi_dbg_trim_oneline(sb_s, sizeof(sb_s), pong, sn);
+                (void)wifi_wpa_cmd("DRIVER COUNTRY US", pong, sizeof(pong), 250u);
+                (void)wifi_wpa_cmd(wifi_setband_cmd_for(want_band), pong, sizeof(pong), 250u);
                 if (trigger_reassoc) {
                     (void)wifi_wpa_cmd("BSS_FLUSH 0", pong, sizeof(pong), 200u);
-                    int32_t rn = wifi_wpa_cmd("REASSOCIATE", pong, sizeof(pong), 250u);
-                    if (dbg) wifi_dbg_trim_oneline(ra_s, sizeof(ra_s), pong, rn);
-                }
-                if (dbg && trigger_reassoc) {
-                    uint32_t pos = 0u;
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "[w] wpa up CC=");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), cc_s[0] ? cc_s : "<none>");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " SB=");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), sb_s[0] ? sb_s : "<none>");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), " REASSOC=");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), ra_s[0] ? ra_s : "<none>");
-                    wifi_append_str(s_dbg_scratch, &pos, sizeof(s_dbg_scratch), "\n");
-                    wifi_dbg_push(shm, s_dbg_scratch, pos, 0);
+                    (void)wifi_wpa_cmd("REASSOCIATE", pong, sizeof(pong), 250u);
                 }
                 return 1;
             }
@@ -1280,24 +1105,13 @@ static void wifi_sta_start_dhcp(void) {
     char *av_dx[4] = { S5_WIFI_DHCPCD_BIN, "-x", "wlan0", 0 };
     bt_run_helper(S5_WIFI_DHCPCD_BIN, av_dx, 0);
     static const char k_dhcp_cfg[] =
-        "ipv4only\n"
-        "noipv4ll\n"
-        "noarp\n"
-        "hostname lumix-s5\n"
+        "ipv4only\nnoipv4ll\nnoarp\nhostname lumix-s5\n"
         "nohook wpa_supplicant, lookup-hostname, ntp.conf, resolv.conf\n";
     (void)wifi_write_file(S5_WIFI_DHCPCD_CONF, k_dhcp_cfg, (uint32_t)(sizeof(k_dhcp_cfg) - 1u));
-    char *av_dc[8] = {
-        S5_WIFI_DHCPCD_BIN,
-        "-f", S5_WIFI_DHCPCD_CONF,
-        "-4", "-L", "-A", "-b",
-        0
+    char *av_dc[9] = {
+        S5_WIFI_DHCPCD_BIN, "-f", S5_WIFI_DHCPCD_CONF, "-4", "-L", "-A", "-b", "wlan0", 0
     };
-    /* Note: pass wlan0 explicitly so dhcpcd never touches ap0/eth0 */
-    char *av_dc2[9] = {
-        av_dc[0], av_dc[1], av_dc[2], av_dc[3], av_dc[4], av_dc[5], av_dc[6],
-        "wlan0", 0
-    };
-    bt_run_helper(S5_WIFI_DHCPCD_BIN, av_dc2, 1);
+    bt_run_helper(S5_WIFI_DHCPCD_BIN, av_dc, 1);
     s_sta_dhcp_up = 1u;
 }
 
@@ -1607,7 +1421,7 @@ static void wifi_sta_start_scan(volatile uint8_t *shm, uint8_t req_ch) {
         static const char k_scan_cfg[] =
             "ctrl_interface=" S5_WIFI_WPA_CTRL_DIR "\n"
             "ap_scan=1\n";
-        if (!wifi_sta_launch_wpa(shm, k_scan_cfg, (uint32_t)(sizeof(k_scan_cfg) - 1u), 0, scan_band)) {
+        if (!wifi_sta_launch_wpa(k_scan_cfg, (uint32_t)(sizeof(k_scan_cfg) - 1u), 0, scan_band)) {
             wifi_sta_teardown();
             s_sta_state = S5_NET_STA_FAILED;
             s_sta_err = -5;
@@ -1678,35 +1492,22 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
     if (s5netd_should_stop()) return;
 
     if (!wifi_valid_ssid(req->ssid, 1u, (uint32_t)(sizeof(req->ssid) - 1u))) {
-        s_sta_state = S5_NET_STA_FAILED;
-        s_sta_err = -22;
-        wifi_sta_publish_shm(hdr);
+        wifi_sta_fail(shm, hdr, -22, 0);
         return;
     }
     int has_psk = (req->psk[0] != '\0');
     if (has_psk && !wifi_valid_ascii(req->psk, 8u, 63u)) {
-        s_sta_state = S5_NET_STA_FAILED;
-        s_sta_err = -22;
-        wifi_sta_publish_shm(hdr);
+        wifi_sta_fail(shm, hdr, -22, 0);
         return;
     }
 
     k_strncpy(s_sta_ssid, req->ssid, sizeof(s_sta_ssid));
     s_sta_static_ip = req->ipv4_be;
-    if (req->flags & S5_NET_WIFI_F_HIGH_SPEED) {
-        s_wifi_high_speed = 1u;
-        s_sta_ps_enable   = 0u; /* CAM */
-        s_sta_sdio_hs     = 1u; /* 49.5 MHz after CONNECTED */
-    } else if (req->flags & S5_NET_WIFI_F_SDIO_HS) {
-        s_wifi_high_speed = 1u;
-        s_sta_ps_enable   = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
-        s_sta_sdio_hs     = 1u;
-    } else {
-        s_wifi_high_speed = 0u;
-        s_sta_ps_enable   = 1u; /* Stock Fast PS ON */
-        s_sta_sdio_hs     = 0u; /* Stock 24.75 MHz */
-    }
-    wifi_apply_sdio_hs(0); /* Always associate at stock 24.75 MHz; elevate only after CONNECTED */
+    int hs = (req->flags & S5_NET_WIFI_F_HIGH_SPEED) ? 1 : 0;
+    s_wifi_high_speed = (uint8_t)hs;
+    s_sta_ps_enable   = hs ? 0u : 1u; /* Stock Fast PS ON; High Speed CAM */
+    s_sta_sdio_hs     = (uint8_t)hs;  /* Elevate to 49.5 MHz only after CONNECTED */
+    wifi_apply_sdio_hs(0);
     s_sta_state     = S5_NET_STA_CONNECTING;
     s_sta_err       = 0;
     s_sta_rssi      = 0;
@@ -1718,17 +1519,13 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
     wifi_sta_publish_shm(hdr);
 
     if (!wifi_ensure_wlan0_sta()) {
-        s_sta_state = S5_NET_STA_FAILED;
-        s_sta_err   = -ENODEV;
-        wifi_sta_publish_shm(hdr);
+        wifi_sta_fail(shm, hdr, -ENODEV, 0);
         return;
     }
 
-    /* Flush any stale IP on wlan0 before associating */
     char *av_clr[4] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", 0 };
     bt_run_helper("/sbin/ifconfig", av_clr, 1);
 
-    /* Ensure companion s5_sae.ko is loaded if available for /proc/s5_dma fast TX & 5GHz */
     if (wifi_resolve_sae_ko_path() != 0) (void)wifi_ensure_sae_module();
     wifi_apply_kernel_perf((int)s_wifi_high_speed);
 
@@ -1740,73 +1537,34 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
     static const char k_freqs_2g[] =
         "2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472";
 
-    /* Band policy from req->channel:
-     *   5 (or >=36) : explicit 5 GHz (user selected 5G row)
-     *   2 (or 1..14): explicit 2.4 GHz (user selected 2.4G row)
-     *   0           : auto (priority=2 5GHz, priority=1 any-band fallback) */
     uint8_t want_band = 0u;
-    if (req->channel == 5u || req->channel >= 36u)
-        want_band = 5u;
-    else if (req->channel >= 1u && req->channel <= 14u)
-        want_band = 2u;
+    if (req->channel == 5u || req->channel >= 36u) want_band = 5u;
+    else if (req->channel >= 1u && req->channel <= 14u) want_band = 2u;
 
     const char *bssid_5g = wifi_find_cached_bssid(req->ssid, 5u);
     const char *bssid_2g = wifi_find_cached_bssid(req->ssid, 2u);
     s_sta_want_band = want_band;
-    s_sta_last_wst[0] = '\0';
-
-    if (wifi_dbg_on()) {
-        uint32_t dpos = 0u;
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "[w] sta_start ssid=");
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), req->ssid);
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " ch=");
-        wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), req->channel);
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " band=");
-        wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), want_band);
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " b5=");
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), bssid_5g ? bssid_5g : "-");
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " b2=");
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), bssid_2g ? bssid_2g : "-");
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " sae=");
-        wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), bt_file_exists(S5_WIFI_SAE_SYSFS) ? 1u : 0u);
-        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "\n");
-        wifi_dbg_push(shm, s_dbg_scratch, dpos, 0);
-    }
 
     char conf[1536];
     uint32_t pos = 0u;
     wifi_append_str(conf, &pos, sizeof(conf),
-        "ctrl_interface=" S5_WIFI_WPA_CTRL_DIR "\n"
-        "ap_scan=1\n");
-    if (want_band == 5u) {
+        "ctrl_interface=" S5_WIFI_WPA_CTRL_DIR "\nap_scan=1\n");
+    if (want_band == 5u || want_band == 2u) {
+        const char *fl = (want_band == 5u) ? k_freqs_5g : k_freqs_2g;
+        const char *bs = (want_band == 5u) ? bssid_5g : bssid_2g;
         wifi_append_str(conf, &pos, sizeof(conf), "freq_list=");
-        wifi_append_str(conf, &pos, sizeof(conf), k_freqs_5g);
+        wifi_append_str(conf, &pos, sizeof(conf), fl);
         wifi_append_str(conf, &pos, sizeof(conf), "\n");
-        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk,
-                                  k_freqs_5g, bssid_5g, 0u);
-    } else if (want_band == 2u) {
-        wifi_append_str(conf, &pos, sizeof(conf), "freq_list=");
-        wifi_append_str(conf, &pos, sizeof(conf), k_freqs_2g);
-        wifi_append_str(conf, &pos, sizeof(conf), "\n");
-        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk,
-                                  k_freqs_2g, bssid_2g, 0u);
+        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk, fl, bs, 0u);
     } else {
-        /* Auto mode: pin priority=2 block to cached 5GHz BSSID + 5GHz freq_list so
-         * FullMAC wlan_gen3.ko locks to 5GHz instead of stronger 2.4GHz, while keeping
-         * priority=1 any-band fallback if 5GHz is unavailable. */
-        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk,
-                                  k_freqs_5g, bssid_5g, 2u);
-        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk,
-                                  0, 0, 1u);
+        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk, k_freqs_5g, bssid_5g, 2u);
+        wifi_append_sta_net_block(conf, &pos, sizeof(conf), req->ssid, req->psk, has_psk, 0, 0, 1u);
     }
 
     s_wifi_sta_owned = 1u;
-    if (!wifi_sta_launch_wpa(shm, conf, pos, 1, want_band)) {
-        wifi_dbg_dump_fail(shm, -5);
+    if (!wifi_sta_launch_wpa(conf, pos, 1, want_band)) {
         wifi_sta_teardown();
-        s_sta_state = S5_NET_STA_FAILED;
-        s_sta_err   = -5;
-        wifi_sta_publish_shm(hdr);
+        wifi_sta_fail(shm, hdr, -5, 0);
         return;
     }
     s_sta_t0_ms   = sys_mono_ms();
@@ -1853,8 +1611,6 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
     }
 
     if (!s_wifi_sta_owned) return;
-
-    /* Defer synchronous STATUS/SIGNAL_POLL AF_UNIX RPCs while bulk TCP/UDP I/O is active */
     if (io_active && s_sta_state == S5_NET_STA_CONNECTED && !s_sta_scan_pend) return;
 
     uint32_t interval = wifi_sta_is_busy() ? 250u : 4000u;
@@ -1864,58 +1620,16 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
     if (s_sta_state == S5_NET_STA_CONNECTING) {
         int32_t n = wifi_wpa_cmd("STATUS", s_wpa_resp_buf, sizeof(s_wpa_resp_buf), 150u);
         if (n > 0) {
-            if (wifi_dbg_on()) {
-                const char *p = s_wpa_resp_buf;
-                while (*p) {
-                    const char *eol = p;
-                    while (*eol && *eol != '\n' && *eol != '\r') eol++;
-                    if (p[0]=='w' && p[1]=='p' && p[2]=='a' && p[3]=='_' && p[4]=='s' &&
-                        p[5]=='t' && p[6]=='a' && p[7]=='t' && p[8]=='e' && p[9]=='=') {
-                        char wst[28];
-                        uint32_t wl = (uint32_t)(eol - (p + 10));
-                        if (wl >= sizeof(wst)) wl = sizeof(wst) - 1u;
-                        k_memcpy(wst, p + 10, wl);
-                        wst[wl] = '\0';
-                        if (!wifi_streq(wst, s_sta_last_wst)) {
-                            k_strncpy(s_sta_last_wst, wst, sizeof(s_sta_last_wst));
-                            uint32_t dpos = 0u;
-                            wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "[w] st=");
-                            wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), wst);
-                            wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " dt=");
-                            wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), (uint32_t)(now - s_sta_t0_ms));
-                            wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "ms\n");
-                            wifi_dbg_push(shm, s_dbg_scratch, dpos, 0);
-                        }
-                        break;
-                    }
-                    p = eol;
-                    while (*p == '\r' || *p == '\n') p++;
-                }
-            }
             if (wifi_str_contains(s_wpa_resp_buf, "wpa_state=COMPLETED")) {
                 wifi_sta_poll_signal();
-                /* Hard band enforcement for 5G Only / 2.4G Only: never accept an association
-                 * on the wrong band (e.g. if FullMAC joined a stale cached 2.4G BSS descriptor). */
                 if ((s_sta_want_band == 5u && s_sta_band == 2u) ||
                     (s_sta_want_band == 2u && s_sta_band == 5u)) {
-                    if (wifi_dbg_on()) {
-                        uint32_t dpos = 0u;
-                        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "[w] wrong_band got=");
-                        wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_band);
-                        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " want=");
-                        wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_want_band);
-                        wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " -> reject\n");
-                        wifi_dbg_push(shm, s_dbg_scratch, dpos, 0);
-                    }
                     char ack[32];
                     (void)wifi_wpa_cmd("DISCONNECT", ack, sizeof(ack), 200u);
                     (void)wifi_wpa_cmd("BSS_FLUSH 0", ack, sizeof(ack), 200u);
                     (void)wifi_wpa_cmd(wifi_setband_cmd_for(s_sta_want_band), ack, sizeof(ack), 200u);
                     (void)wifi_wpa_cmd("REASSOCIATE", ack, sizeof(ack), 200u);
-                    s_sta_band      = 0u;
-                    s_sta_freq_mhz  = 0u;
-                    s_sta_link_mbps = 0u;
-                    s_sta_last_wst[0] = '\0';
+                    s_sta_band = 0u; s_sta_freq_mhz = 0u; s_sta_link_mbps = 0u;
                     return;
                 }
                 s_sta_state = S5_NET_STA_DHCP;
@@ -1933,24 +1647,14 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
                        (wifi_str_contains(s_wpa_resp_buf, "wpa_state=DISCONNECTED") ||
                         wifi_str_contains(s_wpa_resp_buf, "wpa_state=SCANNING"))) {
                 s_sta_hs_seen = 0u;
-                s_sta_hs_fails++;
-                if (s_sta_hs_fails >= 2u) {
-                    s_sta_state = S5_NET_STA_FAILED;
-                    s_sta_err   = -1; /* Wrong password / 4-way handshake failed */
-                    wifi_sta_publish_shm(hdr);
-                    wifi_dbg_dump_fail(shm, s_sta_err);
-                    wifi_sta_stop_daemons_keep_state();
+                if (++s_sta_hs_fails >= 2u) {
+                    wifi_sta_fail(shm, hdr, -1, 1);
                     return;
                 }
             }
         }
-        if ((uint32_t)(now - s_sta_t0_ms) >= 18000u) {
-            s_sta_state = S5_NET_STA_FAILED;
-            s_sta_err   = s_sta_hs_seen ? -1 : -2; /* Auth fail or AP timeout */
-            wifi_sta_publish_shm(hdr);
-            wifi_dbg_dump_fail(shm, s_sta_err);
-            wifi_sta_stop_daemons_keep_state();
-        }
+        if ((uint32_t)(now - s_sta_t0_ms) >= 18000u)
+            wifi_sta_fail(shm, hdr, s_sta_hs_seen ? -1 : -2, 1);
     } else if (s_sta_state == S5_NET_STA_DHCP) {
         probe_wifi_status(shm, 0);
         if (hdr && hdr->wifi_up && hdr->ipv4_be != 0u && k_streq(hdr->if_name, "wlan0")) {
@@ -1961,25 +1665,8 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             wifi_sta_poll_signal();
             wifi_sta_publish_shm(hdr);
             probe_wifi_status(shm, 1);
-            if (wifi_dbg_on()) {
-                uint32_t dpos = 0u;
-                wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "[w] OK band=");
-                wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_band);
-                wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " freq=");
-                wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_freq_mhz);
-                wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " rssi=");
-                wifi_dbg_append_i32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_rssi);
-                wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), " mbps=");
-                wifi_append_u32(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), s_sta_link_mbps);
-                wifi_append_str(s_dbg_scratch, &dpos, sizeof(s_dbg_scratch), "\n");
-                wifi_dbg_push(shm, s_dbg_scratch, dpos, 1);
-            }
         } else if ((uint32_t)(now - s_sta_t0_ms) >= 12000u) {
-            s_sta_state = S5_NET_STA_FAILED;
-            s_sta_err   = -3; /* DHCP timeout */
-            wifi_sta_publish_shm(hdr);
-            wifi_dbg_dump_fail(shm, s_sta_err);
-            wifi_sta_stop_daemons_keep_state();
+            wifi_sta_fail(shm, hdr, -3, 1);
         }
     } else if (s_sta_state == S5_NET_STA_CONNECTED) {
         int32_t n = wifi_wpa_cmd("STATUS", s_wpa_resp_buf, sizeof(s_wpa_resp_buf), 150u);
@@ -1987,15 +1674,9 @@ static void wifi_sta_tick(volatile uint8_t *shm, int io_active) {
             wifi_sta_poll_signal();
             wifi_sta_publish_shm(hdr);
         } else if (n <= 0 && !wifi_pidfile_alive(S5_WIFI_WPA_PID, "wpa_supplicant")) {
-            /* wpa_supplicant exited/crashed unexpectedly while connected */
-            s_sta_state = S5_NET_STA_FAILED;
-            s_sta_err   = -5;
-            wifi_sta_stop_daemons_keep_state();
-            wifi_sta_publish_shm(hdr);
+            wifi_sta_fail(shm, hdr, -5, 1);
             probe_wifi_status(shm, 1);
         } else if (n > 0) {
-            /* Any non-COMPLETED state: drop SDIO HS back to stock 24.75 MHz, stop stale
-             * DHCP lease, and flush old IPv4 so re-association acquires a fresh lease. */
             wifi_apply_sdio_hs(0);
             wifi_sta_stop_dhcp();
             char *av_clr[4] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", 0 };
@@ -2032,21 +1713,6 @@ static void wifi_ctrl_handle(volatile uint8_t *shm, const S5NetWifiCtrlReq *req)
             wifi_apply_sdio_hs(0);
         } else if ((s_wifi_sta_owned && s_sta_state == S5_NET_STA_CONNECTED) ||
                    (s_wifi_ap_owned && s_ap_act_state == 2u)) {
-            wifi_apply_sdio_hs(1);
-        }
-        return;
-    } else if (req->mode == S5_NET_WIFI_MODE_STA_PS) {
-        s_sta_ps_enable = (req->flags & S5_NET_WIFI_F_STA_PS) ? 1u : 0u;
-        if (s_wifi_sta_owned &&
-            (s_sta_state == S5_NET_STA_CONNECTED || s_sta_state == S5_NET_STA_DHCP)) {
-            wifi_sta_apply_ps((int)s_sta_ps_enable);
-        }
-        return;
-    } else if (req->mode == S5_NET_WIFI_MODE_SDIO_HS) {
-        s_sta_sdio_hs = (req->flags & S5_NET_WIFI_F_SDIO_HS) ? 1u : 0u;
-        if (!s_sta_sdio_hs) {
-            wifi_apply_sdio_hs(0);
-        } else if (s_wifi_sta_owned && s_sta_state == S5_NET_STA_CONNECTED) {
             wifi_apply_sdio_hs(1);
         }
         return;

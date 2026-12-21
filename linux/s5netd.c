@@ -24,15 +24,14 @@
 
 #define LISTEN_INVALID_FD (-1)
 #define CONN_INVALID_FD   (-1)
-#define CONN_TX_BUF_CAP   32768u
+#define CONN_TX_BUF_CAP   16384u
 
 #ifndef MSG_PEEK
 #define MSG_PEEK          0x0002
 #endif
 
 /* Pure CPU3 Linux benchmark modes intercepted on Bench Server port 2224:
- *   11 = CPU3_RX (PC -> CPU3 sink), 12 = CPU3_TX (CPU3 -> PC blast), 13 = CPU3_PING.
- * Bypasses RTOS SHM & 60 Hz poll to isolate MT6630 SDIO + CPU3 TCP/IP ceiling. */
+ *   11/12/13 = TCP RX/TX/PING, 15/16 = UDP RX/TX, 17/18 = BUDP RX/TX. */
 #define S5_BENCH_PORT           2224u
 #define S5_BENCH_REQ_MAGIC      0x4D423553u /* "S5BM" */
 #define S5_BENCH_RSP_MAGIC      0x52423553u /* "S5BR" */
@@ -40,7 +39,6 @@
 #define S5_BENCH_MODE_CPU3_RX     11u
 #define S5_BENCH_MODE_CPU3_TX     12u
 #define S5_BENCH_MODE_CPU3_PING   13u
-#define S5_BENCH_MODE_CPU3_DIAG   14u
 #define S5_BENCH_MODE_CPU3_UDP_RX  15u
 #define S5_BENCH_MODE_CPU3_UDP_TX  16u
 #define S5_BENCH_MODE_CPU3_BUDP_RX 17u
@@ -1288,6 +1286,44 @@ static void budp_slot_send_sack(BudpSlot *b, int count) {
     b->last_sack_ms = sys_mono_ms();
 }
 
+static void udp_mmsg_set(uint32_t k, struct linux_iovec *iov, uint32_t iovlen,
+                         void *name, uint32_t namelen) {
+    s_udp_mmsg[k].msg_hdr.msg_name       = name;
+    s_udp_mmsg[k].msg_hdr.msg_namelen    = namelen;
+    s_udp_mmsg[k].msg_hdr.msg_iov        = iov;
+    s_udp_mmsg[k].msg_hdr.msg_iovlen     = iovlen;
+    s_udp_mmsg[k].msg_hdr.msg_control    = 0;
+    s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
+    s_udp_mmsg[k].msg_hdr.msg_flags      = 0;
+    s_udp_mmsg[k].msg_len                = 0u;
+}
+
+static void udp_mmsg_set1(uint32_t k, void *buf, uint32_t len, void *name, uint32_t namelen) {
+    s_udp_iov[k].iov_base = buf;
+    s_udp_iov[k].iov_len  = len;
+    udp_mmsg_set(k, &s_udp_iov[k], 1u, name, namelen);
+}
+
+static void budp_bitmap_shift(uint32_t mask[8]) {
+    for (uint32_t k = 0u; k < 7u; ++k)
+        mask[k] = (mask[k] >> 1) | ((mask[k + 1u] & 1u) << 31);
+    mask[7] >>= 1;
+}
+
+static void budp_tx_prep_slot(uint32_t k, BudpSlot *b, uint32_t seq, struct linux_sockaddr_in *dst) {
+    uint32_t off  = seq * S5_NET_BUDP_PAY_SZ;
+    uint32_t dlen = b->len - off;
+    if (dlen > S5_NET_BUDP_PAY_SZ) dlen = S5_NET_BUDP_PAY_SZ;
+    s_budp_tx_hdr[k][0] = b->token;
+    s_budp_tx_hdr[k][1] = seq;
+    s_budp_tx_hdr[k][2] = dlen;
+    s_budp_tx_iov[k][0].iov_base = s_budp_tx_hdr[k];
+    s_budp_tx_iov[k][0].iov_len  = S5_NET_BUDP_HDR_SZ;
+    s_budp_tx_iov[k][1].iov_base = b->buf + off;
+    s_budp_tx_iov[k][1].iov_len  = dlen;
+    udp_mmsg_set(k, s_budp_tx_iov[k], 2u, dst, (uint32_t)sizeof(*dst));
+}
+
 static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
     BudpSlot *b = &s_budps[bid];
     if (!b->active || b->mode != 1u || b->fd < 0 || !b->buf) return;
@@ -1296,18 +1332,8 @@ static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
     uint32_t now = sys_mono_ms();
     int got_sack = 0;
     for (int sb = 0; sb < 4; ++sb) {
-        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k) {
-            s_udp_iov[k].iov_base               = s_budp_sack_rx[k];
-            s_udp_iov[k].iov_len                = sizeof(s_budp_sack_rx[k]);
-            s_udp_mmsg[k].msg_hdr.msg_name      = &s_udp_mpeer[k];
-            s_udp_mmsg[k].msg_hdr.msg_namelen   = sizeof(s_udp_mpeer[k]);
-            s_udp_mmsg[k].msg_hdr.msg_iov       = &s_udp_iov[k];
-            s_udp_mmsg[k].msg_hdr.msg_iovlen    = 1u;
-            s_udp_mmsg[k].msg_hdr.msg_control   = 0;
-            s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_flags     = 0;
-            s_udp_mmsg[k].msg_len               = 0u;
-        }
+        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+            udp_mmsg_set1(k, s_budp_sack_rx[k], sizeof(s_budp_sack_rx[k]), &s_udp_mpeer[k], sizeof(s_udp_mpeer[k]));
         int32_t nr = sys_recvmmsg(b->fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
         if (nr <= 0) break;
         for (int32_t i = 0; i < nr; ++i) {
@@ -1360,28 +1386,9 @@ static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
             uint32_t d = seq - b->base;
             if ((b->mask[d >> 5] & (1u << (d & 31u))) != 0u) continue;
             uint16_t age = (uint16_t)((uint16_t)now - b->tx_ms[seq & (S5_NET_BUDP_WIN - 1u)]);
-            if (!rto_due && age < 25u) continue;
-            if (rto_due && age < 40u) continue;
-            uint32_t off = seq * S5_NET_BUDP_PAY_SZ;
-            uint32_t dlen = b->len - off;
-            if (dlen > S5_NET_BUDP_PAY_SZ) dlen = S5_NET_BUDP_PAY_SZ;
-            s_budp_tx_hdr[rtx_cnt][0] = b->token;
-            s_budp_tx_hdr[rtx_cnt][1] = seq;
-            s_budp_tx_hdr[rtx_cnt][2] = dlen;
-            s_budp_tx_iov[rtx_cnt][0].iov_base = s_budp_tx_hdr[rtx_cnt];
-            s_budp_tx_iov[rtx_cnt][0].iov_len  = S5_NET_BUDP_HDR_SZ;
-            s_budp_tx_iov[rtx_cnt][1].iov_base = b->buf + off;
-            s_budp_tx_iov[rtx_cnt][1].iov_len  = dlen;
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_name       = &dst;
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_namelen    = sizeof(dst);
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_iov        = s_budp_tx_iov[rtx_cnt];
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_iovlen     = 2u;
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_control    = 0;
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[rtx_cnt].msg_hdr.msg_flags      = 0;
-            s_udp_mmsg[rtx_cnt].msg_len                = 0u;
-            rtx_seqs[rtx_cnt] = seq;
-            rtx_cnt++;
+            if (age < (rto_due ? 40u : 25u)) continue;
+            budp_tx_prep_slot(rtx_cnt, b, seq, &dst);
+            rtx_seqs[rtx_cnt++] = seq;
         }
         if (rtx_cnt > 0u) {
             int32_t ns = sys_sendmmsg(b->fd, s_udp_mmsg, rtx_cnt, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -1402,27 +1409,8 @@ static void budp_tx_step(volatile uint8_t *shm, uint32_t bid) {
         if (b->next >= wend) break;
         uint32_t batch = wend - b->next;
         if (batch > S5_UDP_MMSG_BATCH) batch = S5_UDP_MMSG_BATCH;
-        for (uint32_t k = 0u; k < batch; ++k) {
-            uint32_t seq  = b->next + k;
-            uint32_t off  = seq * S5_NET_BUDP_PAY_SZ;
-            uint32_t dlen = b->len - off;
-            if (dlen > S5_NET_BUDP_PAY_SZ) dlen = S5_NET_BUDP_PAY_SZ;
-            s_budp_tx_hdr[k][0] = b->token;
-            s_budp_tx_hdr[k][1] = seq;
-            s_budp_tx_hdr[k][2] = dlen;
-            s_budp_tx_iov[k][0].iov_base = s_budp_tx_hdr[k];
-            s_budp_tx_iov[k][0].iov_len  = S5_NET_BUDP_HDR_SZ;
-            s_budp_tx_iov[k][1].iov_base = b->buf + off;
-            s_budp_tx_iov[k][1].iov_len  = dlen;
-            s_udp_mmsg[k].msg_hdr.msg_name       = &dst;
-            s_udp_mmsg[k].msg_hdr.msg_namelen    = sizeof(dst);
-            s_udp_mmsg[k].msg_hdr.msg_iov        = s_budp_tx_iov[k];
-            s_udp_mmsg[k].msg_hdr.msg_iovlen     = 2u;
-            s_udp_mmsg[k].msg_hdr.msg_control    = 0;
-            s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_flags      = 0;
-            s_udp_mmsg[k].msg_len                = 0u;
-        }
+        for (uint32_t k = 0u; k < batch; ++k)
+            budp_tx_prep_slot(k, b, b->next + k, &dst);
         int32_t ns = sys_sendmmsg(b->fd, s_udp_mmsg, batch, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (ns > 0) {
             uint32_t tnow = sys_mono_ms();
@@ -1444,18 +1432,9 @@ static void budp_rx_drain(volatile uint8_t *shm, int mem_fd, uint32_t bid) {
 
     int rx_any = 0;
     for (int round = 0; round < 4 && b->mode == 2u; ++round) {
-        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k) {
-            s_udp_iov[k].iov_base                = s_bench_buf + k * S5_BENCH_UDP_PKT_SZ;
-            s_udp_iov[k].iov_len                 = S5_BENCH_UDP_PKT_SZ;
-            s_udp_mmsg[k].msg_hdr.msg_name       = &s_udp_mpeer[k];
-            s_udp_mmsg[k].msg_hdr.msg_namelen    = sizeof(s_udp_mpeer[k]);
-            s_udp_mmsg[k].msg_hdr.msg_iov        = &s_udp_iov[k];
-            s_udp_mmsg[k].msg_hdr.msg_iovlen     = 1u;
-            s_udp_mmsg[k].msg_hdr.msg_control    = 0;
-            s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_flags      = 0;
-            s_udp_mmsg[k].msg_len                = 0u;
-        }
+        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+            udp_mmsg_set1(k, s_bench_buf + k * S5_BENCH_UDP_PKT_SZ, S5_BENCH_UDP_PKT_SZ,
+                          &s_udp_mpeer[k], sizeof(s_udp_mpeer[k]));
         int32_t nr = sys_recvmmsg(b->fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
         if (nr <= 0) break;
         for (int32_t i = 0; i < nr; ++i) {
@@ -1484,9 +1463,7 @@ static void budp_rx_drain(volatile uint8_t *shm, int mem_fd, uint32_t bid) {
                     b->mask[w] |= bit;
                     k_memcpy(b->buf + off, pkt + S5_NET_BUDP_HDR_SZ, dlen);
                     while (b->base < b->total_pkts && (b->mask[0] & 1u) != 0u) {
-                        for (uint32_t k = 0u; k < 7u; ++k)
-                            b->mask[k] = (b->mask[k] >> 1) | ((b->mask[k + 1u] & 1u) << 31);
-                        b->mask[7] >>= 1;
+                        budp_bitmap_shift(b->mask);
                         b->base++;
                     }
                 } else {
@@ -1928,7 +1905,7 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
         probe_wifi_status(shm, 1);
     } else if (fh->type == S5_NET_MSG_WIFI_CTRL && fh->len >= sizeof(S5NetWifiCtrlReq)) {
         /* Coalesce consecutive full mode transitions (STOP/AP/STA) so rapid UI toggles don't
-         * run obsolete starts, but NEVER drop a preceding STOP/AP/STA before SCAN/STA_PS/SDIO_HS! */
+         * run obsolete starts, but NEVER drop a preceding STOP/AP/STA before SCAN/PERF! */
         S5NetWifiCtrlReq req;
         k_memcpy(&req, payload, sizeof(req));
         req.ssid[sizeof(req.ssid) - 1u] = '\0';
@@ -2395,237 +2372,10 @@ static void bench_local_drain_ping(volatile uint8_t *shm, uint32_t cid) {
     }
 }
 
-static void diag_append_hex32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
-    static const char HEX[16] = "0123456789abcdef";
-    wifi_append_str(buf, pos, cap, "0x");
-    for (int sh = 28; sh >= 0; sh -= 4) {
-        if (*pos + 1u < cap) buf[(*pos)++] = HEX[(v >> sh) & 0xFu];
-    }
-    if (*pos < cap) buf[*pos] = '\0';
-}
-
-static void diag_append_file(char *buf, uint32_t *pos, uint32_t cap,
-                             const char *title, const char *path, uint32_t max_bytes) {
-    wifi_append_str(buf, pos, cap, "[");
-    wifi_append_str(buf, pos, cap, title);
-    wifi_append_str(buf, pos, cap, "]\n");
-    int fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        wifi_append_str(buf, pos, cap, "(unavailable)\n");
-        return;
-    }
-    uint32_t got = 0u;
-    while (got < max_bytes && *pos + 2u < cap) {
-        uint32_t room = cap - 2u - *pos;
-        uint32_t want = max_bytes - got;
-        if (want > room) want = room;
-        int32_t n = sys_read(fd, buf + *pos, want);
-        if (n <= 0) break;
-        *pos += (uint32_t)n;
-        got += (uint32_t)n;
-    }
-    (void)sys_close(fd);
-    if (*pos > 0u && buf[*pos - 1u] != '\n' && *pos + 1u < cap) buf[(*pos)++] = '\n';
-    if (*pos < cap) buf[*pos] = '\0';
-}
-
-static int diag_line_match(const char *s, uint32_t len) {
-    static const char *const KEYS[] = {
-        "pvsdio", "pvc_sdio", "mmc", "sdio", "SDIO", "PIO", "HIF-SDIO",
-        "s5_sae", "s5_dma", "wlan", "HAL ERROR", "reports error", "BogoMIPS", "clock", "clk", "49500"
-    };
-    for (uint32_t k = 0u; k < (uint32_t)(sizeof(KEYS) / sizeof(KEYS[0])); ++k) {
-        const char *needle = KEYS[k];
-        uint32_t nlen = 0u;
-        while (needle[nlen]) nlen++;
-        if (nlen == 0u || nlen > len) continue;
-        for (uint32_t i = 0u; i + nlen <= len; ++i) {
-            uint32_t j = 0u;
-            while (j < nlen && s[i + j] == needle[j]) j++;
-            if (j == nlen) return 1;
-        }
-    }
-    return 0;
-}
-
-static void diag_append_threads(char *out, uint32_t *pos, uint32_t cap) {
-    wifi_append_str(out, pos, cap, "[PROC_THREADS]\n");
-    int dfd = sys_open("/proc", O_RDONLY | O_CLOEXEC, 0);
-    if (dfd < 0) {
-        wifi_append_str(out, pos, cap, "(unavailable)\n");
-        return;
-    }
-    uint8_t *dbuf = s_bench_buf + 16384u;
-    uint32_t dbuf_cap = 4096u;
-    char sbuf[320];
-    for (;;) {
-        int32_t n = sys_getdents64(dfd, dbuf, dbuf_cap);
-        if (n <= 0) break;
-        uint32_t off = 0u;
-        while (off + 20u <= (uint32_t)n && *pos + 64u < cap) {
-            uint16_t reclen = (uint16_t)dbuf[off + 16u] | ((uint16_t)dbuf[off + 17u] << 8);
-            if (reclen < 20u || off + reclen > (uint32_t)n) break;
-            const char *name = (const char *)(dbuf + off + 19u);
-            if (name[0] >= '1' && name[0] <= '9') {
-                int all_dig = 1;
-                uint32_t plen = 0u;
-                while (name[plen] && plen < 10u) {
-                    if (name[plen] < '0' || name[plen] > '9') { all_dig = 0; break; }
-                    plen++;
-                }
-                if (all_dig && name[plen] == '\0') {
-                    char path[32];
-                    uint32_t pp = 0u;
-                    wifi_append_str(path, &pp, sizeof(path), "/proc/");
-                    wifi_append_str(path, &pp, sizeof(path), name);
-                    wifi_append_str(path, &pp, sizeof(path), "/stat");
-                    int sfd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
-                    if (sfd >= 0) {
-                        int32_t sn = sys_read(sfd, sbuf, (uint32_t)(sizeof(sbuf) - 1u));
-                        (void)sys_close(sfd);
-                        if (sn > 0) {
-                            sbuf[sn] = '\0';
-                            /* Format: pid (comm) state ppid ... field14=utime field15=stime */
-                            char *lp = 0, *rp = 0;
-                            for (int32_t i = 0; i < sn; ++i) {
-                                if (sbuf[i] == '(' && !lp) lp = sbuf + i;
-                                if (sbuf[i] == ')') rp = sbuf + i;
-                            }
-                            if (lp && rp && rp > lp + 1) {
-                                const char *q = rp + 1;
-                                uint32_t field = 2u; /* next token is field 3 (state) */
-                                uint32_t ut = 0u, st = 0u;
-                                while (*q) {
-                                    while (*q == ' ') q++;
-                                    if (!*q) break;
-                                    field++;
-                                    if (field == 14u || field == 15u) {
-                                        uint32_t val = 0u;
-                                        while (*q >= '0' && *q <= '9') {
-                                            val = val * 10u + (uint32_t)(*q - '0');
-                                            q++;
-                                        }
-                                        if (field == 14u) ut = val;
-                                        else { st = val; break; }
-                                    } else {
-                                        while (*q && *q != ' ') q++;
-                                    }
-                                }
-                                if (ut + st > 0u) {
-                                    wifi_append_str(out, pos, cap, name);
-                                    wifi_append_str(out, pos, cap, " ");
-                                    for (char *c = lp + 1; c < rp && *pos + 24u < cap; ++c)
-                                        out[(*pos)++] = (*c == ' ') ? '_' : *c;
-                                    out[*pos] = '\0';
-                                    wifi_append_str(out, pos, cap, " ");
-                                    wifi_append_u32(out, pos, cap, ut);
-                                    wifi_append_str(out, pos, cap, " ");
-                                    wifi_append_u32(out, pos, cap, st);
-                                    wifi_append_str(out, pos, cap, "\n");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            off += reclen;
-        }
-    }
-    (void)sys_close(dfd);
-}
-
-static void bench_local_send_diag(volatile uint8_t *shm, uint32_t cid) {
+static void bench_finish_rsp(volatile uint8_t *shm, uint32_t cid, const void *rsp, uint32_t len) {
     ConnSlot *c = &s_conns[cid];
-    /* Layout in s_bench_buf[65536]:
-     *   [0..7]         : 8-byte header { S5_BENCH_RSP_MAGIC, payload_len }
-     *   [8..16383]     : ASCII diagnostic payload (max 16376 B <= CONN_TX_BUF_CAP)
-     *   [32768..65535] : 32 KiB scratch for sys_syslog(SYSLOG_ACTION_READ_ALL) */
-    char *out = (char *)(s_bench_buf + 8u);
-    uint32_t cap = 16370u;
-    uint32_t pos = 0u;
-    out[0] = '\0';
-
-    wifi_append_str(out, &pos, cap, "[META]\nmono_ms=");
-    wifi_append_u32(out, &pos, cap, sys_mono_ms());
-    wifi_append_str(out, &pos, cap, " s5_sae=");
-    wifi_append_u32(out, &pos, cap, bt_file_exists(S5_WIFI_SAE_SYSFS) ? 1u : 0u);
-    wifi_append_str(out, &pos, cap, " proc_s5_dma=");
-    wifi_append_u32(out, &pos, cap, bt_file_exists("/proc/s5_dma") ? 1u : 0u);
-    wifi_append_str(out, &pos, cap, "\n");
-
-    /* Strictly read-only inspection of non-clear-on-read SDIO0 config registers */
-    wifi_append_str(out, &pos, cap, "[SDIO0_REGS]\n");
-    int ro_fd = sys_open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC, 0);
-    if (ro_fd >= 0) {
-        void *v = sys_mmap_phys(4096u, PROT_READ, MAP_SHARED, ro_fd, 0x7C304000u);
-        if (v != MAP_FAILED) {
-            const volatile uint32_t *r = (const volatile uint32_t *)v;
-            uint32_t clk_ctrl = r[0x90u >> 2];
-            uint32_t opt_reg  = r[0xA0u >> 2];
-            uint32_t dma_en   = r[0x360u >> 2];
-            uint32_t dma_mode = r[0x390u >> 2];
-            uint32_t phase    = r[0x3C8u >> 2];
-            wifi_append_str(out, &pos, cap, "0x7C304090(CLK_CTRL)=");
-            diag_append_hex32(out, &pos, cap, clk_ctrl);
-            wifi_append_str(out, &pos, cap, " 0x7C3040A0(OPT)=");
-            diag_append_hex32(out, &pos, cap, opt_reg);
-            wifi_append_str(out, &pos, cap, "\n0x7C304360(DMA_EN)=");
-            diag_append_hex32(out, &pos, cap, dma_en);
-            wifi_append_str(out, &pos, cap, " 0x7C304390(DMA_MODE)=");
-            diag_append_hex32(out, &pos, cap, dma_mode);
-            wifi_append_str(out, &pos, cap, " 0x7C3043C8(PHASE)=");
-            diag_append_hex32(out, &pos, cap, phase);
-            wifi_append_str(out, &pos, cap, "\n");
-            (void)sys_munmap(v, 4096u);
-        } else {
-            wifi_append_str(out, &pos, cap, "(mmap 0x7C304000 failed)\n");
-        }
-        (void)sys_close(ro_fd);
-    } else {
-        wifi_append_str(out, &pos, cap, "(open /dev/mem failed)\n");
-    }
-
-    diag_append_file(out, &pos, cap, "PROC_STAT", "/proc/stat", 768u);
-    diag_append_file(out, &pos, cap, "PROC_INTERRUPTS", "/proc/interrupts", 2048u);
-    diag_append_file(out, &pos, cap, "PROC_NET_DEV", "/proc/net/dev", 1024u);
-    diag_append_threads(out, &pos, cap);
-    diag_append_file(out, &pos, cap, "PROC_NET_SNMP", "/proc/net/snmp", 1536u);
-    diag_append_file(out, &pos, cap, "SOFTNET_STAT", "/proc/net/softnet_stat", 256u);
-    diag_append_file(out, &pos, cap, "WLAN0_TXQLEN", "/sys/class/net/wlan0/tx_queue_len", 64u);
-    diag_append_file(out, &pos, cap, "TCP_CC", "/proc/sys/net/ipv4/tcp_congestion_control", 64u);
-    diag_append_file(out, &pos, cap, "PROC_CPUINFO", "/proc/cpuinfo", 512u);
-    diag_append_file(out, &pos, cap, "SDIO_MAXFREQ", "/sys/module/pvc_sdio/parameters/maxfreq", 64u);
-    diag_append_file(out, &pos, cap, "SDIO_NODMA", "/sys/module/pvc_sdio/parameters/nodma", 64u);
-    diag_append_file(out, &pos, cap, "MMC0_IOS", "/sys/kernel/debug/mmc0/ios", 512u);
-    diag_append_file(out, &pos, cap, "NF_CONNTRACK", "/proc/sys/net/netfilter/nf_conntrack_count", 64u);
-    diag_append_file(out, &pos, cap, "PROC_MODULES", "/proc/modules", 1024u);
-
-    wifi_append_str(out, &pos, cap, "[DMESG_SDIO]\n");
-    char *kbuf = (char *)(s_bench_buf + 32768u);
-    int32_t klen = sys_syslog(SYSLOG_ACTION_READ_ALL, kbuf, 32767);
-    if (klen > 0) {
-        kbuf[klen] = '\0';
-        uint32_t off = 0u;
-        while (off < (uint32_t)klen && pos + 8u < cap) {
-            uint32_t eol = off;
-            while (eol < (uint32_t)klen && kbuf[eol] != '\n') eol++;
-            uint32_t llen = eol - off;
-            if (llen > 0u && diag_line_match(kbuf + off, llen)) {
-                uint32_t room = cap - 2u - pos;
-                uint32_t cp = (llen > room) ? room : llen;
-                k_memcpy(out + pos, kbuf + off, cp);
-                pos += cp;
-                out[pos++] = '\n';
-            }
-            off = (eol < (uint32_t)klen) ? (eol + 1u) : (uint32_t)klen;
-        }
-    }
-
-    uint32_t hdr[2];
-    hdr[0] = S5_BENCH_RSP_MAGIC;
-    hdr[1] = pos;
-    k_memcpy(s_bench_buf, hdr, 8u);
-    bench_local_send_or_queue(shm, cid, s_bench_buf, 8u + pos);
+    bench_udp_close();
+    bench_local_send_or_queue(shm, cid, (const uint8_t *)rsp, len);
     if (c->active) {
         if (c->tx_len > 0u) c->rx_eof = 1u;
         else conn_close_slot(shm, cid, 1, 0);
@@ -2638,18 +2388,8 @@ static void bench_local_drain_udp_rx(void) {
     if (!c->active || c->bench_state != S5_BENCH_MODE_CPU3_UDP_RX) return;
     int got_any = 0;
     for (int round = 0; round < 4; ++round) {
-        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k) {
-            s_udp_iov[k].iov_base              = s_bench_buf + k * S5_BENCH_UDP_PKT_SZ;
-            s_udp_iov[k].iov_len               = S5_BENCH_UDP_PKT_SZ;
-            s_udp_mmsg[k].msg_hdr.msg_name     = 0;
-            s_udp_mmsg[k].msg_hdr.msg_namelen  = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_iov      = &s_udp_iov[k];
-            s_udp_mmsg[k].msg_hdr.msg_iovlen   = 1u;
-            s_udp_mmsg[k].msg_hdr.msg_control  = 0;
-            s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_flags    = 0u;
-            s_udp_mmsg[k].msg_len              = 0u;
-        }
+        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+            udp_mmsg_set1(k, s_bench_buf + k * S5_BENCH_UDP_PKT_SZ, S5_BENCH_UDP_PKT_SZ, 0, 0u);
         int32_t cnt = sys_recvmmsg(s_bench_udp_fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
         if (cnt <= 0) break;
         uint32_t now = sys_mono_ms();
@@ -2669,23 +2409,13 @@ static void bench_local_udp_ctrl_rx(volatile uint8_t *shm, uint32_t cid) {
     ConnSlot *c = &s_conns[cid];
     uint8_t tmp[16];
     int32_t nr = sys_read(c->fd, tmp, sizeof(tmp));
-    if (nr > 0 || nr == 0) {
+    if (nr >= 0) {
         bench_local_drain_udp_rx();
         uint32_t end_ms = (s_bench_udp_last_ms >= c->bench_t0_ms && c->bench_pkts > 0u)
                           ? s_bench_udp_last_ms : sys_mono_ms();
         uint32_t dt = (c->bench_pkts > 0u) ? (uint32_t)(end_ms - c->bench_t0_ms) : 1u;
-        if (dt == 0u) dt = 1u;
-        uint32_t rsp[4];
-        rsp[0] = S5_BENCH_RSP_MAGIC;
-        rsp[1] = c->bench_done;
-        rsp[2] = dt;
-        rsp[3] = c->bench_pkts;
-        bench_udp_close();
-        bench_local_send_or_queue(shm, cid, (const uint8_t *)rsp, (uint32_t)sizeof(rsp));
-        if (c->active) {
-            if (c->tx_len > 0u) c->rx_eof = 1u;
-            else conn_close_slot(shm, cid, 1, 0);
-        }
+        uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_done, dt ? dt : 1u, c->bench_pkts };
+        bench_finish_rsp(shm, cid, rsp, (uint32_t)sizeof(rsp));
     } else if (nr != -EAGAIN && nr != -EINTR) {
         conn_close_slot(shm, cid, 1, nr);
     }
@@ -2719,16 +2449,7 @@ static void bench_local_pump_udp_tx(volatile uint8_t *shm, uint32_t cid) {
             uint8_t *pkt = s_bench_buf + n * S5_BENCH_UDP_PKT_SZ;
             uint32_t seq = seq_base + n;
             k_memcpy(pkt, &seq, 4u);
-            s_udp_iov[n].iov_base               = pkt;
-            s_udp_iov[n].iov_len                = psz;
-            s_udp_mmsg[n].msg_hdr.msg_name      = name_ptr;
-            s_udp_mmsg[n].msg_hdr.msg_namelen   = name_len;
-            s_udp_mmsg[n].msg_hdr.msg_iov       = &s_udp_iov[n];
-            s_udp_mmsg[n].msg_hdr.msg_iovlen    = 1u;
-            s_udp_mmsg[n].msg_hdr.msg_control   = 0;
-            s_udp_mmsg[n].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[n].msg_hdr.msg_flags     = 0u;
-            s_udp_mmsg[n].msg_len               = 0u;
+            udp_mmsg_set1(n, pkt, psz, name_ptr, name_len);
             rem = (rem > psz) ? (rem - psz) : 0u;
             n++;
         }
@@ -2749,23 +2470,12 @@ static void bench_local_pump_udp_tx(volatile uint8_t *shm, uint32_t cid) {
     if (sent_any) s_last_io_ms = sys_mono_ms();
     if (c->bench_done >= c->bench_target) {
         uint32_t dt = (uint32_t)(sys_mono_ms() - c->bench_t0_ms);
-        if (dt == 0u) dt = 1u;
-        uint32_t rsp[4];
-        rsp[0] = S5_BENCH_RSP_MAGIC;
-        rsp[1] = c->bench_done;
-        rsp[2] = dt;
-        rsp[3] = c->bench_pkts;
-        bench_udp_close();
-        bench_local_send_or_queue(shm, cid, (const uint8_t *)rsp, (uint32_t)sizeof(rsp));
-        if (c->active) {
-            if (c->tx_len > 0u) c->rx_eof = 1u;
-            else conn_close_slot(shm, cid, 1, 0);
-        }
+        uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_done, dt ? dt : 1u, c->bench_pkts };
+        bench_finish_rsp(shm, cid, rsp, (uint32_t)sizeof(rsp));
     }
 }
 
-/* Reliable Bulk-UDP + 256-pkt Sliding Window Sparse Bitmap SACK (Modes 17/18).
- * Cuts reverse half-duplex Wi-Fi ACK turnarounds by ~24x vs TCP and batches syscalls via sendmmsg/recvmmsg. */
+/* Reliable Bulk-UDP + 256-pkt Sliding Window Sparse Bitmap SACK (Modes 17/18). */
 static void budp_send_sack(int count) {
     if (s_bench_udp_fd < 0 || s_bench_udp_peer_port == 0u || s_bench_udp_peer_ip == 0u) return;
     uint32_t sack[10];
@@ -2788,12 +2498,6 @@ static void budp_send_sack(int count) {
     s_budp_last_sack_ms = sys_mono_ms();
 }
 
-static void budp_shift_mask_one(void) {
-    for (uint32_t k = 0u; k < 7u; ++k)
-        s_budp_mask[k] = (s_budp_mask[k] >> 1) | (s_budp_mask[k + 1u] << 31);
-    s_budp_mask[7] >>= 1;
-}
-
 static void bench_budp_rx_drain(volatile uint8_t *shm, uint32_t cid) {
     if (s_bench_udp_fd < 0 || s_bench_udp_cid != (int32_t)cid) return;
     ConnSlot *c = &s_conns[cid];
@@ -2802,18 +2506,10 @@ static void bench_budp_rx_drain(volatile uint8_t *shm, uint32_t cid) {
     uint32_t last_now = 0u;
     for (int round = 0; round < 4; ++round) {
         int need_peer = (s_bench_udp_peer_port == 0u) ? 1 : 0;
-        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k) {
-            s_udp_iov[k].iov_base               = s_bench_buf + k * S5_BENCH_UDP_PKT_SZ;
-            s_udp_iov[k].iov_len                = S5_BENCH_UDP_PKT_SZ;
-            s_udp_mmsg[k].msg_hdr.msg_name      = need_peer ? (void *)&s_udp_mpeer[k] : 0;
-            s_udp_mmsg[k].msg_hdr.msg_namelen   = need_peer ? (uint32_t)sizeof(s_udp_mpeer[k]) : 0u;
-            s_udp_mmsg[k].msg_hdr.msg_iov       = &s_udp_iov[k];
-            s_udp_mmsg[k].msg_hdr.msg_iovlen    = 1u;
-            s_udp_mmsg[k].msg_hdr.msg_control   = 0;
-            s_udp_mmsg[k].msg_hdr.msg_controllen = 0u;
-            s_udp_mmsg[k].msg_hdr.msg_flags     = 0u;
-            s_udp_mmsg[k].msg_len               = 0u;
-        }
+        for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+            udp_mmsg_set1(k, s_bench_buf + k * S5_BENCH_UDP_PKT_SZ, S5_BENCH_UDP_PKT_SZ,
+                          need_peer ? (void *)&s_udp_mpeer[k] : 0,
+                          need_peer ? (uint32_t)sizeof(s_udp_mpeer[k]) : 0u);
         int32_t cnt = sys_recvmmsg(s_bench_udp_fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
         if (cnt <= 0) break;
         uint32_t now = sys_mono_ms();
@@ -2843,7 +2539,7 @@ static void bench_budp_rx_drain(volatile uint8_t *shm, uint32_t cid) {
                     c->bench_pkts++;
                 }
                 while (s_budp_base < s_budp_total_pkts && (s_budp_mask[0] & 1u) != 0u) {
-                    budp_shift_mask_one();
+                    budp_bitmap_shift(s_budp_mask);
                     s_budp_base++;
                 }
             }
@@ -2851,14 +2547,8 @@ static void bench_budp_rx_drain(volatile uint8_t *shm, uint32_t cid) {
             if (s_budp_base >= s_budp_total_pkts) {
                 budp_send_sack(3);
                 uint32_t dt = (uint32_t)(now - c->bench_t0_ms);
-                if (dt == 0u) dt = 1u;
-                uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_done, dt, c->bench_pkts };
-                bench_udp_close();
-                bench_local_send_or_queue(shm, cid, (const uint8_t *)rsp, (uint32_t)sizeof(rsp));
-                if (c->active) {
-                    if (c->tx_len > 0u) c->rx_eof = 1u;
-                    else conn_close_slot(shm, cid, 1, 0);
-                }
+                uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_done, dt ? dt : 1u, c->bench_pkts };
+                bench_finish_rsp(shm, cid, rsp, (uint32_t)sizeof(rsp));
                 return;
             }
         }
@@ -2881,16 +2571,7 @@ static uint32_t budp_prep_pkt(uint32_t slot, uint32_t seq, uint32_t total_bytes,
     uint8_t *pkt = s_bench_buf + slot * S5_BENCH_UDP_PKT_SZ;
     k_memcpy(pkt, &seq, 4u);
     k_memcpy(pkt + 4u, &dlen, 4u);
-    s_udp_iov[slot].iov_base                = pkt;
-    s_udp_iov[slot].iov_len                 = 8u + dlen;
-    s_udp_mmsg[slot].msg_hdr.msg_name       = name_ptr;
-    s_udp_mmsg[slot].msg_hdr.msg_namelen    = name_len;
-    s_udp_mmsg[slot].msg_hdr.msg_iov        = &s_udp_iov[slot];
-    s_udp_mmsg[slot].msg_hdr.msg_iovlen     = 1u;
-    s_udp_mmsg[slot].msg_hdr.msg_control    = 0;
-    s_udp_mmsg[slot].msg_hdr.msg_controllen = 0u;
-    s_udp_mmsg[slot].msg_hdr.msg_flags      = 0u;
-    s_udp_mmsg[slot].msg_len                = 0u;
+    udp_mmsg_set1(slot, pkt, 8u + dlen, name_ptr, name_len);
     return 1u;
 }
 
@@ -2929,14 +2610,8 @@ static void bench_budp_tx_step(volatile uint8_t *shm, uint32_t cid) {
     }
     if (s_budp_base >= s_budp_total_pkts) {
         uint32_t dt = (uint32_t)(now - c->bench_t0_ms);
-        if (dt == 0u) dt = 1u;
-        uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_target, dt, s_budp_rtx_cnt };
-        bench_udp_close();
-        bench_local_send_or_queue(shm, cid, (const uint8_t *)rsp, (uint32_t)sizeof(rsp));
-        if (c->active) {
-            if (c->tx_len > 0u) c->rx_eof = 1u;
-            else conn_close_slot(shm, cid, 1, 0);
-        }
+        uint32_t rsp[4] = { S5_BENCH_RSP_MAGIC, c->bench_target, dt ? dt : 1u, s_budp_rtx_cnt };
+        bench_finish_rsp(shm, cid, rsp, (uint32_t)sizeof(rsp));
         return;
     }
 
@@ -3000,6 +2675,51 @@ static void bench_budp_tx_step(volatile uint8_t *shm, uint32_t cid) {
     }
 }
 
+static int bench_open_udp_sock(volatile uint8_t *shm, uint32_t cid, int is_rx,
+                               uint16_t port, int sndbuf, int rcvbuf, int ac_vi) {
+    ConnSlot *c = &s_conns[cid];
+    if (s_bench_udp_cid >= 0 && s_bench_udp_cid != (int32_t)cid)
+        conn_close_slot(shm, (uint32_t)s_bench_udp_cid, 1, -16);
+    bench_udp_close();
+    if (is_rx) {
+        if (port == 0u) port = 2225u;
+        if (port < 1024u) { conn_close_slot(shm, cid, 1, -13); return -1; }
+    } else if (port == 0u || c->peer_ipv4_be == 0u) {
+        conn_close_slot(shm, cid, 1, -22);
+        return -1;
+    }
+    int ufd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (ufd < 0) { conn_close_slot(shm, cid, 1, ufd); return -1; }
+    if (sndbuf > 0) (void)sys_setsockopt(ufd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    if (rcvbuf > 0) (void)sys_setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    if (ac_vi) apply_wmm_ac_vi(ufd);
+    set_nonblock(ufd);
+
+    struct linux_sockaddr_in sa;
+    k_memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons16(port);
+    if (is_rx) {
+        int one = 1;
+        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (sys_bind(ufd, &sa, sizeof(sa)) < 0) {
+            (void)sys_close(ufd);
+            conn_close_slot(shm, cid, 1, -98);
+            return -1;
+        }
+    } else {
+        sa.sin_addr = c->peer_ipv4_be;
+        if (sys_connect(ufd, &sa, (uint32_t)sizeof(sa)) == 0)
+            s_bench_udp_connected = 1u;
+    }
+    s_bench_udp_fd        = ufd;
+    s_bench_udp_cid       = (int32_t)cid;
+    s_bench_udp_peer_ip   = c->peer_ipv4_be;
+    s_bench_udp_peer_port = port;
+    s_bench_udp_last_ms   = c->bench_t0_ms;
+    return (int)port;
+}
+
 /* Returns 1 if handled locally (or waiting/closed), 0 to fall through to normal RTOS RX. */
 static int bench_local_probe(volatile uint8_t *shm, uint32_t cid) {
     ConnSlot *c = &s_conns[cid];
@@ -3018,26 +2738,16 @@ static int bench_local_probe(volatile uint8_t *shm, uint32_t cid) {
     static const uint8_t k_magic[4] = { 0x53u, 0x35u, 0x42u, 0x4Du }; /* "S5BM" */
     uint32_t chk = (n < 4) ? (uint32_t)n : 4u;
     for (uint32_t k = 0u; k < chk; ++k) {
-        if (pk[k] != k_magic[k]) {
-            c->bench_state = 0u;
-            return 0;
-        }
+        if (pk[k] != k_magic[k]) { c->bench_state = 0u; return 0; }
     }
     if (n < 12) {
-        if (++c->bench_pkts > 8u) {
-            c->bench_state = 0u;
-            return 0;
-        }
+        if (++c->bench_pkts > 8u) { c->bench_state = 0u; return 0; }
         return 1;
     }
     uint8_t mode = pk[4];
-    if (mode != S5_BENCH_MODE_CPU3_RX &&
-        mode != S5_BENCH_MODE_CPU3_TX &&
-        mode != S5_BENCH_MODE_CPU3_PING &&
-        mode != S5_BENCH_MODE_CPU3_DIAG &&
-        mode != S5_BENCH_MODE_CPU3_UDP_RX &&
-        mode != S5_BENCH_MODE_CPU3_UDP_TX &&
-        mode != S5_BENCH_MODE_CPU3_BUDP_RX &&
+    if (mode != S5_BENCH_MODE_CPU3_RX && mode != S5_BENCH_MODE_CPU3_TX &&
+        mode != S5_BENCH_MODE_CPU3_PING && mode != S5_BENCH_MODE_CPU3_UDP_RX &&
+        mode != S5_BENCH_MODE_CPU3_UDP_TX && mode != S5_BENCH_MODE_CPU3_BUDP_RX &&
         mode != S5_BENCH_MODE_CPU3_BUDP_TX) {
         c->bench_state = 0u;
         return 0;
@@ -3051,141 +2761,37 @@ static int bench_local_probe(volatile uint8_t *shm, uint32_t cid) {
         conn_close_slot(shm, cid, 1, (cr < 0) ? cr : -5);
         return 1;
     }
-    if (mode == S5_BENCH_MODE_CPU3_DIAG) {
-        c->bench_state = S5_BENCH_MODE_CPU3_DIAG;
-        bench_local_send_diag(shm, cid);
-        return 1;
-    }
     c->bench_state  = mode;
     c->bench_target = total;
     c->bench_done   = 0u;
     c->bench_t0_ms  = sys_mono_ms();
     c->bench_pkts   = 0u;
     s_last_io_ms    = c->bench_t0_ms;
-    if (mode == S5_BENCH_MODE_CPU3_UDP_RX) {
-        if (s_bench_udp_cid >= 0 && s_bench_udp_cid != (int32_t)cid)
-            conn_close_slot(shm, (uint32_t)s_bench_udp_cid, 1, -16);
-        bench_udp_close();
-        if (udp_port == 0u) udp_port = 2225u;
-        if (udp_port < 1024u) { conn_close_slot(shm, cid, 1, -13); return 1; }
-        int ufd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (ufd < 0) { conn_close_slot(shm, cid, 1, ufd); return 1; }
-        int one = 1, rcvbuf = 1048576;
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-        set_nonblock(ufd);
-        struct linux_sockaddr_in sa;
-        k_memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_port   = htons16(udp_port);
-        if (sys_bind(ufd, &sa, sizeof(sa)) < 0) {
-            (void)sys_close(ufd);
-            conn_close_slot(shm, cid, 1, -98);
-            return 1;
+
+    if (mode == S5_BENCH_MODE_CPU3_UDP_RX || mode == S5_BENCH_MODE_CPU3_BUDP_RX) {
+        int is_b = (mode == S5_BENCH_MODE_CPU3_BUDP_RX);
+        int bp = bench_open_udp_sock(shm, cid, 1, udp_port, 0, is_b ? 2097152 : 1048576, is_b);
+        if (bp < 0) return 1;
+        if (is_b) {
+            s_bench_udp_peer_port = 0u; /* learned from first PC UDP datagram */
+            s_budp_total_pkts     = (total + S5_BUDP_PAY_SZ - 1u) / S5_BUDP_PAY_SZ;
+            s_budp_last_sack_ms   = c->bench_t0_ms;
         }
-        s_bench_udp_fd        = ufd;
-        s_bench_udp_cid       = (int32_t)cid;
-        s_bench_udp_peer_ip   = c->peer_ipv4_be;
-        s_bench_udp_peer_port = udp_port;
-        s_bench_udp_last_ms   = c->bench_t0_ms;
-        uint32_t ack[2] = { S5_BENCH_RSP_MAGIC, (uint32_t)udp_port };
+        uint32_t ack[2] = { S5_BENCH_RSP_MAGIC, (uint32_t)bp };
         bench_local_send_or_queue(shm, cid, (const uint8_t *)ack, (uint32_t)sizeof(ack));
         return 1;
     }
-    if (mode == S5_BENCH_MODE_CPU3_UDP_TX) {
-        if (s_bench_udp_cid >= 0 && s_bench_udp_cid != (int32_t)cid)
-            conn_close_slot(shm, (uint32_t)s_bench_udp_cid, 1, -16);
-        bench_udp_close();
-        if (udp_port == 0u || c->peer_ipv4_be == 0u) {
-            conn_close_slot(shm, cid, 1, -22);
-            return 1;
-        }
-        int ufd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (ufd < 0) { conn_close_slot(shm, cid, 1, ufd); return 1; }
-        int sndbuf = 2097152;
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        apply_wmm_ac_vi(ufd);
-        set_nonblock(ufd);
-        struct linux_sockaddr_in dst;
-        k_memset(&dst, 0, sizeof(dst));
-        dst.sin_family = AF_INET;
-        dst.sin_port   = htons16(udp_port);
-        dst.sin_addr   = c->peer_ipv4_be;
-        if (sys_connect(ufd, &dst, (uint32_t)sizeof(dst)) == 0)
-            s_bench_udp_connected = 1u;
-        s_bench_udp_fd        = ufd;
-        s_bench_udp_cid       = (int32_t)cid;
-        s_bench_udp_peer_ip   = c->peer_ipv4_be;
-        s_bench_udp_peer_port = udp_port;
-        s_bench_udp_last_ms   = c->bench_t0_ms;
+    if (mode == S5_BENCH_MODE_CPU3_UDP_TX || mode == S5_BENCH_MODE_CPU3_BUDP_TX) {
+        int is_b = (mode == S5_BENCH_MODE_CPU3_BUDP_TX);
+        if (bench_open_udp_sock(shm, cid, 0, udp_port, 2097152, is_b ? 262144 : 0, 1) < 0) return 1;
         k_memset(s_bench_buf, 0x55, S5_UDP_MMSG_BATCH * S5_BENCH_UDP_PKT_SZ);
-        bench_local_pump_udp_tx(shm, cid);
-        return 1;
-    }
-    if (mode == S5_BENCH_MODE_CPU3_BUDP_RX) {
-        if (s_bench_udp_cid >= 0 && s_bench_udp_cid != (int32_t)cid)
-            conn_close_slot(shm, (uint32_t)s_bench_udp_cid, 1, -16);
-        bench_udp_close();
-        if (udp_port == 0u) udp_port = 2225u;
-        if (udp_port < 1024u) { conn_close_slot(shm, cid, 1, -13); return 1; }
-        int ufd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (ufd < 0) { conn_close_slot(shm, cid, 1, ufd); return 1; }
-        int one = 1, rcvbuf = 2097152;
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-        apply_wmm_ac_vi(ufd);
-        set_nonblock(ufd);
-        struct linux_sockaddr_in sa;
-        k_memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_port   = htons16(udp_port);
-        if (sys_bind(ufd, &sa, sizeof(sa)) < 0) {
-            (void)sys_close(ufd);
-            conn_close_slot(shm, cid, 1, -98);
-            return 1;
+        if (is_b) {
+            s_budp_total_pkts   = (total + S5_BUDP_PAY_SZ - 1u) / S5_BUDP_PAY_SZ;
+            s_budp_last_sack_ms = c->bench_t0_ms;
+            bench_budp_tx_step(shm, cid);
+        } else {
+            bench_local_pump_udp_tx(shm, cid);
         }
-        s_bench_udp_fd        = ufd;
-        s_bench_udp_cid       = (int32_t)cid;
-        s_bench_udp_peer_ip   = c->peer_ipv4_be;
-        s_bench_udp_peer_port = 0u; /* learned from first PC UDP datagram */
-        s_bench_udp_last_ms   = c->bench_t0_ms;
-        s_budp_total_pkts     = (total + S5_BUDP_PAY_SZ - 1u) / S5_BUDP_PAY_SZ;
-        s_budp_last_sack_ms   = c->bench_t0_ms;
-        uint32_t ack[2] = { S5_BENCH_RSP_MAGIC, (uint32_t)udp_port };
-        bench_local_send_or_queue(shm, cid, (const uint8_t *)ack, (uint32_t)sizeof(ack));
-        return 1;
-    }
-    if (mode == S5_BENCH_MODE_CPU3_BUDP_TX) {
-        if (s_bench_udp_cid >= 0 && s_bench_udp_cid != (int32_t)cid)
-            conn_close_slot(shm, (uint32_t)s_bench_udp_cid, 1, -16);
-        bench_udp_close();
-        if (udp_port == 0u || c->peer_ipv4_be == 0u) {
-            conn_close_slot(shm, cid, 1, -22);
-            return 1;
-        }
-        int ufd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (ufd < 0) { conn_close_slot(shm, cid, 1, ufd); return 1; }
-        int sndbuf = 2097152, rcvbuf = 262144;
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-        (void)sys_setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-        apply_wmm_ac_vi(ufd);
-        set_nonblock(ufd);
-        struct linux_sockaddr_in dst;
-        k_memset(&dst, 0, sizeof(dst));
-        dst.sin_family = AF_INET;
-        dst.sin_port   = htons16(udp_port);
-        dst.sin_addr   = c->peer_ipv4_be;
-        if (sys_connect(ufd, &dst, (uint32_t)sizeof(dst)) == 0)
-            s_bench_udp_connected = 1u;
-        s_bench_udp_fd        = ufd;
-        s_bench_udp_cid       = (int32_t)cid;
-        s_bench_udp_peer_ip   = c->peer_ipv4_be;
-        s_bench_udp_peer_port = udp_port;
-        s_bench_udp_last_ms   = c->bench_t0_ms;
-        s_budp_total_pkts     = (total + S5_BUDP_PAY_SZ - 1u) / S5_BUDP_PAY_SZ;
-        s_budp_last_sack_ms   = c->bench_t0_ms;
-        k_memset(s_bench_buf, 0x55, S5_UDP_MMSG_BATCH * S5_BENCH_UDP_PKT_SZ);
-        bench_budp_tx_step(shm, cid);
         return 1;
     }
     if (mode == S5_BENCH_MODE_CPU3_TX) {
@@ -3849,24 +3455,7 @@ static int check_shm_rtos_enabled(void) {
     return auto_start;
 }
 
-static void __attribute__((noreturn, used)) s5netd_main(const uint32_t *sp_args) {
-    /* Fast-exit helper mode for stop polling when /usr/pvc/bin/myMsleep is absent:
-     * `s5netd --msleep <ms>` sleeps via ARM EABI sys_nanosleep (bounded 1..5000 ms) and exits. */
-    uint32_t argc = sp_args ? sp_args[0] : 0u;
-    if (argc >= 3u) {
-        const char *arg1 = (const char *)(uintptr_t)sp_args[2];
-        const char *arg2 = (const char *)(uintptr_t)sp_args[3];
-        if (k_streq(arg1, "--msleep") && arg2) {
-            uint32_t ms = 0u;
-            for (const char *p = arg2; *p >= '0' && *p <= '9'; ++p) {
-                ms = ms * 10u + (uint32_t)(*p - '0');
-                if (ms >= 5000u) { ms = 5000u; break; }
-            }
-            if (ms > 0u) sys_sleep_ms(ms);
-            sys_exit(0);
-        }
-    }
-
+static void __attribute__((noreturn, used)) s5netd_main(void) {
     struct linux_sigaction sa;
     k_memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigterm;
@@ -3938,7 +3527,6 @@ static void __attribute__((noreturn, used)) s5netd_main(const uint32_t *sp_args)
 
 void __attribute__((naked, noreturn)) _start(void) {
     __asm__ volatile(
-        "mov r0, sp\n\t"
         "bic sp, sp, #7\n\t"
         "bl  s5netd_main\n\t"
     );

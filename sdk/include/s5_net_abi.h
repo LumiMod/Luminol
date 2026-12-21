@@ -223,9 +223,7 @@ typedef struct {
 #define S5_NET_WIFI_MODE_AP       1u
 #define S5_NET_WIFI_MODE_STA      2u /* Connect wlan0 to external AP (wpa_supplicant + dhcpcd) */
 #define S5_NET_WIFI_MODE_SCAN     3u /* Trigger wlan0 active Wi-Fi scan */
-#define S5_NET_WIFI_MODE_STA_PS   4u /* Legacy: toggle wlan0 STA 802.11 Power Save (flags bit1) */
-#define S5_NET_WIFI_MODE_SDIO_HS  5u /* Legacy: toggle SDIO0 49.5 MHz High Speed (flags bit2) */
-#define S5_NET_WIFI_MODE_PERF     6u /* Unified Wi-Fi Perf Mode (flags bit3: 0=Stock, 1=High Speed) */
+#define S5_NET_WIFI_MODE_PERF     4u /* Unified Wi-Fi Perf Mode (S5_NET_WIFI_F_HIGH_SPEED: 0=Stock, 1=High Speed) */
 
 /* STA connection states (S5NetShmHdr.sta_state) */
 #define S5_NET_STA_IDLE           0u
@@ -271,8 +269,6 @@ typedef struct {
 
 /* S5NetWifiCtrlReq.flags */
 #define S5_NET_WIFI_F_WPA2_ONLY   (1u << 0)  /* Force WPA2-PSK (ieee80211w=0) instead of auto WPA3-SAE */
-#define S5_NET_WIFI_F_STA_PS      (1u << 1)  /* STA 802.11 Power Save ON (1 = Stock Fast PS, 0 = CAM) */
-#define S5_NET_WIFI_F_SDIO_HS     (1u << 2)  /* Legacy SDIO0 49.5 MHz High Speed bit */
 #define S5_NET_WIFI_F_HIGH_SPEED  (1u << 3)  /* Unified High-Speed profile (CAM + SDIO 49.5M + s5_perf + AC_VI) */
 
 typedef struct {
