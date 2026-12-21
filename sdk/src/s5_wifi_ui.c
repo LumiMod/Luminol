@@ -187,18 +187,6 @@ static void w_invalidate_if_open(void) {
     if (s5_ui_is_open()) s5_ui_invalidate();
 }
 
-static void w_fmt_speed(char *buf, uint32_t *pos, uint32_t cap, uint32_t kibs) {
-    /* Show "XX.X MB/s (YYY Mbps)" */
-    uint32_t mb10 = (kibs * 10u + 512u) / 1024u;
-    uint32_t mbps = (kibs * 8u + 500u) / 1000u;
-    w_append_u32(buf, pos, cap, mb10 / 10u);
-    w_append_str(buf, pos, cap, ".");
-    w_append_u32(buf, pos, cap, mb10 % 10u);
-    w_append_str(buf, pos, cap, " MB/s (");
-    w_append_u32(buf, pos, cap, mbps);
-    w_append_str(buf, pos, cap, " Mbps)");
-}
-
 /* ========================= KV PROFILE STORAGE ========================= */
 
 static void wifi_refresh_saved_labels(void) {
@@ -1320,77 +1308,6 @@ static void ui_saved_slot_action(void *ctx) {
     (void)s5_ui_show_dialog(&dlg);
 }
 
-/* Benchmark UI callbacks */
-static int32_t ui_get_bench_en(void *ctx) {
-    (void)ctx;
-    return (s_wctx && s_wctx->bench_en) ? 1 : 0;
-}
-
-static void ui_set_bench_en(void *ctx, int32_t v) {
-    (void)ctx;
-    int rc = s5_wifi_ui_set_bench_enabled(v ? 1 : 0);
-    if (v && rc == 0)
-        s5_ui_toast("CORE.bench.started", 1400u);
-    else if (!v)
-        s5_ui_toast("CORE.bench.stopped", 1400u);
-}
-
-static void ui_fmt_bench_addr(void *ctx, char *buf, uint32_t cap) {
-    (void)ctx;
-    uint32_t pos = 0u;
-    uint8_t lang = s5_ui_get_lang();
-    if (!s_wctx || !s_wctx->bench_en) {
-        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.off", lang));
-        return;
-    }
-    S5NetStatus st;
-    if (s5_net_get_status(&st) != S5_NET_OK || !st.wifi_up || st.ipv4_be == 0u) {
-        w_append_str(buf, &pos, cap, s5_ui_tr_lang("CORE.bench.wait_wifi", lang));
-        return;
-    }
-    w_append_ipv4(buf, &pos, cap, st.ipv4_be);
-    w_append_str(buf, &pos, cap, ":");
-    w_append_u32(buf, &pos, cap, S5_WIFI_BENCH_PORT);
-}
-
-static void ui_fmt_bench_rx(void *ctx, char *buf, uint32_t cap) {
-    (void)ctx;
-    uint32_t pos = 0u;
-    if (!s_wctx || s_wctx->bench_last_rx_kibs == 0u) {
-        w_append_str(buf, &pos, cap, "--");
-        return;
-    }
-    w_fmt_speed(buf, &pos, cap, s_wctx->bench_last_rx_kibs);
-}
-
-static void ui_fmt_bench_tx(void *ctx, char *buf, uint32_t cap) {
-    (void)ctx;
-    uint32_t pos = 0u;
-    if (!s_wctx || s_wctx->bench_last_tx_kibs == 0u) {
-        w_append_str(buf, &pos, cap, "--");
-        return;
-    }
-    w_fmt_speed(buf, &pos, cap, s_wctx->bench_last_tx_kibs);
-}
-
-static void ui_fmt_bench_stats(void *ctx, char *buf, uint32_t cap) {
-    (void)ctx;
-    uint32_t pos = 0u;
-    if (!s_wctx || (s_wctx->bench_last_bytes == 0u && s_wctx->bench_ping_cnt == 0u)) {
-        w_append_str(buf, &pos, cap, "--");
-        return;
-    }
-    uint32_t mb10 = (s_wctx->bench_last_bytes >> 10) * 10u / 1024u;
-    w_append_u32(buf, &pos, cap, mb10 / 10u);
-    w_append_str(buf, &pos, cap, ".");
-    w_append_u32(buf, &pos, cap, mb10 % 10u);
-    w_append_str(buf, &pos, cap, " MB");
-    if (s_wctx->bench_ping_cnt > 0u) {
-        w_append_str(buf, &pos, cap, " / Ping:");
-        w_append_u32(buf, &pos, cap, s_wctx->bench_ping_cnt);
-    }
-}
-
 /* ========================= LIFECYCLE & POLL TICK ========================= */
 
 static S5WifiUiCtx *wifi_ensure_ctx(void) {
@@ -1575,42 +1492,11 @@ void s5_wifi_ui_register_ui(void) {
         if (s_wctx) wifi_sync_saved_ui_items();
     }
 
-    /* L2 Tab 3: Wi-Fi Speed Benchmark (port 2224) */
-    S5UiHandle l2_bench = s5_ui_add_l2_tab(l1_net, "CORE.net.bench_tab");
-    if (l2_bench >= 0) {
-        S5UiItemSpec it;
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 0x301u; it.kind = S5_UI_TOGGLE; it.flags = S5_UI_FLAG_HIGHLIGHT_ON;
-        it.label = "CORE.bench.en"; it.get_val = ui_get_bench_en; it.set_val = ui_set_bench_en;
-        (void)s5_ui_register_item(l2_bench, &it);
+    /* Note: Built-in Throughput Benchmark server (:2224) is retained in the backend
+     * and controlled via SSH (`bench on|off|status` / `wifi_bench.py --ssh-auto`),
+     * intentionally hidden from the user-facing camera menu. */
 
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 0x302u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
-        it.label = "CORE.bench.addr"; it.refresh_ms = 500u; it.format_val = ui_fmt_bench_addr;
-        (void)s5_ui_register_item(l2_bench, &it);
-
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 0x303u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
-        it.label = "CORE.bench.rx"; it.refresh_ms = 250u; it.format_val = ui_fmt_bench_rx;
-        (void)s5_ui_register_item(l2_bench, &it);
-
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 0x304u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
-        it.label = "CORE.bench.tx"; it.refresh_ms = 250u; it.format_val = ui_fmt_bench_tx;
-        (void)s5_ui_register_item(l2_bench, &it);
-
-        w_zero(&it, (uint32_t)sizeof(it));
-        it.plugin_fourcc = S5_WIFI_FOURCC;
-        it.item_id = 0x305u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
-        it.label = "CORE.bench.stats"; it.refresh_ms = 250u; it.format_val = ui_fmt_bench_stats;
-        (void)s5_ui_register_item(l2_bench, &it);
-    }
-
-    /* L2 Tab 4: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
+    /* L2 Tab 3: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
     s5_ssh_core_register_ui(l1_net);
 }
 
