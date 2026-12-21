@@ -553,23 +553,34 @@ def main() -> None:
             g.wmem(VA_HDMI_RAW_EN, b"\x01")
             assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "HDMI RAW 未自动退回 1.00x!"
             g.wmem(VA_HDMI_RAW_EN, b"\x00")
-            # 拍照档配置为 6K OG 时：平时拍照允许 3.00x；按红点录像键 (K_MOVIE) 后抢先置 3s 1.00x 安全窗（且不吞键）
+            # 拍照档配置为 6K OG 时：平时拍照允许 3.00x；退出菜单回到 LiveView 后按红点录像键 (K_MOVIE) 抢先置 3s 1.00x 安全窗（且不吞键）
             g.wmem(VA_VIDEO_MODE, b"\x00")
             g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0x00ED))
             assert run_single_bl_site(g, h, 0x06525B0A) == 3072, "拍照档平时不应被 >4K 视频配置误锁!"
+            press_key(g, h, K_DELETE)  # 关闭菜单进入 LiveView 作用域
+            inject_live_pkt(g, h, 0, 0)
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08A928B4, struct.pack("<I", 1))
+            g.wmem(0x08AA0F96, b"\x01")
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))
+            g.wmem(0x08AA1110, struct.pack("<I", 1))
+            g.wmem(0x08AA1120, struct.pack("<I", 0))
+            g.wmem(0x08AA0CA7, b"\x01")
             rv_mv = inject_live_pkt(g, h, b0_trig=K_MOVIE, b1_trig=0)
-            assert rv_mv == 1, f"红点录像键被误吞或失败: rv={rv_mv}"
+            assert rv_mv == 0, f"红点录像键被误吞 (期望 S5_KEY_PASS -> 原厂返回 0): rv={rv_mv}"
             assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "拍照档按红点起录 6K OG 未抢先归 1.00x!"
             # 推进 3100ms 后安全窗到期，自动恢复 3.00x
             cur_ms = struct.unpack("<I", g.rmem(ADDR_SYSTIM_MS, 4))[0]
             g.wmem(ADDR_SYSTIM_MS, struct.pack("<I", cur_ms + 3100))
             assert run_single_bl_site(g, h, 0x06525B0A) == 3072, ">4K 前置安全窗到期后未恢复!"
-            # 清理 >4K 模拟状态，保证后续测试在干净上下文运行
+            # 清理 >4K 模拟状态并重开菜单，保证后续 Test 8 在干净上下文运行
             g.wmem(VA_VIDEO_MODE, b"\x00")
             g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0))
             g.wmem(VA_VIDEO_MOV_QID, struct.pack("<H", 0))
             g.wmem(VA_HDMI_RAW_EN, b"\x00")
             inject_live_pkt(g, h, 0, 0)
+            vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+            press_key(g, h, 0)
             print("[PASS] Test 7 (Video Recording Hybrid Live Zoom + Crop Rec-Lock + >4K Guard): wide<->tele & 6K/5.9K/HDMI-RAW safe OK!")
 
             # Test 8: 960x640 OpenVG 单页 7 项双语菜单渲染（0 GPU 泄漏）+ HUD 第二行零重叠校验 (#144 Bug 3)
