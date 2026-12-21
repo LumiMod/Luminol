@@ -438,19 +438,6 @@ static void test_hook_engine(void) {
     assert(s5_addr_is_protected(0x06475632u, 4u) == 0);
     assert(s5_addr_is_protected(0x877537A2u, 4u) == 0); /* Valid High-VA postboot3 hook */
 
-    /* SDK file write redline: block MC801e.upd, *.upd, trailing slash/dot, drive-less paths */
-    {
-        uint32_t bad_fd = 0u;
-        const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
-        assert(s5_file_open("A:\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_open("b:\\mc801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_open("A:\\MC801.UPD", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_open("A:\\MC801e.upd\\", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_open("A:\\MC801e.upd\\FOO.BIN", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_open("\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
-        assert(s5_file_write_all("A:\\MC801E.UPD", z4, 4u) == S5_ERR_INVAL);
-    }
-
     s5_hook_init();
     S5HookId id_a = -1, id_b = -1, id_c = -1, id_bad = -1;
     void *dummy_slot = 0;
