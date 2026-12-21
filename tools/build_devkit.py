@@ -416,7 +416,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "hrexp", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
@@ -705,6 +705,7 @@ def main() -> None:
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
+            "# hrexp.s5p\n"
             "# lidareye.s5p\n"
             "# Video NR/sharpening (0%) is a built-in v_patch.s5p menu switch; restart to apply.\n"
         )
@@ -870,7 +871,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "hrexp", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])

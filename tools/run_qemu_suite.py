@@ -8,6 +8,7 @@ Suites:
     - vpatch   : tools/test_vpatch_qemu.py       (12 fused v_patch.s5p 6-guard/91MiB/rec-lock/SVPT tests)
     - lut17    : tools/test_lut17_qemu.py        (13 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
     - hdrgm    : tools/test_hdrgm_qemu.py        (3 ABI v3 ISO 21496-1 Gain Map HDR lifecycle + 2-pass tests)
+    - hrexp    : tools/test_hrexp_qemu.py        (high-resolution shutter and ISO policy, guards and lifecycle)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
     - timelapse: tools/test_timelapse_qemu.py    (native still exposure and release timing)
@@ -68,6 +69,7 @@ SUITE_META = (
     ("vpnroff","L2", " ~3s", "10 merged v_patch+nroff boot-time, anchor/model fail-closed, rec-lock, LV/panel hot-reload, POWER_OFF & replay tests"),
     ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
     ("hdrgm",  "L2", " ~4s", "3 ABI v3 ISO 21496-1 Gain Map HDR (hdrgm.s5p) boot + V-Log 2-pass + unload/poweroff tests"),
+    ("hrexp",  "L2", " ~5s", "High-resolution shutter and ISO bounds, LCD mirror, rejection and teardown"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("timelapse", "L2", " ~4s", "Time Lapse Shot menu, native release and recording AE"),
@@ -90,7 +92,7 @@ ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
     "l2": (
-        "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "hrexp", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab",
     ),
@@ -161,6 +163,7 @@ def _save_failure_bundle(
             "S5_DK.BIN": _sha256_if_exists(Path(args.mod_bin)),
             "lut17.s5p": _sha256_if_exists(mods_dir / "lut17.s5p"),
             "hdrgm.s5p": _sha256_if_exists(mods_dir / "hdrgm.s5p"),
+            "hrexp.s5p": _sha256_if_exists(mods_dir / "hrexp.s5p"),
             "v_patch.s5p": _sha256_if_exists(mods_dir / "v_patch.s5p"),
             "sfx.s5p": _sha256_if_exists(mods_dir / "sfx.s5p"),
             "wfm.s5p": _sha256_if_exists(mods_dir / "wfm.s5p"),
@@ -196,6 +199,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_lut17_qemu.py"), *common]
     if suite == "hdrgm":
         return [sys.executable, str(TOOLS_DIR / "test_hdrgm_qemu.py"), *common]
+    if suite == "hrexp":
+        return [sys.executable, str(TOOLS_DIR / "test_hrexp_qemu.py"), *common]
     if suite == "sfx":
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "flash":
