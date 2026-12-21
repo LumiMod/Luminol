@@ -416,7 +416,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "flare", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
@@ -535,6 +535,15 @@ def main() -> None:
         "-lm", "-o", str(hdrgm_exe),
     ], check=True)
     subprocess.run([str(hdrgm_exe)], check=True)
+    flare_exe = build_dir / _exe("test_flare")
+    subprocess.run([
+        "gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        *host_includes,
+        "-I", str(DEVKIT_ROOT / "plugins"),
+        str(DEVKIT_ROOT / "tests" / "test_flare.c"),
+        "-lm", "-o", str(flare_exe),
+    ], check=True)
+    subprocess.run([str(flare_exe)], check=True)
     plgmgr_srcs = [
         *host_test_srcs[:-1],
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c"),
@@ -592,6 +601,16 @@ def main() -> None:
             "-lm", "-o", str(hdrgm_san_exe),
         ], check=True)
         subprocess.run([str(hdrgm_san_exe)], check=True)
+        flare_san_exe = build_dir / _exe("test_flare_san")
+        subprocess.run([
+            "gcc", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            *host_includes,
+            "-I", str(DEVKIT_ROOT / "plugins"),
+            str(DEVKIT_ROOT / "tests" / "test_flare.c"),
+            "-lm", "-o", str(flare_san_exe),
+        ], check=True)
+        subprocess.run([str(flare_san_exe)], check=True)
         timelapse_san_exe = build_dir / _exe("test_timelapse_ae_san")
         subprocess.run([
             "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
@@ -699,6 +718,7 @@ def main() -> None:
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
+            "# flare.s5p  # Optical Lens Flare (Anamorphic / Starburst / Decima Ghosts / 2D-FFT Bloom)\n"
             "# sd_fix.s5p\n"
             "# netssh.s5p  # Wi-Fi Wire v2.0 remote debug (cleartext AP/LAN)\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
@@ -869,11 +889,7 @@ def main() -> None:
 
     extra_suites: list[str] = []
     if args.all_tests:
-        extra_suites.extend([
-            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-            "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
-        ])
+        extra_suites.extend([*plugin_test_suites, "pvc03v", "deploy"])
     else:
         if args.with_plugin_tests:
             extra_suites.extend(plugin_test_suites)
