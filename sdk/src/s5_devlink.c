@@ -737,13 +737,22 @@ void s5_devlink_poll_heal(void) {
         return;
     }
     /* Trigger when exact stock `bl 0x07F81578` (0xF89BF018) is present, or when a
-     * plugin has already chained a Thumb-2 BL at S5_VA_PTP_MSG_CALLSITE.
+     * live current-boot plugin already owns a site at S5_VA_PTP_MSG_CALLSITE.
+     * If retained DRAM holds a stale orphaned Luminol BL from a prior boot (e.g.
+     * after firmware update / hw_reboot without battery pull), heal it back to
+     * exact stock `bl 0x07F81578` first so s_next_ptp_msg never chains to dead code!
      * Use two aligned uint16_t reads (0x07F6943E is 4n+2 halfword-aligned). */
     s5_dcache_clean_inv(S5_VA_PTP_MSG_CALLSITE, 4u);
     const volatile uint16_t *pw = (const volatile uint16_t *)(uintptr_t)S5_VA_PTP_MSG_CALLSITE;
     uint32_t w = (uint32_t)pw[0] | ((uint32_t)pw[1] << 16);
+    if (s_hk_ptp == S5_HOOK_INVALID_ID && w != S5_PTP_MSG_CALLSITE_STOCK) {
+        if (s5_hook_heal_stale_bl(S5_VA_PTP_MSG_CALLSITE, S5_PTP_MSG_CALLSITE_STOCK) > 0) {
+            S5_LOG("[devlink] healed stale ptp bl\n");
+            w = S5_PTP_MSG_CALLSITE_STOCK;
+        }
+    }
     if (w == S5_PTP_MSG_CALLSITE_STOCK ||
-        (s_hk_ptp == S5_HOOK_INVALID_ID && (w & 0xD000F800u) == 0xD000F000u)) {
+        (s_hk_ptp == S5_HOOK_INVALID_ID && s5_hook_has_site(S5_VA_PTP_MSG_CALLSITE))) {
         int was_hooked = (s_hk_ptp != S5_HOOK_INVALID_ID);
         if (was_hooked) {
             if (s5_hook_remove(s_hk_ptp) != S5_HOOK_OK) {

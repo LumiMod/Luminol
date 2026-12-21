@@ -71,7 +71,7 @@ flowchart LR
   - 入站连接（CPU3 Linux `accept` 分配）：固定使用 `0..7`（`S5_NET_INBOUND_MAX = 8`）。
   - 出站连接（CPU0 RTOS `s5_net_tcp_connect` 分配）：固定使用 `8..11`（`S5_NET_OUTBOUND_BASE = 8`，`S5_NET_MAX_CONNS = 12`）。
 
-#### 2. CPU3 Linux 零 glibc 桥接守护进程与内核辅助：[linux/arm_nolibc.h](../../linux/arm_nolibc.h)、[linux/s5netd.c](../../linux/s5netd.c)、[linux/s5netd_bt.h](../../linux/s5netd_bt.h)、[linux/s5netd_wifi.h](../../linux/s5netd_wifi.h)、[linux/s5_sae.c](../../linux/s5_sae.c)、[linux/S99-s5netd](../../linux/S99-s5netd)
+#### 2. CPU3 Linux 零 glibc 桥接守护进程与内核辅助：[linux/arm_nolibc.h](../../linux/arm_nolibc.h)、[linux/s5ldr.c](../../linux/s5ldr.c)、[linux/s5netd.c](../../linux/s5netd.c)、[linux/s5netd_bt.h](../../linux/s5netd_bt.h)、[linux/s5netd_wifi.h](../../linux/s5netd_wifi.h)、[linux/s5_sae.c](../../linux/s5_sae.c)、[linux/S99-s5ldr](../../linux/S99-s5ldr)
 - **零 glibc 静态编译**：直接使用工作区 `arm-none-eabi-gcc -mcpu=cortex-a7 -marm -mfloat-abi=soft -nostdlib -static`，通过 `svc #0` 内联封装 Linux 3.18 ARM EABI 系统调用（所有 FD 均启用 `O_CLOEXEC`/`SOCK_CLOEXEC`/`FD_CLOEXEC`，`bt_run_helper()` 子进程 `execve` 前显式关闭 FD `3..63`，防止 `/dev/mem`、`/dev/stpbt`、`/proc/s5_dma`、`/dev/icc2` 句柄泄漏给 `hostapd`/`dhcpd`），产出约 **28 KiB** 静态 ELF（`e_flags=0x05000200`，与原厂 `nwa`/`bash` 完全一致，0 VFP/NEON 指令、0 Thumb 指令）。启动时向 `0x87A00FFC` 写入魔数 `S5_NET_BOOT_MARKER = 0x544E584C ("LXNT")` 供 RTOS 自动探测底包能力。
 - **状态机生命周期**：
   - **休眠态（默认）**：`ioctl(icc_fd, 0x5C01, -1)` 设置阻塞读 → 阻塞在 `read(/dev/icc2, &db, 16)`；不打开 `/dev/mem`，不创建任何 socket，不加载 `s5_sae.ko`。

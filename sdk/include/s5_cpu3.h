@@ -30,6 +30,7 @@
 void    s5_cpu3_init(volatile S5BootstrapEnv *env);
 void    s5_cpu3_shutdown(void);
 void    s5_cpu3_shutdown_poweroff(void);
+void    s5_cpu3_clear_marker(void);
 
 int     s5_cpu3_is_loader_present(void);
 int32_t s5_cpu3_get_status(void);

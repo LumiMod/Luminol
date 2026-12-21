@@ -301,6 +301,8 @@ typedef struct {
     /* Net v2 CPU3 Linux instant shell exec */
     int           (*net_c3_exec)(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
     void          (*net_c3_exec_abort)(uint32_t seq);
+    /* Hook v2 stale retained-DRAM BL self-heal */
+    int           (*hook_heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
 } S5CoreApi;
 
 /* ============================================================================
@@ -444,7 +446,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     const S5NetSvc   *net   = (const S5NetSvc *)ctx->query_service(S5_SVC_NET, 1u);
     const S5BtSvc    *bt    = (const S5BtSvc *)ctx->query_service(S5_SVC_BT, 1u);
     if (!sys || sys->struct_size < (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(sys->hw_cold_reboot)) ||
-        !hk  || hk->struct_size  < (uint32_t)sizeof(S5HookSvc))
+        !hk  || hk->struct_size  < (uint32_t)(offsetof(S5HookSvc, hook_active_count) + sizeof(hk->hook_active_count)))
         return -2;
 
     out->dcache_clean = sys->dcache_clean; out->dcache_clean_inv = sys->dcache_clean_inv;
@@ -464,6 +466,8 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
 
     out->hook_bl = hk->hook_bl; out->hook_inline = hk->hook_inline;
     out->hook_remove = hk->hook_remove; out->hook_active_count = hk->hook_active_count;
+    if (hk->struct_size >= (uint32_t)(offsetof(S5HookSvc, heal_stale_bl) + sizeof(hk->heal_stale_bl)))
+        out->hook_heal_stale_bl = hk->heal_stale_bl;
 
     if (sched && sched->struct_size >= (uint32_t)sizeof(S5SchedSvc)) {
         out->sched_add_timer = sched->add_timer; out->sched_del_timer = sched->del_timer;

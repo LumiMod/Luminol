@@ -285,7 +285,9 @@ int s5_cpu3_read_entry_dram(const char *name, uint16_t expected_type,
     uint32_t data_size = entries[match_idx].data_size;
     uint32_t data_crc  = entries[match_idx].crc32;
 
-    void *buf = s5_heap_alloc_for_owner(data_size, 32u, -1);
+    /* 64 B alignment hits s5_file_stream_read()'s direct-DMA fast path and avoids
+     * sharing a Cortex-A7 64 B cache line with adjacent heap metadata. */
+    void *buf = s5_heap_alloc_for_owner(data_size, 64u, -1);
     if (!buf) {
         if (!is_mem) s5_file_stream_close(fd);
         return S5_CPU3_ERR_IO_OOM;
@@ -379,6 +381,19 @@ void s5_cpu3_release_stage2_buf(void) {
 
 int s5_cpu3_has_stage2_buf(void) {
     return (s_cpu3.stage2_buf != 0) ? 1 : 0;
+}
+
+void s5_cpu3_clear_marker(void) {
+#ifdef S5_HOST_TEST
+    if (s_host_state2) {
+        s_host_state2[1] = 0u;
+        s_host_state2[0] = (uint32_t)S5_C3_ST_IDLE;
+    }
+#else
+    *(volatile uint32_t *)(uintptr_t)S5_C3_MARKER_PHYS = 0u;
+    *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS  = S5_C3_ST_IDLE;
+    cpu3_dmb();
+#endif
 }
 
 int s5_cpu3_was_autostart_launched(void) {

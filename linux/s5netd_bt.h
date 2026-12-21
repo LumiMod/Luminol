@@ -70,7 +70,7 @@ static int bt_run_helper(const char *path, char *const argv[], int allow_abort) 
                 return -1;
             if ((sys_mono_ms() - t0) >= timeout_ms || (allow_abort && s5netd_should_stop())) {
                 (void)sys_kill(pid, SIGKILL);
-                (void)sys_wait4(pid, &st, 0, 0);
+                while (sys_wait4(pid, &st, 0, 0) == -EINTR) {}
                 return -1;
             }
             s5netd_bump_teardown_ticks();

@@ -141,6 +141,7 @@ typedef int   (*fn_try_module_get_t)(void *mod);
 typedef void  (*fn_module_put_t)(void *mod);
 typedef void *(*fn_wlanGetGlueInfo_t)(void);
 typedef void  (*fn_nicQmUpdateWmmParms_t)(void *prAdapter, u8 ucBssIndex);
+typedef void  (*fn_void_t)(void);
 
 /* Resolved function pointers */
 static fn_wiphy_register_t              p_wiphy_register;
@@ -225,6 +226,24 @@ static u8                               g_proc_edca_created;
 static fn_find_module_t                 p_find_module;
 static fn_try_module_get_t              p_try_module_get;
 static fn_module_put_t                  p_module_put;
+static fn_void_t                        p_rtnl_lock;
+static fn_void_t                        p_rtnl_unlock;
+
+/* Saved STA 5 GHz state for clean restoration on rmmod / rollback */
+static int                              g_sta_5g_patched;
+static fn_wlanGetGlueInfo_t             g_sta_get_glue;
+static void                            *g_sta_prGlueInfo;
+static u8                              *g_sta_band5_sym;
+static u32                              g_sta_vht_supported_orig;
+static u32                              g_sta_vht_cap_orig;
+static u8                               g_sta_vht_mcs_orig[8];
+static u32                              g_sta_n_ch_orig;
+static u32                              g_sta_ch_flags_orig[64];
+static u32                              g_sta_ch_orig_flags_orig[64];
+static int                              g_sta_adapter_saved;
+static u8                               g_sta_en5g_orig;
+static u16                              g_sta_cc_orig;
+static u32                              g_sta_rtype_orig;
 static void                            *g_wlan_mod;
 static u8                               g_proc_dma_created;
 static u8                               g_proc_sdio_hs_created;
@@ -476,6 +495,63 @@ static void revert_all_patches(void)
     __asm__ __volatile__("dmb ish" ::: "memory");
     g_ap_ie_seq++;
     s5_sta_mfp_clear_all();
+    if (g_sta_5g_patched) {
+        if (p_rtnl_lock) p_rtnl_lock();
+        if (g_sta_band5_sym) {
+            u8 *chans = *(u8 **)(g_sta_band5_sym + 0x00u);
+            u32 n_ch  = *(u32 *)(g_sta_band5_sym + 0x0cu);
+            u32 i_ch;
+            /* struct ieee80211_supported_band (Linux 3.18 ARMv7, sizeof == 0x3c):
+             * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
+            *(u32 *)(g_sta_band5_sym + 0x2cu) = g_sta_vht_supported_orig;
+            *(u32 *)(g_sta_band5_sym + 0x30u) = g_sta_vht_cap_orig;
+            for (i_ch = 0u; i_ch < 8u; ++i_ch)
+                *(g_sta_band5_sym + 0x34u + i_ch) = g_sta_vht_mcs_orig[i_ch];
+            if (chans && n_ch == g_sta_n_ch_orig && n_ch <= 64u) {
+                for (i_ch = 0u; i_ch < n_ch; ++i_ch) {
+                    u8 *ch = chans + i_ch * 0x34u;
+                    *(u32 *)(ch + 0x08u) = g_sta_ch_flags_orig[i_ch];
+                    *(u32 *)(ch + 0x1cu) = g_sta_ch_orig_flags_orig[i_ch];
+                }
+            }
+        }
+        if (g_sta_adapter_saved && g_sta_prGlueInfo &&
+            g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo) {
+            void *prAdapter = *(void **)((u8 *)g_sta_prGlueInfo + 0x6e4u);
+            if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
+                *((u8 *)prAdapter + 0x31cf7u)             = g_sta_en5g_orig;
+                *(u16 *)((u8 *)prAdapter + 0x117a8u)      = g_sta_cc_orig;
+                *(u32 *)((u8 *)g_sta_prGlueInfo + 0x428u) = g_sta_rtype_orig;
+            }
+        }
+        if (g_perf_applied && g_perf_adapter) {
+            void *cur_glue = g_sta_get_glue ? g_sta_get_glue() : NULL;
+            u8 *cur_ad = cur_glue ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
+            if (cur_ad == g_perf_adapter) {
+                *(u32 *)(g_perf_adapter + 0x318b0u) = g_perf_orig_rx2os;
+                *(u8  *)(g_perf_adapter + 0x316c4u) = g_perf_orig_rxvhtba;
+            }
+            g_perf_applied = 0u;
+            g_perf_adapter = NULL;
+        }
+        if (g_perf_tc1_applied && g_perf_tc1_adapter) {
+            void *cur_glue = g_sta_get_glue ? g_sta_get_glue() : NULL;
+            u8 *cur_ad = cur_glue ? *(u8 **)((u8 *)cur_glue + 0x6e4u) : NULL;
+            if (cur_ad == g_perf_tc1_adapter) {
+                *(u32 *)(g_perf_tc1_adapter + 0x31c18u) = g_perf_orig_tc1_minrsv;
+                if (g_perf_orig_qlen_upd)
+                    *(u32 *)(g_perf_tc1_adapter + 0x31c48u) = g_perf_orig_qlen_upd;
+            }
+            g_perf_tc1_applied = 0u;
+            g_perf_tc1_adapter = NULL;
+        }
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        g_sta_5g_patched    = 0;
+        g_sta_adapter_saved = 0;
+        g_sta_prGlueInfo    = NULL;
+        g_sta_band5_sym     = NULL;
+        g_sta_get_glue      = NULL;
+    }
     if (g_live_wiphy_feat_ptr && g_live_bss_sym && g_live_wiphy) {
         /* Guard against UAF if ap0/wiphy was already destroyed before rmmod s5_sae */
         void *prP2pInfo = *(void **)(g_live_bss_sym + 4u);
@@ -509,21 +585,8 @@ static void revert_all_patches(void)
         p_remove_proc_entry("s5_edca", NULL);
         g_proc_edca_created = 0u;
     }
-    if (g_edca_enabled) {
+    if (g_edca_enabled || g_edca_saved) {
         (void)s5_edca_apply(0, 0u, 0u, 0u, 0u);
-    }
-    if (g_perf_applied && g_perf_adapter) {
-        *(u32 *)(g_perf_adapter + 0x318b0u) = g_perf_orig_rx2os;
-        *(u8  *)(g_perf_adapter + 0x316c4u) = g_perf_orig_rxvhtba;
-        g_perf_applied = 0u;
-        g_perf_adapter = NULL;
-    }
-    if (g_perf_tc1_applied && g_perf_tc1_adapter) {
-        *(u32 *)(g_perf_tc1_adapter + 0x31c18u) = g_perf_orig_tc1_minrsv;
-        if (g_perf_orig_qlen_upd)
-            *(u32 *)(g_perf_tc1_adapter + 0x31c48u) = g_perf_orig_qlen_upd;
-        g_perf_tc1_applied = 0u;
-        g_perf_tc1_adapter = NULL;
     }
     g_rx_batch_more = 0u;
     if (g_proc_dma_created && p_remove_proc_entry) {
@@ -630,11 +693,17 @@ static int s5_del_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
 
 static int s5_set_default_mgmt_key(void *wiphy, void *netdev, u8 key_index)
 {
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return 0;
+    }
     (void)wiphy;
     (void)netdev;
     printk(KERN_INFO "[s5_sae] set_default_mgmt_key idx=%u\n", (u32)key_index);
     __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
     return 0;
 }
 
@@ -747,25 +816,45 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
     u32 n_ch, i, unlocked = 0u;
     u32 ch36_before = 0xffffffffu, ch48_before = 0xffffffffu, ch149_before = 0xffffffffu;
     if (!get_glue) return;
+    if (p_rtnl_lock) p_rtnl_lock();
     prGlueInfo = get_glue();
-    if (!prGlueInfo) return;
+    if (!prGlueInfo) {
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        return;
+    }
 
     /* Verified in wlan_gen3.ko mtk_cfg80211_scan: prGlueInfo == wiphy_priv(wiphy) == wiphy + 0x1e0 */
     sta_wiphy = (u8 *)prGlueInfo - 0x1e0u;
     band5 = *(u8 **)(sta_wiphy + 0xa4u); /* wiphy->bands[IEEE80211_BAND_5GHZ] */
     if (!band5 || *(u32 *)(band5 + 0x08u) != 1u) {
         printk(KERN_ERR "[s5_sae] sta 5GHz skip: wiphy=%p band5=%p\n", sta_wiphy, band5);
+        if (p_rtnl_unlock) p_rtnl_unlock();
         return;
     }
+
+    /* Snapshot original VHT & channel flags for clean rmmod restoration:
+     * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
+    g_sta_get_glue           = get_glue;
+    g_sta_prGlueInfo         = prGlueInfo;
+    g_sta_band5_sym          = band5;
+    g_sta_vht_supported_orig = *(u32 *)(band5 + 0x2cu);
+    g_sta_vht_cap_orig       = *(u32 *)(band5 + 0x30u);
+    for (i = 0u; i < 8u; ++i)
+        g_sta_vht_mcs_orig[i] = *(band5 + 0x34u + i);
+    g_sta_n_ch_orig          = 0u;
+    g_sta_adapter_saved      = 0;
 
     s5_patch_wiphy_5g_vht(sta_wiphy);
 
     chans = *(u8 **)(band5 + 0x00u);
     n_ch  = *(u32 *)(band5 + 0x0cu);
     if (chans && n_ch > 0u && n_ch <= 64u) {
+        g_sta_n_ch_orig = n_ch;
         for (i = 0u; i < n_ch; ++i) {
             u8 *ch = chans + i * 0x34u;
             u16 freq = *(u16 *)(ch + 0x04u);
+            g_sta_ch_flags_orig[i]      = *(u32 *)(ch + 0x08u);
+            g_sta_ch_orig_flags_orig[i] = *(u32 *)(ch + 0x1cu);
             if (freq == 5180u) ch36_before  = *(u32 *)(ch + 0x08u);
             if (freq == 5240u) ch48_before  = *(u32 *)(ch + 0x08u);
             if (freq == 5745u) ch149_before = *(u32 *)(ch + 0x08u);
@@ -785,13 +874,17 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
     }
 
     prAdapter = *(void **)((u8 *)prGlueInfo + 0x6e4u);
-    if (prAdapter) {
+    if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
         u8  *p_en5g  = (u8 *)prAdapter + 0x31cf7u;
         u16 *p_cc    = (u16 *)((u8 *)prAdapter + 0x117a8u);
         u32 *p_dom   = (u32 *)((u8 *)prAdapter + 0x319d8u);
         u32 *p_rtype = (u32 *)((u8 *)prGlueInfo + 0x428u);
         u8   old_en5g = *p_en5g;
         u16  old_cc   = *p_cc;
+        g_sta_en5g_orig     = old_en5g;
+        g_sta_cc_orig       = old_cc;
+        g_sta_rtype_orig    = *p_rtype;
+        g_sta_adapter_saved = 1;
         *p_en5g = 1u; /* fgEnable5GBand = TRUE */
         if (*p_cc != 0x5553u || *p_rtype != 0u) {
             *p_cc    = 0x5553u; /* "US": UNII-1/2/2e/3 */
@@ -843,6 +936,8 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue)
         printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p band5=%p n=%u ch=%u (adapter=NULL)\n",
                sta_wiphy, band5, n_ch, unlocked);
     }
+    g_sta_5g_patched = 1;
+    if (p_rtnl_unlock) p_rtnl_unlock();
 }
 
 static int s5_wiphy_register_hook(void *wiphy)
@@ -1405,7 +1500,11 @@ static s32 s5_proc_dma_write(void *file, const void *ubuf, u32 count, void *ppos
             __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
         __asm__ __volatile__("dsb sy" ::: "memory");
     } else {
-        /* Copy user->RTOS DRAM then clean+invalidate (DCCIMVAC) to PoC for CPU0 visibility */
+        /* Pre-invalidate (DCCIMVAC) before writing so partial 64B lines never merge with
+         * stale CPU3 L1/L2 lines, then clean+invalidate to PoC for CPU0 visibility. */
+        for (a = ((u32)(ulong)kbuf) & ~63u; a < end_k; a += 64u)
+            __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
+        __asm__ __volatile__("dsb sy" ::: "memory");
         rem = p_copy_from_user(kbuf, (const void *)(ulong)uva, (ulong)len);
         for (a = ((u32)(ulong)kbuf) & ~63u; a < end_k; a += 64u)
             __asm__ __volatile__("mcr p15, 0, %0, c7, c14, 1" :: "r"(a) : "memory");
@@ -1972,20 +2071,38 @@ static int s5_edca_apply(int enable, u16 cwmin, u16 cwmax, u16 txop, u16 aifsn)
     u8 *ad, *bss, *vi;
     u8 bss_idx;
     u32 k;
-    if (!p_wlanGetGlueInfo || !p_nicQmUpdateWmmParms) return -19;
+    if (!enable) {
+        g_edca_enabled = 0u;
+    }
+    if (!p_wlanGetGlueInfo || !p_nicQmUpdateWmmParms) {
+        if (!enable) g_edca_saved = 0u;
+        return -19;
+    }
     glue = p_wlanGetGlueInfo();
-    if (!glue) return -19;
+    if (!glue || (*(volatile u32 *)((u8 *)glue + 0xd8u) & 1u) != 0u) { /* GLUE_FLAG_HALT */
+        if (!enable) g_edca_saved = 0u;
+        return -19;
+    }
     ad = *(u8 **)((u8 *)glue + 0x6e4u);
-    if (!ad) return -19;
+    if (!ad) {
+        if (!enable) g_edca_saved = 0u;
+        return -19;
+    }
     bss = *(u8 **)(ad + 0x24u); /* prAdapter->prAisBssInfo */
-    if (!bss || bss[0x19u] == 0u) return -19; /* !fgIsNetActive */
+    if (!bss || bss[0x19u] == 0u) { /* !fgIsNetActive */
+        if (!enable) g_edca_saved = 0u;
+        return -19;
+    }
     bss_idx = bss[0x1au];
-    if (bss_idx >= 4u) return -22;
+    if (bss_idx >= 4u) {
+        if (!enable) g_edca_saved = 0u;
+        return -22;
+    }
     vi = bss + 0xbeu; /* arACQueParms[WMM_AC_VI=2] = +0xaa + 20 */
     if (!enable) {
         if (g_edca_saved) {
             for (k = 0u; k < 10u; ++k) vi[k] = g_edca_orig_vi[k];
-            g_edca_enabled = 0u;
+            g_edca_saved = 0u;
             p_nicQmUpdateWmmParms(ad, bss_idx);
             printk(KERN_INFO "[s5_sae] edca=0 restored AP AC_VI (cw=%u/%u txop=%u aifsn=%u)\n",
                    (u32)*(u16 *)(vi + 0u), (u32)*(u16 *)(vi + 2u),
@@ -2034,7 +2151,7 @@ static s32 s5_proc_edca_write(void *file, const void *ubuf, u32 count, void *ppo
         }
     }
     if (nv == 0u || vals[0] > 1u || vals[1] > 15u || vals[2] > 1023u ||
-        vals[3] > 255u || vals[4] < 1u || vals[4] > 15u)
+        vals[1] > vals[2] || vals[3] > 255u || vals[4] < 1u || vals[4] > 15u)
         return -22;
     rc = s5_edca_apply((int)vals[0], (u16)vals[1], (u16)vals[2], (u16)vals[3], (u16)vals[4]);
     return (rc == 0) ? (s32)count : (s32)rc;
@@ -2200,6 +2317,8 @@ int init_module(void)
     p_find_module               = (fn_find_module_t)kallsyms_lookup_name("find_module");
     p_try_module_get            = (fn_try_module_get_t)kallsyms_lookup_name("try_module_get");
     p_module_put                = (fn_module_put_t)kallsyms_lookup_name("module_put");
+    p_rtnl_lock                 = (fn_void_t)kallsyms_lookup_name("rtnl_lock");
+    p_rtnl_unlock               = (fn_void_t)kallsyms_lookup_name("rtnl_unlock");
 
     /* Pin wlan_gen3 module refcount so stock netdevstop cannot unload wlan_gen3 out from
      * under s5_sae.ko (prevents vmalloc unmapped write panic on subsequent rmmod s5_sae).
@@ -2380,10 +2499,9 @@ int init_module(void)
         }
     }
 
-    /* Also live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy */
+    /* Resolve wlanGetGlueInfo / nicQmUpdateWmmParms before applying remaining patches */
     p_wlanGetGlueInfo     = (fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo");
     p_nicQmUpdateWmmParms = (fn_nicQmUpdateWmmParms_t)kallsyms_lookup_name("nicQmUpdateWmmParms");
-    s5_unlock_sta_wiphy_5g(p_wlanGetGlueInfo);
 
     /* 5..11. Remaining pre-validated code patches */
     if (apply_patch(PATCH_AUTH_RX,     (u32 *)(fn_auth_rx + 0xc4u),     0xe1d521bau, 0xffffffffu, insn_auth) < 0 ||
@@ -2524,6 +2642,9 @@ int init_module(void)
         if (p_proc_create_data("s5_edca", 0200u, NULL, g_edca_fops, NULL))
             g_proc_edca_created = 1u;
     }
+
+    /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy AFTER all code patches succeed */
+    s5_unlock_sta_wiphy_5g(p_wlanGetGlueInfo);
 
     printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u sdio_hs=%u(off)\n",
            (u32)g_proc_dma_created, (u32)g_proc_sdio_hs_created);

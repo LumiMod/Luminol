@@ -245,8 +245,11 @@ static void ldr_try_bootstrap_locked(volatile S5BootstrapEnv *env) {
 
 static void ldr_try_bootstrap(void) {
     volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
-    if (env->magic == S5_DK_ENV_MAGIC && (env->loaded || env->safe_mode))
-        return;
+    if (env->magic == S5_DK_ENV_MAGIC) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        if (env->loaded || env->safe_mode)
+            return;
+    }
 
     volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
     if (__sync_lock_test_and_set(lock, 1u) != 0u)
@@ -263,9 +266,12 @@ __attribute__((section(".text.ldr_ui_heartbeat_boot")))
 void ldr_ui_heartbeat_boot(void) {
     volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     uint32_t env_ready = (env->magic == S5_DK_ENV_MAGIC);
-    if (env_ready && (env->loaded || env->safe_mode)) {
-        s5_fw_ui_heartbeat();
-        return;
+    if (env_ready) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        if (env->loaded || env->safe_mode) {
+            s5_fw_ui_heartbeat();
+            return;
+        }
     }
 
     uint32_t da = *(const volatile uint32_t *)(uintptr_t)VA_STOCK_MOUNT_DRV_A;

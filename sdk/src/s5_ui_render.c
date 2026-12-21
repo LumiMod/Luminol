@@ -1473,9 +1473,25 @@ static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t su
 
     int32_t ow = (vp_w >= 912) ? 880 : (vp_w - 32);
     int32_t oh = (vp_h >= 580) ? 556 : (vp_h - 32);
+    if (ow < 240) ow = vp_w;
+    if (oh < 200) oh = vp_h;
     int32_t ox = (vp_w - ow) / 2;
     int32_t oy = (vp_h - oh) / 2;
-    int32_t hdr_h = 58;
+
+    /* Scale vertical layout proportionally on smaller surfaces (e.g. 640x480 EVF)
+     * so Row 4 action buttons never overflow below oy + oh. */
+    int32_t hdr_h  = (oh >= 520) ? 58 : (oh * 58 / 556);
+    int32_t box_h  = (oh >= 520) ? 54 : (oh * 54 / 556);
+    int32_t gap_x  = 6;
+    int32_t gap_y  = (oh >= 520) ? 6 : 4;
+    int32_t pad_y  = (oh >= 520) ? 14 : 8;
+    int32_t act_h  = (oh >= 520) ? 56 : (oh * 56 / 556);
+    int32_t cell_h = 62;
+    int32_t avail_grid = oh - (hdr_h + pad_y + box_h + pad_y + 4 * gap_y + act_h + 16);
+    if (avail_grid < 4 * cell_h) {
+        cell_h = avail_grid / 4;
+        if (cell_h < 20) cell_h = 20;
+    }
 
     ui_fill_solid_rect(surf_h, ox, oy, ow, oh, C_SURF);
     ui_fill_solid_rect(surf_h, ox, oy, ow, hdr_h, C_SURF_RAISED);
@@ -1493,28 +1509,34 @@ static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t su
     /* Input text box */
     int32_t pad_x = 18;
     int32_t box_x = ox + pad_x;
-    int32_t box_y = oy + hdr_h + 14;
+    int32_t box_y = oy + hdr_h + pad_y;
     int32_t box_w = ow - pad_x * 2;
-    int32_t box_h = 54;
     ui_fill_solid_rect(surf_h, box_x, box_y, box_w, box_h, C_LINE);
     ui_fill_solid_rect(surf_h, box_x + 1, box_y + 1, box_w - 2, box_h - 2, C_BLACK);
 
-    /* Show rightmost slice that fits inside text box + Amber caret */
-    const char *vis = osk->text;
+    /* Show rightmost slice that fits inside text box in O(N) right-to-left scan + Amber caret */
     int32_t max_txt_w = box_w - 36;
-    while (*vis && ui_measure_text(0u, vis) > max_txt_w) vis++;
-    int32_t txt_w = ui_measure_text(0u, vis);
+    uint32_t tlen = 0u;
+    while (osk->text[tlen] && tlen < S5_UI_OSK_TEXT_MAX - 1u) tlen++;
+    uint32_t start_idx = tlen;
+    int32_t acc_w = 0;
+    while (start_idx > 0u) {
+        char one[2] = { osk->text[start_idx - 1u], '\0' };
+        int32_t gw = ui_measure_text(0u, one);
+        if (acc_w + gw > max_txt_w) break;
+        acc_w += gw;
+        start_idx--;
+    }
+    const char *vis = osk->text + start_idx;
+    int32_t txt_w = acc_w;
     int32_t txt_ty = ui_text_vcenter(box_y, box_h, 0u);
     if (*vis)
         ui_draw_fdl_str(surf_h, S5_UI_COL_WHITE, 0u, box_x + 14, txt_ty, vis);
-    ui_fill_solid_rect(surf_h, box_x + 16 + txt_w, box_y + 11, 3, box_h - 22, C_HIGHLIGHT);
+    ui_fill_solid_rect(surf_h, box_x + 16 + txt_w, box_y + 8, 3, (box_h > 16) ? (box_h - 16) : 4, C_HIGHLIGHT);
 
     /* 4 x 10 Character Key Grid */
-    int32_t gap_x  = 6;
-    int32_t gap_y  = 6;
-    int32_t grid_y = box_y + box_h + 14;
+    int32_t grid_y = box_y + box_h + pad_y;
     int32_t cell_w = (box_w - 9 * gap_x) / 10;
-    int32_t cell_h = 62;
 
     for (uint8_t r = 0u; r < 4u; ++r) {
         const char *rstr = s5_ui_osk_row_chars(osk->page, r);
@@ -1538,8 +1560,7 @@ static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t su
         "CORE.osk.mode", "CORE.osk.space", "CORE.osk.del", "CORE.cancel", "CORE.ok"
     };
     uint8_t lang = s5_ui_get_lang();
-    int32_t act_y = grid_y + 4 * (cell_h + gap_y) + 6;
-    int32_t act_h = 56;
+    int32_t act_y = grid_y + 4 * (cell_h + gap_y) + 4;
     int32_t act_w = (box_w - 4 * gap_x) / 5;
     for (uint8_t b = 0u; b < 5u; ++b) {
         int32_t bx = box_x + (int32_t)b * (act_w + gap_x);
@@ -2055,6 +2076,10 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         return;
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
     int has_osk   = s5_ui_snapshot_osk(&s_render_osk_snap);
+    if (!has_osk && s_render_osk_snap.text[0] != '\0') {
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
+    }
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         return;

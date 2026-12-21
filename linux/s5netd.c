@@ -89,11 +89,14 @@ typedef struct {
     uint32_t          phys_done_tok[2];
     int32_t           phys_done_rc[2];
     uint8_t           rx_phys_active;
-    uint8_t           rx_phys_pad[3];
+    uint8_t           rx_phys_done_pending;
+    uint8_t           rx_phys_pad[2];
     uint32_t          rx_phys_pa;
     uint32_t          rx_phys_len;
     uint32_t          rx_phys_off;
     uint32_t          rx_phys_tok;
+    uint32_t          rx_phys_done_tok;
+    int32_t           rx_phys_done_rc;
     uint8_t           tx_buf[CONN_TX_BUF_CAP];
 } ConnSlot;
 
@@ -514,6 +517,8 @@ static void close_all_sockets(void) {
         s_conns[i].phys_active = 0u;
         s_conns[i].phys_q_valid = 0u;
         s_conns[i].phys_src = 0;
+        s_conns[i].rx_phys_active = 0u;
+        s_conns[i].rx_phys_done_pending = 0u;
         if (s_conns[i].active && s_conns[i].fd >= 0)
             (void)sys_close(s_conns[i].fd);
         s_conns[i].fd = CONN_INVALID_FD;
@@ -630,6 +635,32 @@ static void apply_wmm_ac_vi(int fd) {
     }
 }
 
+static void conn_try_flush_rx_phys_done(volatile uint8_t *shm, uint32_t cid) {
+    ConnSlot *c = &s_conns[cid];
+    if (!c->rx_phys_done_pending || !shm) return;
+    S5NetRecvPhysDone done;
+    done.token        = c->rx_phys_done_tok;
+    done.bytes_or_err = c->rx_phys_done_rc;
+    if (shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done)) == 0)
+        c->rx_phys_done_pending = 0u;
+}
+
+static void conn_queue_rx_phys_done(volatile uint8_t *shm, uint32_t cid, uint32_t tok, int32_t bytes_or_err) {
+    ConnSlot *c = &s_conns[cid];
+    if (!shm) return;
+    conn_try_flush_rx_phys_done(shm, cid);
+    if (!c->rx_phys_done_pending) {
+        S5NetRecvPhysDone done;
+        done.token        = tok;
+        done.bytes_or_err = bytes_or_err;
+        if (shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done)) == 0)
+            return;
+    }
+    c->rx_phys_done_tok     = tok;
+    c->rx_phys_done_rc      = bytes_or_err;
+    c->rx_phys_done_pending = 1u;
+}
+
 static void conn_try_flush_closed(volatile uint8_t *shm, uint32_t cid) {
     ConnSlot *c = &s_conns[cid];
     if (!c->close_pending || !shm) return;
@@ -651,11 +682,10 @@ static void conn_close_slot(volatile uint8_t *shm, uint32_t cid, int notify, int
         conn_queue_phys_done(shm, cid, qtok, abort_rc);
     }
     if (s_conns[cid].rx_phys_active) {
-        S5NetRecvPhysDone rdone;
-        rdone.token        = s_conns[cid].rx_phys_tok;
-        rdone.bytes_or_err = (s_conns[cid].rx_phys_off > 0u) ? (int32_t)s_conns[cid].rx_phys_off : abort_rc;
+        uint32_t rtok = s_conns[cid].rx_phys_tok;
+        int32_t rrc = (s_conns[cid].rx_phys_off > 0u) ? (int32_t)s_conns[cid].rx_phys_off : abort_rc;
         s_conns[cid].rx_phys_active = 0u;
-        if (shm) (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &rdone, (uint16_t)sizeof(rdone));
+        conn_queue_rx_phys_done(shm, cid, rtok, rrc);
     }
     if (s_bench_udp_cid == (int32_t)cid) bench_udp_close();
     if (s_conns[cid].fd >= 0) (void)sys_close(s_conns[cid].fd);
@@ -974,15 +1004,17 @@ static void handle_recv_phys(volatile uint8_t *shm, int32_t cid, const S5NetRecv
     S5NetRecvPhysDone done;
     done.token        = d->token;
     done.bytes_or_err = -22;
-    if (cid < 0 || (uint32_t)cid >= S5_NET_MAX_CONNS || !s_conns[cid].active ||
-        !phys_range_allowed(d->phys_addr, d->max_len)) {
+    if (cid < 0 || (uint32_t)cid >= S5_NET_MAX_CONNS) {
         (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, cid, &done, (uint16_t)sizeof(done));
         return;
     }
     ConnSlot *c = &s_conns[cid];
-    if (c->rx_phys_active) {
-        done.bytes_or_err = -16; /* -EBUSY */
-        (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, cid, &done, (uint16_t)sizeof(done));
+    if (!c->active || !phys_range_allowed(d->phys_addr, d->max_len) || (d->phys_addr & 63u) != 0u) {
+        conn_queue_rx_phys_done(shm, (uint32_t)cid, d->token, -22);
+        return;
+    }
+    if (c->rx_phys_active || c->rx_phys_done_pending) {
+        conn_queue_rx_phys_done(shm, (uint32_t)cid, d->token, -16); /* -EBUSY */
         return;
     }
     c->rx_phys_pa     = d->phys_addr;
@@ -1004,31 +1036,33 @@ static void conn_drain_rx_phys(volatile uint8_t *shm, int mem_fd, uint32_t cid) 
             s_last_io_ms = sys_mono_ms();
             int wrc = s5_dma_write_phys(mem_fd, c->rx_phys_pa + c->rx_phys_off, s_bench_buf, (uint32_t)nr);
             if (wrc < 0) {
-                S5NetRecvPhysDone done = { c->rx_phys_tok, wrc };
+                uint32_t tok = c->rx_phys_tok;
                 c->rx_phys_active = 0u;
-                (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done));
+                conn_queue_rx_phys_done(shm, cid, tok, wrc);
                 return;
             }
             c->rx_phys_off += (uint32_t)nr;
             if (c->rx_phys_off >= c->rx_phys_len) {
-                S5NetRecvPhysDone done = { c->rx_phys_tok, (int32_t)c->rx_phys_off };
+                uint32_t tok = c->rx_phys_tok;
+                int32_t got  = (int32_t)c->rx_phys_off;
                 c->rx_phys_active = 0u;
-                (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done));
+                conn_queue_rx_phys_done(shm, cid, tok, got);
                 return;
             }
             if ((uint32_t)nr < want) break;
         } else if (nr == 0) {
-            S5NetRecvPhysDone done = { c->rx_phys_tok, (int32_t)c->rx_phys_off };
+            uint32_t tok = c->rx_phys_tok;
+            int32_t got  = (int32_t)c->rx_phys_off;
             c->rx_phys_active = 0u;
-            (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done));
+            conn_queue_rx_phys_done(shm, cid, tok, got);
             if (c->tx_len > 0u || c->phys_active) c->rx_eof = 1u;
             else conn_close_slot(shm, cid, 1, 0);
             return;
         } else {
             if (nr != -EAGAIN && nr != -EINTR) {
-                S5NetRecvPhysDone done = { c->rx_phys_tok, nr };
+                uint32_t tok = c->rx_phys_tok;
                 c->rx_phys_active = 0u;
-                (void)shm_push_rx(shm, S5_NET_MSG_RECV_PHYS_DONE, (int32_t)cid, &done, (uint16_t)sizeof(done));
+                conn_queue_rx_phys_done(shm, cid, tok, nr);
                 conn_close_slot(shm, cid, 1, nr);
             }
             break;
@@ -1291,14 +1325,23 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
     } else if (fh->type == S5_NET_MSG_QUERY_WIFI) {
         probe_wifi_status(shm, 1);
     } else if (fh->type == S5_NET_MSG_WIFI_CTRL && fh->len >= sizeof(S5NetWifiCtrlReq)) {
-        /* Coalesce consecutive WIFI_CTRL requests so rapid UI toggles don't run obsolete starts */
-        S5NetFrameHdr next_fh;
-        if (shm_peek_tx_hdr(shm, &next_fh, 0, 0u) && next_fh.type == S5_NET_MSG_WIFI_CTRL)
-            return;
+        /* Coalesce consecutive full mode transitions (STOP/AP/STA) so rapid UI toggles don't
+         * run obsolete starts, but NEVER drop a preceding STOP/AP/STA before SCAN/STA_PS/SDIO_HS! */
         S5NetWifiCtrlReq req;
         k_memcpy(&req, payload, sizeof(req));
         req.ssid[sizeof(req.ssid) - 1u] = '\0';
         req.psk[sizeof(req.psk) - 1u]   = '\0';
+        if (req.mode == S5_NET_WIFI_MODE_STOP || req.mode == S5_NET_WIFI_MODE_AP ||
+            req.mode == S5_NET_WIFI_MODE_STA) {
+            S5NetFrameHdr next_fh;
+            uint8_t next_mode = 0xFFu;
+            if (shm_peek_tx_hdr(shm, &next_fh, &next_mode, 1u) &&
+                next_fh.type == S5_NET_MSG_WIFI_CTRL &&
+                (next_mode == S5_NET_WIFI_MODE_STOP || next_mode == S5_NET_WIFI_MODE_AP ||
+                 next_mode == S5_NET_WIFI_MODE_STA)) {
+                return;
+            }
+        }
         wifi_ctrl_handle(shm, &req);
     } else if (fh->type == S5_NET_MSG_UDP_OPEN && fh->len >= sizeof(S5NetUdpOpenReq)) {
         int32_t uid = fh->handle;
@@ -1447,16 +1490,30 @@ static void handle_rtos_frame(volatile uint8_t *shm, int mem_fd,
 static int tx_head_blocked(volatile uint8_t *shm) {
     S5NetFrameHdr peek;
     if (!shm_peek_tx_hdr(shm, &peek, 0, 0u)) return 0;
+    int is_close = 0;
     if (peek.type == S5_NET_MSG_ZC_TX) {
         S5NetZcDesc zc;
         if (!shm_peek_tx_hdr(shm, &peek, &zc, (uint32_t)sizeof(zc))) return 0;
         if (zc.proto != S5_NET_ZC_PROTO_TCP) return 0; /* Never stall UDP ZC behind TCP sockets */
+    } else if (peek.type == S5_NET_MSG_CLOSE_CONN) {
+        is_close = 1;
     } else if (peek.type != S5_NET_MSG_SEND_DATA) {
         return 0;
     }
     int32_t cid = peek.handle;
     if (cid < 0 || (uint32_t)cid >= S5_NET_MAX_CONNS || !s_conns[cid].active)
         return 0;
+    if (is_close) {
+        if (s_conns[cid].tx_len == 0u && !s_conns[cid].phys_active && !s_conns[cid].phys_q_valid)
+            return 0;
+        uint32_t now = sys_mono_ms();
+        if (s_conns[cid].tx_stall_ms == 0u) {
+            s_conns[cid].tx_stall_ms = now ? now : 1u;
+        } else if ((uint32_t)(now - s_conns[cid].tx_stall_ms) >= 10000u) {
+            return 0; /* Let CLOSE_CONN proceed and tear down dead peer */
+        }
+        return 1;
+    }
     if (s_conns[cid].phys_active)
         return 1;
     if (s_conns[cid].tx_len + S5_NET_MAX_FRAME_PAYLOAD > CONN_TX_BUF_CAP) {
@@ -1532,7 +1589,7 @@ static uint32_t s5netd_crc32_ieee_update(uint32_t c, const uint8_t *data, uint32
 
 static void stage_sae_ko_asset(uint32_t phys_addr, uint32_t size, uint32_t expected_crc) {
     if (size < 52u || size > 262144u) return;
-    if (!s5_c3_phys_range_allowed(phys_addr, size)) return;
+    if (!phys_range_allowed(phys_addr, size)) return;
 
     int ro_fd = sys_open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC, 0);
     if (ro_fd < 0) return;
@@ -2459,12 +2516,16 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
         if (hdr->rtos_enabled == 0u || hdr->magic != S5_NET_SHM_MAGIC)
             break;
 
-        /* 0. Retry any deferred SEND_PHYS_DONE or CONN_CLOSED completions (zero-loss guarantee!) */
+        /* 0. Retry any deferred SEND_PHYS_DONE, RECV_PHYS_DONE, or CONN_CLOSED completions (zero-loss!) */
         int any_ctrl_pending = 0;
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
             if (s_conns[i].phys_done_cnt > 0u) {
                 conn_try_flush_phys_done(shm, i);
                 if (s_conns[i].phys_done_cnt > 0u) any_ctrl_pending = 1;
+            }
+            if (s_conns[i].rx_phys_done_pending) {
+                conn_try_flush_rx_phys_done(shm, i);
+                if (s_conns[i].rx_phys_done_pending) any_ctrl_pending = 1;
             }
             if (s_conns[i].close_pending) {
                 conn_try_flush_closed(shm, i);
@@ -2641,7 +2702,8 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
                         /* Round-robin selection + skip slots with pending PHYS_DONE / CONN_CLOSED (anti-ABA) */
                         for (uint32_t n = 0u; n < S5_NET_INBOUND_MAX; ++n) {
                             uint32_t k = ((uint32_t)s_inbound_cursor + n) % S5_NET_INBOUND_MAX;
-                            if (!s_conns[k].active && s_conns[k].phys_done_cnt == 0u && !s_conns[k].close_pending) {
+                            if (!s_conns[k].active && s_conns[k].phys_done_cnt == 0u &&
+                                !s_conns[k].rx_phys_done_pending && !s_conns[k].close_pending) {
                                 free_cid = (int)k;
                                 s_inbound_cursor = (uint8_t)((k + 1u) % S5_NET_INBOUND_MAX);
                                 break;

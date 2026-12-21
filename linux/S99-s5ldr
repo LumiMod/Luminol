@@ -30,7 +30,7 @@ case "$1" in
       pid=$(cat "$PIDFILE" 2>/dev/null)
       kill -TERM "$pid" 2>/dev/null || true
       i=0
-      while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do
+      while [ "$i" -lt 150 ] && kill -0 "$pid" 2>/dev/null; do
         # rootfs1.bin has neither usleep nor sleep in PATH; prefer stock myMsleep, fallback to s5ldr --msleep
         if [ -x /usr/pvc/bin/myMsleep ]; then
           /usr/pvc/bin/myMsleep 50 2>/dev/null || "$BIN" --msleep 50 2>/dev/null || true
@@ -39,7 +39,7 @@ case "$1" in
         fi
         i=$((i + 1))
       done
-      kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+      is_running && kill -KILL "$pid" 2>/dev/null || true
     fi
     rm -f "$PIDFILE"
     ;;
