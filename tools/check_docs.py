@@ -123,8 +123,11 @@ def check_facts() -> list[str]:
 
     # 2. Anti-drift checks for retired facts across all active docs
     retired_patterns = (
-        (r"5,144\s*B", "stale Safe-Updater v2.0 gate size 5,144 B (current v2.1 is 5,224 B)"),
-        (r"1,965,682\s*B", "stale Safe-Updater v2.0 protected size 1,965,682 B (current v2.1 is 48 regions / 1,965,678 B)"),
+        (r"5,144\s*B", "stale Safe-Updater v2.0 gate size 5,144 B (current v2.2 is 5,384 B)"),
+        (r"5,224\s*B", "stale Safe-Updater v2.1 gate size 5,224 B (current v2.2 is 5,384 B)"),
+        (r"1,965,682\s*B", "stale Safe-Updater v2.0 protected size 1,965,682 B (current v2.2 is 52 regions / 1,995,604 B)"),
+        (r"1,965,678\s*B", "stale Safe-Updater v2.1 protected size 1,965,678 B (current v2.2 is 52 regions / 1,995,604 B)"),
+        (r"S99-s5netd", "retired rootfs1 init script 'S99-s5netd' (replaced by S99-s5ldr + S5BD hot-load)"),
         (r"gen_font_pack\.py|3,755\+", "stale 2-bit TTF font pack reference (Core now uses native official FDL vector font)"),
         (r"自定义控制面板", "stale UI menu entry name '自定义控制面板' (current entry name is 'Luminol')"),
         (r"零堆分配", "stale '零堆分配' rule (Core now provides 16 MiB managed DRAM heap via api->heap_alloc/heap_free)"),
@@ -142,7 +145,8 @@ def check_facts() -> list[str]:
         (r"twai_sem[^\n]{0,60}-31\b", "incorrect twai_sem timeout code -31 (real uITRON 4.0 E_TMOUT from 0x0677BACC mvn r4,#0x31 is -50)"),
         (r"0x066C1958[^\n]{0,40}(?:机型码|model_id)", "misidentified 0x066C1958 as model_id (0x066C1958 is gui_get_screen_state reading OSDMD 0x08A9288C; real MC801 getter is 0x067FF130)"),
         (r"0x00F00140[^\n]{0,30}(?:缓冲|VA)", "misidentified 0x00F00140 as a shared buffer VA (it is packed {u16 width=320, u16 height=240} in koutei DYC0 header)"),
-        (r"(?:49|53)\s*(?:个|区间)[^\n]{0,12}(?:保护区|红线|防火墙)|49\s*保护区", "stale runtime redline count (current S5_PROTECTED_RANGE_COUNT is 55 = 53 firmware/kernel + Safe-Updater gate + Stage-1 loader)"),
+        (r"(?:49|53|55)\s*(?:个|区间)[^\n]{0,12}(?:保护区|红线|防火墙)|(?:49|55)\s*保护区", "stale runtime redline count (current S5_PROTECTED_RANGE_COUNT is 68 = 66 firmware/kernel + Safe-Updater v2.2 gate + Stage-1 loader)"),
+        (r"48\s*个[^\n]{0,18}核心保护区|48\s*保护区", "stale Safe-Updater v2.1 protected region count 48 (current v2.2 has 52 protected regions / 1,995,604 B)"),
         (r"Zero-FPU\s*默认红线|默认[^\n]{0,8}禁[^\n]{0,8}浮点|严禁[^\n]{0,12}(?:生成\s*VFP|VFP/NEON\s*指令|浮点指令)", "retired Zero-FPU default myth for Core/plugins (DC-S5 RTOS saves VFPv4-D32 + NEONv2 in softfp; only Stage-1 Loader and s5_sae.ko stay Zero-FPU)"),
     )
     for p in docs:
@@ -160,7 +164,7 @@ def check_facts() -> list[str]:
     mm_doc = DEVKIT_ROOT / "docs" / "reference" / "memory-map.md"
     if mm_doc.is_file():
         mm_txt = mm_doc.read_text(encoding="utf-8", errors="replace")
-        for anchor in ("0x070DD000", "0x07100000", "0x071C0000", "0x07205000", "0x87A00000", "0x07A60000"):
+        for anchor in ("0x070DD000", "0x07100000", "0x071C0000", "0x07205000", "0x079FFFF8", "0x879FFFF8", "0x87A00000", "0x07A60000"):
             if anchor not in mm_txt:
                 problems.append(f"docs/reference/memory-map.md missing SSOT anchor {anchor}")
 

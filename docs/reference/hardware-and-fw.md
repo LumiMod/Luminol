@@ -134,7 +134,7 @@ flowchart TB
   - `0x02C..0x02F = 3`（置 0 关外层 CRC32）、`0x034..0x037 = 3`（置 0 关解密，置 2 切 10 轮 AES）、`0x2E8 = 48`。
 - **机身显示版本号来源**：并非来自 UPD 容器头 `0x01C/0x01E`，而是硬编码于 `03_program @ 0x063B0000 / 0x063B0002`（`= 0x0290`）`[反汇编][实机]`。
 
-### 4.2 全部 48 分区分类与硬件安全矩阵（Safe-Updater v2.1）
+### 4.2 全部 48 分区分类与硬件安全矩阵（Safe-Updater v2.2）
 
 | 安全级别 | 数量 | 分区索引、名称、`flash_addr` 与大小 | 硬件 / 固件角色与风险说明 |
 | :--- | :-: | :--- | :--- |
@@ -142,7 +142,7 @@ flowchart TB
 | **硬锁：外部芯片** (`HW_MCU`) | 1 | **`[32] usbcharge`** (`0x04AA0000`, 128K) | 外部 STM32L0xx (Cortex-M0+) 充电 MCU 固件，Phase D 先于 NAND 烧录，损坏无法救砖 |
 | **硬锁：校准/休眠/DTB/空桩** (`HW_CAL`) | 12 | `[6,8] postboot2/4` (各 128K 空 `LOAD` 桩)、`[10] dram_sleep` (6K)、`[11..16] eep_ow_a/b, eep_adj, eep_fix, eep_act_a/b`、`[24] koutei_kao` (112K, `DYC0`)、`[27] zboot` (2K)、`[28] dtb` (4K) | `eep_*` 含每机唯一工厂校准与 Phase C 哨兵；`postboot2/4` 损毁死锁通道 4；`dtb` 划定 Linux 与 RTOS/DSP 物理边界 |
 | **硬锁：机身持久库** (`PERSIST_DB`) | 6 | `[17] history` (256K)、`[18] lens_hist` (384K)、`[22] fileinfo` (896K)、`[23] ninsho_db` (640K, 人脸注册)、`[25] wifi_info` (128K)、`[26] menu_save` (128K) | 全部为 `enc=2` 持久库，受 Phase C 保活逻辑和 `eep_fix[0x18018]` 掩码保护 |
-| **主程序** (`CORE`) | 1 | **`[3] program`** (`0x00080000`, 16,674,816 B) | 主 RTOS 固件；Safe-Updater v2.1 锁定 **48 个不可触碰保护区**（合计 `1,965,678 B`，在 `0x063B0000/02` 精确豁免 4 B 机身显示版本并强检 `<= 0x0290`），尾部 `0x070DC95C+` 为纯净空洞 |
+| **主程序** (`CORE`) | 1 | **`[3] program`** (`0x00080000`, 16,674,816 B) | 主 RTOS 固件；Safe-Updater v2.2 锁定 **52 个不可触碰保护区**（合计 `1,995,604 B`，在 `0x063B0000/02` 精确豁免 4 B 机身显示版本并强检 `<= 0x0290`），尾部 `0x070DC95C+` 为纯净空洞 |
 | **受限区（含 9 项头强检）** (`RESTRICTED`) | 24 | 扩展程序：`[5,7,9] postboot1/3/5`（强检 28B `LOAD` 头）<br/>媒体/OSD：`[19] music`、`[20] osdover` (`FDL Font\0`)、`[21] osddata`<br/>Linux：`[29] zimage` (`0x016F2818`)、`[30,31] rootfs1/2` (`hsqs`)<br/>协核/AI：`[33..42]` (`ipu/rc/nr/hm_*`)、`[43,44] hm_d_nw*` (`CDNN`)、`[45..47] hr_*` | 协核/AI/OSD/Linux 分区不含机身校准微码，通道 4 可救；但破坏 `postboot1/3/5` `"LOAD"` 头仍会死锁通道 4 |
 
 ---

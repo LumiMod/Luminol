@@ -15,8 +15,8 @@ Luminol/
 ├── core/  + sdk/             # Stage-2 Core runtime (A:\S5_DK.BIN)  -> read core/AGENTS.md
 ├── plugins/                  # Relocatable S5P3 ABI v3 plugins      -> read plugins/AGENTS.md
 ├── tools/                    # 5-gate builder, deploy, DevLink, QEMU -> read tools/AGENTS.md
-├── linux/                    # CPU3 s5netd / s5_sae.ko (DEVKIT_NET) -> read linux/AGENTS.md
-├── safe-updater/             # Safe-Updater v2.1 gate & verifier    -> read safe-updater/docs/SPEC.md
+├── linux/                    # CPU3 s5ldr / s5netd / s5_sae.ko      -> read linux/AGENTS.md
+├── safe-updater/             # Safe-Updater v2.2 gate & verifier    -> read safe-updater/docs/SPEC.md
 ├── qemu/                     # L3 pvc03v full-chain QEMU machine    -> read qemu/README.md
 └── docs/{user,guides,reference,design}/
 ```
@@ -30,7 +30,7 @@ Luminol/
 
 1. **FAT32 Strict 8.3 Filenames**: Camera FAT32 parser (`0x06678908`) rejects LFN with `0xA402` on `<= 32 GB` SDHC cards. Core MUST stay `S5_DK.BIN`; all `plugins/<stem>.c` and SD paths MUST be ASCII `<= 8.3`.
 2. **Never Create `MC801e.upd`**: Triggers factory mode and skips Phase C calibration preservation. Channel-4 rescue uses `MC801.upd` only.
-3. **Never Touch Protected Regions or `20_osdover`**: Do not patch/hook any runtime redline in `s5_redlines.h` (including Safe-Updater v2.1 `@ 0x070F8000` and Stage-1 `@ 0x070FA000`), and never write `0x0F000000..0x0F9FFFFF`.
+3. **Never Touch Protected Regions or `20_osdover`**: Do not patch/hook any runtime redline in `s5_redlines.h` (68 protected ranges, including Safe-Updater v2.2 `@ 0x070F8000` and Stage-1 `@ 0x070FA000`), and never write `0x0F000000..0x0F9FFFFF`.
 4. **Default Hardware FPU/NEON (`softfp`) & Tight Stack**: Core and all plugins compile by default with `-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mthumb -mfloat-abi=softfp -fno-optimize-sibling-calls` and `max_stack <= 1,024 B` (no VLA, no ARM `BLX`, **never `-mfloat-abi=hard`**, no `libm` calls). Only Stage-1 Loader (`0x070FA000`) and CPU3 Linux kernel modules (`s5_sae.ko`) stay Zero-FPU (`+nofp -mfloat-abi=soft`).
 5. **Native FDL Vector Font Only**: Core UI uses official `05_postboot1` FDL vector fonts (0 external TTF/bitmap font generators).
 6. **File Open Flags**: Raw Panasonic `s5_fw_fs_open()` MUST use `0x0001` (`S5_FS_MODE_READ`, never `0x0401`). SDK `s5_file_open` / `S5FsSvc::open` translates `S5_FOPEN_READ=0` / `S5_FOPEN_WRITE=1` automatically.
@@ -51,7 +51,7 @@ python3 tools/build_devkit.py --mod-only --sanitize-host
 python3 tools/doctor.py
 python3 tools/check_docs.py
 
-# 4. Full QEMU regression matrix (L2 20 suites + L3 pvc03v + deploy E2E)
+# 4. Full QEMU regression matrix (L2 21 suites + L3 pvc03v + deploy E2E)
 python3 tools/build_devkit.py --mod-only --all-tests
 ```
 

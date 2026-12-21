@@ -9,13 +9,13 @@
 
 | 组件 | 关键量化指标（已实机 + QEMU 验证） |
 | :--- | :--- |
-| **SSOT 注册表** (`registry/s5_v29.json`) | `128` Thumb-2 函数符号 + `26` RAM 变量/数组（`22` 变量 + `4` 数组）+ `30` Hook 指纹 + `53` 固件/内核保护区间 |
-| **统一底座固件** (`S5___V29_DEVKIT_NET.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；仅改 `[03] program` + `[30] rootfs1`（46/48 分区与官方 0 字节差异，内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 为 47/48） |
-| **机内硬门禁** (Safe-Updater v2.1) | `0x070F8000` (`5,224 B`，SHA-256 `592421bf...`)；**48 个核心保护区（`1,965,678 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
-| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 80 KiB` + `bss ≈ 49 KiB` = `~130 / 256 KiB`（余量 `> 125 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、`s5_key` 与 USB-C PTP DevLink）；官方原生 FDL 矢量字库（0 TTF 依赖）；`NEON-VFPv4 (softfp)` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
+| **SSOT 注册表** (`registry/s5_v29.json`) | `130` Thumb-2 函数符号 + `29` RAM 变量/数组（`24` 变量 + `5` 数组）+ `33` Hook 指纹 + `66` 固件/内核保护区间 |
+| **统一底座固件** (`S5___V29_DEVKIT_NET.bin`) | `90,238,464 B`；UPD 外壳 `0x0300` (Ver 3.0 → `S5___V30.BIN`) / 机身显示 `0x0200` (Ver 2.0 @ `0x063B0000/02`)；仅改 `[03] program` + `[30] rootfs1`（`+3` 文件：`s5ldr` + `S99-s5ldr` + 必选 `hostapd_sae`，46/48 分区与官方 0 字节差异，内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 为 47/48） |
+| **机内硬门禁** (Safe-Updater v2.2) | `0x070F8000` (`5,384 B`，SHA-256 `360cba9d...`)；**52 个核心保护区（`1,995,604 B`）** + 23 不可解锁硬锁分区；通道 4 与附件 UPD v2 自动直通 |
+| **核心运行时** (`A:\S5_DK.BIN`) | `payload ≈ 128 KiB` + `bss ≈ 57 KiB` = `~185 / 256 KiB`（余量 `~76 KiB`，UI/KV 采用按需两级动态表，含 11 域 Service Registry、`s5_sched`、`s5_sync`、`s5_heap`、`s5_net`/`s5_bt`、Core Wi-Fi STA/OSK/Benchmark、`s5_key` 与 USB-C PTP DevLink）；文件尾附带 **`S5BD` v1 跨核包**（`s5netd` + `s5_sae.ko`，不占 Core 256 KiB RAM）；官方原生 FDL 矢量字库（0 TTF 依赖）；`NEON-VFPv4 (softfp)` / `Zero-ARM-BLX` / `max_stack <= 1,024 B` |
 | **插件竞技场与托管动态 DRAM 堆** | 3 段 Best-Fit **可合并**插件竞技场总容量 **`1,012 KiB`** = Arena 0 `0x07205000` (`392K`) + Arena 1 `0x07140000` (`512K`) + Arena 2 `0x070DD000` (`108K`)；独立 **`256 KiB` DevLink 暂存区**（`0x071C0000`，详见 [`docs/guides/devlink-debugging.md`](../guides/devlink-debugging.md)）；**Core 托管 `16 MiB` Bank-0 Cached 动态 DRAM 堆**（按需向官方 `0x067E2E80` 批发 1 句柄，带 `0x07200000` `"S5HP"` 热重启防泄漏守卫，QEMU/早启动自动回退 `4.53 MiB` `07_postboot3` 尾洞 `0x07A60000..0x07EE6FFF`，与 `0x87A00000..0x87A5FFFF` 384 KiB `s5_net` 共享区完全隔离）；最多 `24` 个并发插件 |
-| **运行时防火墙** (`s5_redlines.h`) | **`55` 个不可 Hook 红线区间**（53 固件/内核/MMU/OSD 红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
-| **自动化验证矩阵** | `doctor.py` 12 项体检 + **22 大 QEMU 套件**（L2 20 套件：`core` 14 / `fdl_cjk` 12 / `vpatch` 16 / `lut17` 17 / `hdrgm` 3 / `sfx` 6 / `flash` 5 / `timelapse` / `shutoff` 6 / `burst` 7 / `sdfix` 6 / `menubg` 5 / `cnlang` 4 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 18 / `netssh` 6 / `lumixlab` 7；L3 2 套件：`pvc03v` 6 实机锚点 + `deploy`） |
+| **运行时防火墙** (`s5_redlines.h`) | **`68` 个不可 Hook 红线区间**（66 固件/内核/MMU/OSD 红线 + `0x070F8000` 门禁 + `0x070FA000` Loader）；动态 Hook 上限 `128` 站 / `256` 节点 |
+| **自动化验证矩阵** | `doctor.py` 12 项体检 + **23 大 QEMU 套件**（L2 21 套件：`core` 14 / `fdl_cjk` 12 / `vpatch` 12 / `vpnroff` 10 / `lut17` 13 / `hdrgm` 3 / `sfx` 6 / `flash` 4 / `timelapse` / `shutoff` 6 / `burst` 7 / `sdfix` 6 / `menubg` 5 / `cnlang` 4 / `wfm` 8 / `custom` 6 / `lidareye` 5 / `devlink` 10 / `allplg` 18 / `netssh` 6 / `lumixlab` 7；L3 2 套件：`pvc03v` 实机锚点 + `deploy`） |
 
 ---
 
@@ -35,7 +35,7 @@ Offset  Size  Field          说明
 0x1C    4     flags          保留 (0)
 ```
 
-Stage-1 Loader (`0x070FA000`) 挂接 `0x064759C6`（软键）与 `0x06642F5C`（物理键），首次触发时执行 **卡槽优先探测（`A:` → `B:`）→ 32B 头校验 → CRC32 校验 → 连续启动崩溃熔断保护（`0x07202000`，`S5_BOOT_GUARD_MAX_FAILS = 2`，连续失败达 `2` 次自动入 `safe_mode`）→ 清 `.bss` & I/D-Cache SMP 同步 → 移交 `S5BootstrapEnv*`**。
+Stage-1 Loader (`0x070FA000`) 挂载 `0x06475E62`（`uiTSK` 心跳边沿检测原厂挂载表 `0x08C97CB0/B4`）并保留 `0x064759C6`（软键）/ `0x06642F5C`（物理键）兜底，首次触发时执行 **卡槽优先探测（`A:` → `B:`）→ 32B 头校验 → CRC32 校验 → 连续启动崩溃熔断保护（`0x07202000`，`S5_BOOT_GUARD_MAX_FAILS = 2`，连续失败达 `2` 次自动入 `safe_mode`）→ 清 `.bss` & I/D-Cache SMP 同步 → 移交 `S5BootstrapEnv*` (`ABI v3.2`)**；`S5_DK.BIN` 尾部可附带 `S5BD` v1 跨核载荷包（`s5netd` + `s5_sae.ko`），由 Core 按需经 `s5ldr` 热加载到 CPU3 Linux `/tmp/`（不计入 Core 256 KiB RAM 占用）。
 
 ### 2.2 可重定位插件头：`S5P3`（`A:\MODS\*.s5p`，ABI v3，32 字节）
 
@@ -65,14 +65,14 @@ Offset  Size  Field          说明
 | :--- | :--- | :--- |
 | **元数据** | `abi_major`, `struct_size` | 当前 `abi_major == 3`，每张服务表自带 `version` 与 `struct_size` 前向校验 |
 | **统一调度器 (`SCH3`)** | `sched_add_timer`, `sched_del_timer`, `sched_set_timer_enabled`, `sched_post_deferred`, `sched_get_stats` | 复用 Core 单一 `0x06475E62` 心跳（24 定时槽 + 32 延迟任务，单拍硬限 `<= 4 ms`，严格按 `owner_slot` 隔离与自动回收） |
-| **动态 Hook** | `hook_bl`, `hook_inline`, `hook_remove`, `hook_active_count` | 尾插式多插件链（严格按 `LIST.TXT` 顺序）；自动跨 `07_postboot3` 高地址跳板池（`0x879F7900`）；受 55 区间防火墙保护 |
+| **动态 Hook (`HOK3` v2)** | `hook_bl`, `hook_inline`, `hook_remove`, `hook_active_count`, `heal_stale_bl` (`v2`) | 尾插式多插件链（严格按 `LIST.TXT` 顺序）；自动跨 `07_postboot3` 高地址跳板池（`0x879F7900`）；`heal_stale_bl` 支持延迟加载分区自愈；受 68 区间防火墙保护 |
 | **Cache / RTOS** | `dcache_clean`, `dcache_clean_inv`, `icache_sync_smp`, `yield_ms` | 4 核 Cortex-A7 SMP 缓存一致性与让出时间片 |
 | **安全文件系统 (`FS3 ` v2)** | `file_read_all`, `file_write_all`, `file_open/read/write/seek/close`, `dir_list`, `validate_83`, **`file_unlink`, `file_exists`, `dir_exists`, `file_size64`** | 内部统一复用 Core 16 KiB `aligned(64)`（Cortex-A7 L1 缓存行对齐）DMA 分片缓冲、查表 CRC32 与正确打开标志（只读 `0x0001`），带 `fs_io_lock()` 串行化（`dir_list` 回调期间自动解锁防死锁），全接口强检严格 8.3 路径并拦截 `MC801E.UPD`；`file_size64` 走原生 FAT32/exFAT `fstat (0x063EBA6E)`，当前 `file_seek (0x067ADAC8)` 仍为 32-bit（单文件流式上限 `4 GiB`） |
 | **图形与原生 FDL 字库** | `gfx_rect_rgba8`, `gfx_fill_rrect`, `gfx_draw_text`, `gfx_measure_text`, `fw_egl_query_surface`, `fw_commit_ui` | 整数 OpenVG 封装；文本直调官方 `05_postboot1` FDL 矢量字库（`2,411` 基础/ASCII/标点 + `20,902` 简体汉字，100% 覆盖 GB2312 与 Unicode CJK） |
 | **声明式 UI 与统一按键服务 (`UI3 ` v2)** | `ui_add_l1_tab`, `ui_add_l2_tab`, `ui_create_page`, `ui_register_item`, `ui_unregister_item`, `ui_register_hud`, `ui_set_hud_visible`, `ui_invalidate`, `ui_mark_cfg_dirty`, `ui_toast`, `ui_show_dialog`, `ui_close_dialog`, `ui_is_open`, `ui_open`, `ui_close`, **`ui_get_lang`, `ui_get_lang_mode`, `ui_set_lang_mode`, `ui_register_translations`, `ui_tr`**, `key_register_action`, `key_action_get/set_binding` | 三层原生风格菜单（`Luminol`，三列聚焦 L3 时 L1 主菜单自动折叠为竖线指示栏）、**6 种控件**（`TOGGLE`/`ENUM`/`INT`/`ACTION`/`SUBPAGE`/`INFO`）、3 级刷新策略（事件/轮询/每帧）、模态确认框（含 `DISP.` 截断全文查看与「全局设置」恢复默认确认）、独立关面板 Toast、全屏 HUD、统一物理键自定义/学习与 **可扩展键值表多语言国际化**（`TRANSLATION(key, lang_id, text)` 声明式 `.rodata` 翻译表（命名规范：Core 为 `CORE.<key>`，插件为 `<简短插件名>.<key>`）+ `S5_UI_REG_TR`/`S5_API_REG_TR` 启动注册 + 渲染/UI 传 `key` 无锁查表，缺失目标语言自动回退 `S5_LANG_EN`、未注册字面量原样透传，插件卸载自动回滚；「全局设置 → 配置管理 → 界面语言」支持 **跟随系统（默认，简/繁中映射中文，其余映射英文） / 简体中文 / English**，KV `__core__/_ui.61441` 持久化，热切换即时生效，`tools/check_i18n.py` 编译期强检中英完备性） |
 | **统一调试日志与追踪 (`SYS3` v2)** | `log_str`, `log_is_enabled`, `log_flush`, `trace_push` | 统一受 **「全局设置 → 配置管理 → 调试日志」**（默认 **关**，KV `__core__/_ui.61445` 持久化）管控：关闭时 RAM 环形缓冲 (`0x07202040`)、SD 统一日志 (`A:\S5_DK.LOG`)、USB DevLink (`LOG_READ`) 及 SSH (`log`/`log_file`) 全部零写入/拦截输出；插件必须使用 `S5_SYS_LOG*` / `S5_API_LOG*` 宏，严禁自建独立 `*.LOG` 文件 |
 | **持久化 KV 服务** | `kv_open_self`, `kv_mod_name`, `kv_get/set_i32`, `kv_get/set_u32`, `kv_get/set_i64`, `kv_get/set_str`, `kv_get/set_blob`, `kv_exists`, `kv_del`, `kv_clear_self`, `kv_flush` | 按规范化插件名自动隔离命名空间；SD 卡 A/B 双槽 Ping-Pong + 校验和原子持久化，防断电丢配置 |
-| **跨核网络、蓝牙与 Wi-Fi AP** | `net_set_enabled`, `net_is_enabled`, `net_tcp_*`, `net_udp_*`, `net_zc_*`, `net_send_phys`, `net_wifi_ap_*`, `bt_set_enabled`, `bt_register_cb`, `bt_send_hci`, `bt_set_adv_raw` | 经 `384 KiB` SHM (`0x87A00000`) 与 `/dev/icc2` 复用统一底座 CPU3 Linux `s5netd` + `s5_sae.ko`：多插件引用计数、TCP/UDP/零拷贝/BLE HCI H4 与独立 Wi-Fi AP，插件卸载自动释放引用与监听 |
+| **跨核网络、蓝牙与 Wi-Fi (`NET3` v2)** | `net_set_enabled`, `net_is_enabled`, `net_tcp_*`, `net_udp_*`, `net_zc_*`, `net_send_phys`, `net_wifi_ctrl`, `get_sta_info` (`v2`), `get_ap_info` (`v2`), `bt_set_enabled`, `bt_register_cb`, `bt_hci_send`, `bt_adv_raw` | 经 `384 KiB` SHM (`0x87A00000`) 与 `/dev/icc2` (`s5ldr`) + `/dev/icc3` (`s5netd`) 复用 `S5BD` 热加载 CPU3 Linux `s5netd` + `s5_sae.ko`：多插件引用计数、TCP/UDP/零拷贝/BLE HCI H4、Core Wi-Fi STA + 独立 SoftAP 互斥共存查询（`S5NetSvc v2`，向后兼容 `v1` `struct_size`），插件卸载自动释放引用与监听 |
 | **生命周期与托管 DRAM 堆** | `S5PluginDesc::on_deinit`, `heap_alloc`, `heap_free`, `heap_get_stats` | `on_deinit(ctx, reason)` 区分 `S5_DEINIT_UNLOAD` 与 `S5_DEINIT_POWER_OFF`；`heap_*` 按需从 `16 MiB` 官方 Bank-0 DRAM 批发池（或 `4.53 MiB` PB3 兜底）分配 `>= 64 B` 对齐大缓冲，按调用者 PC 自动记账并在热卸载 / `on_register` 失败时 100% 自动回收 |
 
 ---
@@ -85,7 +85,7 @@ Offset  Size  Field          说明
 | :--- | :---: | :--- |
 | `S5_HOOK_OK` | `0` | 成功 |
 | `S5_HOOK_ERR_INVAL` | `-1` | 空指针或非法地址/ID |
-| `S5_HOOK_ERR_PROTECTED` | `-2` | 命中 55 区间运行时安全防火墙，拒绝修改 |
+| `S5_HOOK_ERR_PROTECTED` | `-2` | 命中 68 区间运行时安全防火墙，拒绝修改 |
 | `S5_HOOK_ERR_NOT_BL` | `-3` | 目标不是合法 32-bit Thumb-2 `BL` 指令 |
 | `S5_HOOK_ERR_RANGE` | `-4` | 超出 `±16 MiB` 跳转范围且无可用域内跳板池 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE` | `-5` | 函数序言含 PC 相对寻址 / 分支 / `IT` 块，不可安全内联重定位 |
@@ -114,10 +114,10 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | 常量 | 当前值 | 说明 |
 | :--- | ---: | :--- |
 | `S5_UI_MAX_PAGES` | `64` | L1/L2/子页合计；默认 `16` 槽内联，按需动态升阶 |
-| `S5_UI_MAX_ITEMS` | `320` | 菜单条目合计；默认 `32` 槽内联，按需动态升阶（`total_item_count` 为 `uint32_t`） |
-| `S5_UI_MAX_HUDS` | `16` | 全屏 HUD 叠加层 |
+| `S5_UI_MAX_ITEMS` | `512` | 菜单条目合计（含 Core 网络页扫描/已保存列表）；默认 `32` 槽内联，按需动态升阶（`total_item_count` 为 `uint32_t`） |
+| `S5_UI_MAX_HUDS` | `24` | 全屏 HUD 叠加层 |
 
-**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 17 个内置插件同时启用时合计约需 `35+` 页 / `200+` 项；动态表架构将其无缝扩容至 `64` 页 / `320` 项，同时将 Core `.bss` 压降至 `~49 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
+**插件数量不是唯一约束，UI 槽位才是。** `plugins/` 下全部 18 个内置插件同时启用时合计约需 `40+` 页 / `240+` 项；动态表架构将其无缝扩容至 `64` 页 / `512` 项，同时将 Core `.bss` 控制在 `~57 KiB`。若超出上限，`on_register()` 内 `add_l2_tab()` / `register_item()` 返回负值，被账本记为 `S5_PLG_ERR_INIT (6)`。
 
 排障要点：
 
@@ -138,11 +138,13 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 | **`burst.s5p`** | 可选 | **电子快门 H 档连拍解锁与高精度帧率遥测**：初始化校验 11 处 MC801 V2.90 序言指纹后链式 BL 挂接 `0x064A847C`（`BL 0x064A7FFA` 帧间额外等待 VD 查找）、`0x064A7428`（单帧开始）与 `0x064A64D6`（单帧结束/VD 重载）；在不修改 `14_eep_fix` 红线 RAM 的前提下，仅对电子快门 + H 档 + AFS/MF 将原厂 `wait_vds = 4` 解锁至 `0 / 1 / 2 / 原厂 4` VD，严格透传机械快门、EFC、AFC、M/L 档并保留 1000 张热保护护栏；集成 SP804 1.6875 MHz / 1 ms SYSTIM 交叉校验计时、`S5_UI_FLAG_PERSIST` 配置持久化、统一 `A:\S5_DK.LOG` 遥测记录（开启全局调试日志时写入）及热卸载/关机 100% 原子还原 |
 | **`menu_bg.s5p`** | 可选 | **官方松下菜单 `960×640` RGB565 NEON 动态背景**：挂接 `05_postboot1` 页面合成器（`0x072895F8`/`0x0728962E`），启用时按需经 `api->heap_alloc()` 申请 `1.17 MiB` 壁纸缓冲（关闭或热卸载立即归还堆内存），从 `A:\BG\01.S5B..08.S5B`（[`tools/make_bg.py`](../../tools/make_bg.py) 生成）加载壁纸，提供 NEON 8 像素缓存条带混合（`15~22 ms`）、半透明磨砂斑马纹（`0x111111`）、精确 `alpha=0xFE` 哨兵防重染与 4 角 LiveView 零功耗门控 + LVF/非 `960×640` 自动停用 |
 | **`wfm.s5p`** | 可选 (`--enable-wfm`) | **硬件波形图与矢量示波器（`AVIO_SetWfm`）**：共 **3 处链式 BL Hook**（`05_postboot1 @ 0x0727BEC2` 每帧调度 + `03_program @ 0x0678DA14` WFM / `0x0678D9AC` VSC 硬件透明度钩子，0 裸写 SMC、`.bss` 仅 `64 B`），内置 PB1 延迟加载自愈与冷启空框门控，直驱 Venus Engine 硬件叠加层 `0x0678DA82` 并支持 **100%/75%/50% 硬件透明度调节**（仅改透明度时自动 `AVIO_SetWfm(0,0,0,0,0)` 脉冲绕过原厂 5 参数去重；`OFF` 态原厂透传），覆盖亮度波形图与矢量示波器（LCD/EVF 圆形自适应、HDMI 精确对齐实发硬件矩形）、4 角停靠、拍照/菜单/回放自动避让、可选 OpenVG 外部 1px 边框 + IRE/十字刻度、KV 持久化与纯 RAM 热卸载/关机复原 |
-| **`cinhud.s5p`** | 可选 | **电影录制监控 HUD**：基于 `ui_register_hud()` + 1 处轻量 `0x06475E62` 心跳钩子（拍照待机空闲时暂停 2 Hz GPU 重绘省电）提供录制红框指示、多画幅辅助线（自适应 3:2 Open Gate / 4:3 变形 / 17:9 C4K / 16:9，带 `vw/vh < 64` 护栏）与**顶部状态栏**（默认顶部，可选底部；含电池电压、主板 NTC Table-B 实时温度、高温 `HOT` 告警、10h+ 录制计时与自动隐藏），纯整数极简 `.bss` |
+| **`cinhud.s5p`** | 可选 | **电影录制监控 HUD**：基于 `ui_register_hud()` + `S5SchedSvc` 统一调度（拍照待机空闲时暂停 2 Hz GPU 重绘省电）提供录制红框指示、多画幅辅助线（自适应 3:2 Open Gate / 4:3 变形 / 17:9 C4K / 16:9，带 `vw/vh < 64` 护栏）与**顶部状态栏**（默认顶部，可选底部；含电池电压、主板 NTC Table-B 实时温度、高温 `HOT` 告警、10h+ 录制计时与自动隐藏），纯整数极简 `.bss` |
 | **`dualiso.s5p`** | 可选 | **手动双原生 ISO 锁定**：基于无锁 32-bit ARMv7 `LDREX/STREX` 原子 CAS 直接操作 4B 对齐 `0x063029D0`（仅改 `[7:4]`/`[15:12]`，完整保留原厂动态低半字节 `[3:0]`/`[11:8]` 与高 16 位；`AUTO` 态零写入），在机内切换低/高双原生 ISO 增益档位并提供同时监测 `LV` (`0x08B442BA`) 与 `Rec` (`0x08B442E6`) 电路失配的 `LOW!H`/`HIGH!L` 角标告警；链式挂接关机状态机 State 4 (`0x066C0D9C`) / State 6 (`0x066C113C`) 确保在原厂 EEPROM 刷写 (`0x066BFE9A`) **之前** 即原子还原，并兼顾热卸载与 `dram_sleep` 双保险还原 |
 | **`sd_fix.s5p`** | 可选 | **SD 卡驱动限流修复、回放提速与双槽诊断（`4,572 B` / `.bss=64 B` / 纯整数）**：4 处红线外链式 BL Hook（`0x064BBE6A` Group 4 电流限制 `0x40→0x30/0x20/0x10` 裸包装更新 `r5`、`0x063CA3AE` 槽 1 UHS-I 缓存延迟修正 `0x41→0x21`、`0x064335AA` 回放 `OCR[29]` 守卫消除现代 UHS-I 卡 `~600 ms` 误断电重挂、`0x063E5EF4` 可选 Wi-Fi 保持 UHS-II 实验开关），配合 `on_config_ready` 50 ms 延迟任务经 `SDD_Ioctl(0x33)` 安全热切已挂载 UHS-I 卡至 800/600/400 mA，并提供双槽只读状态面板与热卸载/关机全量还原（详参 [`sd-driver-speed-analysis.md`](../design/sd-driver-speed-analysis.md)） |
-| **`netssh.s5p`** | 可选 | **轻量级 S5Wire v2.0 无线调试服务**（详见 [`docs/reference/net-and-bt.md`](net-and-bt.md)）：复用 `s5_net`/`s5_bt` 跨核桥接（已内置于统一底座 `S5___V29_DEVKIT_NET.bin`），提供 AP/局域网高速文件传输（`get_file`/`send_file`/`crc32`）、在线内存读写与 55 区间红线热补丁（`mem_read`/`peek`/`mem_dump`/`patch`/`patch_undo`）、固件探针/安全 RPC（`trace_add`/`call`）、蓝牙扫描/广播调试、跨会话认证防爆破退避锁定（`A:\SSH.CFG` 512 B）与安全冷重启，支持热卸载与关机全量清理 |
-| **`lumixlab.s5p`** | 可选 | **官方 LUMIX Lab App v3.1.0 零修改兼容层**：零改写 EEPROM，按机身 `eep_adj` 派生稳定 SSID/PSK/序列号，提供 **44 特征（37 活跃 + 7 iOS 占位）** 完整 BLE GATT 配对/控制、USB-C PTP 有线隧道（`"DC-S9"` PID `0x2387`）与独立 2.4/5 GHz Wi-Fi 热点（内置 **100% 自研零依赖 TLS 1.2** `0xCCA9` 自签名 HTTPS `:443` + 17 项 REST 接口 + `AuthToken` 鉴权）；支持图库浏览（含 `.JPG`/`.RW2`/`.HSP`/`.MP4`/`.MOV` 缩略图与原片）、远程照片格调同步以及 LUT 双向传输直写 `A:\LUT\` 并联动 `lut17.s5p` 热刷新（已内置于统一底座 `S5___V29_DEVKIT_NET.bin`） |
+| **`netssh.s5p`** | 可选 | **轻量级 S5Wire v2.0 无线调试服务**（详见 [`docs/reference/net-and-bt.md`](net-and-bt.md)）：复用 `s5_net`/`s5_bt` 跨核桥接（已内置于统一底座 `S5___V29_DEVKIT_NET.bin` + `S5BD`），提供 AP/局域网高速文件传输（`get_file`/`send_file`/`crc32`）、在线内存读写与 68 区间红线热补丁（`mem_read`/`peek`/`mem_dump`/`patch`/`patch_undo`）、固件探针/安全 RPC（`trace_add`/`call`）、蓝牙扫描/广播调试、跨会话认证防爆破退避锁定（`A:\SSH.CFG` 512 B）与安全冷重启，支持热卸载与关机全量清理 |
+| **`lumixlab.s5p`** | 可选 | **官方 LUMIX Lab App v3.1.0 零修改兼容层**：零改写 EEPROM，按机身 `eep_adj` 派生稳定 SSID/PSK/序列号，提供 **44 特征（37 活跃 + 7 iOS 占位）** 完整 BLE GATT 配对/控制、USB-C PTP 有线隧道（`"DC-S9"` PID `0x2387`）与独立 2.4/5 GHz Wi-Fi 热点（内置 **100% 自研零依赖 TLS 1.2** `0xCCA9` 自签名 HTTPS `:443` + 17 项 REST 接口 + `AuthToken` 鉴权 + 2s 图库防抖缓存）；完整适配 Core v4 异步网络栈与 STA/SoftAP 互斥共存，支持图库浏览（含 `.JPG`/`.RW2`/`.HSP`/`.MP4`/`.MOV` 缩略图与原片）、远程照片格调同步以及 LUT 双向传输直写 `A:\LUT\` 并联动 `lut17.s5p` 热刷新 |
+| **`hdrgm.s5p`** | 可选 | **ISO 21496-1 / Android Ultra HDR 增益图直出**：在 V-Log / HLG 格调下后台异步生成兼容 iPhone XDR 与 Android Ultra HDR 的 DCF 2.0 照片 `Hxxxxxxx.JPG`（保留原图与原厂 MPF 预览图），支持与 `lut17.s5p` 串联共存（`LIST.TXT` 中排在 `lut17.s5p` 前） |
+| **`timelaps.s5p`** | 可选 | **延时摄影自定义曝光**：DC-S5 V2.90 在 A 档自动 ISO 下可选 ISO 优先或快门优先，支持范围限制与连续帧切换条件 |
 | **`spktr.s5p`** | 可选（Beta） | **SpektraFilm 81 波长物理胶片模拟引擎（Beta 测试版，与 `lut17.s5p` 互斥，需 `A:\SPK\` v2 资产包）**：完整移植 81 波长胶片/放大机/相纸/扫描仪物理模型（20 款胶卷 × 8 款相纸、CIECAM16-UCS 色域压缩、乳剂散射/光晕/3×3 染料云颗粒/USM/光学柔光镜），接入 CoreApi 照片处理管线（CDU NV16/NV12 + Still DAG + EXIF `0x0131`/`0x010E`）、10-bit HLG `.HSP`（`yc_compress=0`）管线、9³ 硬件 Live View 监看（含回放抑制）、3 核 SMP + NEON 向量化、v2 JSON 配方库与未开启 V-Log 实时 HUD/Toast 提醒；`~4.3 MiB` 大缓冲按需经 `api->heap_alloc()` 托管，支持热卸载与 `dram_sleep` 完整清理 |
 | **`cn_lang.s5p`** | 可选 | **纯内存零 EEPROM 27 国原生语言解锁**：挂接 `05_postboot1` 两处 BL（`0x0727B8F4` 与 `0x073635D8`），调用原生 `0x0736368A` 切换 `20_osdover.bin` 29 语言槽位中的全部 27 种可用完整语言及对应 FDL 矢量字库（跳过 2 处空桩槽位 19/23，零写 EEPROM/NAND，拔卡 100% 恢复原厂）；默认 `Stock` 透传、精简 5 项常用列表 + 可选展开 27 语言，并支持原厂 `设置 → 语言` 优先自动同步与热卸载字节级无损还原 |
 | **`lidareye.s5p`** | 可选 | **LidarEye S5D 激光对焦解锁与距离偏移校准（已在 DC-S5 + DJI Focus Pro LiDAR 实机验证）**：链式 BL 挂接 `09_postboot5` 唯一调用点 `0x07F6163E`（`bl 0x07F60C68`），绕过 `0x07F60C80..0x07F60C96` 的 S5D 机型门禁，将 USB-C PTP `0x9416` 下的 `0x03010031`/`0x03010032` 直接转发至 `03_program @ 0x065D2710`（`cat=4, cmd=0x68/0x69`）；支持 `0x03010031` 有符号距离偏移校准（`-1000..+1000`，下限钳位 `>= 1`，KV 持久化）与 Live View 下 `S5KeySvc` `AF-ON`+后/前拨轮（`±1`/`±10`）实时微调及半透明 Toast 回显；并可选仅重定向 `09_postboot5` 内 5 处常量池指针（`0x07F70134/07F74174/07F80768/07F80C5C/07F810A0`）至只读影子块实现零改 `eep_fix` 的 USB/PTP `DC-S5D` 型号伪装，提供实时指令计数/参数遥测与热卸载/关机全量还原 |
@@ -152,8 +154,8 @@ UI 注册接口（`add_l1_tab` / `add_l2_tab` / `create_page` / `register_item` 
 ## 6. 5 道 PC 端静态防变砖红线门禁
 
 每次执行 `build_devkit.py` 自动串行通过以下 5 关，任一失败即中止构建：
-1. **Gate 1 — 注册表指纹核验**：`registry/s5_v29.json` 全部 **30 处 Hook 位点**（及 128 函数符号 + 26 变量）原厂字节与官方 `S5___V29.bin` 100% 匹配。
-2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 53/55 个核心保护区（含通道 4、校准、RTOS 内核）。
-3. **Gate 3 — 二进制代码卫生审计**：强制校验 `SoftFP-ABI`（Core 与全部插件默认启用 VFPv4/NEON `softfp`，严禁 `hard`；Stage-1 Loader 强检 `Zero-FPU`）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
-4. **Gate 4 — Safe-Updater v2.1 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict` 校验全部 48 分区、23 硬锁分区、外层 CRC32 与 `0x070F8000` 门禁哈希。
+1. **Gate 1 — 注册表指纹核验**：`registry/s5_v29.json` 全部 **33 处 Hook 位点**（及 130 函数符号 + 29 RAM 变量/数组）原厂字节与官方 `S5___V29.bin` 100% 匹配。
+2. **Gate 2 — 保护区越界审计**：全部 ROM 补丁严格避开 68 个核心保护红线（含通道 4、校准、RTOS 内核、Safe-Updater v2.2 与 Stage-1 引导器）。
+3. **Gate 3 — 二进制代码卫生审计**：强制校验 `SoftFP-ABI`（Core 与全部插件默认启用 VFPv4/NEON `softfp`，严禁 `hard`；Stage-1 Loader / `s5_sae.ko` 强检 `Zero-FPU`）、`Zero-ARM-BLX`、`max_stack <= 1,024 B` 及槽位体积上限。
+4. **Gate 4 — Safe-Updater v2.2 全量审计**：调用 `safe-updater/tools/verify_s5_v29_flash_safety.mjs --strict`（NET 底座加 `--allow-partition rootfs1`）校验全部 48 分区、23 硬锁分区、52 核心保护区、外层 CRC32 与 `0x070F8000` 门禁哈希。
 5. **Gate 5 — QEMU 虚拟主板闭环验证**（默认执行；`--all-tests` 追加 L2/L3 套件）：详见 [`docs/guides/testing-and-qemu.md`](../guides/testing-and-qemu.md)。

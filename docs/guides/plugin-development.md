@@ -11,7 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | **最小插件编译** | **ARM GNU Toolchain** (`arm-none-eabi-gcc`/`objcopy`) | GCC `14.2+`，编译 ARMv7-A Cortex-A7 Thumb-2 `.s5p` 插件与 `S5_DK.BIN` | 自动探测 `S5_ARM_BIN` / `PATH`（可用 `--arm-bin` 覆盖） |
 | **最小插件编译** | **Python 3** + `capstone` / `pyelftools` | Python `3.10+`，构建脚本、反汇编审计（SoftFP-ABI / Zero-ARM-BLX / 8.3）与 `S5P3` 封装 | `pip install -r requirements.txt`（**零外部 TTF 字体依赖**，Core 文本直调相机原生 FDL 矢量字库） |
-| **完整门禁与仿真** | **Node.js** (`>= 20.15`，零 npm 依赖) + 宿主 **`gcc`** | 5 轮 AES-128-CBC 拆包/打包、Safe-Updater v2.1 `--strict` 与 Gate 2 Host 单测 | 系统 `PATH` 中的 `node` / `gcc` |
+| **完整门禁与仿真** | **Node.js** (`>= 20.15`，零 npm 依赖) + 宿主 **`gcc`** | 5 轮 AES-128-CBC 拆包/打包、Safe-Updater v2.2 `--strict` 与 Gate 2 Host 单测 | 系统 `PATH` 中的 `node` / `gcc` |
 | **完整门禁与仿真** | **QEMU ARM** (`qemu-system-arm` `8.2+`) + `Pillow`/`numpy`（可选） | L2 HLE 5 套件（46 项）及 L3 `pvc03v` 全启动链（`./qemu/build_qemu.sh`）；`Pillow`/`numpy` 仅用于可视化/LUT 测试 | 自动探测 `S5_QEMU` / `qemu/build/qemu-system-arm` / `PATH` |
 
 **一键环境体检**：
@@ -56,12 +56,12 @@ flowchart LR
 
 ### 2. 核查目标地址与三层内存资源预算
 
-- 查阅唯一真相源 [`registry/s5_v29.json`](../../registry/s5_v29.json)（`128` 函数符号 + `26` RAM 变量/数组 + `30` Hook 指纹；子系统地址见 [`hardware-and-fw.md`](../reference/hardware-and-fw.md)）。
-- **Hook 双硬红线**：不得落入 **55 个运行时保护区**（命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对指令/`IT` 块（命中返 `-5`，改对其调用点用 `hook_bl()`）。
+- 查阅唯一真相源 [`registry/s5_v29.json`](../../registry/s5_v29.json)（`130` 函数符号 + `29` RAM 变量/数组 + `33` Hook 指纹；子系统地址见 [`hardware-and-fw.md`](../reference/hardware-and-fw.md)）。
+- **Hook 双硬红线**：不得落入 **68 个运行时保护区**（命中返 `-2`）；`hook_inline()` 目标前 4B 序言不得含 PC 相对指令/`IT` 块（命中返 `-5`，改对其调用点用 `hook_bl()`）。
 - **三层内存预算**（完整地址边界与防泄漏守卫见 [`memory-map.md`](../reference/memory-map.md)）：
   - **Tier 0 — 3 段插件竞技场（`1,012 KiB`，仅放代码与小状态）**：上限 `24` 并发插件，Best-Fit + 卸载即合并；单 `.s5p` 链接上限 `384 KiB`（DevLink 热推送 `256 KiB - 32 B`），建议 `.bss <= 64 KiB`。
   - **Tier 1 — Core 托管动态 DRAM 堆（`16 MiB` 实机 / `4.53 MiB` PB3 兜底）**：`>= 16 KiB` 缓冲统一走 `api->heap_alloc(size, align)` / `heap_free(ptr)`，强制 `>= 64 B` 对齐、按调用者 PC 记账、卸载或初始化失败自动兜底回收。
-  - **Tier 2 — 栈 / UI / KV**：单函数栈 `<= 1,024 B`（禁 VLA）；UI 上限 `64` 页 / `320` 条目 / `16` HUD；单插件 KV `4 KiB`（全局 `32 KiB` / `320` 条目）。
+  - **Tier 2 — 栈 / UI / KV**：单函数栈 `<= 1,024 B`（禁 VLA）；UI 上限 `64` 页 / `512` 条目 / `24` HUD；单插件 KV `4 KiB`（全局 `32 KiB` / `256` 条目）。
 
 ---
 
