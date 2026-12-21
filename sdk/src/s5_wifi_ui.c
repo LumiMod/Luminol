@@ -14,6 +14,7 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_net_abi.h"
+#include "s5_sched_abi.h"
 #include "s5_sdk.h"
 #include "s5_sync.h"
 
@@ -69,6 +70,7 @@ typedef struct {
     uint8_t  target_sec;
     uint8_t  target_band;    /* 0=auto(prefer 5G), 2=2.4G, 5=5G */
     uint8_t  deferred_release;
+    uint8_t  kv_flush_pend;
 
     uint32_t boot_elapsed_ms;
     uint32_t last_tick_hw_ms;
@@ -243,6 +245,16 @@ static void wifi_kv_load(void) {
     wifi_refresh_saved_labels();
 }
 
+#ifndef S5_HOST_TEST
+static void wifi_deferred_kv_flush_job(void *ctx) {
+    (void)ctx;
+    if (!s_wctx || s_wifi_shutting_down) return;
+    s_wctx->kv_flush_pend = 0u;
+    if (s5_kv_flush() != S5_KV_OK)
+        s5_ui_mark_cfg_dirty();
+}
+#endif
+
 static int wifi_kv_save_profiles(int flush_now) {
     if (!s_wctx || s_wctx->kv == S5_KV_INVALID_HANDLE) return -1;
     s_wctx->store.magic = S5_WIFI_PROF_MAGIC;
@@ -253,11 +265,23 @@ static int wifi_kv_save_profiles(int flush_now) {
         return -1;
     }
     if (flush_now) {
+#ifdef S5_HOST_TEST
         if (s5_kv_flush() != S5_KV_OK) {
             s5_ui_mark_cfg_dirty();
             return -1;
         }
         return 0;
+#else
+        /* Defer 48 KiB KV SD write onto uiTSK cooperative scheduler so key/OSK callbacks
+         * return in <1 ms; mark dirty as fallback so menu-close / pre-power-off always flushes. */
+        s5_ui_mark_cfg_dirty();
+        if (!s_wctx->kv_flush_pend) {
+            s_wctx->kv_flush_pend = 1u;
+            if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, wifi_deferred_kv_flush_job, 0) != S5_OK)
+                s_wctx->kv_flush_pend = 0u;
+        }
+        return 0;
+#endif
     }
     s5_ui_mark_cfg_dirty();
     return 0;
@@ -1374,6 +1398,13 @@ void s5_wifi_ui_register_ui(void) {
     }
 }
 
+static void wifi_boot_auto_job(void *ctx) {
+    (void)ctx;
+    if (!s_wctx || !s_wctx->inited || s_wifi_shutting_down) return;
+    if (s_wctx->auto_connect && !s_wctx->sta_want && s5_wifi_ui_saved_count() > 0u)
+        wifi_begin_scan(1, 0);
+}
+
 void s5_wifi_ui_prepare_shutdown(void) {
     s_wifi_shutting_down = 1u;
     if (!s_wctx) return;
@@ -1408,13 +1439,17 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
         wifi_release_net_if_unused();
     }
 
-    /* 1. Deferred boot auto-connect (zero impact on boot critical path) */
+    /* 1. Deferred boot auto-connect (zero impact on boot critical path or key-poll stack) */
     if (s_wctx->boot_auto_pending) {
         s_wctx->boot_elapsed_ms += dt_ms;
         if (s_wctx->boot_elapsed_ms >= S5_WIFI_AUTO_DELAY_MS) {
             s_wctx->boot_auto_pending = 0u;
-            if (s_wctx->auto_connect && !s_wctx->sta_want && s5_wifi_ui_saved_count() > 0u)
-                wifi_begin_scan(1, 0);
+#ifdef S5_HOST_TEST
+            wifi_boot_auto_job(0);
+#else
+            if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, wifi_boot_auto_job, 0) != S5_OK)
+                wifi_boot_auto_job(0);
+#endif
         }
     }
 
