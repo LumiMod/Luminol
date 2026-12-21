@@ -73,8 +73,5 @@ uint32_t s5_hook_remove_owner(int32_t owner_slot);
 
 uint32_t s5_hook_active_count(void);
 uint32_t s5_hook_site_count(void);
-int      s5_hook_has_site(uint32_t target_addr);
-int      s5_hook_is_volatile_luminol_va(uint32_t va);
-int      s5_hook_heal_stale_bl(uint32_t callsite_addr, uint32_t stock_word);
 
 #endif /* S5_HOOK_H */

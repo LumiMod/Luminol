@@ -55,7 +55,6 @@ import sys
 import tempfile
 import threading
 import time
-import zlib
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -70,13 +69,7 @@ VA_EEP_FIX_MOD  = 0x0631C020
 VA_EEP_ADJ      = 0x062E0000
 VA_PHOTO_STYLE  = 0x08CC1864
 VA_ICC_WRITE    = 0x068DA728
-VA_C3_STATUS    = 0x879FFFF8
-VA_C3_MARKER    = 0x879FFFFC
-C3_MAGIC        = 0x444C3343  # "C3LD"
-C3_ICC_CH       = 0xC002      # S5_C3_ICC_CH (/dev/icc2)
-NET_ICC_CH      = 0xC003      # S5_NET_ICC_CH_LINUX (/dev/icc3)
 VA_SHM          = 0x87A00000
-ASSET_SAE_OFF   = 324         # S5NetShmHdr.asset_sae_phys/size/crc32
 TX_RING_OFF     = 0x00002000
 TX_RING_CAP     = 56 * 1024
 RX_RING_OFF     = 0x00010000
@@ -426,85 +419,28 @@ def main() -> None:
             mode_ptr = struct.unpack("<I", g.rmem(((0x07F75DE4 + 4) & ~3) + 0x24, 4))[0]
             g.wmem(mode_ptr, struct.pack("<H", 3))
             g.wmem(VA_PHOTO_STYLE, bytes([0]))
-            g.wmem(VA_C3_STATUS, struct.pack("<iI", 0, C3_MAGIC))  # s5ldr ready: status=0 IDLE, marker="C3LD"
             g.wmem(VA_SHM, b"\xA5" * 256)
 
             vg = vq.OpenVGCanvas(960, 640)
             h, _counts, _canvas = vq.make_hle(sd, vg)
 
-            # Stub ICC write (0x068DA728: 0xC002 s5ldr + 0xC003 s5netd), mkdir (0x065C6CFC), and MT6630 HW power
+            # Stub ICC write (0x068DA728), mkdir (0x065C6CFC), and MT6630 HW power (0x06549C14 / 0x06745B84)
             icc_ops: list[int] = []
-            c3_boots: list[tuple[int, int, int]] = []
-            sae_verified: list[tuple[int, int, int]] = []
             mt6630_ops: list[tuple] = []
             g.wmem(0x0C11BC5C, struct.pack("<I", 0))      # Stock NETMW refcount = 0 (Wi-Fi/BT OFF)
             g.wmem(0x7C30A610, struct.pack("<I", 0xFF))   # SDIO0 pad ctrl before init
             g.wmem(0x7C30AB44, struct.pack("<II", 0, 0))  # SDIO0 drv before init
 
-            def _phys_to_qemu_va(pa: int) -> int:
-                return (pa - 0x80000000) if (0x80000000 <= pa < 0xC0000000) else pa
-
-            def _is_safe_c3_dram(pa: int, sz: int) -> bool:
-                if sz == 0 or (pa & 3) != 0:
-                    return False
-                end = pa + sz
-                if end <= pa or end > 0x100000000:
-                    return False
-                return (
-                    (0x87A00000 <= pa and end <= 0x87EE7000)
-                    or (0x88A67000 <= pa and end <= 0xC0000000)
-                    or (0xC0000000 <= pa and end <= 0xFFFE0000)
-                )
-
-            def _check_staged_sae(gg: vq.GDB) -> None:
-                sae_phys, sae_sz, sae_crc = struct.unpack("<III", gg.rmem(VA_SHM + ASSET_SAE_OFF, 12))
-                if sae_sz == 0:
-                    return
-                assert _is_safe_c3_dram(sae_phys, sae_sz), f"Unsafe s5_sae.ko phys=0x{sae_phys:08X} sz={sae_sz}"
-                sae_raw = gg.rmem(_phys_to_qemu_va(sae_phys), sae_sz)
-                assert sae_raw[:4] == b"\x7fELF", "Staged s5_sae.ko missing ELF magic!"
-                got_crc = zlib.crc32(sae_raw) & 0xFFFFFFFF
-                assert got_crc == sae_crc, f"Staged s5_sae.ko CRC32 mismatch: 0x{got_crc:08X} != 0x{sae_crc:08X}"
-                sae_verified.append((sae_phys, sae_sz, sae_crc))
-
             def h_icc_write(gg: vq.GDB) -> None:
-                ch = gg.rreg(0)
-                buf_va = gg.rreg(1)
-                blen = gg.rreg(2)
-                db = gg.rmem(buf_va, min(blen, 32))
-                if ch == C3_ICC_CH:
-                    assert blen == 16, f"Expected 16B S5Cpu3BootMsg on 0xC002, got {blen}B"
-                    magic, phys_addr, size, crc32 = struct.unpack("<IIII", db[:16])
-                    assert magic == C3_MAGIC, f"Bad S5Cpu3BootMsg magic 0x{magic:08X}"
-                    assert 52 <= size <= 2 * 1024 * 1024 and _is_safe_c3_dram(phys_addr, size), (
-                        f"S5Cpu3BootMsg unsafe DRAM range: phys=0x{phys_addr:08X} size={size}"
-                    )
-                    elf_raw = gg.rmem(_phys_to_qemu_va(phys_addr), size)
-                    assert elf_raw[:4] == b"\x7fELF" and elf_raw[4:6] == b"\x01\x01", "CPU3 Stage-2 not ELF32 LE!"
-                    assert struct.unpack_from("<HH", elf_raw, 16) == (2, 40), "CPU3 Stage-2 not ET_EXEC EM_ARM!"
-                    assert struct.unpack_from("<I", elf_raw, 36)[0] == 0x05000200, "CPU3 Stage-2 bad ARM e_flags!"
-                    got_crc = zlib.crc32(elf_raw) & 0xFFFFFFFF
-                    assert got_crc == crc32, f"CPU3 Stage-2 CRC32 mismatch: 0x{got_crc:08X} != 0x{crc32:08X}"
-                    gg.wmem(VA_C3_STATUS, struct.pack("<i", 1))  # S5_C3_ST_RUNNING
-                    c3_boots.append((phys_addr, size, crc32))
-                    _check_staged_sae(gg)
-                    shm_m, _shm_v, shm_en = struct.unpack("<III", gg.rmem(VA_SHM, 12))
-                    if shm_m == SHM_MAGIC and shm_en == 1:
-                        gg.wmem(VA_SHM + 12, struct.pack("<I", 1))  # s5netd auto-enters active session
-                    gg.wreg(0, blen)
-                    return
-                assert ch == NET_ICC_CH, f"Unexpected ICC channel 0x{ch:04X} (expected 0xC002 or 0xC003)"
-                magic, op, _pa, _sz = struct.unpack("<IIII", db[:16])
+                db = gg.rmem(gg.rreg(1), 16)
+                magic, op, _pa, _sz = struct.unpack("<IIII", db)
                 if magic == SHM_MAGIC:
                     icc_ops.append(op)
                     if op == 1:
                         gg.wmem(VA_SHM + 12, struct.pack("<I", 1))  # linux_ready = 1
-                        if not sae_verified:
-                            _check_staged_sae(gg)
                     elif op == 2:
                         gg.wmem(VA_SHM + 12, struct.pack("<I", 0))  # linux_ready = 0
-                        gg.wmem(VA_C3_STATUS, struct.pack("<i", 0))  # s5ldr status = IDLE
-                gg.wreg(0, blen)
+                gg.wreg(0, 0)
 
             def h_mkdir(gg: vq.GDB) -> None:
                 gg.wreg(0, 0)
@@ -551,7 +487,7 @@ def main() -> None:
             # Test 1: Default OFF -> strict 0-overhead, PID=0x2382, "DC-S5", DevLink OK
             # ------------------------------------------------------------------
             assert call_pid(VA_PB5_PID_A) == 0x2382 and call_pid(VA_PB5_PID_B) == 0x2382
-            assert len(icc_ops) == 0 and len(c3_boots) == 0 and len(mt6630_ops) == 0 and g.rmem(VA_SHM, 256) == b"\xA5" * 256
+            assert len(icc_ops) == 0 and len(mt6630_ops) == 0 and g.rmem(VA_SHM, 256) == b"\xA5" * 256
             rc_dl, _, pay_dl = ptp.transact(0x9D01)
             assert rc_dl == 0x2001 and pay_dl[:4] == b"DLNK", f"DevLink broken when Lab OFF: {rc_dl:#x} {pay_dl[:8]!r}"
             print("[PASS] QEMU Test 1 (Default OFF Zero-Overhead + DevLink Coexistence): PID=0x2382, SHM untouched, DevLink 0x9D01 OK!")
@@ -563,11 +499,6 @@ def main() -> None:
             send_key(0)
             send_key(K_SET)    # Toggle "LUMIX Lab USB-C" ON
             send_key(0)
-            assert len(c3_boots) >= 1, f"Missing CPU3 Stage-2 launch doorbell on 0xC002: c3_boots={c3_boots}"
-            assert struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0] == 1, "Expected s5ldr status=1 (RUNNING) after 0xC002 boot!"
-            if not sae_verified:
-                _check_staged_sae(g)
-            assert len(sae_verified) >= 1, "Expected S5NetShmHdr.asset_sae_size > 0 & valid s5_sae.ko in DRAM!"
             pa, pb = call_pid(VA_PB5_PID_A), call_pid(VA_PB5_PID_B)
             assert pa == 0x2387 and pb == 0x2387, (
                 f"PID A=0x{pa:04X} B=0x{pb:04X} rawA={g.rmem(VA_PB5_PID_A, 4).hex()} "
@@ -1042,8 +973,6 @@ def main() -> None:
                 # Verify s5_net refcount reached 0 -> rtos_enabled == 0 (MT6630 + s5netd powered down)
                 rtos_en_after = struct.unpack("<I", g.rmem(VA_SHM + 8, 4))[0]
                 assert rtos_en_after == 0, f"Round {round_idx}: expected s5_net rtos_enabled=0, got {rtos_en_after}"
-                c3_st_after = struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0]
-                assert c3_st_after == 0, f"Round {round_idx}: expected s5ldr status=0 (IDLE), got {c3_st_after}"
                 # Verify 0 plugin bytes leaked on Luminol managed DRAM heap!
                 # (Core s5_kv lazily holds at most persistent entries [15,360 B] + pool [32,768 B] once KV is written.)
                 st_va = SCRATCH_VA + 64

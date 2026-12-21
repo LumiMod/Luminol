@@ -37,11 +37,6 @@
 #define S5_UI_DIALOG_TITLE_MAX    48u
 #define S5_UI_DIALOG_MSG_MAX      160u
 #define S5_UI_DIALOG_BTN_MAX      24u
-#define S5_UI_OSK_TITLE_MAX       48u
-#define S5_UI_OSK_TEXT_MAX        64u
-#define S5_UI_OSK_ROWS            5u
-#define S5_UI_OSK_COLS            10u
-#define S5_UI_OSK_ACT_COLS        5u
 
 /* Focus column inside the left-rail control panel */
 #define S5_UI_FOCUS_L1            0u         /* Left primary vertical rail (一级菜单) */
@@ -188,30 +183,6 @@ typedef struct {
     char    message[S5_UI_DIALOG_MSG_MAX];
     char    btn_labels[2][S5_UI_DIALOG_BTN_MAX];
 } S5UiDialogView;
-
-/* Modal On-Screen Virtual Keyboard (OSK) for SSID / Password / ASCII input */
-typedef struct S5UiOskSpec {
-    const char *title;            /* Title i18n key or raw UTF-8 */
-    const char *initial_text;     /* Optional initial text (NULL/"" = empty) */
-    uint8_t     max_len;          /* Max input length (1..63; 0 -> 63) */
-    uint8_t     min_len;          /* Min input length to accept OK (0..63) */
-    uint8_t     reserved[2];
-    void       *ctx;
-    void      (*on_result)(void *ctx, int32_t ok, const char *text); /* ok=1 confirmed, 0=cancelled */
-} S5UiOskSpec;
-
-typedef struct {
-    uint8_t active;
-    uint8_t page;                 /* 0=abc+0-9, 1=ABC+0-9, 2=symbols */
-    uint8_t row;                  /* 0..3 char grid, 4 action bar */
-    uint8_t col;                  /* 0..9 on rows 0..3; 0..4 on row 4 */
-    uint8_t max_len;
-    uint8_t min_len;
-    uint8_t len;
-    uint8_t pad;
-    char    title[S5_UI_OSK_TITLE_MAX];
-    char    text[S5_UI_OSK_TEXT_MAX];
-} S5UiOskView;
 
 /* Read-only snapshot of left vertical L1/L2 rails & focus zone for renderer */
 typedef struct {
@@ -404,10 +375,6 @@ void       s5_ui_toast(const char *utf8_msg, uint16_t duration_ms);
 int        s5_ui_show_dialog(const S5UiDialogSpec *spec);
 void       s5_ui_close_dialog(void);
 int        s5_ui_is_dialog_open(void);
-int        s5_ui_show_osk(const S5UiOskSpec *spec);
-void       s5_ui_close_osk(void);
-int        s5_ui_is_osk_open(void);
-const char *s5_ui_osk_row_chars(uint8_t page, uint8_t row);
 int        s5_ui_is_open(void);
 void       s5_ui_open(S5UiHandle page);
 void       s5_ui_close(int save_cfg);
@@ -458,7 +425,6 @@ const char           *s5_ui_get_active_toast(void);
 int                   s5_ui_snapshot_toast(char *out_buf, uint32_t max_len);
 const S5UiDialogView *s5_ui_get_active_dialog(void);
 int                   s5_ui_snapshot_dialog(S5UiDialogView *out_dlg);
-int                   s5_ui_snapshot_osk(S5UiOskView *out_osk);
 void                  s5_ui_render_active_huds(int32_t surf_w, int32_t surf_h);
 int         s5_ui_has_active_huds(void);
 

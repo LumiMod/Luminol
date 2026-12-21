@@ -14,8 +14,6 @@
 #include "s5_devlink.h"
 #include <stddef.h>
 #include "s5_sched_abi.h"
-#include "s5_cpu3.h"
-#include "s5_wifi_ui.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -72,13 +70,12 @@ static const S5SchedSvc g_svc_sched = {
 };
 
 static const S5HookSvc g_svc_hook = {
-    .version           = 2u,
+    .version           = 1u,
     .struct_size       = (uint32_t)sizeof(S5HookSvc),
     .hook_bl           = s5_hook_bl,
     .hook_inline       = s5_hook_inline,
     .hook_remove       = s5_hook_remove,
     .hook_active_count = s5_hook_active_count,
-    .heal_stale_bl     = s5_hook_heal_stale_bl,
 };
 
 static const S5HeapSvc g_svc_heap = {
@@ -234,7 +231,7 @@ static void core_register_services(void) {
     s5_service_init();
     (void)s5_service_register(S5_SVC_SYS,   g_svc_sys.version, &g_svc_sys);
     (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
-    (void)s5_service_register(S5_SVC_HOOK,  g_svc_hook.version, &g_svc_hook);
+    (void)s5_service_register(S5_SVC_HOOK,  1u, &g_svc_hook);
     (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
     (void)s5_service_register(S5_SVC_FS,    g_svc_fs.version, &g_svc_fs);
     (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);
@@ -263,7 +260,6 @@ static void dummy_stub(void) {}
 static void core_pre_power_off_flush(void) {
     if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
         return;
-    s5_wifi_ui_prepare_shutdown();
     s5_devlink_flush_pre_poweroff();
     s5_ui_flush_pre_poweroff();
     if (g_kv_state.initialized && g_kv_state.dirty)
@@ -299,7 +295,6 @@ static void core_hook_power_off(void) {
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
         s5_net_shutdown_poweroff();
-        s5_cpu3_shutdown_poweroff();
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
@@ -326,16 +321,9 @@ static void core_hook_power_off(void) {
             ? s_boot_env
             : (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
         if (env && env->magic == S5_DK_ENV_MAGIC) {
-            /* Reset edge-detection & retry fields BEFORE clearing env->loaded = 0 so
-             * any concurrent 100 Hz uiTSK heartbeat never observes loaded=0 with stale state. */
-            if (env->struct_size >= (uint32_t)(offsetof(S5BootstrapEnv, last_drv_b) + sizeof(env->last_drv_b))) {
-                env->last_drv_a = 0u;
-                env->last_drv_b = 0u;
-            }
+            env->loaded         = 0u;
             env->probe_attempts = 0u;
             env->load_err       = S5_LOAD_OK;
-            __asm__ volatile("dmb sy" ::: "memory");
-            env->loaded         = 0u;
             __asm__ volatile("dmb sy" ::: "memory");
             s5_dcache_clean((uint32_t)(uintptr_t)env, (uint32_t)sizeof(S5BootstrapEnv));
         }
@@ -353,7 +341,6 @@ int core_shutdown(void) {
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_net_shutdown();
-    s5_cpu3_shutdown();
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
@@ -372,7 +359,6 @@ int core_shutdown(void) {
 static void core_cold_reboot(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
     S5_LOG("[core] cold_reboot requested\n");
-    s5_wifi_ui_prepare_shutdown();
     (void)s5_ui_cfg_save();
     s5_ui_flush_pre_poweroff();
     (void)s5_kv_flush();
@@ -384,8 +370,6 @@ static void core_cold_reboot(void) {
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_net_shutdown();
-    s5_cpu3_shutdown();
-    s5_cpu3_clear_marker();
     s5_key_shutdown();
     s5_photo_shutdown();
     s5_hook_remove_all();
@@ -399,9 +383,6 @@ static void core_cold_reboot(void) {
     s_next_pre_poff_a = 0;
     s_next_pre_poff_b = 0;
 #ifndef S5_HOST_TEST
-    /* Clear legacy s5_net boot marker in retained DRAM too so next early boot never
-     * observes stale "LXNT" before CPU3 Linux cold-boots. */
-    *(volatile uint32_t *)(uintptr_t)(S5_NET_SHM_PHYS_ADDR + S5_NET_BOOT_MARKER_OFF) = 0u;
     volatile uint8_t *warm_flag = (volatile uint8_t *)(uintptr_t)0x70029CF4u;
     *warm_flag = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -546,7 +527,6 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_key_init();
     s5_net_init();
     s5_sched_init();
-    s5_cpu3_init(env);
     core_register_services();
     s5_plugin_mgr_init();
 

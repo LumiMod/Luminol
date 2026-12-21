@@ -21,7 +21,6 @@
 #define __NR_close        6
 #define __NR_unlink       10
 #define __NR_execve       11
-#define __NR_getpid       20
 #define __NR_kill         37
 #define __NR_mkdir        39
 #define __NR_ioctl        54
@@ -44,14 +43,12 @@
 #define __NR_recvfrom     292
 #define __NR_setsockopt   294
 #define __NR_getsockopt   295
-#define __NR_pipe2        359
 
 /* Standard flags */
 #define O_RDONLY          0
 #define O_WRONLY          1
 #define O_RDWR            2
 #define O_CREAT           0x40
-#define O_EXCL            0x80
 #define O_NOCTTY          0x100
 #define O_TRUNC           0x200
 #define O_NONBLOCK        0x800
@@ -59,7 +56,6 @@
 #define O_SYNC            0x101000
 #define SIGKILL           9
 #define SIGTERM           15
-#define SIGCHLD           17
 #define WNOHANG           1
 
 #define F_SETFD           2
@@ -74,7 +70,6 @@
 #define MAP_ANONYMOUS     0x20
 #define MAP_FAILED        ((void *)-1)
 
-#define AF_UNIX           1
 #define AF_INET           2
 #define SOCK_STREAM       1
 #define SOCK_DGRAM        2
@@ -84,7 +79,6 @@
 #define SO_ERROR          4
 #define SO_BROADCAST      6
 #define SO_SNDBUF         7
-#define SO_RCVBUF         8
 #define SO_KEEPALIVE      9
 #define IPPROTO_TCP       6
 #define TCP_NODELAY       1
@@ -100,7 +94,6 @@
 #define POLLOUT           0x0004
 #define POLLERR           0x0008
 #define POLLHUP           0x0010
-#define POLLNVAL          0x0020
 
 #define ENOENT            2
 #define EAGAIN            11
@@ -125,11 +118,6 @@ struct linux_sockaddr_in {
     uint16_t sin_port;
     uint32_t sin_addr;
     uint8_t  sin_zero[8];
-};
-
-struct linux_sockaddr_un {
-    uint16_t sun_family;
-    char     sun_path[108];
 };
 
 struct linux_ifreq {
@@ -210,14 +198,12 @@ static inline int32_t sys_wait4(int32_t pid, int32_t *status, int32_t opts, void
 static inline int32_t sys_open(const char *path, int flags, int mode) { return sys3(__NR_open, (int32_t)(uintptr_t)path, flags, mode); }
 static inline int32_t sys_close(int fd) { return sys1(__NR_close, fd); }
 static inline int32_t sys_unlink(const char *path) { return sys1(__NR_unlink, (int32_t)(uintptr_t)path); }
-static inline int32_t sys_getpid(void) { return sys1(__NR_getpid, 0); }
 static inline int32_t sys_mkdir(const char *path, int mode) { return sys2(__NR_mkdir, (int32_t)(uintptr_t)path, mode); }
 static inline int32_t sys_kill(int32_t pid, int sig) { return sys2(__NR_kill, pid, sig); }
 static inline int32_t sys_read(int fd, void *buf, uint32_t n) { return sys3(__NR_read, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_write(int fd, const void *buf, uint32_t n) { return sys3(__NR_write, fd, (int32_t)(uintptr_t)buf, (int32_t)n); }
 static inline int32_t sys_ioctl(int fd, uint32_t req, void *arg) { return sys3(__NR_ioctl, fd, (int32_t)req, (int32_t)(uintptr_t)arg); }
 static inline int32_t sys_fcntl(int fd, int cmd, int arg) { return sys3(__NR_fcntl64, fd, cmd, arg); }
-static inline int32_t sys_pipe2(int fds[2], int flags) { return sys2(__NR_pipe2, (int32_t)(uintptr_t)fds, flags); }
 static inline int32_t sys_poll(struct linux_pollfd *fds, uint32_t nfds, int timeout_ms) { return sys3(__NR_poll, (int32_t)(uintptr_t)fds, (int32_t)nfds, timeout_ms); }
 static inline int32_t sys_munmap(void *addr, uint32_t len) { return sys2(__NR_munmap, (int32_t)(uintptr_t)addr, (int32_t)len); }
 static inline void *sys_mmap_phys(uint32_t len, int prot, int flags, int fd, uint32_t phys_addr) {

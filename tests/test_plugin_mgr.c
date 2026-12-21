@@ -435,11 +435,10 @@ int main(void) {
     s5_ui_open(S5_UI_PAGE_ROOT);
     S5UiRailView rv;
     s5_ui_get_rail_view(&rv);
-    assert(rv.l1_count == 4u);
+    assert(rv.l1_count == 3u);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[0]), "TabZ") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[1]), "TabA") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[2]), "全局设置") == 0);
-    assert(strcmp(s5_ui_get_page_title(rv.l1_ids[3]), "网络") == 0);
 
     /* Navigate to L1 -> 全局设置 -> L2 插件管理 -> LIST */
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);
