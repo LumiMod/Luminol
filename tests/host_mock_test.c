@@ -5004,6 +5004,22 @@ static void test_hzoom_logic(void) {
     pos = 0xFFFFFFFFu;
     hz_append_q10_x(fmt, &pos, sizeof(fmt), 2048u);
     assert(pos == 0xFFFFFFFFu && strcmp(fmt, "1.50x") == 0);
+
+    /* 8. >4K full-width video QID classifier (6K OG / 5.4K OG / 5.9K vs <=4K) */
+    assert(hz_is_over4k_video_qid(0x00EDu) == 1); /* 6K OG 23.98p */
+    assert(hz_is_over4k_video_qid(0x80EDu) == 1); /* bit15 masked */
+    assert(hz_is_over4k_video_qid(0x00F0u) == 1); /* 5.4K OG */
+    assert(hz_is_over4k_video_qid(0x00F1u) == 1); /* 5.9K 23.98p */
+    assert(hz_is_over4k_video_qid(0x00F3u) == 1); /* 5.9K 25p */
+    assert(hz_is_over4k_video_qid(0x00F4u) == 1); /* 5.9K 29.97p */
+    assert(hz_is_over4k_video_qid(0x00F8u) == 1); /* upper bound */
+    assert(hz_is_over4k_video_qid(0x0000u) == 0);
+    assert(hz_is_over4k_video_qid(0x0007u) == 0);
+    assert(hz_is_over4k_video_qid(0x008Bu) == 0); /* 3K OG 60p */
+    assert(hz_is_over4k_video_qid(0x009Du) == 0); /* 3K OG 48p */
+    assert(hz_is_over4k_video_qid(0x00A3u) == 0); /* 4K 400M ALL-I */
+    assert(hz_is_over4k_video_qid(0x00BCu) == 0); /* FHD 200M ALL-I */
+    assert(hz_is_over4k_video_qid(0x00F9u) == 0); /* outside >4K range */
 }
 
 int main(void) {

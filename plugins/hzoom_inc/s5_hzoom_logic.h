@@ -56,6 +56,13 @@ static inline int hz_is_still_box2_caller(uint32_t raw_lr) {
     return (lr == HZ_STILL_BOX2_RET_1 || lr == HZ_STILL_BOX2_RET_2) ? 1 : 0;
 }
 
+/* 判定视频规格 QID 是否属于 >4K 满宽读出模式（6K OG 0x00ED/EE、5.4K OG 0x00EF/F0、5.9K 0x00F1..F4 等）：
+ * 与原厂 Guard 3 (0x064628D2 -> 0x066B709C res_cls=10/11) 对齐，满宽 >4K 视频禁止 Ex-Tele 裁切防死锁。 */
+static inline int hz_is_over4k_video_qid(uint16_t raw_qid) {
+    uint16_t qid = (uint16_t)(raw_qid & 0x7FFFu);
+    return (qid >= 0x00EDu && qid <= 0x00F8u) ? 1 : 0;
+}
+
 /* 百分比 [100..300] -> Q10 [1024..3072] */
 static inline uint32_t hz_pct_to_q10(int32_t pct) {
     if (pct <= HZ_PCT_MIN) return HZ_Q10_ONE;

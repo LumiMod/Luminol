@@ -1,6 +1,6 @@
 /* 混合变焦与无级裁切变焦插件 (Hybrid Zoom / Crop Zoom): hzoom.s5p (严格 FAT32 8.3 · ABI v3 S5P3)
  *
- * 版本：v2.6 — 修复 #144 三项实机体验问题并接入 Luminol i18n (ZH/EN) 键表：
+ * 版本：v2.7 — 新增 >4K 满宽视频（6K OG / 5.9K / 5.4K / HDMI RAW）自动防死锁门控与拍照档红点起录前置哨兵：
  *   1. 1:1 取景/成片对齐 (8 处纯 32-bit Thumb-2 BL Hook，0 Inline Hook，首次启动 OFF = 0/8 驻留)：
  *      - 0x065C14B8 (BL 0x065C8DB4): LiveView / 视频倍率 ([r4+#0x20C] & Q16 [r4+#0x114])
  *      - 0x0653D744 (BL 0x065C8DB4): 0x0653D6E0 第二裁切框（过滤静态拍照调用方 0x067991D0/0x067992B2，消除 r²）
@@ -126,6 +126,11 @@ static const S5TrEntry k_hz_tr[] = {
 #define VA_LENS_FOCAL_MIN_U16       (VA_MASTER_LENS_BASE + 0xA82u) /* 镜头广角端 (mm，实机验证 24) */
 #define VA_LENS_LIVE_OBJ_BASE       0x08E21ED8u                    /* 0x0665EEA8 r8: +0x04->+0x0E (0.1mm), +0x50->+0x10 (mm) */
 #define VA_OSD_MOVIE_REC_U8         0x0B3939D8u                    /* 1 = 正在录像 */
+#define VA_OSD_VIDEO_MODE_U8        0x0B397588u                    /* bit 2 (0x04) = 创意视频 / S&Q / 视频 C1-C3 */
+#define VA_VIDEO_CUR_QID_U16        0x08CC2038u                    /* 当前生效视频规格 QID (cinhud.c) */
+#define VA_VIDEO_MOV_QID_U16        0x08CC5534u                    /* 主 MOV 规格 QID 备选 (cinhud.c) */
+#define VA_HDMI_RAW_EN_U8           0x08CC59E6u                    /* 1 = HDMI RAW 输出启用 (v_patch.c) */
+#define HZ_OVER4K_REC_GUARD_MS      3000u                          /* 拍照档按红点起录 >4K 视频前置 1.00x 安全窗 */
 
 /* 硬件波形图/矢量示波器活跃矩形状态（HUD 避让，与 dualiso.c 对齐） */
 #define VA_WFM_ACTIVE_TYPE_U32      0x08A9D564u
@@ -183,6 +188,8 @@ static volatile uint8_t  s_hooks_quiesce    = 0u;
 static uint8_t           s_hooks_installed  = 0u;
 static uint8_t           s_pb3_installed    = 0u;
 static volatile uint8_t  s_dial_armed       = 0u; /* 1 = 已按下快捷键进入单手拨轮调倍态 */
+static volatile uint8_t  s_over4k_rec_guard = 0u; /* 1 = 拍照档刚按红点起录 >4K 视频，抢先放行 1.00x */
+static volatile uint32_t s_over4k_guard_ms  = 0u; /* 前置安全窗起始时间戳 (ms) */
 
 /* 配置项（工作模式经 S5_UI_FLAG_PERSIST 持久化；录像锁倍默认 OFF 且仅锁定手动 Crop 模式） */
 static volatile int32_t  s_mode             = HZ_MODE_OFF;
@@ -222,6 +229,7 @@ static S5KeyHandle       s_key_toggle_fb_h  = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle       s_key_dial_l       = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle       s_key_dial_r       = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle       s_key_reset_center = S5_KEY_INVALID_HANDLE;
+static S5KeyHandle       s_key_movie_guard  = S5_KEY_INVALID_HANDLE;
 static S5SchedHandle     s_pb3_timer_h      = S5_SCHED_INVALID_HANDLE;
 
 static const HzBlSite HZ_EXTELE_BL_SITES[HZ_EXTELE_BL_COUNT] = {
@@ -347,6 +355,34 @@ static void hz_read_lens_telemetry(uint16_t *out_fx10, uint16_t *out_fmin, uint1
     *out_fmax = fmax;
 }
 
+static int hz_is_over4k_video_configured(void) {
+    if (hz_rd8(VA_HDMI_RAW_EN_U8) != 0u) return 1;
+    uint16_t qid = hz_rd16(VA_VIDEO_CUR_QID_U16);
+    if (qid == 0u) qid = hz_rd16(VA_VIDEO_MOV_QID_U16);
+    return hz_is_over4k_video_qid(qid);
+}
+
+/* 判定当前是否处于 >4K 满宽视频模式（6K OG / 5.9K / 5.4K / HDMI RAW）或拍照档正按红点起录 >4K 视频：
+ * 传感器满宽读出下注入 Ex-Tele >1.00x 会导致 Venus Engine ISP/编码器死锁，必须自动透传原厂 1.00x。 */
+static int hz_is_over4k_video_blocked(void) {
+    if (!hz_is_over4k_video_configured()) {
+        s_over4k_rec_guard = 0u;
+        return 0;
+    }
+    if ((hz_rd8(VA_OSD_VIDEO_MODE_U8) & 0x04u) != 0u ||
+        hz_rd8(VA_OSD_MOVIE_REC_U8) != 0u) {
+        return 1;
+    }
+    if (s_over4k_rec_guard) {
+        uint32_t now = (s_sys && s_sys->tick_ms) ? s_sys->tick_ms() : 0u;
+        if ((uint32_t)(now - s_over4k_guard_ms) < HZ_OVER4K_REC_GUARD_MS) {
+            return 1;
+        }
+        s_over4k_rec_guard = 0u;
+    }
+    return 0;
+}
+
 static uint32_t hz_compute_target_q10(void) {
     int32_t mode = s_mode;
     if (mode == HZ_MODE_OFF) {
@@ -354,12 +390,18 @@ static uint32_t hz_compute_target_q10(void) {
         return HZ_Q10_ONE;
     }
 
-    /* 始终刷新镜头实时遥测，确保 Crop 录像锁倍期间 HUD 焦距显示不冻结 */
+    /* 始终刷新镜头实时遥测，确保 Crop 录像锁倍或 >4K 视频安全回退期间 HUD 焦距显示不冻结 */
     uint16_t focal_x10 = 0u, fmin = 0u, fmax = 0u;
     hz_read_lens_telemetry(&focal_x10, &fmin, &fmax);
     s_last_focal_x10 = focal_x10;
     s_last_fmin      = fmin;
     s_last_fmax      = fmax;
+
+    /* >4K 满宽视频（6K OG / 5.9K / 5.4K / HDMI RAW）硬件不支持 Ex-Tele 裁切，强制透传 1.00x 防死锁 */
+    if (hz_is_over4k_video_blocked()) {
+        s_active_q10 = HZ_Q10_ONE;
+        return HZ_Q10_ONE;
+    }
 
     /* 录像锁倍仅锁定手动裁切模式 (Crop)；混合变焦 (Hybrid) 录制中始终跟随镜头变焦环实时联动，
      * 避免广角起录拧向长焦不裁切、或长焦起录回拧广角被卡死在裁切倍率的问题。 */
@@ -748,6 +790,10 @@ static int hz_on_toggle_armed_action(void *ctx, const S5KeyEvent *ev) {
     (void)ctx;
     if (s_deinited || s_mode == HZ_MODE_OFF || !ev) return S5_KEY_PASS;
     if (s_ui && s_ui->is_open && s_ui->is_open()) return S5_KEY_PASS;
+    if (hz_is_over4k_video_blocked()) {
+        hz_set_dial_armed(0u);
+        return S5_KEY_PASS;
+    }
 
     /* 通道 A：长按快捷键 (>=500ms) 直接一键归 1.00x 并退出调倍态 */
     if ((ev->ev_flags & S5_KEY_EV_LONG_PRESS) != 0u) {
@@ -807,6 +853,19 @@ static int hz_key_dial_left(void *ctx, const S5KeyEvent *ev) {
 static int hz_key_dial_right(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
     return hz_on_dial_step(HZ_PCT_STEP);
+}
+
+static int hz_key_movie_guard(void *ctx, const S5KeyEvent *ev) {
+    (void)ctx; (void)ev;
+    /* 永不消费原厂红点录像键：仅当配置为 >4K 视频时，抢在固件初始化 6K/5.9K 编码管线前归 1.00x */
+    if (!s_deinited && s_mode != HZ_MODE_OFF && hz_is_over4k_video_configured()) {
+        s_over4k_guard_ms  = (s_sys && s_sys->tick_ms) ? s_sys->tick_ms() : 0u;
+        s_over4k_rec_guard = 1u;
+        s_active_q10       = HZ_Q10_ONE;
+        hz_set_dial_armed(0u);
+        __asm__ volatile("dmb ish" ::: "memory");
+    }
+    return S5_KEY_PASS;
 }
 
 static void hz_register_keys(void) {
@@ -877,6 +936,19 @@ static void hz_register_keys(void) {
     s_key_dial_r       = s_key->register_hook(&b_right);
     s_key_reset_center = s_key->register_hook(&b_center);
     hz_set_dial_armed(0u);
+
+    /* 3. 红点录像键只读哨兵（S5_KEY_PASS）：拍照档已裁切时按红点起录 >4K 视频，抢先退回 1.00x 防死锁 */
+    static const S5KeyHookSpec b_movie = {
+        .plugin_fourcc = FOURCC_HZOM,
+        .key_id        = S5_KEY_ID_MOVIE,
+        .scope_mask    = S5_KEY_SCOPE_LIVEVIEW,
+        .ev_mask       = S5_KEY_EV_PRESS,
+        .priority      = 10,
+        .ctx           = 0,
+        .on_key        = hz_key_movie_guard,
+        .hold_key_id   = 0u,
+    };
+    s_key_movie_guard = s_key->register_hook(&b_movie);
 }
 
 /* ========================= OpenVG LiveView HUD 渲染 (严格 960x640 视口内) ========================= */
@@ -899,6 +971,8 @@ static void hz_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
     int32_t vp_w = (surf_w > 960) ? 960 : surf_w;
     int32_t vp_h = (surf_h > 640) ? 640 : surf_h;
 
+    int over4k_blk = hz_is_over4k_video_blocked();
+    if (over4k_blk && s_dial_armed) hz_set_dial_armed(0u);
     uint32_t q10 = hz_compute_target_q10();
     uint32_t f_x10 = (uint32_t)s_last_focal_x10;
     uint32_t eq_mm = 0u;
@@ -915,7 +989,9 @@ static void hz_hud_render(void *ctx, int32_t surf_w, int32_t surf_h) {
         s5_str_append(line, &pos, sizeof(line), "mm ");
     }
     hz_append_q10_x(line, &pos, sizeof(line), q10);
-    if (s_dial_armed) {
+    if (over4k_blk) {
+        s5_str_append(line, &pos, sizeof(line), " [>4K]");
+    } else if (s_dial_armed) {
         if (s_mode == HZ_MODE_HYBRID) {
             s5_str_append(line, &pos, sizeof(line), " [MAX:");
             hz_append_q10_x(line, &pos, sizeof(line), hz_pct_to_q10(s_target_pct));
@@ -1179,6 +1255,10 @@ static void hzoom_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
                 (void)s_key->unregister_hook(s_key_reset_center);
                 s_key_reset_center = S5_KEY_INVALID_HANDLE;
             }
+            if (s_key_movie_guard != S5_KEY_INVALID_HANDLE) {
+                (void)s_key->unregister_hook(s_key_movie_guard);
+                s_key_movie_guard = S5_KEY_INVALID_HANDLE;
+            }
         }
     }
     if (!fast_poff && s_ui && s_ui->set_hud_visible && s_hud_handle != S5_UI_INVALID_HANDLE) {
@@ -1186,7 +1266,9 @@ static void hzoom_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
         s_hud_handle = S5_UI_INVALID_HANDLE;
     }
 
-    s_active_q10      = HZ_Q10_ONE;
+    s_over4k_rec_guard = 0u;
+    s_over4k_guard_ms  = 0u;
+    s_active_q10       = HZ_Q10_ONE;
     s_last_cap_q10    = HZ_Q10_ONE;
     s_exif_a405_armed = 0u;
     s_exif_a405_dst   = 0u;
@@ -1224,6 +1306,8 @@ static int hzoom_on_register(const S5PluginCtx *ctx) {
     s_hooks_installed  = 0u;
     s_pb3_installed    = 0u;
     s_dial_armed       = 0u;
+    s_over4k_rec_guard = 0u;
+    s_over4k_guard_ms  = 0u;
     s_mode             = HZ_MODE_OFF; /* 首次启动默认关闭；已持久化时由 on_config_ready() 自动恢复 */
     s_target_pct       = 150;
     s_hotkey_preset    = HZ_KEY_FN2;
@@ -1245,6 +1329,7 @@ static int hzoom_on_register(const S5PluginCtx *ctx) {
     s_key_dial_l       = S5_KEY_INVALID_HANDLE;
     s_key_dial_r       = S5_KEY_INVALID_HANDLE;
     s_key_reset_center = S5_KEY_INVALID_HANDLE;
+    s_key_movie_guard  = S5_KEY_INVALID_HANDLE;
     s_pb3_timer_h      = S5_SCHED_INVALID_HANDLE;
     s_hook_exif_hdr_id = S5_HOOK_INVALID_ID;
     s_hook_exif_val_id = S5_HOOK_INVALID_ID;
@@ -1339,7 +1424,7 @@ static int hzoom_on_register(const S5PluginCtx *ctx) {
     hz_sync_hud_vis();
 
     if (s_sys->trace_push) s_sys->trace_push('Z');
-    S5_SYS_LOG(s_sys, "[hzoom] v2.6 ABI v3 8-BL (Persist + Video Hybrid + HUD Stack + i18n) ready\n");
+    S5_SYS_LOG(s_sys, "[hzoom] v2.7 ABI v3 8-BL (Persist + Video Hybrid + >4K Guard + HUD Stack + i18n) ready\n");
     return 0;
 }
 

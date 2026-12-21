@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Panasonic LUMIX DC-S5 (MC801 V2.90) hzoom.s5p v2.6 (ABI v3 S5P3 · 8-BL 0-Inline · i18n)
+Panasonic LUMIX DC-S5 (MC801 V2.90) hzoom.s5p v2.7 (ABI v3 S5P3 · 8-BL 0-Inline · i18n · >4K Guard)
 真实 Cortex-A7 QEMU 端到端全链路仿真验证脚本（15 大场景）
 
 验证基于真实官方 V2.90 固件解包镜像（03_program.bin + 05_postboot1.bin + 07_postboot3.bin）
@@ -13,7 +13,7 @@ Panasonic LUMIX DC-S5 (MC801 V2.90) hzoom.s5p v2.6 (ABI v3 S5P3 · 8-BL 0-Inline
   4. 全部 4 处 Ex.Tele BL 站点实测：LV 0x065C14B8 (Q16)、Box2 0x0653D744、Shared 0x06530488、AF 0x06525B0A
   5. 双 JPEG 描述符 0x067425A6 & 0x06743044 三对宽高同步 + 真实 PB3 EXIF 0xA405 35mm 等效焦距写入
   6. S5M2 Hybrid 混合变焦 1.00x..3.00x 全行程扫描（实机 24-105mm Path1 + 20-60mm Path3 + 边界保护）
-  7. 录像期间（0x0B3939D8=1）Hybrid 全程实时变焦（广角起录->长焦 & 长焦起录->广角归1x）+ Crop 锁倍开关验证
+  7. 录像期间（0x0B3939D8=1）Hybrid 全程实时变焦 + Crop 锁倍开关 + >4K 满宽视频自动 1.00x 防死锁与红点键前置哨兵
   8. 960x640 OpenVG 单页 7 项双语菜单渲染 + LiveView HUD 第二行避让（与 dualiso 58..88 零重叠）
   8B. 按下切换调倍态（s_dial_armed）+ 自定义快捷键重绑 + MENU/SET 一键秒回 1.00x
   9. ABI v3 DevLink 热卸载（S5_DEINIT_UNLOAD -> S5_PLG_UNLOADED + Arena 清零 + 8/8 还原）+ 热重载自动恢复持久化模式
@@ -58,6 +58,10 @@ VA_LENS_LIVE_BASE = 0x08E21ED8
 VA_LIVE_LENS_OBJ  = SCRATCH + 0x1000  # 合法 4 字节对齐 DRAM 地址
 VA_ZOOM_INFO      = 0x090C92E8
 VA_REC_STATE      = 0x0B3939D8
+VA_VIDEO_MODE     = 0x0B397588
+VA_VIDEO_CUR_QID  = 0x08CC2038
+VA_VIDEO_MOV_QID  = 0x08CC5534
+VA_HDMI_RAW_EN    = 0x08CC59E6
 
 VA_CALC_EXZOOM  = 0x065C8DB4
 VA_JPEG_DESC_FN = 0x067422B2
@@ -88,6 +92,7 @@ UNTOUCHED_FUNCS = (
 
 K_LEFT, K_RIGHT, K_UP, K_DOWN, K_CENTER = 0x01, 0x02, 0x04, 0x08, 0x10
 K_DELETE = 0x00000080
+K_MOVIE  = 0x00000800
 K_FN2    = 0x00100000
 
 
@@ -531,7 +536,41 @@ def main() -> None:
             set_lens_state(g, 240, 24, 105, use_live_path=True)
             assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "开启录像锁倍后 Hybrid 回拧广角失效!"
             set_rec_state(g, 0)
-            print("[PASS] Test 7 (Video Recording Hybrid Live Zoom + Crop Rec-Lock): wide<->tele 1.00x<->3.00x live OK!")
+            # 7D: >4K 满宽视频（6K OG 0x00ED / 5.9K 0x00F4 / HDMI RAW）自动防死锁退回 1.00x + 拍照档红点前置哨兵
+            set_lens_state(g, 1050, 24, 105, use_live_path=True)
+            assert run_single_bl_site(g, h, 0x06525B0A) == 3072
+            # 视频档 + 6K OG (0x00ED) -> 立即透传 1.00x
+            g.wmem(VA_VIDEO_MODE, b"\x04")
+            g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0x00ED))
+            assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "视频档 6K OG 未自动退回 1.00x!"
+            # 视频档 + 5.9K 30p (0x00F4) -> 立即透传 1.00x
+            g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0x00F4))
+            assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "视频档 5.9K 未自动退回 1.00x!"
+            # 视频档 + 4K (0x00A3) -> 正常放行 Hybrid 3.00x
+            g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0x00A3))
+            assert run_single_bl_site(g, h, 0x06525B0A) == 3072, "4K 视频误被 >4K 门控拦截!"
+            # HDMI RAW 开启 -> 强制 1.00x
+            g.wmem(VA_HDMI_RAW_EN, b"\x01")
+            assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "HDMI RAW 未自动退回 1.00x!"
+            g.wmem(VA_HDMI_RAW_EN, b"\x00")
+            # 拍照档配置为 6K OG 时：平时拍照允许 3.00x；按红点录像键 (K_MOVIE) 后抢先置 3s 1.00x 安全窗（且不吞键）
+            g.wmem(VA_VIDEO_MODE, b"\x00")
+            g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0x00ED))
+            assert run_single_bl_site(g, h, 0x06525B0A) == 3072, "拍照档平时不应被 >4K 视频配置误锁!"
+            rv_mv = inject_live_pkt(g, h, b0_trig=K_MOVIE, b1_trig=0)
+            assert rv_mv == 1, f"红点录像键被误吞或失败: rv={rv_mv}"
+            assert run_single_bl_site(g, h, 0x06525B0A) == 1024, "拍照档按红点起录 6K OG 未抢先归 1.00x!"
+            # 推进 3100ms 后安全窗到期，自动恢复 3.00x
+            cur_ms = struct.unpack("<I", g.rmem(ADDR_SYSTIM_MS, 4))[0]
+            g.wmem(ADDR_SYSTIM_MS, struct.pack("<I", cur_ms + 3100))
+            assert run_single_bl_site(g, h, 0x06525B0A) == 3072, ">4K 前置安全窗到期后未恢复!"
+            # 清理 >4K 模拟状态，保证后续测试在干净上下文运行
+            g.wmem(VA_VIDEO_MODE, b"\x00")
+            g.wmem(VA_VIDEO_CUR_QID, struct.pack("<H", 0))
+            g.wmem(VA_VIDEO_MOV_QID, struct.pack("<H", 0))
+            g.wmem(VA_HDMI_RAW_EN, b"\x00")
+            inject_live_pkt(g, h, 0, 0)
+            print("[PASS] Test 7 (Video Recording Hybrid Live Zoom + Crop Rec-Lock + >4K Guard): wide<->tele & 6K/5.9K/HDMI-RAW safe OK!")
 
             # Test 8: 960x640 OpenVG 单页 7 项双语菜单渲染（0 GPU 泄漏）+ HUD 第二行零重叠校验 (#144 Bug 3)
             set_lens_state(g, 645, 24, 105, use_live_path=True)
@@ -762,7 +801,7 @@ def main() -> None:
             assert g.rmem(VA_POWER_OFF, 4) == stock_power_off
             print(f"[PASS] Test 11 (6-Plugin Full Stack Coexistence): loaded=6, trace='{led6['trace']}', clean restore OK")
 
-    print(f"\n[DONE] ALL 15/15 hzoom.s5p v2.6 ABI v3 CORTEX-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
+    print(f"\n[DONE] ALL 15/15 hzoom.s5p v2.7 ABI v3 CORTEX-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.2f}s!")
 
 
 if __name__ == "__main__":
