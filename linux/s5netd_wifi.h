@@ -1315,6 +1315,20 @@ static void wifi_append_sta_net_block(char *conf, uint32_t *pos, uint32_t cap,
 static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq *req) {
     S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
     wifi_ctrl_teardown();
+    /* Immediately publish cleared AP telemetry so RTOS Core STA UI does not self-yield
+     * against stale ap_state==2 during the 1-3 s wlan0 / wpa_supplicant bringup! */
+    if (hdr) {
+        hdr->ap_band    = 0u;
+        hdr->ap_channel = 0u;
+        hdr->ap_bw_mhz  = 0u;
+        hdr->ap_sec     = 0u;
+        hdr->ap_state   = 0u;
+        hdr->ap_err     = 0;
+        hdr->wifi_up    = 0u;
+        hdr->ipv4_be    = 0u;
+        hdr->if_name[0] = '\0';
+        dmb_sy();
+    }
     if (s5netd_should_stop()) return;
 
     if (!wifi_valid_ssid(req->ssid, 1u, (uint32_t)(sizeof(req->ssid) - 1u))) {

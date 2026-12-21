@@ -96,6 +96,8 @@ typedef struct {
     const S5CoreApi *api;
     LabGalState     *gal;
     LabLutState     *lut;
+    void           (*state_lock)(void);
+    void           (*state_unlock)(void);
 
     int32_t          listener_id;
     uint8_t          running;
@@ -1402,20 +1404,29 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
         lht_pump_slot(h, (uint32_t)idx);
         return;
     }
-    if (!h->running) return;
-
-    int idx = lht_find_slot(h, conn_id);
-    if (idx < 0) {
-        /* Handle async LISTEN_ACK failure or s5netd crash on listener slot */
-        if (ev_type == S5_NET_EV_CLOSED && h->listener_id >= 0 && conn_id == h->listener_id) {
+    if (ev_type == S5_NET_EV_LISTEN_CLOSED) {
+        if (h->listener_id >= 0 && conn_id == h->listener_id) {
             h->listener_id = -1;
             h->running     = 0u;
         }
         return;
     }
+    if (!h->running) return;
+
+    if (h->state_lock) h->state_lock();
+    if (!h->running) {
+        if (h->state_unlock) h->state_unlock();
+        return;
+    }
+    int idx = lht_find_slot(h, conn_id);
+    if (idx < 0) {
+        if (h->state_unlock) h->state_unlock();
+        return;
+    }
 
     if (ev_type == S5_NET_EV_CLOSED) {
         lht_close_slot(h, (uint32_t)idx, 0);
+        if (h->state_unlock) h->state_unlock();
         return;
     }
     if (ev_type == S5_NET_EV_TICK) {
@@ -1427,6 +1438,7 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
             S5_API_LOG(h->api, "[DMA] timeout!\n");
             h->dma_inflight = 0u;
             lht_close_slot(h, (uint32_t)idx, 1);
+            if (h->state_unlock) h->state_unlock();
             return;
         }
         /* Expire idle keep-alive AND Slow-Loris stalled sockets after 30s of inactivity
@@ -1435,9 +1447,11 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
             !(h->dma_inflight && h->dma_owner == (int8_t)idx) &&
             (!h->lut_rx_active || h->lut_rx_slot != (int8_t)idx)) {
             lht_close_slot(h, (uint32_t)idx, 1);
+            if (h->state_unlock) h->state_unlock();
             return;
         }
         lht_pump_slot(h, (uint32_t)idx);
+        if (h->state_unlock) h->state_unlock();
         return;
     }
     if (ev_type == S5_NET_EV_DATA && data && len > 0u) {
@@ -1451,10 +1465,12 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
         if (trc != 0) {
             if (trc < 0) lht_log_kv(h, "[TLS!] ", pre_st, len, 0);
             lht_close_slot(h, (uint32_t)idx, 1);
+            if (h->state_unlock) h->state_unlock();
             return;
         }
         lht_pump_slot(h, (uint32_t)idx);
     }
+    if (h->state_unlock) h->state_unlock();
 }
 
 /* ========================= Server Lifecycle ============================== */

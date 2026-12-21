@@ -76,6 +76,7 @@ typedef struct {
     uint32_t boot_elapsed_ms;
     uint32_t last_tick_hw_ms;
     uint32_t scan_elapsed_ms;
+    uint32_t sta_takeover_rem_ms;
     char     target_ssid[32];
     char     target_psk[64];
 
@@ -448,6 +449,9 @@ static void wifi_begin_connect(const char *ssid, const char *psk, uint8_t band, 
     s_wctx->scan_elapsed_ms      = 0u;
     s_wctx->auto_scan_connecting = 0u;
     s_wctx->last_sta_state       = S5_NET_STA_CONNECTING;
+    /* If SoftAP currently owns Wi-Fi, allow up to 6 s for s5netd to tear down ap0
+     * and clear hdr->ap_state without step 1c prematurely self-yielding STA! */
+    s_wctx->sta_takeover_rem_ms  = wifi_is_ap_active() ? 6000u : 0u;
 
     S5NetStatus st;
     if (s5_net_get_status(&st) == S5_NET_OK && st.linux_ready) {
@@ -475,6 +479,15 @@ static void wifi_begin_connect(const char *ssid, const char *psk, uint8_t band, 
 
 static void wifi_begin_scan(int for_auto, int interactive) {
     if (!s_wctx || s_wifi_shutting_down) return;
+    /* Refuse scan up front when a plugin SoftAP (e.g. lumixlab ap0) owns Wi-Fi so we
+     * never disrupt ap0, touch wifi_en/net_held, or race step 1c yield. */
+    if (wifi_is_ap_active()) {
+        if (interactive) s5_ui_toast("CORE.net.ap_busy", 1800u);
+        if (!s_wctx->sta_want) s_wctx->wifi_en = 0u;
+        wifi_release_net_if_unused();
+        s5_ui_invalidate();
+        return;
+    }
     if (wifi_ensure_net_held(interactive) != S5_NET_OK) return;
 
     s_wctx->wifi_en              = 1u;
@@ -707,7 +720,7 @@ static void bench_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *d
     (void)ctx;
     if (!s_wctx) return;
     /* Handle async LISTEN_ACK bind/listen failure so bench_lid never stays dangling */
-    if (ev == S5_NET_EV_CLOSED && s_wctx->bench_cid < 0 && cid == s_wctx->bench_lid) {
+    if (ev == S5_NET_EV_LISTEN_CLOSED && cid == s_wctx->bench_lid) {
         s_wctx->bench_lid        = -1;
         s_wctx->bench_en         = 0u;
         s_wctx->deferred_release = 1u;
@@ -933,6 +946,11 @@ int s5_wifi_ui_is_enabled(void) {
 int s5_wifi_ui_set_enabled(int enable) {
     if (enable) {
         if (!wifi_ensure_ctx()) return S5_NET_ERR_INVAL;
+        if (wifi_is_ap_active()) {
+            s5_ui_toast("CORE.net.ap_busy", 1800u);
+            s5_ui_invalidate();
+            return S5_NET_ERR_BUSY;
+        }
         int rc = wifi_ensure_net_held(1);
         if (rc != S5_NET_OK) return rc;
         s_wctx->wifi_en = 1u;
@@ -1552,8 +1570,18 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
         return;
     }
 
-    /* 1c. Yield STA cleanly if a plugin SoftAP (e.g. lumixlab ap0) took over Wi-Fi */
-    if ((w->wifi_en || w->sta_want || w->scan_active) && wifi_is_ap_active()) {
+    /* 1c. Yield STA cleanly if a plugin SoftAP (e.g. lumixlab ap0) took over Wi-Fi.
+     * Respect sta_takeover_rem_ms grace window when Core STA is actively preempting AP. */
+    if (w->sta_takeover_rem_ms > 0u) {
+        if (!wifi_is_ap_active())
+            w->sta_takeover_rem_ms = 0u;
+        else if (dt_ms >= w->sta_takeover_rem_ms)
+            w->sta_takeover_rem_ms = 0u;
+        else
+            w->sta_takeover_rem_ms -= dt_ms;
+    }
+    if (w->sta_takeover_rem_ms == 0u &&
+        (w->wifi_en || w->sta_want || w->scan_active) && wifi_is_ap_active()) {
         w->wifi_en              = 0u;
         w->sta_want             = 0u;
         w->scan_active          = 0u;
@@ -1696,3 +1724,11 @@ void s5_wifi_ui_shutdown_poweroff(void) {
     s_wctx_on_heap = 0u;
 #endif
 }
+
+#ifdef S5_HOST_TEST
+int s5_wifi_ui_host_connect(const char *ssid, const char *psk) {
+    if (!wifi_ensure_ctx()) return S5_NET_ERR_INVAL;
+    wifi_begin_connect(ssid, psk, 0u, 0);
+    return S5_NET_OK;
+}
+#endif

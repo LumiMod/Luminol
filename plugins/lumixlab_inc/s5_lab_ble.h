@@ -60,12 +60,15 @@
 #define LAB_CH_AUTO_XFER_NOTIFY   36u /* 52f8c131-dd62-4e34-9283-3086db261fad (AUTO_TRANSFER_START_NOTIFY) */
 #define LAB_CH_GPS_NOTIFY         37u /* 437e6512-321a-4a94-9281-fab1bff49a91 (GPS_ACTION_NOTIFICATION) */
 
+#define LAB_BLE_ERR_NET_CLOSING    (-20) /* v4 async s5_net teardown still draining */
+
 typedef struct {
     const S5CoreApi *api;
     S5GattServer     gatt;
     int32_t          bt_cb_id;
     uint8_t          bt_active;
     uint8_t          adv_pairing;
+    uint8_t          adv_pending;     /* 1 while BT_ADV_RAW is in flight / waiting for advertising=1 */
     uint8_t          ble_connected;
     uint8_t          step_mask;       /* bit0=Init, bit1=UUID, bit2=AppInfo, bit3=Friendly */
     uint8_t          sd2_present;     /* 1 if B:\ is mounted */
@@ -503,6 +506,7 @@ static void lab_ble_start_adv(LabBleState *b, uint8_t pairing_mode) {
     uint8_t sr_len  = s5_lumix_build_scan_rsp(sr, "DC-S9", 0x01u); /* modelId=1 -> MC8259 */
     b->adv_pairing = pairing_mode ? 1u : 0u;
     if (b->api->bt_adv_raw(1u, 100u, adv, adv_len, sr, sr_len) == 0) {
+        b->adv_pending = 1u;
         /* Switch to the random address once s5netd's own ADV setup has completed */
         if (b->api->bt_hci_send) b->ra_step = LAB_RA_WAIT_SR;
         S5_API_LOG(b->api, pairing_mode ? "[lab] BLE ADV pairing(0x03)\n" : "[lab] BLE ADV normal(0x00)\n");
@@ -515,10 +519,12 @@ static void lab_ble_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
     if (!b) return;
     if (ev == S5_GATT_EV_CONNECTED) {
         b->ble_connected = 1u;
+        b->adv_pending   = 0u;
         b->ra_step       = 0u;
         S5_API_LOG(b->api, "[lab] BLE conn\n");
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
         b->ble_connected  = 0u;
+        b->adv_pending    = 0u;
         b->wpa2_requested = 0u;
         b->ap_notified    = 0u;
         S5_API_LOG(b->api, "[lab] BLE disc\n");
@@ -536,7 +542,12 @@ static void lab_ble_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint
 
     if (ev_type == S5_BT_EV_STATUS && data && len >= sizeof(S5BtStatus)) {
         const S5BtStatus *st = (const S5BtStatus *)data;
-        if (st->ready && !st->advertising && !b->ble_connected) {
+        if (!st->ready) {
+            b->adv_pending = 0u;
+            b->ra_step     = 0u;
+        } else if (st->advertising) {
+            b->adv_pending = 0u;
+        } else if (!b->ble_connected && !b->adv_pending) {
             /* Keep b->pub_mac strictly deterministic (from eep_adj) so ADV_IND[27..30]
              * ALWAYS matches PTP 0xC221 j12 before, during, and after MT6630 open! */
             lab_ble_start_adv(b, b->adv_pairing);
@@ -619,11 +630,10 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
         b->ap_req_pending   = 0u;
         b->ap_notified      = 0u;
         b->wpa2_requested   = 0u;
+        b->adv_pending      = 0u;
         b->ra_step          = 0u;
-        if (b->net_held && b->api->net_set_enabled) {
-            b->net_held = 0u;
+        if (b->api->net_set_enabled && __sync_lock_test_and_set(&b->net_held, 0u) != 0u)
             (void)b->api->net_set_enabled(0);
-        }
         return 0;
     }
 
@@ -631,17 +641,16 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
     if (!b->net_held && b->api->net_set_enabled) {
         int nrc = b->api->net_set_enabled(1);
         if (nrc != S5_NET_OK)
-            return nrc;
+            return (nrc == S5_NET_ERR_BUSY) ? LAB_BLE_ERR_NET_CLOSING : nrc;
         b->net_held = 1u;
         newly_held  = 1;
     }
     if (b->bt_cb_id < 0 && b->api->bt_register_cb) {
         b->bt_cb_id = b->api->bt_register_cb(lab_ble_bt_ev_cb, b);
         if (b->bt_cb_id < 0) {
-            if (newly_held && b->api->net_set_enabled) {
-                b->net_held = 0u;
+            if (newly_held && b->api->net_set_enabled &&
+                __sync_lock_test_and_set(&b->net_held, 0u) != 0u)
                 (void)b->api->net_set_enabled(0);
-            }
             return b->bt_cb_id;
         }
     }
@@ -656,10 +665,9 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
                 (void)b->api->bt_unregister_cb(b->bt_cb_id);
                 b->bt_cb_id = -1;
             }
-            if (newly_held && b->api->net_set_enabled) {
-                b->net_held = 0u;
+            if (newly_held && b->api->net_set_enabled &&
+                __sync_lock_test_and_set(&b->net_held, 0u) != 0u)
                 (void)b->api->net_set_enabled(0);
-            }
             return brc;
         }
     }

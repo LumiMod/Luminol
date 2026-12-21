@@ -363,6 +363,7 @@ typedef struct {
 #define S5_NET_EV_TICK            4u /* Fired per poll tick ONLY for active TCP/UDP sockets when enabled */
 #define S5_NET_EV_UDP_RECV        5u /* Datagram received on UDP socket with sender IP & port */
 #define S5_NET_EV_PHYS_DONE       6u /* Plan B SEND_PHYS completed (data = S5NetSendPhysDone *) */
+#define S5_NET_EV_LISTEN_CLOSED   7u /* TCP listener closed / LISTEN_ACK bind failed (conn_id = listener_id) */
 
 typedef void (*s5_net_accept_cb)(void *ctx, int32_t listener_id, int32_t conn_id,
                                  uint32_t peer_ipv4_be, uint16_t peer_port);

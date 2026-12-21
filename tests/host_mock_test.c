@@ -5168,6 +5168,19 @@ static void test_wifi_ui_osk_and_bench(void) {
     }
     assert(tx_total == 4096u && s5_wifi_ui_get_last_tx_kibs() > 0u);
 
+    /* Verify closing conn_id=0 (matching bench_lid=0!) does NOT tear down the benchmark listener,
+     * while an explicit LISTEN_ACK error emits S5_NET_EV_LISTEN_CLOSED and cleans up bench_en. */
+    {
+        int32_t close_reason = 0;
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_CONN_CLOSED, 0, &close_reason, 4u);
+        assert(s5_net_poll() > 0);
+        /* Listener 0 must still be alive: accepting a second client on conn_id=0 must still work! */
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
+        assert(s5_net_poll() > 0);
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_CONN_CLOSED, 0, &close_reason, 4u);
+        assert(s5_net_poll() > 0);
+    }
+
     /* Verify async LISTEN_ACK failure cleans up bench_lid / bench_en cleanly */
     assert(s5_wifi_ui_set_bench_enabled(0) == 0);
     while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
@@ -5252,6 +5265,83 @@ static void test_wifi_ui_osk_and_bench(void) {
     /* Releasing lumixlab's refcount must now drop s5_net cleanly to 0-overhead */
     assert(s5_net_set_enabled(0) == S5_NET_OK);
     assert(s5_net_is_enabled() == 0);
+
+    /* Verify SoftAP -> Core STA takeover does NOT self-yield while ap_state==2 drains,
+     * and scan while SoftAP is active refuses immediately without touching s5_net! */
+    assert(s5_net_set_enabled(1) == S5_NET_OK); /* lumixlab owns ap0 */
+    hdr->linux_ready = 1u;
+    hdr->ap_state    = 2u;
+    hdr->ap_band     = 5u;
+    hdr->ap_channel  = 36u;
+    hdr->wifi_up     = 1u;
+    hdr->ipv4_be     = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
+    /* Enabling Wi-Fi STA while AP active -> refuses up front with BUSY, 0 TX frames, wifi_en stays 0 */
+    assert(s5_wifi_ui_set_enabled(1) == S5_NET_ERR_BUSY);
+    assert(s5_wifi_ui_is_enabled() == 0);
+    assert(s5_net_is_enabled() == 1);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 0);
+
+    /* Explicit connect to a profile while SoftAP is still draining (ap_state==2):
+     * Core MUST hold its takeover grace window (NOT self-yield!) and send MODE_STA */
+    extern int s5_wifi_ui_host_connect(const char *ssid, const char *psk);
+    assert(s5_wifi_ui_host_connect("Takeover5G", "pass12345678") == S5_NET_OK);
+    assert(s5_wifi_ui_is_enabled() == 1);
+    /* Tick while ap_state==2 is still visible in SHM: MUST NOT self-yield! */
+    s5_wifi_ui_on_poll_tick(50u);
+    assert(s5_wifi_ui_is_enabled() == 1);
+    {
+        int saw_mode_sta = 0;
+        while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {
+            if (fh.type == S5_NET_MSG_WIFI_CTRL && fh.len >= 1u && pay[0] == S5_NET_WIFI_MODE_STA)
+                saw_mode_sta = 1;
+        }
+        assert(saw_mode_sta == 1);
+    }
+    /* Simulate s5netd tearing down AP and bringing up STA */
+    hdr->ap_state = 0u; hdr->sta_state = 3u; hdr->wifi_up = 1u;
+    memcpy(hdr->if_name, "wlan0", 6u);
+    s5_wifi_ui_on_poll_tick(50u);
+    assert(s5_wifi_ui_is_enabled() == 1);
+    /* Clean up */
+    assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
+    hdr->sta_state = 0u; hdr->wifi_up = 0u; hdr->if_name[0] = '\0';
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(s5_net_is_enabled() == 0);
+
+    /* Verify S5NetSvc v1 backward compatibility in s5_plugin_bind_api() */
+    {
+        S5SysSvc mock_sys;
+        S5HookSvc mock_hk;
+        S5NetSvc mock_net_v1;
+        memset(&mock_sys, 0, sizeof(mock_sys));
+        memset(&mock_hk, 0, sizeof(mock_hk));
+        memset(&mock_net_v1, 0, sizeof(mock_net_v1));
+        mock_sys.version     = 1u;
+        mock_sys.struct_size = (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(mock_sys.hw_cold_reboot));
+        mock_hk.version      = 1u;
+        mock_hk.struct_size  = (uint32_t)(offsetof(S5HookSvc, hook_active_count) + sizeof(mock_hk.hook_active_count));
+        mock_net_v1.version     = 1u;
+        mock_net_v1.struct_size = (uint32_t)(offsetof(S5NetSvc, send_phys) + sizeof(mock_net_v1.send_phys));
+        mock_net_v1.get_status   = s5_net_get_status;
+        mock_net_v1.get_sta_info = s5_net_get_sta_info;
+        mock_net_v1.get_ap_info  = s5_net_get_ap_info;
+        assert(s5_service_register(S5_SVC_SYS,  1u, &mock_sys) == S5_OK);
+        assert(s5_service_register(S5_SVC_HOOK, 1u, &mock_hk)  == S5_OK);
+        assert(s5_service_register(S5_SVC_NET,  1u, &mock_net_v1) == S5_OK);
+        S5PluginCtx pctx;
+        memset(&pctx, 0, sizeof(pctx));
+        pctx.abi_major     = S5_PLUGIN_ABI_MAJOR;
+        pctx.query_service = s5_service_query;
+        S5CoreApi bound;
+        assert(s5_plugin_bind_api(&pctx, &bound) == 0);
+        assert(bound.net_get_status == s5_net_get_status);
+        assert(bound.net_get_sta_info == 0 && bound.net_get_ap_info == 0);
+        (void)s5_service_unregister(S5_SVC_NET);
+        (void)s5_service_unregister(S5_SVC_HOOK);
+        (void)s5_service_unregister(S5_SVC_SYS);
+    }
 
     s5_ui_shutdown();
     s5_net_shutdown();

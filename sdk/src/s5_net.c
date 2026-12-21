@@ -1777,8 +1777,8 @@ int s5_bt_adv_raw(uint8_t connectable, uint16_t interval_ms,
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_DISABLED;
     }
-    if (s_net.pending_bt_ctrl) {
-        /* Keep strict FIFO: defer BT_ADV_RAW until pending BT_CTRL(1) flushes after MT6630 ramp */
+    if (s_net.pending_bt_ctrl || s_net.pending_bt_adv) {
+        /* Keep strict FIFO: defer BT_ADV_RAW until pending BT_CTRL(1)/BT_ADV_RAW flushes */
         s_net.pending_bt_adv_cfg = cfg;
         s_net.pending_bt_adv     = 1u;
         s5_mutex_unlock(&s_net.ctrl_lock);
@@ -1827,7 +1827,7 @@ static void net_notify_and_clear_slots(int8_t bt_err, int clear_bt_listeners) {
             s_net.listeners[i].on_accept = 0;
             s_net.listeners[i].on_event = 0;
             s_net.listeners[i].ctx = 0;
-            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u);
+            if (cb) cb(ctx, (int32_t)i, S5_NET_EV_LISTEN_CLOSED, 0, 0u);
         }
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
@@ -2148,7 +2148,7 @@ int s5_net_poll(void) {
                 s_net.listeners[lid].on_accept = 0;
                 s_net.listeners[lid].on_event = 0;
                 s_net.listeners[lid].ctx = 0;
-                if (cb) cb(ctx, lid, S5_NET_EV_CLOSED, 0, 0u);
+                if (cb) cb(ctx, lid, S5_NET_EV_LISTEN_CLOSED, 0, 0u);
             }
         } else if (fh.type == S5_NET_MSG_ACCEPT_EV && fh.len >= sizeof(S5NetAcceptEv)) {
             S5NetAcceptEv ev;
