@@ -47,6 +47,8 @@ EXPECTED_RESOLVE_SYMS = [
     "bssUpdateBeaconContent",
     "p2pFuncProcessP2pProbeRsp",
     "mtk_p2p_cfg80211_set_default_key",
+    "wlanGetGlueInfo",
+    "mtk_band_5ghz",
 ]
 
 EXPECTED_WLAN_INSNS = [
@@ -115,7 +117,8 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
         off = z.find(b"\x1f\x8b\x08\x00")
         vmlinux = zlib.decompressobj(31).decompress(z[off:])
         BASE = 0xC0008000
-        for sym in ("printk", "kallsyms_lookup_name", "wiphy_register", "cfg80211_new_sta"):
+        for sym in ("printk", "kallsyms_lookup_name", "wiphy_register", "cfg80211_new_sta",
+                    "rtnl_lock", "rtnl_unlock"):
             sb = sym.encode() + b"\x00"
             found = False
             pos = 0

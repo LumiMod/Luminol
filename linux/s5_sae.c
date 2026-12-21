@@ -126,6 +126,8 @@ typedef void  (*fn_msleep_t)(u32 msecs);
 typedef void *(*fn_find_module_t)(const char *name);
 typedef int   (*fn_try_module_get_t)(void *mod);
 typedef void  (*fn_module_put_t)(void *mod);
+typedef void *(*fn_wlanGetGlueInfo_t)(void);
+typedef void  (*fn_void_t)(void);
 
 /* Resolved function pointers */
 static fn_wiphy_register_t              p_wiphy_register;
@@ -154,6 +156,24 @@ static fn_msleep_t                      p_msleep;
 static fn_find_module_t                 p_find_module;
 static fn_try_module_get_t              p_try_module_get;
 static fn_module_put_t                  p_module_put;
+static fn_void_t                        p_rtnl_lock;
+static fn_void_t                        p_rtnl_unlock;
+
+/* Saved STA 5 GHz state for clean restoration on rmmod / rollback */
+static int                              g_sta_5g_patched;
+static fn_wlanGetGlueInfo_t             g_sta_get_glue;
+static void                            *g_sta_prGlueInfo;
+static u8                              *g_sta_band5_sym;
+static u32                              g_sta_vht_supported_orig;
+static u32                              g_sta_vht_cap_orig;
+static u8                               g_sta_vht_mcs_orig[8];
+static u32                              g_sta_n_ch_orig;
+static u32                              g_sta_ch_flags_orig[64];
+static u32                              g_sta_ch_orig_flags_orig[64];
+static int                              g_sta_adapter_saved;
+static u8                               g_sta_en5g_orig;
+static u16                              g_sta_cc_orig;
+static u32                              g_sta_rtype_orig;
 static void                            *g_wlan_mod;
 static u8                               g_proc_dma_created;
 static volatile s32                     g_active_hooks;
@@ -393,6 +413,42 @@ static void revert_all_patches(void)
     __asm__ __volatile__("dmb ish" ::: "memory");
     g_ap_ie_seq++;
     s5_sta_mfp_clear_all();
+    if (g_sta_5g_patched) {
+        if (p_rtnl_lock) p_rtnl_lock();
+        if (g_sta_band5_sym) {
+            u8 *chans = *(u8 **)(g_sta_band5_sym + 0x00u);
+            u32 n_ch  = *(u32 *)(g_sta_band5_sym + 0x0cu);
+            u32 i_ch;
+            /* struct ieee80211_supported_band (Linux 3.18 ARMv7, sizeof == 0x3c):
+             * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
+            *(u32 *)(g_sta_band5_sym + 0x2cu) = g_sta_vht_supported_orig;
+            *(u32 *)(g_sta_band5_sym + 0x30u) = g_sta_vht_cap_orig;
+            for (i_ch = 0u; i_ch < 8u; ++i_ch)
+                *(g_sta_band5_sym + 0x34u + i_ch) = g_sta_vht_mcs_orig[i_ch];
+            if (chans && n_ch == g_sta_n_ch_orig && n_ch <= 64u) {
+                for (i_ch = 0u; i_ch < n_ch; ++i_ch) {
+                    u8 *ch = chans + i_ch * 0x34u;
+                    *(u32 *)(ch + 0x08u) = g_sta_ch_flags_orig[i_ch];
+                    *(u32 *)(ch + 0x1cu) = g_sta_ch_orig_flags_orig[i_ch];
+                }
+            }
+        }
+        if (g_sta_adapter_saved && g_sta_prGlueInfo &&
+            g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo) {
+            void *prAdapter = *(void **)((u8 *)g_sta_prGlueInfo + 0x6e4u);
+            if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
+                *((u8 *)prAdapter + 0x31cf7u)             = g_sta_en5g_orig;
+                *(u16 *)((u8 *)prAdapter + 0x117a8u)      = g_sta_cc_orig;
+                *(u32 *)((u8 *)g_sta_prGlueInfo + 0x428u) = g_sta_rtype_orig;
+            }
+        }
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        g_sta_5g_patched    = 0;
+        g_sta_adapter_saved = 0;
+        g_sta_prGlueInfo    = NULL;
+        g_sta_band5_sym     = NULL;
+        g_sta_get_glue      = NULL;
+    }
     if (g_live_wiphy_feat_ptr && g_live_bss_sym && g_live_wiphy) {
         /* Guard against UAF if ap0/wiphy was already destroyed before rmmod s5_sae */
         void *prP2pInfo = *(void **)(g_live_bss_sym + 4u);
@@ -487,11 +543,17 @@ static int s5_del_key_hook(void *wiphy, void *netdev, u8 key_index, u8 pairwise,
 
 static int s5_set_default_mgmt_key(void *wiphy, void *netdev, u8 key_index)
 {
+    int pinned = (p_try_module_get && p_try_module_get(&__this_module)) ? 1 : 0;
     __sync_fetch_and_add(&g_active_hooks, 1);
+    if (!pinned && p_try_module_get) {
+        __sync_fetch_and_sub(&g_active_hooks, 1);
+        return 0;
+    }
     (void)wiphy;
     (void)netdev;
     printk(KERN_INFO "[s5_sae] set_default_mgmt_key idx=%u\n", (u32)key_index);
     __sync_fetch_and_sub(&g_active_hooks, 1);
+    if (pinned && p_module_put) p_module_put(&__this_module);
     return 0;
 }
 
@@ -590,6 +652,92 @@ static void s5_patch_wiphy_5g_chans(void *wiphy, u16 target_freq, u32 chan_width
         printk(KERN_INFO "[s5_sae] 5GHz VHT80 ready: ch36_flags=0x%x->0 unlocked=%u (adapter=NULL)\n",
                ch36_before, unlocked);
     }
+}
+
+/* Unlock 5 GHz channels + VHT80 on wlan0's primary STA wiphy (mtk_band_5ghz)
+ * so wpa_supplicant scans and associates on 5 GHz UNII-1/2/2e/3 channels.
+ * Guarded by rtnl_lock(), enforces passive-scan NO_IR|RADAR on DFS 5260..5720 MHz,
+ * avoids lockless prDomainInfo pointer zeroing, and snapshots original state for rmmod restore. */
+static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue, u8 *sta_band5_sym)
+{
+    void *prGlueInfo, *prAdapter;
+    u8 *sta_wiphy, *chans;
+    u32 n_ch, i, unlocked = 0u;
+    if (!get_glue || !sta_band5_sym) return;
+    if (p_rtnl_lock) p_rtnl_lock();
+    prGlueInfo = get_glue();
+    if (!prGlueInfo || (u32)prGlueInfo < 0xC0001000u) {
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        return;
+    }
+
+    /* Verified in wlan_gen3.ko mtk_cfg80211_scan: prGlueInfo == wiphy_priv(wiphy) == wiphy + 0x1e0 */
+    sta_wiphy = (u8 *)prGlueInfo - 0x1e0u;
+    if (*(u8 **)(sta_wiphy + 0xa4u) != sta_band5_sym || *(u32 *)(sta_band5_sym + 0x08u) != 1u) {
+        if (p_rtnl_unlock) p_rtnl_unlock();
+        return;
+    }
+
+    /* Snapshot original VHT & channel flags for clean rmmod restoration:
+     * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
+    g_sta_get_glue           = get_glue;
+    g_sta_prGlueInfo         = prGlueInfo;
+    g_sta_band5_sym          = sta_band5_sym;
+    g_sta_vht_supported_orig = *(u32 *)(sta_band5_sym + 0x2cu);
+    g_sta_vht_cap_orig       = *(u32 *)(sta_band5_sym + 0x30u);
+    for (i = 0u; i < 8u; ++i)
+        g_sta_vht_mcs_orig[i] = *(sta_band5_sym + 0x34u + i);
+
+    s5_patch_wiphy_5g_vht(sta_wiphy);
+
+    chans = *(u8 **)(sta_band5_sym + 0x00u);
+    n_ch  = *(u32 *)(sta_band5_sym + 0x0cu);
+    g_sta_n_ch_orig = (chans && n_ch > 0u && n_ch <= 64u) ? n_ch : 0u;
+    if (g_sta_n_ch_orig > 0u) {
+        for (i = 0u; i < g_sta_n_ch_orig; ++i) {
+            u8 *ch = chans + i * 0x34u;
+            u16 freq = *(u16 *)(ch + 0x04u);
+            g_sta_ch_flags_orig[i]      = *(u32 *)(ch + 0x08u);
+            g_sta_ch_orig_flags_orig[i] = *(u32 *)(ch + 0x1cu);
+            if ((freq >= 5180u && freq <= 5240u) || (freq >= 5745u && freq <= 5825u)) {
+                /* Non-DFS UNII-1 (36..48) & UNII-3 (149..165): open */
+                *(u32 *)(ch + 0x08u) = 0u;
+                *(u32 *)(ch + 0x1cu) = 0u;
+                unlocked++;
+            } else if (freq >= 5260u && freq <= 5720u) {
+                /* DFS UNII-2/2e (52..144): clear DISABLED/NO_HT40/NO_80MHZ but strictly enforce
+                 * IEEE80211_CHAN_NO_IR (0x02) | IEEE80211_CHAN_RADAR (0x08) for passive scan only */
+                u32 clr = 0x01u | 0x10u | 0x20u | 0x80u;
+                u32 dfs = 0x02u | 0x08u;
+                *(u32 *)(ch + 0x08u) = (*(u32 *)(ch + 0x08u) & ~clr) | dfs;
+                *(u32 *)(ch + 0x1cu) = (*(u32 *)(ch + 0x1cu) & ~clr) | dfs;
+                unlocked++;
+            }
+        }
+    }
+
+    prAdapter = *(void **)((u8 *)prGlueInfo + 0x6e4u);
+    if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
+        u8  *p_en5g  = (u8 *)prAdapter + 0x31cf7u;
+        u16 *p_cc    = (u16 *)((u8 *)prAdapter + 0x117a8u);
+        u32 *p_rtype = (u32 *)((u8 *)prGlueInfo + 0x428u);
+        g_sta_en5g_orig     = *p_en5g;
+        g_sta_cc_orig       = *p_cc;
+        g_sta_rtype_orig    = *p_rtype;
+        g_sta_adapter_saved = 1;
+        *p_en5g = 1u; /* fgEnable5GBand = TRUE */
+        if (*p_cc != 0x5553u || *p_rtype != 0u) {
+            *p_cc    = 0x5553u; /* "US": UNII-1/2/2e/3 (domain refreshed serialized via DRIVER COUNTRY) */
+            *p_rtype = 0u;
+        }
+        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p ch=%u en5g=%u->1 cc=0x%04x->0x5553\n",
+               sta_wiphy, unlocked, (u32)g_sta_en5g_orig, (u32)g_sta_cc_orig);
+    } else {
+        printk(KERN_INFO "[s5_sae] sta 5GHz unlocked: wiphy=%p ch=%u (adapter=NULL)\n",
+               sta_wiphy, unlocked);
+    }
+    g_sta_5g_patched = 1;
+    if (p_rtnl_unlock) p_rtnl_unlock();
 }
 
 static int s5_wiphy_register_hook(void *wiphy)
@@ -1318,6 +1466,8 @@ int init_module(void)
     p_find_module               = (fn_find_module_t)kallsyms_lookup_name("find_module");
     p_try_module_get            = (fn_try_module_get_t)kallsyms_lookup_name("try_module_get");
     p_module_put                = (fn_module_put_t)kallsyms_lookup_name("module_put");
+    p_rtnl_lock                 = (fn_void_t)kallsyms_lookup_name("rtnl_lock");
+    p_rtnl_unlock               = (fn_void_t)kallsyms_lookup_name("rtnl_unlock");
 
     /* Pin wlan_gen3 module refcount so stock netdevstop cannot unload wlan_gen3 out from
      * under s5_sae.ko (prevents vmalloc unmapped write panic on subsequent rmmod s5_sae).
@@ -1527,6 +1677,12 @@ int init_module(void)
         if (p_proc_create_data("s5_dma", 0200u, NULL, g_dma_fops, NULL))
             g_proc_dma_created = 1u;
     }
+
+    /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy AFTER all code patches succeed */
+    s5_unlock_sta_wiphy_5g(
+        (fn_wlanGetGlueInfo_t)resolve_sym("wlanGetGlueInfo"),
+        (u8 *)resolve_sym("mtk_band_5ghz")
+    );
 
     printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u\n",
            (u32)g_proc_dma_created);

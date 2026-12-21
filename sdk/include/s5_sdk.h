@@ -9,6 +9,7 @@
 #include "s5_redlines.h"
 #include "s5_hook.h"
 #include "s5_fs_abi.h"
+#include "s5_cpu3.h"
 
 #define S5_OK        (0)
 #define S5_ERR_INVAL (-1)

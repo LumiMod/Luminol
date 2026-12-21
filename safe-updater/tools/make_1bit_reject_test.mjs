@@ -28,8 +28,9 @@ const PROG_BASE_LOW = 0x06280000;
 const GATE_CAVE_VA = 0x070F8000;
 const FLIP_VA = 0x063CA951; // "b:\\%se.upd" 中的 'e' (0x65 -> 0x64, XOR 0x01)
 const AES5_KEY = Buffer.from('194364775255595d04e48de2b15e5c2c', 'hex');
-// 兼容 v2.0 (5,144 B) 与 v2.1 (5,224 B) 机内 Safe-To-Flash 硬门禁底座
+// 兼容 v2.0 (5,144 B)、v2.1 (5,224 B) 与 v2.2 (5,384 B) 机内 Safe-To-Flash 硬门禁底座
 const KNOWN_GATES = [
+  { id: 'v2.2', size: 5384, sha256: '360cba9def93f1cdf01578fd28b6705411480c98121deb14b9d5993fe375efc8' },
   { id: 'v2.1', size: 5224, sha256: '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668' },
   { id: 'v2.0', size: 5144, sha256: 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1' },
 ];

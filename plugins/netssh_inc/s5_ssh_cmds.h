@@ -230,6 +230,11 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked: High-VA Hook trampoline pool (0x879F7900 / 0x079F7900)";
         return 0;
     }
+    if (cmd_ranges_overlap(low_addr, low_end, S5_MM_CPU3_LDR_STATE_LOW_BASE,
+                           S5_MM_CPU3_LDR_STATE_LOW_BASE + S5_MM_CPU3_LDR_STATE_SIZE)) {
+        *out_reason = "blocked: CPU3 s5ldr state word (0x879FFFF8 / 0x079FFFF8)";
+        return 0;
+    }
     if (cmd_ranges_overlap(low_addr, low_end, S5_NET_SHM_PHYS_ADDR - 0x80000000u,
                            (S5_NET_SHM_PHYS_ADDR - 0x80000000u) + S5_NET_SHM_SIZE)) {
         *out_reason = "blocked: live s5_net shared-memory ring (0x87A00000 / 0x07A00000)";

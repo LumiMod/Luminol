@@ -65,7 +65,7 @@ typedef struct {
     void          (*get_stats)(S5SchedStats *out_stats);
 } S5SchedSvc;
 
-/* --- 3. Chained Dynamic Hook Engine --- */
+/* --- 3. Chained Dynamic Hook Engine (v2 adds heal_stale_bl) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -73,6 +73,8 @@ typedef struct {
     int      (*hook_inline)(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot);
     int      (*hook_remove)(S5HookId id);
     uint32_t (*hook_active_count)(void);
+    /* v2 (ABI v3.4): heal stale retained-DRAM Luminol BL back to exact stock instruction */
+    int      (*heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
 } S5HookSvc;
 
 /* --- 4. Managed Dynamic DRAM Heap --- */
