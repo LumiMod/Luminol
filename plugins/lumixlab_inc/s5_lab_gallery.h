@@ -428,7 +428,8 @@ static void lab_gal_scan_if_stale(LabGalState *g, uint32_t now_ms, uint32_t max_
     if (!g) return;
     uint8_t slot = (g->cur_slot == 1u) ? 1u : 0u;
     LabGalSlotCache *sc = &g->slot_cache[slot];
-    if (sc->scanned && sc->items &&
+    /* Always rescan when cached empty (0 items takes <1 ms and immediately discovers first shot) */
+    if (sc->scanned && sc->items && sc->item_count > 0u &&
         now_ms != 0u && sc->last_scan_ms != 0u &&
         (now_ms - sc->last_scan_ms) < max_age_ms) {
         lab_gal_bind_slot(g, slot);
