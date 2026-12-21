@@ -415,14 +415,16 @@ static void revert_all_patches(void)
     s5_sta_mfp_clear_all();
     if (g_sta_5g_patched) {
         if (p_rtnl_lock) p_rtnl_lock();
-        if (g_sta_band5_sym && g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo) {
+        if (g_sta_band5_sym) {
             u8 *chans = *(u8 **)(g_sta_band5_sym + 0x00u);
             u32 n_ch  = *(u32 *)(g_sta_band5_sym + 0x0cu);
             u32 i_ch;
-            *(u32 *)(g_sta_band5_sym + 0x30u) = g_sta_vht_supported_orig;
-            *(u32 *)(g_sta_band5_sym + 0x34u) = g_sta_vht_cap_orig;
+            /* struct ieee80211_supported_band (Linux 3.18 ARMv7, sizeof == 0x3c):
+             * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
+            *(u32 *)(g_sta_band5_sym + 0x2cu) = g_sta_vht_supported_orig;
+            *(u32 *)(g_sta_band5_sym + 0x30u) = g_sta_vht_cap_orig;
             for (i_ch = 0u; i_ch < 8u; ++i_ch)
-                *(g_sta_band5_sym + 0x38u + i_ch) = g_sta_vht_mcs_orig[i_ch];
+                *(g_sta_band5_sym + 0x34u + i_ch) = g_sta_vht_mcs_orig[i_ch];
             if (chans && n_ch == g_sta_n_ch_orig && n_ch <= 64u) {
                 for (i_ch = 0u; i_ch < n_ch; ++i_ch) {
                     u8 *ch = chans + i_ch * 0x34u;
@@ -430,13 +432,14 @@ static void revert_all_patches(void)
                     *(u32 *)(ch + 0x1cu) = g_sta_ch_orig_flags_orig[i_ch];
                 }
             }
-            if (g_sta_adapter_saved && g_sta_prGlueInfo) {
-                void *prAdapter = *(void **)((u8 *)g_sta_prGlueInfo + 0x6e4u);
-                if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
-                    *((u8 *)prAdapter + 0x31cf7u)             = g_sta_en5g_orig;
-                    *(u16 *)((u8 *)prAdapter + 0x117a8u)      = g_sta_cc_orig;
-                    *(u32 *)((u8 *)g_sta_prGlueInfo + 0x428u) = g_sta_rtype_orig;
-                }
+        }
+        if (g_sta_adapter_saved && g_sta_prGlueInfo &&
+            g_sta_get_glue && g_sta_get_glue() == g_sta_prGlueInfo) {
+            void *prAdapter = *(void **)((u8 *)g_sta_prGlueInfo + 0x6e4u);
+            if (prAdapter && (u32)prAdapter >= 0xC0001000u) {
+                *((u8 *)prAdapter + 0x31cf7u)             = g_sta_en5g_orig;
+                *(u16 *)((u8 *)prAdapter + 0x117a8u)      = g_sta_cc_orig;
+                *(u32 *)((u8 *)g_sta_prGlueInfo + 0x428u) = g_sta_rtype_orig;
             }
         }
         if (p_rtnl_unlock) p_rtnl_unlock();
@@ -675,14 +678,15 @@ static void s5_unlock_sta_wiphy_5g(fn_wlanGetGlueInfo_t get_glue, u8 *sta_band5_
         return;
     }
 
-    /* Snapshot original VHT & channel flags for clean rmmod restoration */
+    /* Snapshot original VHT & channel flags for clean rmmod restoration:
+     * +0x2c: u8 vht_supported (+3B pad), +0x30: u32 cap, +0x34..+0x3b: 8B vht_mcs */
     g_sta_get_glue           = get_glue;
     g_sta_prGlueInfo         = prGlueInfo;
     g_sta_band5_sym          = sta_band5_sym;
-    g_sta_vht_supported_orig = *(u32 *)(sta_band5_sym + 0x30u);
-    g_sta_vht_cap_orig       = *(u32 *)(sta_band5_sym + 0x34u);
+    g_sta_vht_supported_orig = *(u32 *)(sta_band5_sym + 0x2cu);
+    g_sta_vht_cap_orig       = *(u32 *)(sta_band5_sym + 0x30u);
     for (i = 0u; i < 8u; ++i)
-        g_sta_vht_mcs_orig[i] = *(sta_band5_sym + 0x38u + i);
+        g_sta_vht_mcs_orig[i] = *(sta_band5_sym + 0x34u + i);
 
     s5_patch_wiphy_5g_vht(sta_wiphy);
 

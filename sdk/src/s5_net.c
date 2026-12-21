@@ -321,19 +321,37 @@ static int net_tx_push(uint16_t type, int32_t handle, const void *payload, uint1
     return net_tx_push2(type, handle, payload, len, 0, 0u);
 }
 
+static void net_scrub_pending_wifi_req(void) {
+    volatile uint8_t *p = (volatile uint8_t *)&s_net.pending_wifi_req;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_net.pending_wifi_req); ++i)
+        p[i] = 0u;
+}
+
+/* Push a control frame while caller already holds s_net.ctrl_lock (preserves strict
+ * lock order ctrl_lock -> tx_lock so deferred WIFI/BT frames cannot reorder after STOP). */
+static int net_tx_push_ctrl_locked(uint16_t type, const void *payload, uint16_t len, int *need_kick) {
+    volatile uint8_t *shm = net_shm_base();
+    if (!s_net.enabled || !shm) return S5_NET_ERR_DISABLED;
+    int kick = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    int rc = net_tx_push2_locked(shm, type, 0, payload, len, 0, 0u, &kick);
+    s5_mutex_unlock(&s_net.tx_lock);
+    if (rc == S5_NET_OK && kick && need_kick)
+        *need_kick = 1;
+    return rc;
+}
+
 /* Advance non-blocking MT6630 50ms+155ms power-on sequence and flush deferred WIFI/BT ctrl */
 static void net_mt6630_tick(void) {
 #ifndef S5_HOST_TEST
     uint8_t st = s_net.mt6630_pwr_state;
-    if (st != MT6630_PWR_RAMP && st != MT6630_PWR_XO) return;
+    int has_pend = (s_net.pending_bt_ctrl || s_net.pending_wifi_ctrl) ? 1 : 0;
+    if (st != MT6630_PWR_RAMP && st != MT6630_PWR_XO && !(st == MT6630_PWR_ON && has_pend))
+        return;
     if (!s5_mutex_trylock_bounded(&s_net.ctrl_lock, 0)) return;
     st = s_net.mt6630_pwr_state;
-    if (st != MT6630_PWR_RAMP && st != MT6630_PWR_XO) {
-        s5_mutex_unlock(&s_net.ctrl_lock);
-        return;
-    }
-    uint32_t now = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     if (st == MT6630_PWR_RAMP) {
+        uint32_t now = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
         if ((uint32_t)(now - s_net.mt6630_t0_ms) >= 50u) {
             (void)s5_fw_pmic_gpio_set(0x00010000u, 0u);
             s_net.mt6630_pwr_state = MT6630_PWR_XO;
@@ -342,33 +360,41 @@ static void net_mt6630_tick(void) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return;
     }
-    if ((uint32_t)(now - s_net.mt6630_t0_ms) < 155u) {
-        s5_mutex_unlock(&s_net.ctrl_lock);
-        return;
+    int logged_on = 0;
+    if (st == MT6630_PWR_XO) {
+        uint32_t now = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+        if ((uint32_t)(now - s_net.mt6630_t0_ms) < 155u) {
+            s5_mutex_unlock(&s_net.ctrl_lock);
+            return;
+        }
+        *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_PAD_CTRL &= ~0x7Fu;
+        *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
+        *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B44   = 0x00130700u;
+        s_net.mt6630_pwr_state = MT6630_PWR_ON;
+        logged_on = 1;
     }
-    *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_PAD_CTRL &= ~0x7Fu;
-    *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B48   = 0x00130700u;
-    *(volatile uint32_t *)(uintptr_t)S5_MMIO_SDIO_DRV_B44   = 0x00130700u;
-    s_net.mt6630_pwr_state = MT6630_PWR_ON;
-    int do_bt = 0, do_wifi = 0;
-    S5BtCtrlReq breq;
-    S5NetWifiCtrlReq wreq;
-    if (s_net.enabled) {
+    int need_kick = 0;
+    if (s_net.mt6630_pwr_state == MT6630_PWR_ON && s_net.enabled) {
         if (s_net.pending_bt_ctrl) {
-            breq = s_net.pending_bt_req;
-            s_net.pending_bt_ctrl = 0u;
-            do_bt = 1;
+            int brc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_CTRL, &s_net.pending_bt_req,
+                                              (uint16_t)sizeof(s_net.pending_bt_req), &need_kick);
+            if (brc != S5_NET_ERR_FULL)
+                s_net.pending_bt_ctrl = 0u;
         }
         if (s_net.pending_wifi_ctrl) {
-            wreq = s_net.pending_wifi_req;
-            s_net.pending_wifi_ctrl = 0u;
-            do_wifi = 1;
+            int wrc = net_tx_push_ctrl_locked(S5_NET_MSG_WIFI_CTRL, &s_net.pending_wifi_req,
+                                              (uint16_t)sizeof(s_net.pending_wifi_req), &need_kick);
+            if (wrc != S5_NET_ERR_FULL) {
+                s_net.pending_wifi_ctrl = 0u;
+                net_scrub_pending_wifi_req();
+            }
         }
     }
     s5_mutex_unlock(&s_net.ctrl_lock);
-    S5_LOG("[net] MT6630 HW power ON\n");
-    if (do_bt)   (void)net_tx_push(S5_NET_MSG_BT_CTRL, 0, &breq, (uint16_t)sizeof(breq));
-    if (do_wifi) (void)net_tx_push(S5_NET_MSG_WIFI_CTRL, 0, &wreq, (uint16_t)sizeof(wreq));
+    if (logged_on)
+        S5_LOG("[net] MT6630 HW power ON\n");
+    if (need_kick)
+        net_icc_kick(S5_NET_ICC_KICK);
 #endif
 }
 
@@ -495,8 +521,11 @@ static void net_free_staged_assets(void) {
 }
 
 static void net_free_staged_assets_if_safe(const S5NetShmHdr *hdr) {
-    /* Never free DRAM staging buffers while CPU3 s5ldr/s5netd is still RUNNING
-     * without having reached linux_ready (it may still be reading via /dev/mem). */
+    /* Never free DRAM staging buffers while CPU3 s5ldr is still staging stage2_buf
+     * before publishing S5_C3_ST_RUNNING, or while s5netd is RUNNING without linux_ready
+     * (either may still be reading stage2_buf / sae_stage_buf via /dev/mem). */
+    if (s5_cpu3_is_launch_in_flight())
+        return;
     if (s5_cpu3_is_loader_present() &&
         s5_cpu3_get_status() == S5_C3_ST_RUNNING &&
         (!hdr || hdr->linux_ready == 0u)) {
@@ -521,8 +550,10 @@ static int net_advance_teardown_locked(volatile uint8_t *shm, int force_now) {
         }
     }
 
+    int launch_in_flight = (s_net.teardown_was_launched && !s_net.cpu3_seen_running &&
+                            s5_cpu3_is_launch_in_flight()) ? 1 : 0;
     int linux_down = (!hdr || hdr->linux_ready == 0u) ? 1 : 0;
-    int ldr_idle   = (!has_c3ldr || s5_cpu3_get_status() != S5_C3_ST_RUNNING) ? 1 : 0;
+    int ldr_idle   = (!has_c3ldr || (s5_cpu3_get_status() != S5_C3_ST_RUNNING && !launch_in_flight)) ? 1 : 0;
     int timed_out  = force_now ? 1 : 0;
 #ifndef S5_HOST_TEST
     if (!timed_out && (!linux_down || !ldr_idle)) {
@@ -643,6 +674,12 @@ static int net_set_enabled_locked(int enable) {
                 S5_LOG("[net] clearing stale linux_ready (s5ldr not RUNNING)\n");
                 hdr->linux_ready = 0u;
                 net_dmb();
+            } else if (has_c3ldr && s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
+                /* s5ldr status == RUNNING proves s5netd is still live (dram_sleep clears it);
+                 * never clear linux_ready during slow teardown. */
+                if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
+                S5_LOG("[net] enable busy: CPU3 s5netd still running\n");
+                return S5_NET_ERR_BUSY;
             } else {
                 uint32_t ticks0 = hdr->linux_ticks;
                 int stale_sleep_candidate = (hdr->rtos_enabled == 0u &&
@@ -691,6 +728,7 @@ static int net_set_enabled_locked(int enable) {
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i)       s_net.udps[i].used = 0u;
         s_net.bt_refcnt         = 0u;
         s_net.pending_wifi_ctrl = 0u;
+        net_scrub_pending_wifi_req();
         s_net.pending_bt_ctrl   = 0u;
         s_net.cpu3_launched     = 0u;
         s_net.cpu3_seen_running = 0u;
@@ -738,7 +776,8 @@ static int net_set_enabled_locked(int enable) {
             if (lrc != S5_CPU3_OK) {
                 hdr->rtos_enabled = 0u;
                 net_clear_sae_hdr(hdr);
-                net_free_staged_assets();
+                /* Only free our own sae_stage_buf; never release an unrelated in-flight stage2_buf! */
+                net_free_sae_buf();
                 if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
                 s_net.enabled = 0u;
                 net_log_launch_err("[net] REFUSED: CPU3 s5netd hotload failed lrc=", lrc);
@@ -781,6 +820,7 @@ static int net_set_enabled_locked(int enable) {
          * cannot re-enter active s5_net_poll() or re-send ICC_ENABLE mid-teardown! */
         s_net.enabled           = 0u;
         s_net.pending_wifi_ctrl = 0u;
+        net_scrub_pending_wifi_req();
         s_net.pending_bt_ctrl   = 0u;
         net_dmb();
 #ifndef S5_HOST_TEST
@@ -819,6 +859,10 @@ static int net_set_enabled_locked(int enable) {
         int      was_cpu3_launched = (s_net.cpu3_launched != 0u) ? 1 : 0;
         hdr->rtos_enabled = 0u;
         net_clear_sae_hdr(hdr);
+        if (was_cpu3_launched && was_linux_ready == 0u) {
+            /* Intentional RTOS cancel before s5netd reached linux_ready: do not count as crash */
+            s5_cpu3_cancel_launch();
+        }
         if (was_linux_ready != 0u)
             net_icc_kick(S5_NET_ICC_DISABLE);
 
@@ -1198,16 +1242,26 @@ uint16_t s5_net_udp_get_port(int32_t udp_id) {
 int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     if (!req || req->mode > S5_NET_WIFI_MODE_SCAN) return S5_NET_ERR_INVAL;
+    int need_kick = 0;
+    int rc = S5_NET_OK;
     if (req->mode == S5_NET_WIFI_MODE_STOP) {
         s5_mutex_lock(&s_net.ctrl_lock);
         s_net.pending_wifi_ctrl = 0u;
+        net_scrub_pending_wifi_req();
+        rc = net_tx_push_ctrl_locked(S5_NET_MSG_WIFI_CTRL, req, (uint16_t)sizeof(*req), &need_kick);
         s5_mutex_unlock(&s_net.ctrl_lock);
-        return net_tx_push(S5_NET_MSG_WIFI_CTRL, 0, req, (uint16_t)sizeof(*req));
+        if (rc == S5_NET_OK && need_kick)
+            net_icc_kick(S5_NET_ICC_KICK);
+        return rc;
     }
     if (req->mode == S5_NET_WIFI_MODE_AP ||
         req->mode == S5_NET_WIFI_MODE_STA ||
         req->mode == S5_NET_WIFI_MODE_SCAN) {
         s5_mutex_lock(&s_net.ctrl_lock);
+        if (!s_net.enabled) {
+            s5_mutex_unlock(&s_net.ctrl_lock);
+            return S5_NET_ERR_DISABLED;
+        }
 #ifndef S5_HOST_TEST
         /* Do not trample active stock Panasonic Wi-Fi/BT if stock netmw already holds MT6630 */
         if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u) {
@@ -1222,7 +1276,11 @@ int s5_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
             s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
+        rc = net_tx_push_ctrl_locked(S5_NET_MSG_WIFI_CTRL, req, (uint16_t)sizeof(*req), &need_kick);
         s5_mutex_unlock(&s_net.ctrl_lock);
+        if (rc == S5_NET_OK && need_kick)
+            net_icc_kick(S5_NET_ICC_KICK);
+        return rc;
     }
     return net_tx_push(S5_NET_MSG_WIFI_CTRL, 0, req, (uint16_t)sizeof(*req));
 }
@@ -1437,58 +1495,81 @@ static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len) 
 
 int s5_bt_set_enabled(int enable, uint32_t flags) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    int need_kick = 0;
     if (enable) {
+        s5_mutex_lock(&s_net.ctrl_lock);
+        if (!s_net.enabled) {
+            s5_mutex_unlock(&s_net.ctrl_lock);
+            return S5_NET_ERR_DISABLED;
+        }
 #ifndef S5_HOST_TEST
-        if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u)
+        if (!s_net.mt6630_hw_on && *(const volatile uint32_t *)(uintptr_t)S5_VA_NETMW_PWR_REFMASK != 0u) {
+            s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_ERR_BUSY;
+        }
 #endif
         if (s_net.bt_refcnt > 0u) {
             if (s_net.bt_refcnt < 255u) s_net.bt_refcnt++;
+            s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
         S5BtCtrlReq req;
         req.enable   = 1u;
         req.flags    = (uint8_t)(flags & 0xFFu);
         req.reserved = 0u;
+        int ramp_active = 0;
         if ((flags & S5_BT_FLAG_FORCE_WMT) != 0u) {
-            s5_mutex_lock(&s_net.ctrl_lock);
-            int ready = net_mt6630_start_power_on();
-            if (!ready) {
-                s_net.pending_bt_req    = req;
-                s_net.pending_bt_ctrl   = 1u;
-                s_net.bt_refcnt         = 1u;
-                s_net.bt_status.enabled = 1u;
-                s5_mutex_unlock(&s_net.ctrl_lock);
-                return S5_NET_OK;
-            }
-            s5_mutex_unlock(&s_net.ctrl_lock);
+            if (!net_mt6630_start_power_on())
+                ramp_active = 1;
+        } else if (s_net.mt6630_pwr_state == MT6630_PWR_RAMP ||
+                   s_net.mt6630_pwr_state == MT6630_PWR_XO) {
+            /* Wi-Fi-initiated MT6630 rail ramp is in flight: defer BT_CTRL until pads ready */
+            ramp_active = 1;
         }
-        int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
+        if (ramp_active) {
+            s_net.pending_bt_req    = req;
+            s_net.pending_bt_ctrl   = 1u;
+            s_net.bt_refcnt         = 1u;
+            s_net.bt_status.enabled = 1u;
+            s5_mutex_unlock(&s_net.ctrl_lock);
+            return S5_NET_OK;
+        }
+        int rc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_CTRL, &req, (uint16_t)sizeof(req), &need_kick);
         if (rc == S5_NET_OK) {
             s_net.bt_refcnt = 1u;
             s_net.bt_status.enabled = 1u;
         }
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        if (rc == S5_NET_OK && need_kick)
+            net_icc_kick(S5_NET_ICC_KICK);
         return rc;
     } else {
+        s5_mutex_lock(&s_net.ctrl_lock);
+        if (!s_net.enabled) {
+            s5_mutex_unlock(&s_net.ctrl_lock);
+            return S5_NET_ERR_DISABLED;
+        }
         if (s_net.bt_refcnt > 1u) {
             s_net.bt_refcnt--;
+            s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
-        s5_mutex_lock(&s_net.ctrl_lock);
         s_net.bt_refcnt       = 0u;
         s_net.pending_bt_ctrl = 0u;
-        s5_mutex_unlock(&s_net.ctrl_lock);
         S5BtCtrlReq req;
         req.enable   = 0u;
         req.flags    = (uint8_t)(flags & 0xFFu);
         req.reserved = 0u;
-        int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
+        int rc = net_tx_push_ctrl_locked(S5_NET_MSG_BT_CTRL, &req, (uint16_t)sizeof(req), &need_kick);
         if (rc == S5_NET_OK) {
             s_net.bt_status.enabled     = 0u;
             s_net.bt_status.ready       = 0u;
             s_net.bt_status.scanning    = 0u;
             s_net.bt_status.advertising = 0u;
         }
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        if (rc == S5_NET_OK && need_kick)
+            net_icc_kick(S5_NET_ICC_KICK);
         return rc;
     }
 }
@@ -1716,6 +1797,14 @@ int s5_net_poll(void) {
                 (void)net_advance_teardown_locked(net_shm_base(), 0);
             s5_mutex_unlock(&s_net.ctrl_lock);
         }
+    } else if (!s_net.enabled && (s_net.sae_stage_buf != 0 || s5_cpu3_has_stage2_buf())) {
+        if (s5_mutex_trylock_bounded(&s_net.ctrl_lock, 0)) {
+            if (!s_net.enabled && !s_net.teardown_pending) {
+                volatile uint8_t *shm0 = net_shm_base();
+                net_free_staged_assets_if_safe(shm0 ? (const S5NetShmHdr *)(void *)shm0 : 0);
+            }
+            s5_mutex_unlock(&s_net.ctrl_lock);
+        }
     }
     /* Strict zero-overhead early exit when disabled */
     if (!s_net.enabled) return 0;
@@ -1773,7 +1862,8 @@ int s5_net_poll(void) {
                         } else {
                             hdr->rtos_enabled = 0u;
                             net_clear_sae_hdr(hdr);
-                            net_free_staged_assets();
+                            /* Only free our own sae_stage_buf; never release an unrelated in-flight stage2_buf! */
+                            net_free_sae_buf();
                             s_net.enabled             = 0u;
                             s_net.enable_refcnt       = 0u;
                             s_net.bt_refcnt           = 0u;

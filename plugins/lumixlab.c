@@ -1396,7 +1396,12 @@ static inline uint32_t lab_rd32_hw2(uint32_t va) {
 
 static void lab_reinstall_bl_if_stock(uint32_t va, uint32_t stock_word, void *fn,
                                       S5HookId *hid, void **next_slot) {
-    if (lab_rd32_hw2(va) != stock_word) return;
+    uint32_t w = lab_rd32_hw2(va);
+    if (w != stock_word && *hid == S5_HOOK_INVALID_ID && s_api && s_api->hook_heal_stale_bl) {
+        if (s_api->hook_heal_stale_bl(va, stock_word) > 0)
+            w = stock_word;
+    }
+    if (w != stock_word) return;
     if (*hid != S5_HOOK_INVALID_ID) {
         (void)s_api->hook_remove(*hid);
         *hid = S5_HOOK_INVALID_ID;

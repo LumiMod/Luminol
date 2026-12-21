@@ -452,7 +452,7 @@ static void wifi_ap_teardown(void) {
     s_ap_act_band = 0u; s_ap_act_chan = 0u; s_ap_act_bw = 0u; s_ap_act_sec = 0u;
     s_ap_act_state = 0u; s_ap_act_err = 0;
     if (!s_wifi_ap_owned) return;
-    wifi_kill_pidfile(S5_WIFI_DHCPD_PID, "udhcpd");
+    wifi_kill_pidfile(S5_WIFI_DHCPD_PID, "dhcpd");
     wifi_kill_pidfile(S5_WIFI_HOSTAPD_PID, "hostapd");
     char *av_down[4] = { "/sbin/ifconfig", "ap0", "down", 0 };
     bt_run_helper("/sbin/ifconfig", av_down, 0);
@@ -667,10 +667,11 @@ static void wifi_sta_publish_shm(S5NetShmHdr *hdr) {
     dmb_sy();
 }
 
-static void wifi_append_hex(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
+static void wifi_append_hex_bytes(char *buf, uint32_t *pos, uint32_t cap,
+                                  const uint8_t *bytes, uint32_t len) {
     static const char HEX[] = "0123456789abcdef";
-    for (uint32_t i = 0u; s && s[i]; ++i) {
-        uint8_t b = (uint8_t)s[i];
+    for (uint32_t i = 0u; bytes && i < len; ++i) {
+        uint8_t b = bytes[i];
         if (*pos + 2u >= cap) break;
         buf[(*pos)++] = HEX[(b >> 4) & 0xFu];
         buf[(*pos)++] = HEX[b & 0xFu];
@@ -678,20 +679,152 @@ static void wifi_append_hex(char *buf, uint32_t *pos, uint32_t cap, const char *
     if (*pos < cap) buf[*pos] = '\0';
 }
 
-static void wifi_append_escaped_quoted(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
-    wifi_append_str(buf, pos, cap, "\"");
-    for (uint32_t i = 0u; s && s[i]; ++i) {
-        char c = s[i];
-        if (c == '"' || c == '\\') {
-            if (*pos + 2u >= cap) break;
-            buf[(*pos)++] = '\\';
-            buf[(*pos)++] = c;
-        } else {
-            if (*pos + 1u >= cap) break;
-            buf[(*pos)++] = c;
+static void wifi_append_hex(char *buf, uint32_t *pos, uint32_t cap, const char *s) {
+    uint32_t len = 0u;
+    while (s && s[len]) len++;
+    wifi_append_hex_bytes(buf, pos, cap, (const uint8_t *)s, len);
+}
+
+/* Compact RFC 3174 SHA-1 + RFC 2104 HMAC-SHA1 + IEEE 802.11i PBKDF2-HMAC-SHA1(4096)
+ * so wpa_supplicant.conf always receives unquoted 64-hex `psk=<PMK>` (immune to
+ * quote / backslash / '#' inline-comment parsing bugs in wpa_config_parse_psk). */
+typedef struct {
+    uint32_t h[5];
+    uint32_t total_lo;
+    uint32_t total_hi;
+    uint8_t  blk[64];
+    uint32_t blen;
+} WifiSha1Ctx;
+
+static inline uint32_t wifi_rol32(uint32_t v, uint32_t n) {
+    return (v << n) | (v >> (32u - n));
+}
+
+static void wifi_sha1_block(uint32_t h[5], const uint8_t blk[64]) {
+    uint32_t w[80];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)blk[i * 4u] << 24) |
+               ((uint32_t)blk[i * 4u + 1u] << 16) |
+               ((uint32_t)blk[i * 4u + 2u] << 8) |
+               (uint32_t)blk[i * 4u + 3u];
+    }
+    for (uint32_t i = 16u; i < 80u; ++i)
+        w[i] = wifi_rol32(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (uint32_t i = 0u; i < 80u; ++i) {
+        uint32_t f, k;
+        if (i < 20u)      { f = (b & c) | ((~b) & d);           k = 0x5A827999u; }
+        else if (i < 40u) { f = b ^ c ^ d;                      k = 0x6ED9EBA1u; }
+        else if (i < 60u) { f = (b & c) | (b & d) | (c & d);    k = 0x8F1BBCDCu; }
+        else              { f = b ^ c ^ d;                      k = 0xCA62C1D6u; }
+        uint32_t t = wifi_rol32(a, 5u) + f + e + k + w[i];
+        e = d; d = c; c = wifi_rol32(b, 30u); b = a; a = t;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+
+static void wifi_sha1_init(WifiSha1Ctx *ctx) {
+    ctx->h[0] = 0x67452301u; ctx->h[1] = 0xEFCDAB89u;
+    ctx->h[2] = 0x98BADCFEu; ctx->h[3] = 0x10325476u;
+    ctx->h[4] = 0xC3D2E1F0u;
+    ctx->total_lo = 0u; ctx->total_hi = 0u; ctx->blen = 0u;
+}
+
+static void wifi_sha1_update(WifiSha1Ctx *ctx, const uint8_t *data, uint32_t len) {
+    for (uint32_t i = 0u; i < len; ++i) {
+        ctx->blk[ctx->blen++] = data[i];
+        uint32_t prev = ctx->total_lo;
+        ctx->total_lo += 8u;
+        if (ctx->total_lo < prev) ctx->total_hi++;
+        if (ctx->blen == 64u) {
+            wifi_sha1_block(ctx->h, ctx->blk);
+            ctx->blen = 0u;
         }
     }
-    wifi_append_str(buf, pos, cap, "\"");
+}
+
+static void wifi_sha1_final(WifiSha1Ctx *ctx, uint8_t out[20]) {
+    uint32_t bit_hi = ctx->total_hi;
+    uint32_t bit_lo = ctx->total_lo;
+    ctx->blk[ctx->blen++] = 0x80u;
+    if (ctx->blen > 56u) {
+        while (ctx->blen < 64u) ctx->blk[ctx->blen++] = 0u;
+        wifi_sha1_block(ctx->h, ctx->blk);
+        ctx->blen = 0u;
+    }
+    while (ctx->blen < 56u) ctx->blk[ctx->blen++] = 0u;
+    ctx->blk[56] = (uint8_t)(bit_hi >> 24); ctx->blk[57] = (uint8_t)(bit_hi >> 16);
+    ctx->blk[58] = (uint8_t)(bit_hi >> 8);  ctx->blk[59] = (uint8_t)bit_hi;
+    ctx->blk[60] = (uint8_t)(bit_lo >> 24); ctx->blk[61] = (uint8_t)(bit_lo >> 16);
+    ctx->blk[62] = (uint8_t)(bit_lo >> 8);  ctx->blk[63] = (uint8_t)bit_lo;
+    wifi_sha1_block(ctx->h, ctx->blk);
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        out[i * 4u]      = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4u + 1u] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4u + 2u] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4u + 3u] = (uint8_t)ctx->h[i];
+    }
+}
+
+static void wifi_hmac_sha1_precomp(const uint8_t *key, uint32_t klen,
+                                   WifiSha1Ctx *ipad_ctx, WifiSha1Ctx *opad_ctx) {
+    uint8_t kbuf[64];
+    k_memset(kbuf, 0, sizeof(kbuf));
+    if (klen > 64u) {
+        WifiSha1Ctx kc;
+        wifi_sha1_init(&kc);
+        wifi_sha1_update(&kc, key, klen);
+        wifi_sha1_final(&kc, kbuf);
+    } else if (klen > 0u) {
+        k_memcpy(kbuf, key, klen);
+    }
+    uint8_t pad[64];
+    for (uint32_t i = 0u; i < 64u; ++i) pad[i] = (uint8_t)(kbuf[i] ^ 0x36u);
+    wifi_sha1_init(ipad_ctx);
+    wifi_sha1_update(ipad_ctx, pad, 64u);
+    for (uint32_t i = 0u; i < 64u; ++i) pad[i] = (uint8_t)(kbuf[i] ^ 0x5Cu);
+    wifi_sha1_init(opad_ctx);
+    wifi_sha1_update(opad_ctx, pad, 64u);
+    k_memset(kbuf, 0, sizeof(kbuf));
+    k_memset(pad, 0, sizeof(pad));
+}
+
+static void wifi_pbkdf2_sha1_pmk(const char *psk, const char *ssid, uint8_t out_pmk[32]) {
+    uint32_t plen = 0u, slen = 0u;
+    while (psk && psk[plen]) plen++;
+    while (ssid && ssid[slen]) slen++;
+
+    WifiSha1Ctx ipad_base, opad_base, c;
+    wifi_hmac_sha1_precomp((const uint8_t *)psk, plen, &ipad_base, &opad_base);
+
+    for (uint32_t blk = 1u; blk <= 2u; ++blk) {
+        uint8_t u[20], t[20];
+        uint8_t be_idx[4] = { 0u, 0u, 0u, (uint8_t)blk };
+        k_memcpy(&c, &ipad_base, (uint32_t)sizeof(c));
+        wifi_sha1_update(&c, (const uint8_t *)ssid, slen);
+        wifi_sha1_update(&c, be_idx, 4u);
+        wifi_sha1_final(&c, u);
+        k_memcpy(&c, &opad_base, (uint32_t)sizeof(c));
+        wifi_sha1_update(&c, u, 20u);
+        wifi_sha1_final(&c, u);
+        k_memcpy(t, u, 20u);
+
+        for (uint32_t it = 1u; it < 4096u; ++it) {
+            k_memcpy(&c, &ipad_base, (uint32_t)sizeof(c));
+            wifi_sha1_update(&c, u, 20u);
+            wifi_sha1_final(&c, u);
+            k_memcpy(&c, &opad_base, (uint32_t)sizeof(c));
+            wifi_sha1_update(&c, u, 20u);
+            wifi_sha1_final(&c, u);
+            for (uint32_t j = 0u; j < 20u; ++j) t[j] ^= u[j];
+        }
+        uint32_t take = (blk == 1u) ? 20u : 12u;
+        k_memcpy(out_pmk + (blk == 1u ? 0u : 20u), t, take);
+    }
+    k_memset(&ipad_base, 0, sizeof(ipad_base));
+    k_memset(&opad_base, 0, sizeof(opad_base));
+    k_memset(&c, 0, sizeof(c));
 }
 
 static int wifi_str_contains(const char *hay, const char *needle) {
@@ -1165,11 +1298,14 @@ static void wifi_append_sta_net_block(char *conf, uint32_t *pos, uint32_t cap,
         wifi_append_str(conf, pos, cap, "\n");
     }
     if (has_psk) {
+        uint8_t pmk[32];
+        wifi_pbkdf2_sha1_pmk(psk, ssid, pmk);
         wifi_append_str(conf, pos, cap,
             "  key_mgmt=WPA-PSK\n"
             "  psk=");
-        wifi_append_escaped_quoted(conf, pos, cap, psk);
+        wifi_append_hex_bytes(conf, pos, cap, pmk, 32u);
         wifi_append_str(conf, pos, cap, "\n");
+        k_memset(pmk, 0, sizeof(pmk));
     } else {
         wifi_append_str(conf, pos, cap, "  key_mgmt=NONE\n");
     }
@@ -1181,7 +1317,7 @@ static void wifi_sta_start_connect(volatile uint8_t *shm, const S5NetWifiCtrlReq
     wifi_ctrl_teardown();
     if (s5netd_should_stop()) return;
 
-    if (!wifi_valid_ssid(req->ssid, 1u, 32u)) {
+    if (!wifi_valid_ssid(req->ssid, 1u, (uint32_t)(sizeof(req->ssid) - 1u))) {
         s_sta_state = S5_NET_STA_FAILED;
         s_sta_err = -22;
         wifi_sta_publish_shm(hdr);
@@ -1357,8 +1493,16 @@ static void wifi_sta_tick(volatile uint8_t *shm) {
         if (n > 0 && wifi_str_contains(s_wpa_resp_buf, "wpa_state=COMPLETED")) {
             wifi_sta_poll_signal();
             wifi_sta_publish_shm(hdr);
-        } else if (n > 0 && wifi_str_contains(s_wpa_resp_buf, "wpa_state=DISCONNECTED")) {
-            /* Stop stale DHCP lease & flush old IPv4 so re-association acquires a fresh lease */
+        } else if (n <= 0 && !wifi_pidfile_alive(S5_WIFI_WPA_PID)) {
+            /* wpa_supplicant exited/crashed unexpectedly while connected */
+            s_sta_state = S5_NET_STA_FAILED;
+            s_sta_err   = -5;
+            wifi_sta_stop_daemons_keep_state();
+            wifi_sta_publish_shm(hdr);
+            probe_wifi_status(shm, 1);
+        } else if (n > 0) {
+            /* Any non-COMPLETED state (DISCONNECTED / SCANNING / INACTIVE / 4WAY_HANDSHAKE):
+             * stop stale DHCP lease & flush old IPv4 so re-association acquires a fresh lease. */
             wifi_sta_stop_dhcp();
             char *av_clr[4] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", 0 };
             bt_run_helper("/sbin/ifconfig", av_clr, 0);

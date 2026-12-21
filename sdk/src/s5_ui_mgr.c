@@ -1957,14 +1957,20 @@ void s5_ui_close(int save_cfg) {
     void *osk_ctx = s_osk_ctx;
     s_osk.active = 0u;
     s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i) s_osk.text[i] = '\0';
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+        ((volatile char *)s_osk.text)[i] = '\0';
     s_osk_ctx = 0;
     s_osk_cb = 0;
     g_ui_state.dialog_open = 0u;
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
-    if (had_osk && osk_cb)
+    if (had_osk && osk_cb) {
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+        s5_dmb_sy();
         osk_cb(osk_ctx, 0, "");
+        s5_dmb_sy();
+        s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+    }
     if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
         (void)s5_ui_cfg_save();
     s_plg_mgr_entered = 0u;
@@ -2284,6 +2290,9 @@ int s5_ui_handle_key(uint32_t key) {
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
             s5_dmb_sy();
             s_osk.active = 0u;
+            s_osk.len    = 0u;
+            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+                ((volatile char *)s_osk.text)[i] = '\0';
             s_osk_ctx = 0;
             s_osk_cb = 0;
             g_ui_state.dialog_open = 0u;
@@ -2305,6 +2314,9 @@ int s5_ui_handle_key(uint32_t key) {
             (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
             s5_dmb_sy();
             s_osk.active = 0u;
+            s_osk.len    = 0u;
+            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+                ((volatile char *)s_osk.text)[i] = '\0';
             s_osk_ctx = 0;
             s_osk_cb = 0;
             g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
@@ -2409,6 +2421,9 @@ int s5_ui_handle_key(uint32_t key) {
             cb  = s_osk_cb;
             ctx = s_osk_ctx;
             s_osk.active = 0u;
+            s_osk.len    = 0u;
+            for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+                ((volatile char *)s_osk.text)[i] = '\0';
             s_osk_ctx    = 0;
             s_osk_cb     = 0;
             g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;
@@ -2425,6 +2440,8 @@ int s5_ui_handle_key(uint32_t key) {
             s5_dmb_sy();
             s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
         }
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(result_copy); ++i)
+            ((volatile char *)result_copy)[i] = '\0';
         ui_commit_now(1);
         return 1;
     }
@@ -4541,6 +4558,9 @@ void s5_ui_shutdown(void) {
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
     s_osk.active = 0u;
+    s_osk.len    = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+        ((volatile char *)s_osk.text)[i] = '\0';
     s_osk_ctx = 0;
     s_osk_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;
@@ -4565,6 +4585,9 @@ void s5_ui_shutdown_poweroff(void) {
     s_dialog_ctx = 0;
     s_dialog_cb = 0;
     s_osk.active = 0u;
+    s_osk.len    = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+        ((volatile char *)s_osk.text)[i] = '\0';
     s_osk_ctx = 0;
     s_osk_cb = 0;
     for (uint32_t h = 0u; h < S5_UI_MAX_HUDS; ++h) s_huds[h].visible = 0u;

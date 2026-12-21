@@ -221,18 +221,17 @@ static uint32_t normalize_redline_addr(uint32_t addr) {
     return (addr >= 0x80000000u && addr < 0xC0000000u) ? (addr - 0x80000000u) : addr;
 }
 
-#ifndef S5_HOST_TEST
 /* True if `va` falls inside Luminol's volatile per-boot RAM code/trampoline regions
  * (Core, Plugin Arenas 0/1/2, Low/High Trampoline Pools), strictly EXCLUDING the
- * persistent NAND Stage-1 Loader @ 0x070FA000..0x070FBFFF. Used to reject or self-heal
- * stale orphaned BLs left in retained DRAM (e.g. 09_postboot5 after firmware update/hw_reboot). */
-static int is_luminol_volatile_code_va(uint32_t va) {
+ * persistent NAND Stage-1 Loader @ 0x070FA000..0x070FBFFF and Safe-Updater Gate @ 0x070F8000.
+ * Used to reject or self-heal stale orphaned BLs left in retained DRAM across hw_reboot. */
+int s5_hook_is_volatile_luminol_va(uint32_t va) {
     uint32_t norm = normalize_redline_addr(va) & ~1u;
-    if (norm >= S5_MM_PLG_ARENA1_BASE && norm < S5_MM_SAFE_GATE_BASE)
+    if (norm >= S5_MM_PLG_ARENA2_BASE && norm < S5_MM_PLG_ARENA2_BASE + S5_MM_PLG_ARENA2_SIZE)
         return 1;
     if (norm >= S5_MM_CORE_MOD_BASE && norm < S5_MM_CORE_MOD_BASE + S5_MM_CORE_MOD_SIZE)
         return 1;
-    if (norm >= S5_MM_PLG_ARENA2_BASE && norm < S5_MM_PLG_ARENA2_BASE + S5_MM_PLG_ARENA2_SIZE)
+    if (norm >= S5_MM_PLG_ARENA1_BASE && norm < S5_MM_PLG_ARENA1_BASE + S5_MM_PLG_ARENA1_SIZE)
         return 1;
     if (norm >= S5_MM_LOW_TRAMP_BASE && norm < S5_MM_PROG_CAVE_HI)
         return 1;
@@ -240,7 +239,6 @@ static int is_luminol_volatile_code_va(uint32_t va) {
         return 1;
     return 0;
 }
-#endif
 
 static int find_site_exact(uint32_t target) {
     uint32_t norm = normalize_redline_addr(target);
@@ -513,7 +511,7 @@ static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId 
     uint32_t decoded = decode_thumb_bl(callsite_addr, orig1, orig2);
     /* Refuse to chain onto a stale orphaned Luminol BL left in retained DRAM from a
      * prior boot (e.g. after firmware update / hw_reboot where dram_sleep did not run). */
-    if (is_luminol_volatile_code_va(decoded))
+    if (s5_hook_is_volatile_luminol_va(decoded))
         return S5_HOOK_ERR_CONFLICT;
 
     s->kind          = S5_HOOK_KIND_BL;
@@ -567,19 +565,21 @@ int s5_hook_heal_stale_bl(uint32_t callsite_addr, uint32_t stock_word) {
     (void)callsite_addr; (void)stock_word;
     return 0;
 #else
-    if ((callsite_addr & 1u) != 0u || s5_addr_is_protected(callsite_addr, 4u))
+    uint16_t s1 = (uint16_t)(stock_word & 0xFFFFu);
+    uint16_t s2 = (uint16_t)(stock_word >> 16);
+    if (callsite_addr == 0u || (callsite_addr & 1u) != 0u ||
+        !is_thumb_bl(s1, s2) || s5_addr_is_protected(callsite_addr, 4u))
         return 0;
     hook_lock_acquire();
     int healed = 0;
-    if (find_site_exact(callsite_addr) < 0) {
+    if (find_site_exact(callsite_addr) < 0 && !has_partial_overlap(callsite_addr, 4u)) {
+        hook_prepare_write_va(callsite_addr, 4u);
         s5_dcache_clean_inv(callsite_addr, 4u);
         volatile uint16_t *p = (volatile uint16_t *)(uintptr_t)callsite_addr;
         uint16_t hw1 = p[0], hw2 = p[1];
         uint32_t cur = (uint32_t)hw1 | ((uint32_t)hw2 << 16);
         if (cur != stock_word && is_thumb_bl(hw1, hw2) &&
-            is_luminol_volatile_code_va(decode_thumb_bl(callsite_addr, hw1, hw2))) {
-            uint16_t s1 = (uint16_t)(stock_word & 0xFFFFu);
-            uint16_t s2 = (uint16_t)(stock_word >> 16);
+            s5_hook_is_volatile_luminol_va(decode_thumb_bl(callsite_addr, hw1, hw2))) {
             hook_prepare_write_va(callsite_addr, 4u);
             if ((callsite_addr & 3u) == 0u) {
                 *(volatile uint32_t *)(uintptr_t)callsite_addr = stock_word;

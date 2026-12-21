@@ -2076,6 +2076,10 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
         return;
     int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
     int has_osk   = s5_ui_snapshot_osk(&s_render_osk_snap);
+    if (!has_osk && s_render_osk_snap.text[0] != '\0') {
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            ((volatile char *)s_render_osk_snap.text)[i] = '\0';
+    }
     int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
     if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         return;

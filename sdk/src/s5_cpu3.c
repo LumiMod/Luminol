@@ -395,6 +395,40 @@ int s5_cpu3_has_stage2_buf(void) {
     return (s_cpu3.stage2_buf != 0) ? 1 : 0;
 }
 
+int s5_cpu3_is_launch_in_flight(void) {
+    s5_mutex_lock(&s_cpu3_lock);
+    int in_flight = 0;
+    if (s_cpu3.launch_in_flight && s_cpu3.stage2_buf != 0) {
+        int32_t st = s5_cpu3_get_status();
+        if (st == S5_C3_ST_IDLE &&
+            (uint32_t)(s5_sys_tick_ms() - s_cpu3.launch_tick_ms) < 2500u) {
+            in_flight = 1;
+        }
+    }
+    s5_mutex_unlock(&s_cpu3_lock);
+    return in_flight;
+}
+
+void s5_cpu3_cancel_launch(void) {
+    s5_mutex_lock(&s_cpu3_lock);
+    if (s_cpu3.launched_once && !s_cpu3.healthy_acked && s5_cpu3_get_status() >= 0)
+        s_cpu3.launched_once = 0u;
+    s5_mutex_unlock(&s_cpu3_lock);
+}
+
+void s5_cpu3_clear_marker(void) {
+#ifdef S5_HOST_TEST
+    if (s_host_state2) {
+        s_host_state2[1] = 0u;
+        s_host_state2[0] = (uint32_t)S5_C3_ST_IDLE;
+    }
+#else
+    *(volatile uint32_t *)(uintptr_t)S5_C3_MARKER_PHYS = 0u;
+    *(volatile int32_t *)(uintptr_t)S5_C3_STATUS_PHYS  = S5_C3_ST_IDLE;
+    cpu3_dmb();
+#endif
+}
+
 int s5_cpu3_was_autostart_launched(void) {
     return (s_cpu3.autostart_launched != 0u) ? 1 : 0;
 }
@@ -409,15 +443,7 @@ static void cpu3_set_status_raw(int32_t st) {
 #endif
 }
 
-int s5_cpu3_launch_stage2(const char *name) {
-    if (!name || !name[0])
-        return S5_CPU3_ERR_NOT_FOUND;
-
-    if (!s5_cpu3_is_loader_present())
-        return S5_CPU3_ERR_NO_LOADER;
-
-    s5_mutex_lock(&s_cpu3_lock);
-
+static int cpu3_launch_stage2_locked(const char *name, int is_autostart) {
     /* Retire autostart immediately so cpu3_autostart_tick() can never race a manual launch */
     s_cpu3.autostart_done = 1u;
     if (s_cpu3.autostart_timer != S5_SCHED_INVALID_HANDLE) {
@@ -427,17 +453,14 @@ int s5_cpu3_launch_stage2(const char *name) {
 
     int32_t st = s5_cpu3_get_status();
     if (st == S5_C3_ST_RUNNING) {
-        if (s_cpu3.active_name[0] != '\0' && !cpu3_name_eq(s_cpu3.active_name, name)) {
-            s5_mutex_unlock(&s_cpu3_lock);
+        if (s_cpu3.active_name[0] != '\0' && !cpu3_name_eq(s_cpu3.active_name, name))
             return S5_CPU3_ERR_BREAKER;
-        }
         s_cpu3.consecutive_fail   = 0u;
         s_cpu3.healthy_acked      = 1u;
         s_cpu3.launched_once      = 0u;
         s_cpu3.launch_in_flight   = 0u;
-        s_cpu3.autostart_launched = 0u;
+        s_cpu3.autostart_launched = is_autostart ? 1u : 0u;
         cpu3_release_stage2_buf_locked();
-        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_OK;
     }
 
@@ -446,12 +469,9 @@ int s5_cpu3_launch_stage2(const char *name) {
         uint32_t now_ms = s5_sys_tick_ms();
         int same_name = (s_cpu3.active_name[0] == '\0' || cpu3_name_eq(s_cpu3.active_name, name));
         if (st == S5_C3_ST_IDLE && (now_ms - s_cpu3.launch_tick_ms) < 2500u) {
-            if (!same_name) {
-                s5_mutex_unlock(&s_cpu3_lock);
+            if (!same_name)
                 return S5_CPU3_ERR_BREAKER;
-            }
-            s_cpu3.autostart_launched = 0u;
-            s5_mutex_unlock(&s_cpu3_lock);
+            s_cpu3.autostart_launched = is_autostart ? 1u : 0u;
             return S5_CPU3_OK;
         }
         s_cpu3.launch_in_flight = 0u;
@@ -469,7 +489,6 @@ int s5_cpu3_launch_stage2(const char *name) {
 
     if (s_cpu3.consecutive_fail >= S5_CPU3_MAX_CONSEC_FAIL) {
         S5_LOG("[cpu3] launch refused: circuit breaker tripped\n");
-        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_ERR_BREAKER;
     }
 
@@ -480,7 +499,6 @@ int s5_cpu3_launch_stage2(const char *name) {
     int rc = s5_cpu3_read_entry_dram(name, S5_BD_TYPE_C3_STAGE2, &phys, &size, &crc, &buf);
     if (rc != S5_CPU3_OK) {
         S5_LOG("[cpu3] bundle read/verify failed\n");
-        s5_mutex_unlock(&s_cpu3_lock);
         return rc;
     }
 
@@ -504,26 +522,38 @@ int s5_cpu3_launch_stage2(const char *name) {
             cpu3_set_status_raw(prev_st);
         cpu3_release_stage2_buf_locked();
         S5_LOG("[cpu3] icc2 doorbell write failed\n");
-        s5_mutex_unlock(&s_cpu3_lock);
         return S5_CPU3_ERR_IO_OOM;
     }
 
     uint32_t k = 0u;
     for (; k < 15u && name[k] != '\0'; ++k) s_cpu3.active_name[k] = name[k];
     s_cpu3.active_name[k]     = '\0';
-    s_cpu3.autostart_launched = 0u;
+    s_cpu3.autostart_launched = is_autostart ? 1u : 0u;
     s_cpu3.healthy_acked      = 0u;
     s_cpu3.launched_once      = 1u;
     s_cpu3.launch_in_flight   = 1u;
     s_cpu3.launch_tick_ms     = s5_sys_tick_ms();
     S5_LOG("[cpu3] stage2 doorbell sent\n");
-    s5_mutex_unlock(&s_cpu3_lock);
     return S5_CPU3_OK;
+}
+
+int s5_cpu3_launch_stage2(const char *name) {
+    if (!name || !name[0])
+        return S5_CPU3_ERR_NOT_FOUND;
+
+    if (!s5_cpu3_is_loader_present())
+        return S5_CPU3_ERR_NO_LOADER;
+
+    s5_mutex_lock(&s_cpu3_lock);
+    int rc = cpu3_launch_stage2_locked(name, 0);
+    s5_mutex_unlock(&s_cpu3_lock);
+    return rc;
 }
 
 static void cpu3_autostart_tick(void *ctx, uint32_t now_ms) {
     (void)ctx;
     (void)now_ms;
+    s5_mutex_lock(&s_cpu3_lock);
     if (!s_cpu3.initialized || s_cpu3.autostart_done || !s_cpu3.autostart_found ||
         s_cpu3.launch_in_flight || s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
         if (s_cpu3.autostart_timer != S5_SCHED_INVALID_HANDLE) {
@@ -531,17 +561,13 @@ static void cpu3_autostart_tick(void *ctx, uint32_t now_ms) {
             s_cpu3.autostart_timer = S5_SCHED_INVALID_HANDLE;
         }
         s_cpu3.autostart_done = 1u;
+        s5_mutex_unlock(&s_cpu3_lock);
         return;
     }
 
     if (s5_cpu3_is_loader_present()) {
-        if (s_cpu3.autostart_timer != S5_SCHED_INVALID_HANDLE) {
-            (void)s5_sched_del_timer(s_cpu3.autostart_timer);
-            s_cpu3.autostart_timer = S5_SCHED_INVALID_HANDLE;
-        }
-        s_cpu3.autostart_done = 1u;
-        if (s5_cpu3_launch_stage2(s_cpu3.autostart_name) == S5_CPU3_OK)
-            s_cpu3.autostart_launched = 1u;
+        (void)cpu3_launch_stage2_locked(s_cpu3.autostart_name, 1);
+        s5_mutex_unlock(&s_cpu3_lock);
         return;
     }
 
@@ -552,6 +578,7 @@ static void cpu3_autostart_tick(void *ctx, uint32_t now_ms) {
         }
         s_cpu3.autostart_done = 1u;
     }
+    s5_mutex_unlock(&s_cpu3_lock);
 }
 
 static int cpu3_find_autostart_entry(char out_name[16]) {
@@ -574,22 +601,33 @@ static int cpu3_find_autostart_entry(char out_name[16]) {
 
 static void cpu3_autostart_probe_job(void *ctx) {
     (void)ctx;
-    if (!s_cpu3.initialized || s_cpu3.autostart_done ||
+    s5_mutex_lock(&s_cpu3_lock);
+    int skip = (!s_cpu3.initialized || s_cpu3.autostart_done ||
+                s_cpu3.launch_in_flight || s5_cpu3_get_status() == S5_C3_ST_RUNNING) ? 1 : 0;
+    if (skip)
+        s_cpu3.autostart_done = 1u;
+    s5_mutex_unlock(&s_cpu3_lock);
+    if (skip)
+        return;
+
+    /* Perform blocking SD bundle directory read outside s_cpu3_lock */
+    char found_name[16];
+    int found = cpu3_find_autostart_entry(found_name);
+
+    s5_mutex_lock(&s_cpu3_lock);
+    if (!found || !s_cpu3.initialized || s_cpu3.autostart_done ||
         s_cpu3.launch_in_flight || s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
         s_cpu3.autostart_done = 1u;
+        s5_mutex_unlock(&s_cpu3_lock);
         return;
     }
 
-    if (!cpu3_find_autostart_entry(s_cpu3.autostart_name)) {
-        s_cpu3.autostart_done = 1u;
-        return;
-    }
-
+    for (uint32_t k = 0u; k < 16u; ++k) s_cpu3.autostart_name[k] = found_name[k];
+    s_cpu3.autostart_name[15] = '\0';
     s_cpu3.autostart_found = 1u;
     if (s5_cpu3_is_loader_present()) {
-        s_cpu3.autostart_done = 1u;
-        if (s5_cpu3_launch_stage2(s_cpu3.autostart_name) == S5_CPU3_OK)
-            s_cpu3.autostart_launched = 1u;
+        (void)cpu3_launch_stage2_locked(s_cpu3.autostart_name, 1);
+        s5_mutex_unlock(&s_cpu3_lock);
         return;
     }
 
@@ -597,6 +635,7 @@ static void cpu3_autostart_probe_job(void *ctx) {
     s_cpu3.autostart_timer = s5_sched_add_timer(S5_CPU3_AUTOSTART_POLL_MS, cpu3_autostart_tick, 0);
     if (s_cpu3.autostart_timer == S5_SCHED_INVALID_HANDLE)
         s_cpu3.autostart_done = 1u;
+    s5_mutex_unlock(&s_cpu3_lock);
 }
 
 void s5_cpu3_init(volatile S5BootstrapEnv *env) {

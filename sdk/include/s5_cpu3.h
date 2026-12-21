@@ -30,6 +30,7 @@
 void    s5_cpu3_init(volatile S5BootstrapEnv *env);
 void    s5_cpu3_shutdown(void);
 void    s5_cpu3_shutdown_poweroff(void);
+void    s5_cpu3_clear_marker(void);
 
 int     s5_cpu3_is_loader_present(void);
 int32_t s5_cpu3_get_status(void);
@@ -39,8 +40,10 @@ int     s5_cpu3_read_entry_dram(const char *name, uint16_t expected_type,
                                 uint32_t *out_crc, void **out_alloc);
 int     s5_cpu3_launch_stage2(const char *name);
 void    s5_cpu3_mark_healthy(void);
+void    s5_cpu3_cancel_launch(void);
 void    s5_cpu3_release_stage2_buf(void);
 int     s5_cpu3_has_stage2_buf(void);
+int     s5_cpu3_is_launch_in_flight(void);
 int     s5_cpu3_was_autostart_launched(void);
 
 #ifdef S5_HOST_TEST

@@ -17,6 +17,7 @@
 #include "s5_sched_abi.h"
 #include "s5_sdk.h"
 #include "s5_sync.h"
+#include "common/s5_bits.h"
 
 #define S5_WIFI_FOURCC       0x57494649u /* "WIFI" */
 #define S5_UI_FOURCC_SYS_NET 0x53595335u /* "5SYS": built-in Core L1 tab ordering */
@@ -101,6 +102,7 @@ static S5WifiUiCtx *s_wctx            = 0;
 static S5UiHandle   s_l2_wifi_pg      = S5_UI_INVALID_HANDLE;
 static S5UiHandle   s_l2_saved_pg     = S5_UI_INVALID_HANDLE;
 static S5TryLock    s_wifi_tick_lock  = S5_TRYLOCK_INIT;
+static S5TaskMutex  s_wifi_ctx_lock   = S5_TASK_MUTEX_INIT;
 static volatile uint8_t s_wifi_shutting_down = 0u;
 #ifdef S5_HOST_TEST
 static S5WifiUiCtx  s_wctx_host_fallback;
@@ -115,6 +117,11 @@ static void wifi_sync_saved_ui_items(void);
 
 static void w_zero(void *dst, uint32_t n) {
     uint8_t *p = (uint8_t *)dst;
+    while (n--) *p++ = 0u;
+}
+
+static void w_zero_secure(void *dst, uint32_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)dst;
     while (n--) *p++ = 0u;
 }
 
@@ -195,54 +202,58 @@ static void w_fmt_speed(char *buf, uint32_t *pos, uint32_t cap, uint32_t kibs) {
 
 /* ========================= KV PROFILE STORAGE ========================= */
 
-static void wifi_refresh_saved_labels(void) {
-    if (!s_wctx) return;
+static void wifi_refresh_saved_labels_ctx(S5WifiUiCtx *w) {
+    if (!w) return;
     uint32_t cnt = 0u;
     for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i) {
-        if (s_wctx->store.items[i].used && s_wctx->store.items[i].ssid[0]) {
-            w_strcpy(s_wctx->saved_labels[cnt], s_wctx->store.items[i].ssid,
-                     sizeof(s_wctx->saved_labels[cnt]));
+        if (w->store.items[i].used && w->store.items[i].ssid[0]) {
+            w_strcpy(w->saved_labels[cnt], w->store.items[i].ssid,
+                     sizeof(w->saved_labels[cnt]));
             cnt++;
         }
     }
     for (; cnt < S5_WIFI_MAX_SAVED; ++cnt)
-        s_wctx->saved_labels[cnt][0] = '\0';
+        w->saved_labels[cnt][0] = '\0';
 }
 
-static void wifi_kv_load(void) {
-    if (!s_wctx) return;
-    s_wctx->kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
-    w_zero(&s_wctx->store, (uint32_t)sizeof(s_wctx->store));
-    s_wctx->store.magic = S5_WIFI_PROF_MAGIC;
-    s_wctx->auto_connect = 0u;
+static void wifi_refresh_saved_labels(void) {
+    wifi_refresh_saved_labels_ctx(s_wctx);
+}
 
-    if (s_wctx->kv != S5_KV_INVALID_HANDLE) {
+static void wifi_kv_load_ctx(S5WifiUiCtx *w) {
+    if (!w) return;
+    w->kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    w_zero(&w->store, (uint32_t)sizeof(w->store));
+    w->store.magic = S5_WIFI_PROF_MAGIC;
+    w->auto_connect = 0u;
+
+    if (w->kv != S5_KV_INVALID_HANDLE) {
         uint32_t got = 0u;
-        if (s5_kv_get_blob(s_wctx->kv, S5_WIFI_KV_PROFILES, &s_wctx->store,
-                           (uint32_t)sizeof(s_wctx->store), &got) == S5_KV_OK &&
-            got == (uint32_t)sizeof(s_wctx->store) &&
-            s_wctx->store.magic == S5_WIFI_PROF_MAGIC) {
+        if (s5_kv_get_blob(w->kv, S5_WIFI_KV_PROFILES, &w->store,
+                           (uint32_t)sizeof(w->store), &got) == S5_KV_OK &&
+            got == (uint32_t)sizeof(w->store) &&
+            w->store.magic == S5_WIFI_PROF_MAGIC) {
             /* Force NUL termination and compact sparse slots so items[i] aligns 1:1 with saved_labels[i] */
             uint32_t dst = 0u;
             for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i) {
-                s_wctx->store.items[i].ssid[31] = '\0';
-                s_wctx->store.items[i].psk[63]  = '\0';
-                if (s_wctx->store.items[i].used && s_wctx->store.items[i].ssid[0]) {
-                    if (dst != i) s_wctx->store.items[dst] = s_wctx->store.items[i];
+                w->store.items[i].ssid[31] = '\0';
+                w->store.items[i].psk[63]  = '\0';
+                if (w->store.items[i].used && w->store.items[i].ssid[0]) {
+                    if (dst != i) w->store.items[dst] = w->store.items[i];
                     dst++;
                 }
             }
             for (; dst < S5_WIFI_MAX_SAVED; ++dst)
-                w_zero(&s_wctx->store.items[dst], (uint32_t)sizeof(S5WifiProfile));
+                w_zero(&w->store.items[dst], (uint32_t)sizeof(S5WifiProfile));
         } else {
-            w_zero(&s_wctx->store, (uint32_t)sizeof(s_wctx->store));
-            s_wctx->store.magic = S5_WIFI_PROF_MAGIC;
+            w_zero(&w->store, (uint32_t)sizeof(w->store));
+            w->store.magic = S5_WIFI_PROF_MAGIC;
         }
         int32_t ac = 0;
-        if (s5_kv_get_i32(s_wctx->kv, S5_WIFI_KV_AUTO, &ac) == S5_KV_OK)
-            s_wctx->auto_connect = ac ? 1u : 0u;
+        if (s5_kv_get_i32(w->kv, S5_WIFI_KV_AUTO, &ac) == S5_KV_OK)
+            w->auto_connect = ac ? 1u : 0u;
     }
-    wifi_refresh_saved_labels();
+    wifi_refresh_saved_labels_ctx(w);
 }
 
 #ifndef S5_HOST_TEST
@@ -250,8 +261,12 @@ static void wifi_deferred_kv_flush_job(void *ctx) {
     (void)ctx;
     if (!s_wctx || s_wifi_shutting_down) return;
     s_wctx->kv_flush_pend = 0u;
-    if (s5_kv_flush() != S5_KV_OK)
+    if (s5_kv_flush() != S5_KV_OK) {
         s5_ui_mark_cfg_dirty();
+    } else if (g_kv_state.dirty == 0u && g_ui_state.cfg_status == S5_UI_CFG_DIRTY) {
+        g_ui_state.cfg_status = S5_UI_CFG_SAVED;
+        w_invalidate_if_open();
+    }
 }
 #endif
 
@@ -364,9 +379,12 @@ int s5_wifi_ui_get_auto_connect(void) {
 
 static int wifi_ensure_net_held(int interactive) {
     if (!s_wctx) return S5_NET_ERR_INVAL;
-    if (s_wctx->net_held) return S5_NET_OK;
+    if (__sync_lock_test_and_set(&s_wctx->net_held, 1u) != 0u)
+        return S5_NET_OK;
     int rc = s5_net_set_enabled(1);
     if (rc != S5_NET_OK) {
+        s_wctx->net_held = 0u;
+        s5_dmb_sy();
         if (interactive) {
             if (rc == S5_NET_ERR_NO_DAEMON)
                 s5_ui_toast("CORE.net.need_base", 2200u);
@@ -375,15 +393,15 @@ static int wifi_ensure_net_held(int interactive) {
         }
         return rc;
     }
-    s_wctx->net_held = 1u;
     return S5_NET_OK;
 }
 
 static void wifi_release_net_if_unused(void) {
-    if (!s_wctx || !s_wctx->net_held) return;
-    if (!s_wctx->wifi_en && !s_wctx->sta_want && !s_wctx->bench_en && !s_wctx->scan_active) {
-        s_wctx->net_held = 0u;
-        (void)s5_net_set_enabled(0);
+    S5WifiUiCtx *w = s_wctx;
+    if (!w) return;
+    if (!w->wifi_en && !w->sta_want && !w->bench_en && !w->scan_active) {
+        if (__sync_lock_test_and_set(&w->net_held, 0u) != 0u)
+            (void)s5_net_set_enabled(0);
     }
 }
 
@@ -425,8 +443,8 @@ static void wifi_begin_connect(const char *ssid, const char *psk, uint8_t band, 
         int rc = wifi_dispatch_sta_connect();
         if (rc != S5_NET_OK) {
             s_wctx->sta_want       = 0u;
+            s_wctx->wifi_en        = 0u;
             s_wctx->last_sta_state = S5_NET_STA_IDLE;
-            if (rc == S5_NET_ERR_BUSY) s_wctx->wifi_en = 0u;
             if (interactive) {
                 s5_ui_toast(rc == S5_NET_ERR_BUSY ? "CORE.net.busy" : "CORE.net.err_fail", 1800u);
                 wifi_release_net_if_unused();
@@ -459,7 +477,7 @@ static void wifi_begin_scan(int for_auto, int interactive) {
         if (rc != S5_NET_OK) {
             s_wctx->scan_active = 0u;
             s_wctx->auto_scan_connecting = 0u;
-            if (rc == S5_NET_ERR_BUSY) s_wctx->wifi_en = 0u;
+            if (!s_wctx->sta_want) s_wctx->wifi_en = 0u;
             if (interactive) {
                 s5_ui_toast(rc == S5_NET_ERR_BUSY ? "CORE.net.busy" : "CORE.net.err_fail", 1800u);
             }
@@ -538,7 +556,7 @@ static void on_wifi_scan_res(void *ctx, const S5NetWifiScanResult *res) {
         int was_auto = s_wctx->auto_scan_connecting ? 1 : 0;
         s_wctx->auto_scan_connecting = 0u;
         if (was_auto || !s_wctx->sta_want) {
-            if (res->status == 1u) s_wctx->wifi_en = 0u;
+            if (!s_wctx->sta_want) s_wctx->wifi_en = 0u;
             s_wctx->deferred_release = 1u;
         }
         if (!was_auto) {
@@ -551,6 +569,8 @@ static void on_wifi_scan_res(void *ctx, const S5NetWifiScanResult *res) {
     s_wctx->scan = *res;
     if (s_wctx->scan.count > S5_NET_WIFI_SCAN_MAX)
         s_wctx->scan.count = S5_NET_WIFI_SCAN_MAX;
+    for (uint32_t i = 0u; i < s_wctx->scan.count; ++i)
+        s_wctx->scan.entries[i].ssid[32] = '\0';
 
     uint32_t vis = s_wctx->scan.count;
     if (vis > S5_WIFI_SCAN_UI_MAX) vis = S5_WIFI_SCAN_UI_MAX;
@@ -567,6 +587,7 @@ static void on_wifi_scan_res(void *ctx, const S5NetWifiScanResult *res) {
             S5WifiProfile *pr = &s_wctx->store.items[pidx];
             wifi_begin_connect(pr->ssid, pr->psk, 0u, 0);
         } else {
+            if (!s_wctx->sta_want) s_wctx->wifi_en = 0u;
             s_wctx->deferred_release = 1u;
         }
     } else if (!s_wctx->sta_want) {
@@ -1205,29 +1226,44 @@ static void ui_fmt_bench_stats(void *ctx, char *buf, uint32_t cap) {
 
 static S5WifiUiCtx *wifi_ensure_ctx(void) {
     if (s_wctx) return s_wctx;
+    if (s_wifi_shutting_down) return 0;
+    s5_mutex_lock(&s_wifi_ctx_lock);
+    if (s_wctx || s_wifi_shutting_down) {
+        S5WifiUiCtx *cur = s_wctx;
+        s5_mutex_unlock(&s_wifi_ctx_lock);
+        return cur;
+    }
     S5WifiUiCtx *p = (S5WifiUiCtx *)s5_heap_alloc((uint32_t)sizeof(S5WifiUiCtx), 64u);
 #ifdef S5_HOST_TEST
-    if (p) {
-        s_wctx = p;
-        s_wctx_on_heap = 1u;
-    } else {
-        s_wctx = &s_wctx_host_fallback;
-        s_wctx_on_heap = 0u;
+    uint8_t on_heap = 1u;
+    if (!p) {
+        p = &s_wctx_host_fallback;
+        on_heap = 0u;
     }
 #else
-    if (!p) return 0;
-    s_wctx = p;
+    if (!p) {
+        s5_mutex_unlock(&s_wifi_ctx_lock);
+        return 0;
+    }
 #endif
-    w_zero(s_wctx, (uint32_t)sizeof(*s_wctx));
-    s_wctx->kv        = S5_KV_INVALID_HANDLE;
-    s_wctx->bench_lid = -1;
-    s_wctx->bench_cid = -1;
-    for (uint32_t i = 0u; i < S5_WIFI_SCAN_UI_MAX; ++i) s_wctx->scan_handles[i]  = S5_UI_INVALID_HANDLE;
-    for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i)   s_wctx->saved_handles[i] = S5_UI_INVALID_HANDLE;
-    s_wctx->inited    = 1u;
-    wifi_kv_load();
+    /* Fully initialize local ctx BEFORE publishing s_wctx with a release barrier */
+    w_zero(p, (uint32_t)sizeof(*p));
+    p->kv        = S5_KV_INVALID_HANDLE;
+    p->bench_lid = -1;
+    p->bench_cid = -1;
+    for (uint32_t i = 0u; i < S5_WIFI_SCAN_UI_MAX; ++i) p->scan_handles[i]  = S5_UI_INVALID_HANDLE;
+    for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i)   p->saved_handles[i] = S5_UI_INVALID_HANDLE;
+    wifi_kv_load_ctx(p);
+    p->inited    = 1u;
+    s5_dmb_sy();
+#ifdef S5_HOST_TEST
+    s_wctx_on_heap = on_heap;
+#endif
+    s_wctx = p;
+    s5_dmb_sy();
     s5_net_set_wifi_scan_cb(on_wifi_scan_res, 0);
-    return s_wctx;
+    s5_mutex_unlock(&s_wifi_ctx_lock);
+    return p;
 }
 
 static void wifi_sync_scan_ui_items(void) {
@@ -1285,6 +1321,7 @@ static void wifi_sync_saved_ui_items(void) {
 void s5_wifi_ui_init(void) {
     s_wifi_shutting_down  = 0u;
     s_wifi_tick_lock.busy = 0u;
+    s5_mutex_init(&s_wifi_ctx_lock);
     /* Zero-heap-when-unused: only allocate S5WifiUiCtx on boot if saved Wi-Fi KV entries exist */
     S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
     int has_kv = 0;
@@ -1416,34 +1453,39 @@ void s5_wifi_ui_prepare_shutdown(void) {
 }
 
 void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
-    if (!s_wctx || !s_wctx->inited || s_wifi_shutting_down) return;
+    if (!s_wctx || s_wifi_shutting_down) return;
     if (!s5_trylock_acquire(&s_wifi_tick_lock)) return;
+    S5WifiUiCtx *w = s_wctx;
+    if (!w || !w->inited || s_wifi_shutting_down) {
+        s5_trylock_release(&s_wifi_tick_lock);
+        return;
+    }
 
     /* Compute single-source monotonic delta on real hardware so concurrent callers
      * (uiTSK heartbeat + phys-key poll) never double-count boot or scan timers. */
     uint32_t dt_ms = elapsed_ms;
     uint32_t hw_ms = s5_sys_tick_ms();
     if (hw_ms != 0u) {
-        if (s_wctx->last_tick_hw_ms == 0u) {
-            s_wctx->last_tick_hw_ms = hw_ms;
+        if (w->last_tick_hw_ms == 0u) {
+            w->last_tick_hw_ms = hw_ms;
             dt_ms = (elapsed_ms > 0u) ? elapsed_ms : 1u;
         } else {
-            uint32_t diff = hw_ms - s_wctx->last_tick_hw_ms;
-            s_wctx->last_tick_hw_ms = hw_ms;
+            uint32_t diff = hw_ms - w->last_tick_hw_ms;
+            w->last_tick_hw_ms = hw_ms;
             dt_ms = (diff > 500u) ? 500u : diff;
         }
     }
 
-    if (s_wctx->deferred_release) {
-        s_wctx->deferred_release = 0u;
+    if (w->deferred_release) {
+        w->deferred_release = 0u;
         wifi_release_net_if_unused();
     }
 
     /* 1. Deferred boot auto-connect (zero impact on boot critical path or key-poll stack) */
-    if (s_wctx->boot_auto_pending) {
-        s_wctx->boot_elapsed_ms += dt_ms;
-        if (s_wctx->boot_elapsed_ms >= S5_WIFI_AUTO_DELAY_MS) {
-            s_wctx->boot_auto_pending = 0u;
+    if (w->boot_auto_pending) {
+        w->boot_elapsed_ms += dt_ms;
+        if (w->boot_elapsed_ms >= S5_WIFI_AUTO_DELAY_MS) {
+            w->boot_auto_pending = 0u;
 #ifdef S5_HOST_TEST
             wifi_boot_auto_job(0);
 #else
@@ -1453,18 +1495,22 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
         }
     }
 
-    if (!s_wctx->net_held) {
+    if (!w->net_held) {
         s5_trylock_release(&s_wifi_tick_lock);
         return;
     }
 
-    /* 1a. Bounded scan timeout (prevents permanent "Scanning..." if scan result is dropped) */
-    if (s_wctx->scan_active) {
-        s_wctx->scan_elapsed_ms += dt_ms;
-        if (s_wctx->scan_elapsed_ms >= S5_WIFI_SCAN_TIMEOUT_MS) {
-            s_wctx->scan_active          = 0u;
-            s_wctx->scan_elapsed_ms      = 0u;
-            s_wctx->auto_scan_connecting = 0u;
+    /* 1a. Bounded scan timeout (prevents permanent "Scanning..." and net_held leak) */
+    if (w->scan_active) {
+        w->scan_elapsed_ms += dt_ms;
+        if (w->scan_elapsed_ms >= S5_WIFI_SCAN_TIMEOUT_MS) {
+            w->scan_active          = 0u;
+            w->scan_elapsed_ms      = 0u;
+            w->auto_scan_connecting = 0u;
+            if (w->pending_op == WIFI_PEND_SCAN)
+                w->pending_op = WIFI_PEND_NONE;
+            if (!w->sta_want)
+                w->wifi_en = 0u;
             wifi_release_net_if_unused();
             w_invalidate_if_open();
         }
@@ -1472,16 +1518,16 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
 
     /* 1b. Re-sync local state if s5_net auto-tripped no_daemon fuse on non-NET base FW */
     if (!s5_net_is_enabled()) {
-        s_wctx->net_held             = 0u;
-        s_wctx->wifi_en              = 0u;
-        s_wctx->sta_want             = 0u;
-        s_wctx->scan_active          = 0u;
-        s_wctx->scan_elapsed_ms      = 0u;
-        s_wctx->auto_scan_connecting = 0u;
-        s_wctx->pending_op           = WIFI_PEND_NONE;
-        s_wctx->deferred_release     = 0u;
-        s_wctx->bench_en             = 0u;
-        s_wctx->bench_lid            = -1;
+        w->net_held             = 0u;
+        w->wifi_en              = 0u;
+        w->sta_want             = 0u;
+        w->scan_active          = 0u;
+        w->scan_elapsed_ms      = 0u;
+        w->auto_scan_connecting = 0u;
+        w->pending_op           = WIFI_PEND_NONE;
+        w->deferred_release     = 0u;
+        w->bench_en             = 0u;
+        w->bench_lid            = -1;
         bench_reset_conn();
         w_invalidate_if_open();
         s5_trylock_release(&s_wifi_tick_lock);
@@ -1489,27 +1535,27 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
     }
 
     /* 2. Dispatch queued STA/Scan request once CPU3 s5netd is ready */
-    if (s_wctx->pending_op != WIFI_PEND_NONE) {
+    if (w->pending_op != WIFI_PEND_NONE) {
         S5NetStatus st;
         if (s5_net_get_status(&st) == S5_NET_OK && st.linux_ready) {
-            uint8_t op = s_wctx->pending_op;
-            s_wctx->pending_op = WIFI_PEND_NONE;
+            uint8_t op = w->pending_op;
+            w->pending_op = WIFI_PEND_NONE;
             if (op == WIFI_PEND_SCAN) {
                 int rc = wifi_dispatch_scan();
                 if (rc != S5_NET_OK) {
-                    s_wctx->scan_active = 0u;
-                    s_wctx->scan_elapsed_ms = 0u;
-                    s_wctx->auto_scan_connecting = 0u;
-                    if (rc == S5_NET_ERR_BUSY) s_wctx->wifi_en = 0u;
+                    w->scan_active          = 0u;
+                    w->scan_elapsed_ms      = 0u;
+                    w->auto_scan_connecting = 0u;
+                    if (!w->sta_want) w->wifi_en = 0u;
                     wifi_release_net_if_unused();
                     w_invalidate_if_open();
                 }
             } else if (op == WIFI_PEND_CONNECT) {
                 int rc = wifi_dispatch_sta_connect();
                 if (rc != S5_NET_OK) {
-                    s_wctx->sta_want       = 0u;
-                    s_wctx->last_sta_state = S5_NET_STA_IDLE;
-                    if (rc == S5_NET_ERR_BUSY) s_wctx->wifi_en = 0u;
+                    w->sta_want       = 0u;
+                    w->wifi_en        = 0u;
+                    w->last_sta_state = S5_NET_STA_IDLE;
                     wifi_release_net_if_unused();
                     s5_ui_toast(rc == S5_NET_ERR_BUSY ? "CORE.net.busy" : "CORE.net.err_fail", 1800u);
                     w_invalidate_if_open();
@@ -1519,15 +1565,15 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
     }
 
     /* 3. Observe STA state transitions for toasts & profile recency update */
-    if (s_wctx->sta_want) {
+    if (w->sta_want) {
         S5NetStaInfo si;
-        if (s5_net_get_sta_info(&si) == S5_NET_OK && si.sta_state != s_wctx->last_sta_state) {
-            uint8_t prev = s_wctx->last_sta_state;
-            s_wctx->last_sta_state = si.sta_state;
+        if (s5_net_get_sta_info(&si) == S5_NET_OK && si.sta_state != w->last_sta_state) {
+            uint8_t prev = w->last_sta_state;
+            w->last_sta_state = si.sta_state;
             if (si.sta_state == S5_NET_STA_CONNECTED && prev != S5_NET_STA_CONNECTED) {
-                int pidx = s5_wifi_ui_find_profile(si.sta_ssid[0] ? si.sta_ssid : s_wctx->target_ssid);
+                int pidx = s5_wifi_ui_find_profile(si.sta_ssid[0] ? si.sta_ssid : w->target_ssid);
                 if (pidx >= 0) {
-                    s_wctx->store.items[pidx].last_ok_seq = ++s_wctx->store.seq;
+                    w->store.items[pidx].last_ok_seq = ++w->store.seq;
                     (void)wifi_kv_save_profiles(0);
                 }
                 s5_ui_toast("CORE.net.connected", 1800u);
@@ -1548,28 +1594,46 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
 
 void s5_wifi_ui_shutdown(void) {
     s_wifi_shutting_down = 1u;
+    s5_dmb_sy();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;
-    if (!s_wctx) return;
+    S5WifiUiCtx *p = s_wctx;
+    if (!p) return;
     for (uint32_t i = 0u; i < S5_WIFI_SCAN_UI_MAX; ++i) {
-        if (s_wctx->scan_handles[i] != S5_UI_INVALID_HANDLE) {
-            (void)s5_ui_unregister_item(s_wctx->scan_handles[i]);
-            s_wctx->scan_handles[i] = S5_UI_INVALID_HANDLE;
+        if (p->scan_handles[i] != S5_UI_INVALID_HANDLE) {
+            (void)s5_ui_unregister_item(p->scan_handles[i]);
+            p->scan_handles[i] = S5_UI_INVALID_HANDLE;
         }
     }
     for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i) {
-        if (s_wctx->saved_handles[i] != S5_UI_INVALID_HANDLE) {
-            (void)s5_ui_unregister_item(s_wctx->saved_handles[i]);
-            s_wctx->saved_handles[i] = S5_UI_INVALID_HANDLE;
+        if (p->saved_handles[i] != S5_UI_INVALID_HANDLE) {
+            (void)s5_ui_unregister_item(p->saved_handles[i]);
+            p->saved_handles[i] = S5_UI_INVALID_HANDLE;
         }
     }
-    if (s_wctx->bench_en) (void)s5_wifi_ui_set_bench_enabled(0);
-    if (s_wctx->wifi_en || s_wctx->sta_want || s_wctx->net_held) wifi_stop_sta();
-    S5WifiUiCtx *p = s_wctx;
+    if (p->bench_en) (void)s5_wifi_ui_set_bench_enabled(0);
+    if (p->wifi_en || p->sta_want || p->net_held) wifi_stop_sta();
+
+    /* Drain any in-flight EGL frame, UI callback, or physical key-poll tick before
+     * scrubbing and freeing S5WifiUiCtx; fail-closed (skip free) if quiesce times out. */
+    int drained = 1;
+#ifndef S5_HOST_TEST
+    for (uint32_t wms = 0u;
+         (s5_ui_is_rendering() || s5_ui_is_cb_active() || s_wifi_tick_lock.busy != 0u) && wms < 200u;
+         wms += 2u) {
+        s5_yield_ms(2u);
+    }
+    if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s_wifi_tick_lock.busy != 0u)
+        drained = 0;
+#endif
     s_wctx = 0;
+    s5_dmb_sy();
+    if (!drained)
+        return;
+
     /* Scrub saved PSKs from heap memory before freeing */
-    w_zero(p, (uint32_t)sizeof(*p));
+    w_zero_secure(p, (uint32_t)sizeof(*p));
 #ifdef S5_HOST_TEST
     if (s_wctx_on_heap) {
         s_wctx_on_heap = 0u;
@@ -1581,12 +1645,20 @@ void s5_wifi_ui_shutdown(void) {
 }
 
 void s5_wifi_ui_shutdown_poweroff(void) {
-    /* Pure-RAM dram_sleep path: zero FS, zero mutex, zero heap_free */
+    /* Pure-RAM dram_sleep path: zero FS, zero mutex, zero heap_free; scrub PSKs in-place */
     s_wifi_shutting_down = 1u;
+    s5_dmb_sy();
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;
+    S5WifiUiCtx *p = s_wctx;
     s_wctx = 0;
+    s5_dmb_sy();
+    if (p) {
+        for (uint32_t i = 0u; i < S5_WIFI_MAX_SAVED; ++i)
+            w_zero_secure(p->store.items[i].psk, (uint32_t)sizeof(p->store.items[i].psk));
+        w_zero_secure(p->target_psk, (uint32_t)sizeof(p->target_psk));
+    }
 #ifdef S5_HOST_TEST
     s_wctx_on_heap = 0u;
 #endif

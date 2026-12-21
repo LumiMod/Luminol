@@ -5839,6 +5839,74 @@ static void test_cpu3_bundle_and_hotload(void) {
     s5_cpu3_host_reset();
 }
 
+static void test_review_regressions(void) {
+    /* 1. P0-2: s5_hook_is_volatile_luminol_va() full memmap coverage (including 512 KiB Arena 1!) */
+    assert(s5_hook_is_volatile_luminol_va(0x070DD000u) == 1); /* Arena 2 lo */
+    assert(s5_hook_is_volatile_luminol_va(0x070F7FFEu) == 1); /* Arena 2 hi */
+    assert(s5_hook_is_volatile_luminol_va(0x070F8000u) == 0); /* Safe-Updater Gate (persistent NAND) */
+    assert(s5_hook_is_volatile_luminol_va(0x070FA42Cu) == 0); /* Stage-1 Loader (persistent NAND) */
+    assert(s5_hook_is_volatile_luminol_va(0x07100000u) == 1); /* Core lo */
+    assert(s5_hook_is_volatile_luminol_va(0x07114808u) == 1); /* Old main devlink_hook_ptp_msg */
+    assert(s5_hook_is_volatile_luminol_va(0x07140000u) == 1); /* Arena 1 lo (512 KiB!) */
+    assert(s5_hook_is_volatile_luminol_va(0x071BFFF0u) == 1); /* Arena 1 hi */
+    assert(s5_hook_is_volatile_luminol_va(0x87150000u) == 1); /* High-VA alias of Arena 1 */
+    assert(s5_hook_is_volatile_luminol_va(0x07204000u) == 1); /* LowTramp */
+    assert(s5_hook_is_volatile_luminol_va(0x07266FFEu) == 1); /* Arena 0 hi */
+    assert(s5_hook_is_volatile_luminol_va(0x079F7900u) == 1); /* HighTramp Low-VA */
+    assert(s5_hook_is_volatile_luminol_va(0x879FB8F0u) == 1); /* HighTramp High-VA */
+    assert(s5_hook_is_volatile_luminol_va(0x06475E62u) == 0); /* Stock 03_program */
+    assert(s5_hook_is_volatile_luminol_va(0x07F81578u) == 0); /* Stock 09_postboot5 */
+
+    /* 2. P0-3 + P1-3: Quick ON->OFF while s5ldr is still staging (status==IDLE, launch_in_flight==1)
+     *    MUST preserve stage2_buf/sae_stage_buf until in-flight window expires AND MUST NOT
+     *    trip the s5_cpu3 circuit breaker across rapid toggles! */
+    static const uint8_t fake_elf[16] = { 0x7Fu,'E','L','F', 1,1,1,0, 2,0,40,0, 1,0,0,0 };
+    static const uint8_t fake_ko[16]  = { 0x7Fu,'E','L','F', 1,1,1,0, 1,0,40,0, 1,0,0,0 };
+    uint8_t bundle[2048];
+    uint32_t bsz = build_test_s5bd(bundle, (uint32_t)sizeof(bundle),
+                                   fake_elf, (uint32_t)sizeof(fake_elf), 0u,
+                                   fake_ko, (uint32_t)sizeof(fake_ko));
+    assert(bsz > 0u);
+    uint32_t c3_state[2] = { (uint32_t)S5_C3_ST_IDLE, S5_C3_MAGIC };
+    S5BootstrapEnv env;
+    memset(&env, 0, sizeof(env));
+    env.magic = S5_DK_ENV_MAGIC; env.abi_major = S5_DK_ABI_MAJOR;
+    env.mod_size = 64u; env.drive_idx = 0u;
+
+    s5_heap_init();
+    s5_sched_init();
+    s5_cpu3_host_reset();
+    s5_cpu3_host_set_state(c3_state);
+    s5_cpu3_host_set_bundle(bundle, bsz);
+    s5_cpu3_host_set_mock_phys(0x8FC10000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    s5_cpu3_init(&env);
+
+    S5HeapStats hs;
+    /* Toggle ON -> immediate OFF while launch_in_flight == 1: staging buffers stay alive! */
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    assert(s5_cpu3_is_launch_in_flight() == 1);
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    assert(s5_cpu3_has_stage2_buf() == 1); /* Protected against /dev/mem UAF! */
+    /* Repeat 3 rapid ON->OFF toggles: circuit breaker must NOT trip! */
+    for (int r = 0; r < 3; ++r) {
+        assert(s5_net_set_enabled(1) == S5_NET_OK);
+        assert(s5_net_set_enabled(0) == S5_NET_OK);
+    }
+    /* Once s5ldr transitions RUNNING->IDLE (settled), opportunistic poll reclaims staging bufs */
+    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
+    s5_cpu3_mark_healthy();
+    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
+    (void)s5_net_poll();
+    s5_heap_get_stats(&hs);
+    assert(hs.alloc_count == 0u);
+    s5_cpu3_clear_marker();
+    assert(c3_state[1] == 0u && c3_state[0] == (uint32_t)S5_C3_ST_IDLE);
+    s5_cpu3_shutdown();
+    s5_cpu3_host_reset();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -5847,6 +5915,7 @@ int main(void) {
     test_net_and_stream_fs();
     test_cpu3_bundle_and_hotload();
     test_wifi_ui_osk_and_bench();
+    test_review_regressions();
     test_fs_v2_ops();
     test_gl_lookup();
     test_burst_logic();
