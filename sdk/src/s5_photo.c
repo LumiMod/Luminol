@@ -418,7 +418,10 @@ static void photo_poll_heal_internal(int from_poll) {
     }
 
     if (s_hk_exif_sw != S5_HOOK_INVALID_ID) {
-        (void)s5_hook_remove(s_hk_exif_sw);
+        if (s5_hook_remove(s_hk_exif_sw) != S5_HOOK_OK) {
+            s5_trylock_release(&s_photo_heal_lock);
+            return;
+        }
         s_hk_exif_sw = S5_HOOK_INVALID_ID;
     }
     /* Core-owned hook: hook_resolve_owner() auto-assigns -1 without mutating s_hook_loading_owner */

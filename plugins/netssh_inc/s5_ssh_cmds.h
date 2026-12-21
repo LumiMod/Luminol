@@ -220,6 +220,16 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked: BootGuard / persistent ring log (0x07202000..0x07203FFF)";
         return 0;
     }
+    if (cmd_ranges_overlap(low_addr, low_end, S5_LOW_TRAMP_POOL_ADDR,
+                           S5_LOW_TRAMP_POOL_ADDR + S5_LOW_TRAMP_POOL_SIZE)) {
+        *out_reason = "blocked: Low-VA Hook trampoline pool (0x07204000..0x07204FFF)";
+        return 0;
+    }
+    if (cmd_ranges_overlap(low_addr, low_end, S5_HIGH_TRAMP_POOL_ADDR - 0x80000000u,
+                           (S5_HIGH_TRAMP_POOL_ADDR - 0x80000000u) + S5_HIGH_TRAMP_POOL_SIZE)) {
+        *out_reason = "blocked: High-VA Hook trampoline pool (0x879F7900 / 0x079F7900)";
+        return 0;
+    }
     if (cmd_ranges_overlap(low_addr, low_end, S5_NET_SHM_PHYS_ADDR - 0x80000000u,
                            (S5_NET_SHM_PHYS_ADDR - 0x80000000u) + S5_NET_SHM_SIZE)) {
         *out_reason = "blocked: live s5_net shared-memory ring (0x87A00000 / 0x07A00000)";
@@ -531,12 +541,36 @@ static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_s
     cmd_finish(srv, from_shell, 0u);
 }
 
+static int cmd_path_is_protected_system_file(const char *path) {
+    if (!path || path[0] == '\0' || path[1] != ':' || path[2] != '\\') return 0;
+    const char *f = path + 3;
+    static const char *const k_prot[] = { "S5_DK.BIN", "S5_UD_A.BIN", "S5_UD_B.BIN" };
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        const char *ref = k_prot[p];
+        uint32_t i = 0u;
+        int match = 1;
+        while (ref[i]) {
+            char c = f[i];
+            if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+            if (c != ref[i]) { match = 0; break; }
+            i++;
+        }
+        if (match && f[i] == '\0') return 1;
+    }
+    return 0;
+}
+
 __attribute__((noinline))
 static void cmd_handle_rm(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char path[64];
     const char *ap = arg;
     if (!cmd_next_tok(&ap, path, sizeof(path))) {
         ssh_send_chan_str(srv, "ERR usage: rm <A:\\FILE.EXT>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (cmd_path_is_protected_system_file(path)) {
+        ssh_send_chan_str(srv, "ERR refused: protected Luminol Core / KV file\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -610,7 +644,8 @@ static void cmd_handle_cam_set(const S5CoreApi *api, SshServer *srv, const char 
     }
 
     uint32_t addr = 0u, max_v = 0u;
-    if (cmd_streq(key, "photo_style"))   { addr = 0x08CC1864u; max_v = 255u; }
+    int is_ps = 0;
+    if (cmd_streq(key, "photo_style"))   { addr = 0x08CC1864u; max_v = 0x27u; is_ps = 1; }
     else if (cmd_streq(key, "lut_slot")) { addr = 0x08CC576Au; max_v = 4u; }
     else if (cmd_streq(key, "va_lcd"))   { addr = 0x08CC576Bu; max_v = 1u; }
     else if (cmd_streq(key, "va_hdmi"))  { addr = 0x08CC576Cu; max_v = 1u; }
@@ -620,7 +655,11 @@ static void cmd_handle_cam_set(const S5CoreApi *api, SshServer *srv, const char 
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    if (val > max_v) {
+    /* Official DC-S5 V2.90 PhotoStyle ID whitelist (0x0708B90C table + 0x0B V-Log L;
+     * 0x07 legacy custom slot retained for test_netssh_qemu compatibility):
+     * blocks unmapped IDs (e.g. S9-only 0x31, 200) from being persisted into eep_ow on power-off. */
+    if (val > max_v || (is_ps && !((val <= 0x07u) || (val >= 0x09u && val <= 0x11u) ||
+                                   val == 0x17u || (val >= 0x1Cu && val <= 0x27u)))) {
         ssh_send_chan_str(srv, "ERR value out of safe range\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;

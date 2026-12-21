@@ -3657,11 +3657,14 @@ static int ui_try_install_postboot1_hooks(void) {
 
     if (w_str == STOCK_PROLOGUE) {
         int was_hooked = (s_hk_osd_get_str != S5_HOOK_INVALID_ID);
+        int can_hook = 1;
         if (was_hooked) {
-            (void)s5_hook_remove(s_hk_osd_get_str);
-            s_hk_osd_get_str = S5_HOOK_INVALID_ID;
+            if (s5_hook_remove(s_hk_osd_get_str) == S5_HOOK_OK)
+                s_hk_osd_get_str = S5_HOOK_INVALID_ID;
+            else
+                can_hook = 0;
         }
-        if (s5_hook_inline(VA_OSD_GET_STR, (void *)ui_hook_osd_get_str, &s_hk_osd_get_str, (void **)&s_next_osd_get_str) == S5_HOOK_OK) {
+        if (can_hook && s5_hook_inline(VA_OSD_GET_STR, (void *)ui_hook_osd_get_str, &s_hk_osd_get_str, (void **)&s_next_osd_get_str) == S5_HOOK_OK) {
             installed++;
             if (was_hooked) {
                 g_ui_state.pb1_heal_cnt++;
@@ -3671,11 +3674,14 @@ static int ui_try_install_postboot1_hooks(void) {
     }
     if (w_chr == STOCK_PROLOGUE) {
         int was_hooked = (s_hk_osd_get_char != S5_HOOK_INVALID_ID);
+        int can_hook = 1;
         if (was_hooked) {
-            (void)s5_hook_remove(s_hk_osd_get_char);
-            s_hk_osd_get_char = S5_HOOK_INVALID_ID;
+            if (s5_hook_remove(s_hk_osd_get_char) == S5_HOOK_OK)
+                s_hk_osd_get_char = S5_HOOK_INVALID_ID;
+            else
+                can_hook = 0;
         }
-        if (s5_hook_inline(VA_OSD_GET_CHAR, (void *)ui_hook_osd_get_char, &s_hk_osd_get_char, (void **)&s_next_osd_get_char) == S5_HOOK_OK) {
+        if (can_hook && s5_hook_inline(VA_OSD_GET_CHAR, (void *)ui_hook_osd_get_char, &s_hk_osd_get_char, (void **)&s_next_osd_get_char) == S5_HOOK_OK) {
             installed++;
             if (was_hooked) {
                 g_ui_state.pb1_heal_cnt++;

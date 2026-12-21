@@ -1364,6 +1364,8 @@ static uint32_t lab_hook_usb_out_done(void) {
 static void lab_apply_model_spoof(int enable) {
     uint32_t n = (uint32_t)(sizeof(k_lab_lit_slots) / sizeof(k_lab_lit_slots[0]));
     for (uint32_t i = 0u; i < n; ++i) {
+        if (s_api && s_api->dcache_clean_inv)
+            s_api->dcache_clean_inv(k_lab_lit_slots[i].lit_addr, 4u);
         uint32_t cur  = s5_mmio_rd32(k_lab_lit_slots[i].lit_addr);
         uint32_t fake = (uint32_t)(uintptr_t)&s_fake_s9_blk[k_lab_lit_slots[i].blk_off];
         if (cur != k_lab_lit_slots[i].stock_val && cur != fake)

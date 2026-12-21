@@ -402,7 +402,7 @@ static void test_hook_engine(void) {
     assert(s5_hook_test_thumb32_safe(0xEA4Fu, 0x0001u) == 1); /* MOV.W r0, r1 (Rn=15 unused) */
     assert(s5_hook_test_thumb32_safe(0xEA6Fu, 0x0001u) == 1); /* MVN.W r0, r1 (Rn=15 unused) */
 
-    /* Redline firewall bit-31 normalization, u32 wraparound, and new protected regions */
+    /* Redline firewall bit-31 normalization, u32 wraparound, MMIO/usbcharge/gate & cross-domain checks */
     assert(s5_addr_is_protected(0x862A0000u, 4u) == 1);
     assert(s5_addr_is_protected(0x00000000u, 4u) == 1);
     assert(s5_addr_is_protected(0x06270000u, 4u) == 1);
@@ -410,8 +410,36 @@ static void test_hook_engine(void) {
     assert(s5_addr_is_protected(0x07FE7000u, 4u) == 1);
     assert(s5_addr_is_protected(0x8F000000u, 4u) == 1);
     assert(s5_addr_is_protected(0xFFFFFFFCu, 8u) == 1);
+    /* Hardware MMIO (NAND, UART2 usbcharge, PMIC SPI3, SDHCI, dram_sleep SRAM) & firmware gaps */
+    assert(s5_addr_is_protected(0x40000000u, 4u) == 1);
+    assert(s5_addr_is_protected(0x70021000u, 4u) == 1); /* NAND controller */
+    assert(s5_addr_is_protected(0x70028000u, 4u) == 1); /* dram_sleep SRAM */
+    assert(s5_addr_is_protected(0x7C300000u, 4u) == 1); /* SDHCI */
+    assert(s5_addr_is_protected(0x7F043000u, 4u) == 1); /* PMIC SPI3 */
+    assert(s5_addr_is_protected(0x7F052000u, 4u) == 1); /* UART2 usbcharge */
+    assert(s5_addr_is_protected(0x7FFFFFFCu, 8u) == 1); /* Cross-0x80000000 low-vector alias */
+    assert(s5_addr_is_protected(0xC0000000u, 4u) == 1); /* Kernel/high VA fail-closed */
+    assert(s5_addr_is_protected(0x0686740Eu, 8u) == 1); /* usbcharge Phase-D trigger */
+    assert(s5_addr_is_protected(0x06448EA6u, 4u) == 1); /* UART2 usbcharge burn engine */
+    assert(s5_addr_is_protected(0x0644FC2Au, 4u) == 1); /* Hard PMIC power-off */
+    assert(s5_addr_is_protected(0x068C704Eu, 4u) == 1); /* ECDSA switch gap */
+    assert(s5_addr_is_protected(0x068C7274u, 4u) == 1); /* Safe-Updater gate branch */
     assert(s5_addr_is_protected(0x066C0038u, 4u) == 0);
     assert(s5_addr_is_protected(0x06475632u, 4u) == 0);
+    assert(s5_addr_is_protected(0x877537A2u, 4u) == 0); /* Valid High-VA postboot3 hook */
+
+    /* SDK file write redline: block MC801e.upd, *.upd, trailing slash/dot, drive-less paths */
+    {
+        uint32_t bad_fd = 0u;
+        const uint8_t z4[4] = { 0u, 0u, 0u, 0u };
+        assert(s5_file_open("A:\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("b:\\mc801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801.UPD", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801e.upd\\", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("A:\\MC801e.upd\\FOO.BIN", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_open("\\MC801e.upd", S5_FOPEN_WRITE, &bad_fd) == S5_ERR_INVAL);
+        assert(s5_file_write_all("A:\\MC801E.UPD", z4, 4u) == S5_ERR_INVAL);
+    }
 
     s5_hook_init();
     S5HookId id_a = -1, id_b = -1, id_c = -1, id_bad = -1;

@@ -97,11 +97,20 @@ def copy_and_verify(src: Path, dst: Path, label: str = "") -> dict[str, Any]:
         fout.flush()
         try:
             os.fsync(fout.fileno())
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fout.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         except OSError:
             pass
 
     src_sha = src_hasher.hexdigest()
     dst_size = dst.stat().st_size
+    # Drop page cache before reading back so SHA-256 validates physical SD media, not RAM cache
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            with dst.open("rb") as fdrop:
+                os.posix_fadvise(fdrop.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
     dst_sha = sha256_file(dst)
     if dst_size != src_size or dst_sha != src_sha:
         raise RuntimeError(
@@ -145,7 +154,7 @@ def find_dangerous_mc801e(target: Path) -> list[Path]:
     return hits
 
 
-def inspect_upd_header(path: Path) -> dict[str, Any]:
+def inspect_upd_header(path: Path, verify_crc: bool = False) -> dict[str, Any]:
     if not path.is_file():
         raise RuntimeError(f"Firmware file not found: {path}")
     size = path.stat().st_size
@@ -161,6 +170,17 @@ def inspect_upd_header(path: Path) -> dict[str, Any]:
     outer_crc = struct.unpack_from("<I", head, 0x40)[0]
     ver_bcd = vers[0]
     ver_consistent = len(set(vers)) == 1 and ver_bcd > 0
+    outer_crc_ok = True
+    if verify_crc and size >= 0x200:
+        crc_acc = 0
+        with path.open("rb") as f:
+            f.seek(0x200)
+            while True:
+                buf = f.read(1 << 20)
+                if not buf:
+                    break
+                crc_acc = zlib.crc32(buf, crc_acc)
+        outer_crc_ok = ((crc_acc & 0xFFFFFFFF) == outer_crc)
     return {
         "path": str(path),
         "size_bytes": size,
@@ -175,6 +195,7 @@ def inspect_upd_header(path: Path) -> dict[str, Any]:
         "u_type": f"0x{u_type:08X}",
         "u_type_ok": u_type == 0x00010004,
         "outer_crc32": f"0x{outer_crc:08X}",
+        "outer_crc_ok": outer_crc_ok,
     }
 
 
@@ -588,6 +609,9 @@ def cmd_make_rescue(args: argparse.Namespace) -> int:
         print(f"[1/2] Official MC801 V2.90 SHA-256 verified ({actual_sha[:16]}...)")
         print(f"[2/2] Writing {target / 'MC801.upd'} + full 90 MB read-back SHA-256...")
     copy_info = copy_and_verify(official, target / "MC801.upd", "MC801.upd")
+    audit = run_audit(target)
+    if not audit["ok"]:
+        raise SystemExit(f"Post-rescue SD audit FAILED: {audit}")
 
     result = {
         "ok": True,
@@ -595,6 +619,7 @@ def cmd_make_rescue(args: argparse.Namespace) -> int:
         "rescue_file": str(target / "MC801.upd"),
         "sha256": copy_info["sha256"],
         "size_bytes": copy_info["size_bytes"],
+        "audit": audit,
     }
     if args.json:
         print(json.dumps(result, indent=2))
@@ -641,11 +666,12 @@ def run_audit(target: Path) -> dict[str, Any]:
             add(f"fw.{fw.name}", "FAIL", f"firmware filename '{fw.name}' violates FAT32 8.3 (rename e.g. S5___V30.BIN)")
             continue
         try:
-            hdr = inspect_upd_header(fw)
-            if hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801" and hdr["version_consistent"] and hdr["u_type_ok"]:
-                add(f"fw.{fw.name}", "PASS", f"MC801 UPD ver={hdr['version_bcd']} size={hdr['size_bytes']:,} B crc={hdr['outer_crc32']}")
+            hdr = inspect_upd_header(fw, verify_crc=True)
+            if (hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801"
+                    and hdr["version_consistent"] and hdr["u_type_ok"] and hdr["outer_crc_ok"]):
+                add(f"fw.{fw.name}", "PASS", f"MC801 UPD ver={hdr['version_bcd']} size={hdr['size_bytes']:,} B crc={hdr['outer_crc32']} (full CRC32 OK)")
             else:
-                add(f"fw.{fw.name}", "FAIL", f"invalid UPD header: {hdr}")
+                add(f"fw.{fw.name}", "FAIL", f"invalid UPD header or outer CRC32 mismatch: {hdr}")
         except Exception as exc:
             add(f"fw.{fw.name}", "FAIL", str(exc))
 
