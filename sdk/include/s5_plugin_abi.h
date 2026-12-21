@@ -277,6 +277,10 @@ typedef struct {
     /* Net v2 STA/AP telemetry snapshots (ABI v3.5) */
     int           (*net_get_sta_info)(S5NetStaInfo *out);
     int           (*net_get_ap_info)(S5NetApInfo *out);
+    /* UI v3 shared on-screen virtual keyboard (ABI v3.6) */
+    int           (*ui_show_osk)(const S5UiOskSpec *spec);
+    void          (*ui_close_osk)(void);
+    int           (*ui_is_osk_open)(void);
 } S5CoreApi;
 
 /* ============================================================================
@@ -482,6 +486,11 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
             out->ui_set_lang_mode         = ui->set_lang_mode;
             out->ui_register_translations = ui->register_translations;
             out->ui_tr                    = ui->tr;
+        }
+        if (ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, is_osk_open) + sizeof(ui->is_osk_open))) {
+            out->ui_show_osk    = ui->show_osk;
+            out->ui_close_osk   = ui->close_osk;
+            out->ui_is_osk_open = ui->is_osk_open;
         }
     }
     if (key && key->struct_size >= (uint32_t)sizeof(S5KeySvc)) {

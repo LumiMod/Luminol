@@ -129,7 +129,7 @@ static const S5KvSvc g_svc_kv = {
 };
 
 static const S5UiSvc g_svc_ui = {
-    .version              = 2u,
+    .version              = 3u,
     .struct_size          = (uint32_t)sizeof(S5UiSvc),
     .gfx_rect_rgba8       = s5_gfx_rect_rgba8,
     .gfx_fill_rrect       = s5_ui_gfx_fill_rrect,
@@ -157,6 +157,9 @@ static const S5UiSvc g_svc_ui = {
     .set_lang_mode         = s5_ui_set_lang_mode,
     .register_translations = s5_ui_register_translations,
     .tr                    = s5_ui_tr,
+    .show_osk              = s5_ui_show_osk,
+    .close_osk             = s5_ui_close_osk,
+    .is_osk_open           = s5_ui_is_osk_open,
 };
 
 static const S5KeySvc g_svc_key = {

@@ -577,10 +577,6 @@ static int net_advance_teardown_locked(volatile uint8_t *shm, int force_now) {
     if (!linux_down && !timed_out) return 0;
     if (!ldr_idle && !timed_out)   return 0;
 
-    if (shm && s_net.teardown_was_launched) {
-        *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-        net_dmb();
-    }
     net_free_staged_assets_if_safe(hdr);
     s_net.cpu3_launched         = 0u;
     s_net.cpu3_seen_running     = 0u;
@@ -711,10 +707,9 @@ static int net_set_enabled_locked(int enable) {
                 }
             }
         }
-        /* Non-blocking H4 guard: refuse immediately with S5_NET_ERR_BUSY if prior Stage-2
-         * is still RUNNING without linux_ready (and was not pre-launched by AUTOSTART). */
-        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING &&
-            !s5_cpu3_was_autostart_launched()) {
+        /* Non-blocking guard: refuse immediately with S5_NET_ERR_BUSY if prior Stage-2
+         * is still RUNNING without linux_ready. */
+        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
             if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
             S5_LOG("[net] enable busy: s5ldr still RUNNING prior stage2\n");
             return S5_NET_ERR_BUSY;
@@ -727,8 +722,7 @@ static int net_set_enabled_locked(int enable) {
             hdr->linux_ready = 0u;
             net_dmb();
         }
-        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING &&
-            !s5_cpu3_was_autostart_launched()) {
+        if (has_c3ldr && hdr->linux_ready == 0u && s5_cpu3_get_status() == S5_C3_ST_RUNNING) {
             if (s_net.enable_refcnt > 0u) s_net.enable_refcnt--;
             return S5_NET_ERR_BUSY;
         }
@@ -745,8 +739,7 @@ static int net_set_enabled_locked(int enable) {
         s_net.cpu3_seen_running = 0u;
         s_net.pure_shm_compat   = (uint8_t)pure_shm_compat;
 
-        /* Stage optional s5_sae.ko companion LKM from S5BD bundle before publishing SHM.
-         * Never call s5_cpu3_release_stage2_buf() here: an AUTOSTART launch may be in-flight! */
+        /* Stage optional s5_sae.ko companion LKM from S5BD bundle before publishing SHM. */
         uint32_t sae_phys = 0u, sae_size = 0u, sae_crc = 0u;
         net_clear_sae_hdr(hdr);
         net_free_sae_buf();
@@ -1992,8 +1985,6 @@ int s5_net_poll(void) {
                         if (s_net.enabled) {
                             hdr->rtos_enabled = 0u;
                             net_clear_sae_hdr(hdr);
-                            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                            net_dmb();
                             s_net.enabled             = 0u;
                             s_net.enable_refcnt       = 0u;
                             s_net.bt_refcnt           = 0u;
@@ -2053,10 +2044,6 @@ int s5_net_poll(void) {
                         net_zc_rx_retain_clear_all();
                         hdr->rtos_enabled         = 0u;
                         net_clear_sae_hdr(hdr);
-                        if (was_launched) {
-                            *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                            net_dmb();
-                        }
                         net_free_staged_assets_if_safe(hdr);
                         net_mt6630_hw_power_off();
                         s5_mutex_unlock(&s_net.ctrl_lock);
@@ -2086,8 +2073,6 @@ int s5_net_poll(void) {
                         hdr->rtos_enabled = 0u;
                         hdr->wifi_up      = 0u;
                         net_clear_sae_hdr(hdr);
-                        *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
-                        net_dmb();
                         s_net.enabled             = 0u;
                         s_net.enable_refcnt       = 0u;
                         s_net.bt_refcnt           = 0u;

@@ -37,8 +37,6 @@ static const S5TrEntry k_ssh_tr[] = {
     TRANSLATION("ssh.dlg.reboot.title",     S5_LANG_ZH, "确认冷重启"),
     TRANSLATION("ssh.item.addr",            S5_LANG_EN, "Address"),
     TRANSLATION("ssh.item.addr",            S5_LANG_ZH, "连接地址"),
-    TRANSLATION("ssh.item.net_en",          S5_LANG_EN, "Network Bridge"),
-    TRANSLATION("ssh.item.net_en",          S5_LANG_ZH, "网络层总开关"),
     TRANSLATION("ssh.item.port",            S5_LANG_EN, "Listen Port"),
     TRANSLATION("ssh.item.port",            S5_LANG_ZH, "监听端口"),
     TRANSLATION("ssh.item.reboot",          S5_LANG_EN, "Cold Reboot"),
@@ -53,12 +51,10 @@ static const S5TrEntry k_ssh_tr[] = {
     TRANSLATION("ssh.st.no_net",            S5_LANG_ZH, "需刷入 NET 底座固件"),
     TRANSLATION("ssh.st.off",               S5_LANG_EN, "OFF (0 overhead)"),
     TRANSLATION("ssh.st.off",               S5_LANG_ZH, "已关闭 (零开销)"),
-    TRANSLATION("ssh.st.ssh_idle",          S5_LANG_EN, " (SSH idle)"),
-    TRANSLATION("ssh.st.ssh_idle",          S5_LANG_ZH, " (SSH未监听)"),
     TRANSLATION("ssh.st.wait_cpu3",         S5_LANG_EN, "Waiting for CPU3 bridge..."),
     TRANSLATION("ssh.st.wait_cpu3",         S5_LANG_ZH, "等待CPU3桥接..."),
-    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_EN, "Ready / Enable camera Wi-Fi"),
-    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_ZH, "就绪 / 请开原厂Wi-Fi"),
+    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_EN, "Ready / Connect Wi-Fi first"),
+    TRANSLATION("ssh.st.wait_wifi",         S5_LANG_ZH, "就绪 / 请先连接 Wi-Fi"),
     TRANSLATION("ssh.stat.cmd",             S5_LANG_EN, " Cmd:"),
     TRANSLATION("ssh.stat.cmd",             S5_LANG_ZH, " 命令:"),
     TRANSLATION("ssh.stat.pass_custom",     S5_LANG_EN, "Custom pass"),
@@ -71,20 +67,18 @@ static const S5TrEntry k_ssh_tr[] = {
     TRANSLATION("ssh.tab",                  S5_LANG_ZH, "网络调试"),
     TRANSLATION("ssh.toast.busy",           S5_LANG_EN, "Net bridge busy, retry later"),
     TRANSLATION("ssh.toast.busy",           S5_LANG_ZH, "网络桥接忙，请稍后重试"),
-    TRANSLATION("ssh.toast.listen_fail",    S5_LANG_EN, "SSH listen failed"),
-    TRANSLATION("ssh.toast.listen_fail",    S5_LANG_ZH, "SSH 端口监听失败"),
-    TRANSLATION("ssh.toast.net_fail",       S5_LANG_EN, "Failed to enable network"),
-    TRANSLATION("ssh.toast.net_fail",       S5_LANG_ZH, "网络层开启失败"),
-    TRANSLATION("ssh.toast.net_off",        S5_LANG_EN, "Network OFF (0 overhead)"),
-    TRANSLATION("ssh.toast.net_off",        S5_LANG_ZH, "网络层已关闭 (0开销)"),
-    TRANSLATION("ssh.toast.net_on",         S5_LANG_EN, "Network enabled"),
-    TRANSLATION("ssh.toast.net_on",         S5_LANG_ZH, "网络层已开启"),
+    TRANSLATION("ssh.toast.net_fail",       S5_LANG_EN, "Failed to start debug server"),
+    TRANSLATION("ssh.toast.net_fail",       S5_LANG_ZH, "调试服务开启失败"),
+    TRANSLATION("ssh.toast.net_off",        S5_LANG_EN, "Debug server OFF (0 overhead)"),
+    TRANSLATION("ssh.toast.net_off",        S5_LANG_ZH, "调试服务已关闭 (0开销)"),
+    TRANSLATION("ssh.toast.net_on",         S5_LANG_EN, "Debug server started"),
+    TRANSLATION("ssh.toast.net_on",         S5_LANG_ZH, "调试服务已开启"),
     TRANSLATION("ssh.toast.no_net",         S5_LANG_EN, "NET base firmware required"),
     TRANSLATION("ssh.toast.no_net",         S5_LANG_ZH, "需要刷入 NET 底座固件"),
-    TRANSLATION("ssh.toast.off_held",       S5_LANG_EN, "OFF (kept up by other plugin)"),
-    TRANSLATION("ssh.toast.off_held",       S5_LANG_ZH, "已关闭(其他插件保持桥接)"),
-    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_EN, "Net ON, SSH listen failed"),
-    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_ZH, "网络层已开，SSH监听失败"),
+    TRANSLATION("ssh.toast.off_held",       S5_LANG_EN, "OFF (bridge kept by Wi-Fi/AP)"),
+    TRANSLATION("ssh.toast.off_held",       S5_LANG_ZH, "已关闭(Wi-Fi/热点保持桥接)"),
+    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_EN, "Listen failed (check port)"),
+    TRANSLATION("ssh.toast.ssh_fail_net_on",S5_LANG_ZH, "端口监听失败"),
 };
 
 void *memset(void *dst, int c, unsigned int n) {
@@ -103,8 +97,7 @@ void *memcpy(void *dst, const void *src, unsigned int n) {
 static const S5CoreApi *s_api = 0;
 static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
 
-static int32_t   s_net_enable   = 0; /* Default OFF -> strict 0 overhead! */
-static int32_t   s_ssh_enable   = 1; /* Auto-listen when net layer enabled */
+static int32_t   s_net_enable   = 0; /* Single toggle: Default OFF -> strict 0 overhead! */
 static int32_t   s_ssh_port     = SSH_DEFAULT_PORT;
 static int32_t   s_listener_id  = -1;
 static uint8_t   s_net_held     = 0u; /* Tracks this plugin's refcount hold on s5_net */
@@ -264,6 +257,18 @@ static void netssh_on_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, u
 
 static void netssh_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
     (void)ctx;
+    if (ev == S5_NET_EV_LISTEN_CLOSED) {
+        if (cid == s_listener_id) {
+            s_listener_id = -1;
+            if (s_net_enable && s_api && s_api->net_is_enabled && !s_api->net_is_enabled()) {
+                s5_ssh_bt_deinit(s_api);
+                s_net_enable = 0;
+                s_net_held   = 0u;
+            }
+            s_api->ui_invalidate();
+        }
+        return;
+    }
     if (ev == S5_NET_EV_DATA) {
         if (s_ssh_srv) ssh_server_on_data(s_ssh_srv, cid, data, len);
     } else if (ev == S5_NET_EV_CLOSED) {
@@ -343,14 +348,10 @@ static int netssh_apply_state(void) {
     }
     if (s_net_held) {
         s5_ssh_bt_init(s_api);
-    }
-    if (s_net_held && s_ssh_enable) {
         if (s_listener_id < 0) {
             s_listener_id = s_api->net_tcp_listen((uint16_t)s_ssh_port,
                                                   netssh_on_accept, netssh_on_event, 0);
         }
-    } else {
-        netssh_stop_listener();
     }
     return S5_NET_OK;
 }
@@ -388,31 +389,21 @@ static void    ui_set_net_en(void *ctx, int32_t v) {
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "net_en", s_net_enable);
     if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_net_enable) {
-        if (!s_net_held)
+        if (!s_net_held) {
+            s_net_enable = 0;
             s_api->ui_toast((rc == S5_NET_ERR_BUSY)
                             ? "ssh.toast.busy"
                             : "ssh.toast.net_fail", 1600u);
-        else if (s_ssh_enable && s_listener_id < 0)
+        } else if (s_listener_id < 0) {
             s_api->ui_toast("ssh.toast.ssh_fail_net_on", 1600u);
-        else
+        } else {
             s_api->ui_toast("ssh.toast.net_on", 1500u);
+        }
     } else {
         s_api->ui_toast((s_api->net_is_enabled && s_api->net_is_enabled())
                         ? "ssh.toast.off_held"
                         : "ssh.toast.net_off", 1500u);
     }
-    s_api->ui_invalidate();
-}
-
-static int32_t ui_get_ssh_en(void *ctx)  { (void)ctx; return s_ssh_enable; }
-static void    ui_set_ssh_en(void *ctx, int32_t v) {
-    (void)ctx;
-    s_ssh_enable = v ? 1 : 0;
-    netssh_apply_state();
-    if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "ssh_en", s_ssh_enable);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
-    if (s_net_enable && s_ssh_enable && s_listener_id < 0)
-        s_api->ui_toast("ssh.toast.listen_fail", 1500u);
     s_api->ui_invalidate();
 }
 
@@ -423,7 +414,7 @@ static void    ui_set_port(void *ctx, int32_t v) {
     if (v > 9999) v = 9999;
     if (v != s_ssh_port) {
         s_ssh_port = v;
-        if (s_net_enable && s_ssh_enable) {
+        if (s_net_enable) {
             netssh_stop_listener();
             netssh_apply_state();
         }
@@ -457,9 +448,8 @@ static void ui_fmt_status(void *ctx, char *buf, uint32_t cap) {
         netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.wait_wifi"));
         return;
     }
-    if (!s_ssh_enable || s_listener_id < 0) {
+    if (s_listener_id < 0) {
         netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
-        netssh_append_str(buf, &pos, cap, S5_API_TR(s_api, "ssh.st.ssh_idle"));
         return;
     }
     netssh_append_ipv4(buf, &pos, cap, st.ipv4_be);
@@ -530,7 +520,6 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     s_srv_inited  = 0u;
     s_ssh_srv     = 0;
     s_net_enable  = 0;
-    s_ssh_enable  = 1;
     s_ssh_port    = SSH_DEFAULT_PORT;
 
     /* Load persisted settings from KV (zero crypto/hostkey overhead) */
@@ -538,24 +527,17 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
     int32_t v = 0;
     if (s_kv != S5_KV_INVALID_HANDLE) {
         if (api->kv_get_i32(s_kv, "net_en", &v) == S5_KV_OK) s_net_enable = v ? 1 : 0;
-        if (api->kv_get_i32(s_kv, "ssh_en", &v) == S5_KV_OK) s_ssh_enable = v ? 1 : 0;
         if (api->kv_get_i32(s_kv, "port", &v) == S5_KV_OK && v >= 22 && v <= 9999) s_ssh_port = v;
     }
 
-    /* Register Luminol L1 Tab "网络调试" (GB2312 L1 only -> 0B font bloat) */
+    /* Register Luminol L1 Tab "网络调试" (single unified debug-server toggle) */
     S5UiHandle tab = api->ui_add_l1_tab("ssh.tab", FOURCC_NETSSH);
     if (tab != S5_UI_INVALID_HANDLE) {
-        S5UiItemSpec it_net = {
+        S5UiItemSpec it_ssh = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 1u,
             .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "ssh.item.net_en",
-            .get_val = ui_get_net_en, .set_val = ui_set_net_en,
-        };
-        S5UiItemSpec it_ssh = {
-            .plugin_fourcc = FOURCC_NETSSH, .item_id = 2u,
-            .kind = S5_UI_TOGGLE, .flags = S5_UI_FLAG_HIGHLIGHT_ON,
             .label = "ssh.item.ssh_en",
-            .get_val = ui_get_ssh_en, .set_val = ui_set_ssh_en,
+            .get_val = ui_get_net_en, .set_val = ui_set_net_en,
         };
         S5UiItemSpec it_port = {
             .plugin_fourcc = FOURCC_NETSSH, .item_id = 3u,
@@ -582,7 +564,6 @@ static int netssh_on_register(const S5PluginCtx *ctx) {
             .label = "ssh.item.reboot",
             .on_action = ui_action_reboot,
         };
-        (void)api->ui_register_item(tab, &it_net);
         (void)api->ui_register_item(tab, &it_ssh);
         (void)api->ui_register_item(tab, &it_port);
         (void)api->ui_register_item(tab, &it_st);

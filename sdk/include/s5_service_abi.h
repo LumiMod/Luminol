@@ -128,7 +128,7 @@ typedef struct {
     int         (*flush)(void);
 } S5KvSvc;
 
-/* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n language API) --- */
+/* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n, v3 adds OSK) --- */
 typedef struct {
     uint32_t   version;
     uint32_t   struct_size;
@@ -160,6 +160,10 @@ typedef struct {
     int         (*set_lang_mode)(uint8_t mode);
     int         (*register_translations)(const S5TrEntry *entries, uint32_t count);
     const char *(*tr)(const char *key);
+    /* v3 extensions (shared on-screen virtual keyboard — backward-compatible via struct_size) */
+    int         (*show_osk)(const S5UiOskSpec *spec);
+    void        (*close_osk)(void);
+    int         (*is_osk_open)(void);
 } S5UiSvc;
 
 /* --- 8. Physical Key Interception & Rebindable Action Registry --- */

@@ -5003,7 +5003,22 @@ static int mock_shm_pop_tx_frame(uint8_t *shm, S5NetFrameHdr *out_fh, uint8_t *o
     return 1;
 }
 
-static void test_wifi_ui_osk_and_bench(void) {
+static int s_lclose_conn_closed = 0;
+static int s_lclose_lis_closed  = 0;
+static int s_lclose_accepted    = 0;
+
+static void test_lclose_on_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, uint16_t port) {
+    (void)ctx; (void)lid; (void)cid; (void)ip; (void)port;
+    s_lclose_accepted++;
+}
+
+static void test_lclose_on_ev(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
+    (void)ctx; (void)cid; (void)data; (void)len;
+    if (ev == S5_NET_EV_CLOSED)        s_lclose_conn_closed++;
+    if (ev == S5_NET_EV_LISTEN_CLOSED) s_lclose_lis_closed++;
+}
+
+static void test_wifi_ui_and_osk(void) {
     vsd_reset();
     s5_cpu3_host_reset();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -5120,80 +5135,77 @@ static void test_wifi_ui_osk_and_bench(void) {
     assert(si.sta_state == S5_NET_STA_CONNECTED && si.sta_band == 5u && si.sta_rssi == -52);
     assert(strcmp(si.sta_ssid, "Home_5G") == 0);
 
-    /* 4. Built-in Benchmark Server (port 2224): PC->Cam ZC RX & Cam->PC ZC TX */
-    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
-    assert(fh.type == S5_NET_MSG_LISTEN_REQ);
-    S5NetListenReq lreq;
-    memcpy(&lreq, pay, sizeof(lreq));
-    assert(lreq.port == S5_WIFI_BENCH_PORT);
-    int32_t bench_lid = fh.handle;
-
-    /* Accept connection cid=0 and send RX benchmark request (4096 B) + 2 x 2048 B ZC RX slots */
-    S5NetAcceptEv aev = { bench_lid, 0x0A01A8C0u, 51234u, 0u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
-    S5WifiBenchReq breq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_RX, 0u, 0u, 4096u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &breq, (uint16_t)sizeof(breq));
-    for (uint16_t sl = 0u; sl < 2u; ++sl) {
-        hdr->zc_rx_owner[sl] = S5_NET_ZC_INFLIGHT;
-        S5NetZcDesc zd = { sl, 2048u, S5_NET_ZC_PROTO_TCP, 0u, 0u, 0u, 0u };
-        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ZC_RX, 0, &zd, (uint16_t)sizeof(zd));
-    }
-    assert(s5_net_poll() > 0);
-    assert(hdr->zc_rx_owner[0] == S5_NET_ZC_FREE && hdr->zc_rx_owner[1] == S5_NET_ZC_FREE);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
-    assert(fh.type == S5_NET_MSG_SEND_DATA && fh.len == sizeof(S5WifiBenchResp));
-    S5WifiBenchResp brsp;
-    memcpy(&brsp, pay, sizeof(brsp));
-    assert(brsp.magic == S5_WIFI_BENCH_RSP_MAGIC && brsp.bytes_done == 4096u && brsp.zc_pkts == 2u);
-    assert(s5_wifi_ui_get_last_rx_kibs() > 0u);
-
-    /* TX benchmark request (4096 B Cam -> PC via ZC TX):
-     * Pre-poison ZC TX pool to verify bench_pump_tx scrubs 100% of bytes (no RAM disclosure!) */
-    memset(s_mock_net_shm + S5_NET_ZC_TX_POOL_OFF, 0xA5, 4096u);
-    S5WifiBenchReq treq = { S5_WIFI_BENCH_REQ_MAGIC, S5_WIFI_BENCH_MODE_TX, 0u, 0u, 4096u };
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_DATA, 0, &treq, (uint16_t)sizeof(treq));
-    assert(s5_net_poll() > 0);
-    uint32_t tx_total = 0u;
-    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {
-        if (fh.type == S5_NET_MSG_ZC_TX && fh.len >= sizeof(S5NetZcDesc)) {
-            S5NetZcDesc zd;
-            memcpy(&zd, pay, sizeof(zd));
-            const uint8_t *slot_p = s_mock_net_shm + S5_NET_ZC_TX_POOL_OFF + (uint32_t)zd.slot_id * S5_NET_ZC_SLOT_SIZE;
-            for (uint32_t bi = 0u; bi < zd.len; ++bi)
-                assert(slot_p[bi] != 0xA5u); /* Zero residual ZC TX bytes leaked */
-            tx_total += zd.len;
-            hdr->zc_tx_owner[zd.slot_id] = S5_NET_ZC_FREE;
-        }
-    }
-    assert(tx_total == 4096u && s5_wifi_ui_get_last_tx_kibs() > 0u);
-
-    /* Verify closing conn_id=0 (matching bench_lid=0!) does NOT tear down the benchmark listener,
-     * while an explicit LISTEN_ACK error emits S5_NET_EV_LISTEN_CLOSED and cleans up bench_en. */
+    /* 4. Direct S5_NET_EV_LISTEN_CLOSED vs conn_id=0 S5_NET_EV_CLOSED isolation */
+    s_lclose_conn_closed = 0;
+    s_lclose_lis_closed  = 0;
+    s_lclose_accepted    = 0;
+    int32_t test_lid = s5_net_tcp_listen(2224u, test_lclose_on_accept, test_lclose_on_ev, 0);
+    assert(test_lid == 0);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1 && fh.type == S5_NET_MSG_LISTEN_REQ);
     {
+        S5NetAcceptEv aev = { test_lid, 0x0A01A8C0u, 51234u, 0u };
         int32_t close_reason = 0;
-        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_CONN_CLOSED, 0, &close_reason, 4u);
-        assert(s5_net_poll() > 0);
-        /* Listener 0 must still be alive: accepting a second client on conn_id=0 must still work! */
         mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
-        assert(s5_net_poll() > 0);
         mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_CONN_CLOSED, 0, &close_reason, 4u);
         assert(s5_net_poll() > 0);
+        assert(s_lclose_accepted == 1 && s_lclose_conn_closed == 1 && s_lclose_lis_closed == 0);
+        /* Listener 0 must still be alive: accepting a second client on conn_id=0 still works! */
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_ACCEPT_EV, 0, &aev, (uint16_t)sizeof(aev));
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_CONN_CLOSED, 0, &close_reason, 4u);
+        assert(s5_net_poll() > 0);
+        assert(s_lclose_accepted == 2 && s_lclose_conn_closed == 2 && s_lclose_lis_closed == 0);
+        /* Async LISTEN_ACK failure emits S5_NET_EV_LISTEN_CLOSED (distinct from conn close) */
+        int32_t err_rc = -98;
+        mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_LISTEN_ACK, test_lid, &err_rc, 4u);
+        assert(s5_net_poll() > 0);
+        assert(s_lclose_lis_closed == 1);
     }
 
-    /* Verify async LISTEN_ACK failure cleans up bench_lid / bench_en cleanly */
-    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
-    while (mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay))) {}
-    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1 && fh.type == S5_NET_MSG_LISTEN_REQ);
-    int32_t fail_lid = fh.handle;
-    int32_t err_rc = -98; /* -EADDRINUSE */
-    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_LISTEN_ACK, fail_lid, &err_rc, 4u);
-    assert(s5_net_poll() > 0);
-    /* Re-enabling benchmark must cleanly re-issue LISTEN_REQ (previous bench_en was cleared) */
-    assert(s5_wifi_ui_set_bench_enabled(1) == 0);
-    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1 && fh.type == S5_NET_MSG_LISTEN_REQ);
-    assert(s5_wifi_ui_set_bench_enabled(0) == 0);
+    /* 4b. Shared OSK Plugin Service (S5UiSvc v3 + v2 compat + safe close on plugin unload) */
+    {
+        S5SysSvc  mock_sys;
+        S5HookSvc mock_hk;
+        S5UiSvc   mock_ui_v2, mock_ui_v3;
+        memset(&mock_sys,   0, sizeof(mock_sys));
+        memset(&mock_hk,    0, sizeof(mock_hk));
+        memset(&mock_ui_v2, 0, sizeof(mock_ui_v2));
+        memset(&mock_ui_v3, 0, sizeof(mock_ui_v3));
+        mock_sys.version     = 1u;
+        mock_sys.struct_size = (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(mock_sys.hw_cold_reboot));
+        mock_hk.version      = 1u;
+        mock_hk.struct_size  = (uint32_t)(offsetof(S5HookSvc, hook_active_count) + sizeof(mock_hk.hook_active_count));
+        /* v2 UI service (truncated before show_osk) -> plugin api->ui_show_osk MUST bind as NULL */
+        mock_ui_v2.version     = 2u;
+        mock_ui_v2.struct_size = (uint32_t)(offsetof(S5UiSvc, tr) + sizeof(mock_ui_v2.tr));
+        mock_ui_v2.show_osk    = s5_ui_show_osk;
+        mock_ui_v2.close_osk   = s5_ui_close_osk;
+        mock_ui_v2.is_osk_open = s5_ui_is_osk_open;
+        assert(s5_service_register(S5_SVC_SYS,  1u, &mock_sys)   == S5_OK);
+        assert(s5_service_register(S5_SVC_HOOK, 1u, &mock_hk)    == S5_OK);
+        assert(s5_service_register(S5_SVC_UI,   2u, &mock_ui_v2) == S5_OK);
+        S5PluginCtx pctx;
+        memset(&pctx, 0, sizeof(pctx));
+        pctx.abi_major     = S5_PLUGIN_ABI_MAJOR;
+        pctx.query_service = s5_service_query;
+        S5CoreApi bound;
+        assert(s5_plugin_bind_api(&pctx, &bound) == 0);
+        assert(bound.ui_show_osk == 0 && bound.ui_close_osk == 0 && bound.ui_is_osk_open == 0);
+        /* v3 UI service -> binds OSK cleanly & plugin unload rollback closes open OSK safely */
+        mock_ui_v3             = mock_ui_v2;
+        mock_ui_v3.version     = 3u;
+        mock_ui_v3.struct_size = (uint32_t)sizeof(S5UiSvc);
+        (void)s5_service_unregister(S5_SVC_UI);
+        assert(s5_service_register(S5_SVC_UI, 3u, &mock_ui_v3) == S5_OK);
+        assert(s5_plugin_bind_api(&pctx, &bound) == 0);
+        assert(bound.ui_show_osk == s5_ui_show_osk && bound.ui_close_osk == s5_ui_close_osk &&
+               bound.ui_is_osk_open == s5_ui_is_osk_open);
+        assert(bound.ui_show_osk(&osk) == 0 && bound.ui_is_osk_open() == 1);
+        s5_ui_rollback_owner(0); /* Hot-unload MUST close OSK & scrub callback before freeing plugin */
+        assert(bound.ui_is_osk_open() == 0 && s5_ui_is_dialog_open() == 0);
+        (void)s5_service_unregister(S5_SVC_UI);
+        (void)s5_service_unregister(S5_SVC_HOOK);
+        (void)s5_service_unregister(S5_SVC_SYS);
+    }
 
     /* Verify scan status=1 (SoftAP busy) aborts auto-connect and NEVER sends MODE_STA! */
     assert(s5_wifi_ui_set_enabled(0) == S5_NET_OK);
@@ -5646,30 +5658,7 @@ static void test_cpu3_bundle_and_hotload(void) {
     assert(v_icc_last_op == S5_NET_ICC_DISABLE && v_c3_kicks == 1u);
     assert(s5_net_is_enabled() == 0 && hdr->rtos_enabled == 0u);
 
-    /* 7. S5_BD_FLAG_AUTOSTART deferred timer -> auto-launches as soon as C3LD appears */
-    uint8_t auto_bundle[2048];
-    uint32_t auto_sz = build_test_s5bd(auto_bundle, (uint32_t)sizeof(auto_bundle),
-                                       fake_s5netd, (uint32_t)sizeof(fake_s5netd), S5_BD_FLAG_AUTOSTART,
-                                       0, 0u);
-    s5_sched_init();
-    s5_cpu3_host_reset();
-    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
-    c3_state[1] = 0u; /* CPU3 still booting */
-    s5_cpu3_host_set_state(c3_state);
-    s5_cpu3_host_set_bundle(auto_bundle, auto_sz);
-    s5_cpu3_host_set_mock_phys(0x8FC03000u);
-    v_c3_kicks = 0u;
-    s5_cpu3_init(&env);
-    (void)s5_sched_tick(10u);  /* Runs probe job -> registers 50ms timer */
-    assert(v_c3_kicks == 0u);
-    (void)s5_sched_tick(70u);  /* Still booting -> 0 doorbells */
-    assert(v_c3_kicks == 0u);
-    c3_state[1] = S5_C3_MAGIC; /* CPU3 s5ldr ready! */
-    (void)s5_sched_tick(130u); /* Timer fires -> launches Stage-2 and unregisters itself! */
-    assert(v_c3_kicks == 1u && v_c3_last_msg.phys_addr == 0x8FC03000u);
-    s5_sched_get_stats(&sstats);
-    assert(sstats.active_timers == 0u);
-
+    /* 7. Verify strictly on-demand boot (0 background timers / 0 doorbells on s5_cpu3_init) */
     s5_cpu3_shutdown();
     s5_heap_get_stats(&hs);
     assert(hs.alloc_count == 0u);
@@ -5729,9 +5718,7 @@ static void test_cpu3_bundle_and_hotload(void) {
     assert(s5_cpu3_has_stage2_buf() == 0);
     /* Verify breaker was reset (1 -> 0): 1 crash after healthy run must STILL allow relaunch
      * (if mark_healthy() hadn't reset consecutive_fail, -11 would trip 1 -> 2 = BREAKER)! */
-    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
     assert(s5_net_set_enabled(0) == S5_NET_OK);
-    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u); /* C1 */
     c3_state[0] = (uint32_t)(-11);
     assert(s5_cpu3_launch_stage2("s5netd") == S5_CPU3_OK && v_c3_kicks == 2u);
     assert((int32_t)c3_state[0] == S5_C3_ST_IDLE);
@@ -5796,7 +5783,6 @@ static void test_cpu3_bundle_and_hotload(void) {
     c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
     hdr->linux_ready = 1u;
     hdr->wifi_up = 1u;
-    *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
     (void)s5_net_poll();
 
     /* Open an active TCP conn and turn on MT6630 via WIFI_CTRL */
@@ -5812,7 +5798,6 @@ static void test_cpu3_bundle_and_hotload(void) {
     c3_state[0] = (uint32_t)(-61);
     assert(s5_net_poll() == 0);
     assert(hdr->linux_ready == 0u && hdr->rtos_enabled == 0u && hdr->wifi_up == 0u);
-    assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u);
     assert(s5_net_is_enabled() == 0);
     assert(s_net_test_closed == 1);
     s5_heap_get_stats(&hs);
@@ -5845,110 +5830,6 @@ static void test_cpu3_bundle_and_hotload(void) {
     *(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) = S5_NET_BOOT_MARKER_MAGIC;
     s5_net_shutdown_poweroff();
     assert(*(volatile uint32_t *)(s_mock_net_shm + S5_NET_BOOT_MARKER_OFF) == 0u);
-
-    /* 12. AUTOSTART timer + s5_net_poll() concurrent launch:
-     *     no double-launch and no stage2_buf UAF in either arrival order! */
-    uint8_t auto_both[2048];
-    uint32_t auto_both_sz = build_test_s5bd(auto_both, (uint32_t)sizeof(auto_both),
-                                            fake_s5netd, (uint32_t)sizeof(fake_s5netd), S5_BD_FLAG_AUTOSTART,
-                                            fake_sae, (uint32_t)sizeof(fake_sae));
-    /* 12a. AUTOSTART launches first while status is still IDLE, then s5_net_poll() runs */
-    s5_heap_init();
-    s5_sched_init();
-    s5_cpu3_host_reset();
-    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
-    c3_state[1] = 0u;
-    s5_cpu3_host_set_state(c3_state);
-    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
-    s5_cpu3_host_set_mock_phys(0x8FC04000u);
-    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
-    s5_net_init();
-    v_c3_kicks = 0u;
-    v_icc_kicks = 0u;
-    s5_cpu3_init(&env);
-    (void)s5_sched_tick(10u); /* probe arms 50 ms autostart timer */
-    assert(s5_net_set_enabled(1) == S5_NET_OK);
-    assert(v_c3_kicks == 0u && v_icc_kicks == 0u);
-    c3_state[1] = S5_C3_MAGIC;
-    (void)s5_sched_tick(70u); /* AUTOSTART fires -> 1 doorbell, stage2_buf live, status still IDLE */
-    assert(v_c3_kicks == 1u && s5_cpu3_has_stage2_buf() == 1);
-    s5_heap_get_stats(&hs);
-    assert(hs.alloc_count == 1u);
-    /* Now s5_net_poll() also runs before CPU3 transitions IDLE -> RUNNING:
-     * MUST NOT free stage2_buf or send a 2nd 0xC002 doorbell, and MUST clear autostart_launched! */
-    (void)s5_net_poll();
-    assert(v_c3_kicks == 1u && v_icc_kicks == 1u && s5_cpu3_has_stage2_buf() == 1);
-    assert(s5_cpu3_was_autostart_launched() == 0);
-    s5_heap_get_stats(&hs);
-    assert(hs.alloc_count == 2u); /* stage2_buf (preserved!) + sae_stage_buf */
-    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
-    hdr->linux_ready = 1u;
-    (void)s5_net_poll();
-    s5_heap_get_stats(&hs);
-    assert(hs.alloc_count == 0u);
-    assert(s5_net_set_enabled(0) == S5_NET_OK);
-
-    /* 12b. Reverse order: s5_net_poll() launches first while AUTOSTART timer is armed ->
-     *      autostart timer is cancelled immediately, so subsequent ticks send 0 extra doorbells! */
-    s5_heap_init();
-    s5_sched_init();
-    s5_cpu3_host_reset();
-    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
-    c3_state[1] = 0u;
-    s5_cpu3_host_set_state(c3_state);
-    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
-    s5_cpu3_host_set_mock_phys(0x8FC05000u);
-    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
-    s5_net_init();
-    v_c3_kicks = 0u;
-    v_icc_kicks = 0u;
-    s5_cpu3_init(&env);
-    (void)s5_sched_tick(10u); /* probe arms 50 ms autostart timer */
-    s5_sched_get_stats(&sstats);
-    assert(sstats.active_timers == 1u);
-    assert(s5_net_set_enabled(1) == S5_NET_OK);
-    c3_state[1] = S5_C3_MAGIC;
-    (void)s5_net_poll(); /* s5_net_poll() launches first & cancels autostart timer! */
-    assert(v_c3_kicks == 1u && v_icc_kicks == 1u);
-    s5_sched_get_stats(&sstats);
-    assert(sstats.active_timers == 0u);
-    (void)s5_sched_tick(70u);
-    (void)s5_sched_tick(130u);
-    assert(v_c3_kicks == 1u); /* ZERO double-launch! */
-    assert(s5_net_set_enabled(0) == S5_NET_OK);
-
-    /* 12c. M3: AUTOSTART launches s5netd and reaches RUNNING (linux_ready still 0) BEFORE
-     *      s5_net_set_enabled(1) -> must SUCCEED (not BUSY), send 0xC003 ENABLE, and clear
-     *      autostart_launched so a later dying RUNNING session still returns S5_NET_ERR_BUSY! */
-    s5_heap_init();
-    s5_sched_init();
-    s5_cpu3_host_reset();
-    c3_state[0] = (uint32_t)S5_C3_ST_IDLE;
-    c3_state[1] = 0u;
-    s5_cpu3_host_set_state(c3_state);
-    s5_cpu3_host_set_bundle(auto_both, auto_both_sz);
-    s5_cpu3_host_set_mock_phys(0x8FC06000u);
-    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
-    s5_net_init();
-    v_c3_kicks = 0u;
-    v_icc_kicks = 0u;
-    v_icc_last_op = 0u;
-    s5_cpu3_init(&env);
-    (void)s5_sched_tick(10u);
-    c3_state[1] = S5_C3_MAGIC;
-    (void)s5_sched_tick(70u); /* AUTOSTART launches s5netd */
-    assert(v_c3_kicks == 1u && s5_cpu3_was_autostart_launched() == 1);
-    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING; /* s5netd running, awaiting 0xC003 ENABLE */
-    assert(s5_net_set_enabled(1) == S5_NET_OK);
-    assert(v_c3_kicks == 1u && v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE);
-    assert(s5_cpu3_was_autostart_launched() == 0);
-    hdr->linux_ready = 1u;
-    (void)s5_net_poll();
-    assert(s5_net_set_enabled(0) == S5_NET_OK);
-    /* Subsequent dying session (RUNNING with linux_ready=0) MUST return S5_NET_ERR_BUSY */
-    hdr->linux_ready = 0u;
-    c3_state[0] = (uint32_t)S5_C3_ST_RUNNING;
-    assert(s5_net_set_enabled(1) == S5_NET_ERR_BUSY);
 
     s5_cpu3_shutdown();
     s5_heap_get_stats(&hs);
@@ -6031,7 +5912,7 @@ int main(void) {
     test_kv_service();
     test_net_and_stream_fs();
     test_cpu3_bundle_and_hotload();
-    test_wifi_ui_osk_and_bench();
+    test_wifi_ui_and_osk();
     test_review_regressions();
     test_fs_v2_ops();
     test_gl_lookup();

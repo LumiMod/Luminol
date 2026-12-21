@@ -14,7 +14,7 @@
  *   - Ultra-lean Core .bss (<= 64 B; zero static payload buffers)
  *   - Strict fail-closed S5BD header/entry CRC32 + overlap/bounds validation
  *   - 2-consecutive-failure circuit breaker against restart loops
- *   - Lazy deferred S5_BD_FLAG_AUTOSTART probe (+0 ms boot latency)
+ *   - Strictly on-demand Stage-2 launch (0 ms boot latency, 0 background timers)
  * ============================================================================ */
 
 #define S5_CPU3_OK              (0)
@@ -44,7 +44,6 @@ void    s5_cpu3_cancel_launch(void);
 void    s5_cpu3_release_stage2_buf(void);
 int     s5_cpu3_has_stage2_buf(void);
 int     s5_cpu3_is_launch_in_flight(void);
-int     s5_cpu3_was_autostart_launched(void);
 
 #ifdef S5_HOST_TEST
 void    s5_cpu3_host_reset(void);

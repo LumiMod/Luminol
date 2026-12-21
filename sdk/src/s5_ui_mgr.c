@@ -274,22 +274,6 @@ static const uint16_t k_menu_title_luminol[8] = {
 static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.active_plgs",         S5_LANG_EN, "Active Plugins"),
     TRANSLATION("CORE.active_plgs",         S5_LANG_ZH, "已启用插件数"),
-    TRANSLATION("CORE.bench.addr",          S5_LANG_EN, "Server Addr"),
-    TRANSLATION("CORE.bench.addr",          S5_LANG_ZH, "测速地址"),
-    TRANSLATION("CORE.bench.en",            S5_LANG_EN, "Bench Server"),
-    TRANSLATION("CORE.bench.en",            S5_LANG_ZH, "测速服务"),
-    TRANSLATION("CORE.bench.rx",            S5_LANG_EN, "PC -> Cam (RX)"),
-    TRANSLATION("CORE.bench.rx",            S5_LANG_ZH, "电脑->相机"),
-    TRANSLATION("CORE.bench.started",       S5_LANG_EN, "Bench server started :2224"),
-    TRANSLATION("CORE.bench.started",       S5_LANG_ZH, "测速服务已开启 :2224"),
-    TRANSLATION("CORE.bench.stats",         S5_LANG_EN, "Last Volume"),
-    TRANSLATION("CORE.bench.stats",         S5_LANG_ZH, "测试数据量"),
-    TRANSLATION("CORE.bench.stopped",       S5_LANG_EN, "Bench server stopped"),
-    TRANSLATION("CORE.bench.stopped",       S5_LANG_ZH, "测速服务已关闭"),
-    TRANSLATION("CORE.bench.tx",            S5_LANG_EN, "Cam -> PC (TX)"),
-    TRANSLATION("CORE.bench.tx",            S5_LANG_ZH, "相机->电脑"),
-    TRANSLATION("CORE.bench.wait_wifi",     S5_LANG_EN, "Connect Wi-Fi first"),
-    TRANSLATION("CORE.bench.wait_wifi",     S5_LANG_ZH, "请先连接 Wi-Fi"),
     TRANSLATION("CORE.cancel",              S5_LANG_EN, "Cancel"),
     TRANSLATION("CORE.cancel",              S5_LANG_ZH, "取消"),
     TRANSLATION("CORE.cfg.save_fail",       S5_LANG_EN, "Save failed: No SD"),
@@ -360,8 +344,6 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.ap_busy",         S5_LANG_ZH, "热点占用中，请先关闭热点"),
     TRANSLATION("CORE.net.auto_conn",       S5_LANG_EN, "Auto-Connect"),
     TRANSLATION("CORE.net.auto_conn",       S5_LANG_ZH, "开机自动连接"),
-    TRANSLATION("CORE.net.bench_tab",       S5_LANG_EN, "Benchmark"),
-    TRANSLATION("CORE.net.bench_tab",       S5_LANG_ZH, "速度测试"),
     TRANSLATION("CORE.net.busy",            S5_LANG_EN, "Stock Wi-Fi/BT active"),
     TRANSLATION("CORE.net.busy",            S5_LANG_ZH, "原厂Wi-Fi/蓝牙占用中"),
     TRANSLATION("CORE.net.connect_now",     S5_LANG_EN, "Connect"),
@@ -1423,8 +1405,10 @@ void s5_ui_set_loading_owner(int32_t owner_slot) {
 
 void s5_ui_rollback_owner(int32_t owner_slot) {
     if (owner_slot < 0) return;
-    if (g_ui_state.dialog_open)
+    if (g_ui_state.dialog_open) {
         s5_ui_close_dialog();
+        s5_ui_close_osk();
+    }
 
     s5_mutex_lock(&s_ui_tbl_lock);
     ui_item_write_begin();
@@ -1875,7 +1859,8 @@ void s5_ui_close_osk(void) {
     s5_dmb_sy();
     s_osk.active = 0u;
     s_osk.len    = 0u;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i) s_osk.text[i] = '\0';
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_osk.text); ++i)
+        ((volatile char *)s_osk.text)[i] = '\0';
     s_osk_ctx    = 0;
     s_osk_cb     = 0;
     g_ui_state.dialog_open = s_dialog.active ? 1u : 0u;

@@ -118,9 +118,9 @@ flowchart LR
   - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 Arena 2（`0x070DD000..0x07267000`）/ BootEnv / DevKit / SHM / 堆 / 红线地址；探针计数与序号均采用原子递增。
   - **日志诊断（受全局「调试日志」开关管控）**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk]`（读取单一统一 SD 诊断日志 `A:\S5_DK.LOG`，自动 `A:\ -> B:\` 回退；全局调试日志关闭时 `log`/`log_file`/`log_clear` 统一拒绝并提示开启）。
   - **非阻塞 205 ms 电源爬坡与 `BT_ADV_RAW` 延后队列**：RTOS 侧 MT6630 上电（50 ms + 155 ms）及 `s5ldr` `S5BD` 热加载均为异步状态机（绝不阻塞 `uiTSK` 导致相机卡顿）；在 `BT_CTRL(1)` 仍在等待上电时，后续 `s5_bt_adv_raw()` 自动暂存至 `pending_bt_adv` 并在蓝牙就绪后按序补发，防止广播报文抢跑。
-  - **Core 内置 Wi-Fi STA 联网、屏幕键盘（OSK）与吞吐测速（[sdk/src/s5_wifi_ui.c](../../sdk/src/s5_wifi_ui.c)）**：Luminol 主菜单内置「网络」L1 标签，支持 2.4/5 GHz 热点扫描、方向键/拨轮屏幕键盘输入密码、最多 4 组已保存 Wi-Fi 自动连接（KV 持久化）、STA↔SoftAP 互斥协同（检测 `ap0` 活跃时显示 `热点运行中 (ap0)` 并拦截无意扫描，显式选择已保存网络时提供接管窗口避免自退让）及 `:2224` TCP 吞吐测速服务端（配套 [`tools/wifi_bench.py`](../../tools/wifi_bench.py)）。
+  - **Core 内置 Wi-Fi STA 联网与共享屏幕键盘（[sdk/src/s5_wifi_ui.c](../../sdk/src/s5_wifi_ui.c)）**：Luminol 主菜单内置「网络」L1 标签，支持 2.4/5 GHz 热点扫描、共享屏幕键盘（OSK，已通过 `S5UiSvc v3` 向插件公开）输入 SSID/密码、最多 8 组已保存 Wi-Fi 自动连接（KV 持久化）以及 STA↔SoftAP 互斥协同（检测 `ap0` 活跃时显示 `热点运行中 (ap0)` 并拦截无意扫描，显式选择已保存网络时提供接管窗口避免自退让）。
   - **日志与 `s5_sae.ko` 注记**：`linux/s5_sae.c` 内核 `printk` 仅写入 CPU3 Linux 内存 `dmesg`（不写 SD 卡）；随着 `s5_sae.ko` 迁入 `S5_DK.BIN` `S5BD` 跨核包，后续可通过 SHM 标志位联控而无需重刷 `[30] rootfs1`。
-- **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络调试」，提供「网络层总开关」「调试服务(明文)」「服务端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
+- **Luminol UI 控制中心（`netssh.c`）**：注册一级标签页「网络调试」，提供单一「调试服务(明文)」开关（开启时按需激活 `s5_net` 并启动监听、关闭时自动释放引用计数）、「监听端口 (22..9999)」「连接地址（实时 IP:Port）」「认证与统计（口令脱敏状态 + 会话/命令计数）」「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
 
 ### 2.4 其他插件如何复用 `s5_net` 通用网络层（TCP + UDP / KCP 就绪）
 
@@ -194,12 +194,12 @@ if (s_api->net_is_enabled()) {
    # 自定义调试服务口令（默认 lumixs5；仅限独立 AP / 受信局域网使用）
    pass=your_strong_pass
    ```
-2. **机内开启并连接**：进入 Luminol 控制中心 → **「网络调试」** → 开启 **「网络层总开关」** 与 **「调试服务(明文)」** → 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后整机立即恢复严格零开销）：
+2. **机内开启并连接**：先在 Luminol **「网络」**页连接 Wi-Fi（或启用原厂 Wi-Fi / 独立热点），再进入 **「网络调试」** → 开启 **「调试服务(明文)」** → 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后无其他持网插件时整机立即恢复严格零开销）：
    ```bash
    python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 exec "status"
    python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 pull "A:\S5_DK.LOG" S5_DK.LOG
    ```
-3. **真机已验证范围**：CPU3 `/dev/icc2` (`s5ldr` `S5BD` 热加载) 与 `/dev/icc3` (`s5netd`) 门铃唤醒、`/dev/mem (O_SYNC)` 384 KiB 共享窗口、Core Wi-Fi STA（2.4/5 GHz 扫描 + OSK + 自动连接 + `:2224` 测速）、MT6630 独立 `ap0` 5 GHz VHT80 WPA3-SAE/WPA2-PSK AP、STA↔SoftAP 互斥切换、`/dev/stpbt` BLE GATT 配对广播、`s5_sae.ko` 装卸载及与原厂 Wi-Fi 共存均已在真实 DC-S5 机身完成验证。
+3. **真机已验证范围**：CPU3 `/dev/icc2` (`s5ldr` `S5BD` 热加载) 与 `/dev/icc3` (`s5netd`) 门铃唤醒、`/dev/mem (O_SYNC)` 384 KiB 共享窗口、Core Wi-Fi STA（2.4/5 GHz 扫描 + OSK + 自动连接）、MT6630 独立 `ap0` 5 GHz VHT80 WPA3-SAE/WPA2-PSK AP、STA↔SoftAP 互斥切换、`/dev/stpbt` BLE GATT 配对广播、`s5_sae.ko` 装卸载及与原厂 Wi-Fi 共存均已在真实 DC-S5 机身完成验证。
 
 ---
 

@@ -15,7 +15,7 @@
 | `S5_MM_SAFE_GATE` | `0x070F8000..0x070F9FFF` | `8 KiB` | **Safe-Updater v2.2 机内硬门禁**（实占 `5,384 B`，52 核心保护区） | **LOCKED**，运行时防火墙红线 |
 | `S5_MM_LOADER_CODE` | `0x070FA000..0x070FBFFF` | `8 KiB` | **Stage-1 引导器**（实占 `~1.3 KiB`，`bss=0`） | **LOCKED**，运行时防火墙红线 |
 | `S5_MM_BOOT_ENV` | `0x070FC000..0x070FFFFF` | `16 KiB` | `S5BootstrapEnv` (`+0x0000`)、锁 (`+0x0100`)、`14 KiB` Stage-1 DMA (`+0x0400`) | 64 B 对齐 |
-| `S5_MM_CORE_MOD` | `0x07100000..0x0713FFFF` | `256 KiB` | **Stage-2 Core (`A:\S5_DK.BIN`)** | 载荷 + `.bss <= 256 KiB`（含 Wi-Fi STA/OSK/Benchmark 后实占 `~185 KiB`，余量 `~76 KiB`；文件尾另附 `S5BD` 跨核包不进 Core RAM） |
+| `S5_MM_CORE_MOD` | `0x07100000..0x0713FFFF` | `256 KiB` | **Stage-2 Core (`A:\S5_DK.BIN`)** | 载荷 + `.bss <= 256 KiB`（含 Wi-Fi STA 与共享 OSK 后实占 `~182 KiB`，余量 `~79 KiB`；文件尾另附 `S5BD` 跨核包不进 Core RAM） |
 | `S5_MM_PLG_ARENA1` | `0x07140000..0x071BFFFF` | `512 KiB` | **Plugin Arena 1**（Core 尾洞回收） | 128 B 对齐，供大体积单插件与多插件共存 |
 | `S5_MM_DEVLINK_STAGE` | `0x071C0000..0x071FFFFF` | `256 KiB` | **DevLink USB-C PTP RX 暂存区** | 独占非竞技场区（单包热推送上限 `256 KiB - 32 B`） |
 | `S5_MM_APP_STATE` (`S5_APP_STATE_ADDR`) | `0x07200000..0x07201FFF` | `8 KiB` | **跨休眠持久控制区** (`+0x0000` `S5HP` 堆句柄守卫 / `+0x1000` `SVPT` 2,368 B 写一次不可变视频码控表) | 跨 `dram_sleep` 保留 |
