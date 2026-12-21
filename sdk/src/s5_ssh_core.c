@@ -320,22 +320,26 @@ static void sshc_reset_ring_counters(void) {
 }
 
 static void sshc_free_runtime(void) {
+    /* Atomically detach s_rt, s_srv_inited, and trace ring BEFORE waiting for SMP readers/workers */
+    SshRuntimeSlab *rt = __atomic_exchange_n(&s_rt, (SshRuntimeSlab *)0, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_srv_inited, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
+    s5_dmb_sy();
+    /* Wait for any SMP core mid-write inside ssh_trace_dispatch() or s5_ssh_hr_poll_deferred() */
+    for (uint32_t w = 0u;
+         w < 50u && (__atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) != 0u ||
+                     __atomic_load_n(&s_hr_inflight, __ATOMIC_ACQUIRE) != 0u);
+         ++w)
+        s5_yield_ms(2u);
     s_ssh_patches_box = 0;
     s_cmd_out_box     = 0;
-    __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
     s_watch_ring_box  = 0;
     s_ssh_bt_box      = 0;
-    s5_dmb_sy();
-    /* Wait for any SMP core mid-write inside ssh_trace_dispatch() before freeing s_rt */
-    for (uint32_t w = 0u; w < 50u && __atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) != 0u; ++w)
-        s5_yield_ms(2u);
-    if (s_rt) {
-        if (__atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) == 0u)
-            s5_heap_free(s_rt);
-        /* Always detach s_rt so a subsequent enable allocates a clean slab & binds all 5 boxes */
-        s_rt = 0;
+    if (rt) {
+        if (__atomic_load_n(&s_trace_ring_users, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&s_hr_inflight, __ATOMIC_ACQUIRE) == 0u)
+            s5_heap_free(rt);
     }
-    s_srv_inited = 0u;
     sshc_reset_ring_counters();
 }
 
@@ -366,19 +370,21 @@ static void sshc_teardown_active(int drop_net_ref) {
 }
 
 static int sshc_ensure_runtime(void) {
-    if (!s_rt) {
-        s_rt = (SshRuntimeSlab *)s5_heap_alloc((uint32_t)sizeof(SshRuntimeSlab), 64u);
-        if (!s_rt) return -1;
-        ssh_memset(s_rt, 0u, (uint32_t)sizeof(SshRuntimeSlab));
-        sshc_bind_core_api(&s_rt->api);
-        s_ssh_patches_box = &s_rt->patches;
-        s_cmd_out_box     = &s_rt->cmd_out;
-        __atomic_store_n(&s_trace_ring_box, &s_rt->trace_ring, __ATOMIC_RELEASE);
-        s_watch_ring_box  = &s_rt->watch_ring;
-        s_ssh_bt_box      = &s_rt->bt_bufs;
+    SshRuntimeSlab *rt = __atomic_load_n(&s_rt, __ATOMIC_ACQUIRE);
+    if (!rt) {
+        rt = (SshRuntimeSlab *)s5_heap_alloc((uint32_t)sizeof(SshRuntimeSlab), 64u);
+        if (!rt) return -1;
+        ssh_memset(rt, 0u, (uint32_t)sizeof(SshRuntimeSlab));
+        sshc_bind_core_api(&rt->api);
+        s_ssh_patches_box = &rt->patches;
+        s_cmd_out_box     = &rt->cmd_out;
+        __atomic_store_n(&s_trace_ring_box, &rt->trace_ring, __ATOMIC_RELEASE);
+        s_watch_ring_box  = &rt->watch_ring;
+        s_ssh_bt_box      = &rt->bt_bufs;
         s5_dmb_sy();
+        __atomic_store_n(&s_rt, rt, __ATOMIC_RELEASE);
     }
-    if (!s_srv_inited) {
+    if (!__atomic_load_n(&s_srv_inited, __ATOMIC_ACQUIRE)) {
         sshc_load_cfg_pass();
         SshBackend be = {
             0, be_tcp_send, be_tcp_close,
@@ -386,8 +392,9 @@ static int sshc_ensure_runtime(void) {
             be_on_reboot, be_log_str, be_exec_ext,
             be_ext_on_data, be_ext_on_eof, be_ext_on_abort, be_yield_ms
         };
-        ssh_server_init(&s_rt->srv, &be, s_cfg_pass);
-        s_srv_inited = 1u;
+        ssh_server_init(&rt->srv, &be, s_cfg_pass);
+        s5_dmb_sy();
+        __atomic_store_n(&s_srv_inited, 1u, __ATOMIC_RELEASE);
     }
     return 0;
 }
@@ -506,12 +513,20 @@ int32_t s5_ssh_core_get_port(void) {
 }
 
 void s5_ssh_core_on_poll_tick(uint32_t elapsed_ms) {
-    if (!s_ssh_enable && !s_net_held && !s_rt)
+    if (!s_ssh_enable && !s_net_held && !__atomic_load_n(&s_rt, __ATOMIC_ACQUIRE))
         return;
 
-    /* Run deferred plugin_unload/hot_load/hot_run strictly OUTSIDE s5_net_poll() (poll_busy == 0) */
-    if (s_rt && s_srv_inited)
-        s5_ssh_hr_poll_deferred(&s_rt->api, &s_rt->srv);
+    /* Run deferred plugin_unload/hot_load/hot_run strictly OUTSIDE s5_net_poll() (poll_busy == 0),
+     * serialized across SMP cores (uiTSK + key-poll task) with an inflight drain guard for sshc_free_runtime(). */
+    if (__sync_lock_test_and_set(&s_hr_poll_busy, 1u) == 0u) {
+        (void)__atomic_fetch_add(&s_hr_inflight, 1u, __ATOMIC_ACQ_REL);
+        s5_dmb_sy();
+        SshRuntimeSlab *rt = __atomic_load_n(&s_rt, __ATOMIC_ACQUIRE);
+        if (rt && __atomic_load_n(&s_srv_inited, __ATOMIC_ACQUIRE))
+            s5_ssh_hr_poll_deferred(&rt->api, &rt->srv);
+        (void)__atomic_fetch_sub(&s_hr_inflight, 1u, __ATOMIC_RELEASE);
+        __sync_lock_release(&s_hr_poll_busy);
+    }
 
     s_sync_acc_ms += elapsed_ms;
     if (s_sync_acc_ms < 500u)
@@ -560,21 +575,21 @@ void s5_ssh_core_shutdown(void) {
 void s5_ssh_core_shutdown_poweroff(void) {
     /* Pure-RAM dram_sleep path: detach trace ring pointer atomically BEFORE removing hooks;
      * zero heap_free, zero blocking ICC/SD I/O. */
+    SshRuntimeSlab *rt = __atomic_exchange_n(&s_rt, (SshRuntimeSlab *)0, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_srv_inited, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
     s_watch_ring_box      = 0;
     s_ssh_bt_box          = 0;
     s5_dmb_sy();
-    if (s_rt) {
-        (void)cmd_undo_all_patches(&s_rt->api);
-        s5_ssh_debug_cleanup_ex(&s_rt->api, 1);
+    if (rt) {
+        (void)cmd_undo_all_patches(&rt->api);
+        s5_ssh_debug_cleanup_ex(&rt->api, 1);
     }
     s5_ssh_hr_poweroff_reset();
     volatile char *zp = (volatile char *)s_cfg_pass;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cfg_pass); ++i) zp[i] = '\0';
     s_ssh_patches_box     = 0;
     s_cmd_out_box         = 0;
-    s_rt                  = 0;
-    s_srv_inited          = 0u;
     s_listener_id         = -1;
     s_net_held            = 0u;
     s_ssh_enable          = 0;

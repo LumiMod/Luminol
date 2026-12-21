@@ -425,7 +425,10 @@ def run_budp_upload(
                                 continue
                             dlen = min(S5_BUDP_PAY_SZ, total_bytes - seq * S5_BUDP_PAY_SZ)
                             struct.pack_into("<II", pkt_buf, 0, seq, dlen)
-                            us.sendto(memoryview(pkt_buf)[: 8 + dlen], (host, bound_port))
+                            try:
+                                us.sendto(memoryview(pkt_buf)[: 8 + dlen], (host, bound_port))
+                            except BlockingIOError:
+                                break
                             tx_t[seq & (S5_BUDP_WIN - 1)] = now
                             tokens = max(0.0, tokens - (8 + dlen))
                             rtx_cnt += 1
@@ -440,7 +443,10 @@ def run_budp_upload(
                     if tokens < plen:
                         break
                     struct.pack_into("<II", pkt_buf, 0, nxt, dlen)
-                    us.sendto(memoryview(pkt_buf)[:plen], (host, bound_port))
+                    try:
+                        us.sendto(memoryview(pkt_buf)[:plen], (host, bound_port))
+                    except BlockingIOError:
+                        break
                     tx_t[nxt & (S5_BUDP_WIN - 1)] = now
                     tokens -= plen
                     nxt += 1
@@ -494,7 +500,10 @@ def run_budp_download(host: str, port: int, total_bytes: int, timeout: float) ->
                     return
                 pkt = struct.pack("<10I", S5_BUDP_SACK_MAGIC, base, *mask)
                 for _ in range(cnt):
-                    us.sendto(pkt, peer_addr)
+                    try:
+                        us.sendto(pkt, peer_addr)
+                    except BlockingIOError:
+                        break
                 since_sack = 0
                 last_sack = time.perf_counter()
 

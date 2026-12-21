@@ -28,7 +28,7 @@ Tests:
        hooks torn down, SRAM warm-boot flag 0x70029CF4 cleared to 0, and native
        0x06878F74 (s5_fw_hw_reboot) invoked!
   6. Multi-Plugin Coexistence ([lut17.s5p, v_patch.s5p] + Core Built-in SSH):
-     - Verifies plugins coexist cleanly inside the plugin arena (trace='VN').
+     - Verifies plugins coexist cleanly inside the plugin arena (trace='V').
 """
 
 from __future__ import annotations
@@ -600,7 +600,7 @@ def main() -> None:
             assert r_ts == 0 and b"OK toast" in o_ts, f"toast: {r_ts} {o_ts!r}"
             r_st, o_st, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["status"], ssh_env, cid=0)
             assert r_st == 0 and b"192.168.54.1" in o_st and b"devkit:" in o_st, f"status: {r_st} {o_st!r}"
-            print("[PASS] QEMU Test 4B (Extended SSH Commands): cam_info/cam_set + mem_read/peek/mem_dump(2KB) + patch/poke/undo + 49-Redline/Alias/SHM Firewall + log/log_file/sha256/toast/status ALL PASS!")
+            print("[PASS] QEMU Test 4B (Extended SSH Commands): cam_info/cam_set + mem_read/peek/mem_dump(2KB) + patch/poke/undo + 68-Redline/Alias/SHM Firewall + log/log_file/crc32/toast/status ALL PASS!")
 
             # ------------------------------------------------------------------
             # Test 4C: Fast Remote Debug Suite (trace_add/read/del, mem_find, mem_snap/diff, watch, call, bootguard, mem_map)

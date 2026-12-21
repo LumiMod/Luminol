@@ -303,7 +303,7 @@ static void dbg_handle_trace_add(const S5CoreApi *api, SshServer *srv, const cha
         sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR hook install failed rc=");
         if (rc < 0) { sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '-'); sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)(-rc)); }
         else sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)rc);
-        if (rc == S5_HOOK_ERR_PROTECTED) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (49-redline protected)");
+        if (rc == S5_HOOK_ERR_PROTECTED) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (68-redline protected)");
         else if (rc == S5_HOOK_ERR_NOT_BL) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (target is not Thumb-2 BL)");
         else if (rc == S5_HOOK_ERR_UNSAFE_PROLOGUE) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (PC-relative prologue unsafe)");
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');

@@ -281,7 +281,10 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
                     if (not rto and age >= 0.025) or (rto and age >= 0.040):
                         off = seq * PAY_SZ
                         chunk = data[off : off + PAY_SZ]
-                        sock.sendto(struct.pack("<III", xfer_id, seq, len(chunk)) + bytes(chunk), dst)
+                        try:
+                            sock.sendto(struct.pack("<III", xfer_id, seq, len(chunk)) + bytes(chunk), dst)
+                        except BlockingIOError:
+                            break
                         tx_ts[seq] = now
                         rtx_cnt += 1
                         sent_rtx += 1
@@ -306,7 +309,10 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
         while nxt < wend and tokens >= 1472.0 and sent < 32:
             off = nxt * PAY_SZ
             chunk = data[off : off + PAY_SZ]
-            sock.sendto(struct.pack("<III", xfer_id, nxt, len(chunk)) + bytes(chunk), dst)
+            try:
+                sock.sendto(struct.pack("<III", xfer_id, nxt, len(chunk)) + bytes(chunk), dst)
+            except BlockingIOError:
+                break
             tx_ts[nxt] = now
             nxt += 1
             tokens -= 1472.0

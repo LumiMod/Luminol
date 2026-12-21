@@ -327,7 +327,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  mem_read <addr> [len]        - Hex+ASCII dump (1..4096 B, alias: hexdump)\n"
         "  peek <addr> [8|16|32]        - Read single 8/16/32-bit value\n"
         "  mem_dump <addr> <len>        - Stream raw memory (1..1MiB) to stdout (exec)\n"
-        "  patch <addr> <hex> [--code]  - Patch RTOS RAM (49-redline guarded + undo)\n"
+        "  patch <addr> <hex> [--code]  - Patch RTOS RAM (68-redline guarded + undo)\n"
         "  poke <addr> <8|16|32> <v>    - Write LE integer (same guard + undo)\n"
         "  patch_list                   - List active SSH memory patches\n"
         "  patch_undo <id|all>          - Restore original bytes for patch #id or all\n"

@@ -1826,14 +1826,21 @@ void s5_net_release_owner(int32_t owner_slot) {
             (void)s5_net_tcp_unlisten((int32_t)i);
         }
     }
+    uint32_t conn_dma_drain_mask = 0u;
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         if (net_cb_owned_by((const void *)s_net.conns[i].on_event, owner_slot)) {
             if (s_net.conns[i].used && s_net.enabled)
                 (void)s5_net_tcp_close((int32_t)i);
+            s5_mutex_lock(&s_net.tx_lock);
             s_net.conns[i].used     = 0u;
             s_net.conns[i].on_event = 0;
             s_net.conns[i].ctx      = 0;
-            net_conn_reset_dma_fields(&s_net.conns[i]);
+            if (!s_net.enabled) {
+                net_conn_reset_dma_fields(&s_net.conns[i]);
+            } else if (s_net.conns[i].rx_phys_active || s_net.conns[i].phys_tx_inflight > 0u) {
+                conn_dma_drain_mask |= (1u << i);
+            }
+            s5_mutex_unlock(&s_net.tx_lock);
         }
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
@@ -1845,7 +1852,7 @@ void s5_net_release_owner(int32_t owner_slot) {
             s_net.udps[i].ctx      = 0;
         }
     }
-    uint32_t budp_rx_drain_mask = 0u;
+    uint32_t budp_dma_drain_mask = 0u;
     for (uint32_t i = 0u; i < S5_NET_MAX_BUDP; ++i) {
         if ((s_net.budps[i].used || s_net.budps[i].xfer_mode != 0u || s_net.budps[i].on_event != 0) &&
             ((int32_t)s_net.budps[i].owner_slot == owner_slot ||
@@ -1861,25 +1868,13 @@ void s5_net_release_owner(int32_t owner_slot) {
                 s_net.budps[i].owner_slot = -1;
                 s_net.budps[i].on_event   = 0;
                 s_net.budps[i].ctx        = 0;
-                if (s_net.budps[i].xfer_mode == 2u)
-                    budp_rx_drain_mask |= (1u << i);
+                if (s_net.budps[i].xfer_mode != 0u)
+                    budp_dma_drain_mask |= (1u << i);
             }
             s5_mutex_unlock(&s_net.tx_lock);
         }
     }
-    if (budp_rx_drain_mask != 0u && s_net.enabled) {
-        /* Bounded drain so CPU3 finishes/aborts any active BUDP RX DMA before s5_heap_free_owner() */
-        for (uint32_t w = 0u; w < 500u; w += 2u) {
-            uint32_t still = 0u;
-            for (uint32_t i = 0u; i < S5_NET_MAX_BUDP; ++i) {
-                if ((budp_rx_drain_mask & (1u << i)) && s_net.budps[i].xfer_mode != 0u)
-                    still = 1u;
-            }
-            if (!still) break;
-            if (!s_net.poll_busy) (void)s5_net_poll();
-            s5_yield_ms(2u);
-        }
-    }
+    /* Detach BT & c3_exec callbacks BEFORE draining s5_net_poll() so poll cannot invoke unloading code */
     for (uint32_t i = 0u; i < S5_BT_MAX_LISTENERS; ++i) {
         if (s_net.bt_listeners[i].used &&
             ((int32_t)s_net.bt_listeners[i].owner_slot == owner_slot ||
@@ -1895,6 +1890,27 @@ void s5_net_release_owner(int32_t owner_slot) {
         s_net.c3_exec_ctx = 0;
         if (s_net.enabled)
             (void)net_tx_push(S5_NET_MSG_C3_EXEC_ABORT, 0, 0, 0u);
+    }
+    net_dmb();
+    if ((conn_dma_drain_mask != 0u || budp_dma_drain_mask != 0u) && s_net.enabled) {
+        /* Bounded drain so CPU3 finishes/aborts any active TCP/BUDP TX+RX DMA before s5_heap_free_owner() */
+        for (uint32_t w = 0u; w < 500u; w += 2u) {
+            uint32_t still = 0u;
+            s5_mutex_lock(&s_net.tx_lock);
+            for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+                if ((conn_dma_drain_mask & (1u << i)) &&
+                    (s_net.conns[i].rx_phys_active || s_net.conns[i].phys_tx_inflight > 0u))
+                    still = 1u;
+            }
+            for (uint32_t i = 0u; i < S5_NET_MAX_BUDP; ++i) {
+                if ((budp_dma_drain_mask & (1u << i)) && s_net.budps[i].xfer_mode != 0u)
+                    still = 1u;
+            }
+            s5_mutex_unlock(&s_net.tx_lock);
+            if (!still) break;
+            if (!s_net.poll_busy) (void)s5_net_poll();
+            s5_yield_ms(2u);
+        }
     }
     net_dmb();
     for (uint32_t w = 0u; s_net.poll_busy && w < 500u; w += 2u)
@@ -2441,20 +2457,38 @@ int s5_net_poll(void) {
                 lid >= 0 && (uint32_t)lid < S5_NET_MAX_LISTENERS &&
                 s_net.listeners[lid].used) {
                 /* If a prior conn on this inbound slot hadn't received CLOSED yet, close it cleanly first */
+                s5_net_event_cb prev_cb = 0;
+                void *prev_ctx = 0;
+                s5_mutex_lock(&s_net.tx_lock);
                 if (s_net.conns[cid].used && s_net.conns[cid].on_event) {
-                    s5_net_event_cb prev_cb = s_net.conns[cid].on_event;
-                    void *prev_ctx = s_net.conns[cid].ctx;
+                    prev_cb  = s_net.conns[cid].on_event;
+                    prev_ctx = s_net.conns[cid].ctx;
                     s_net.conns[cid].used = 0u;
                     net_conn_reset_dma_fields(&s_net.conns[cid]);
-                    prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
                 }
-                s_net.conns[cid].used     = 1u;
-                s_net.conns[cid].on_event = s_net.listeners[lid].on_event;
-                s_net.conns[cid].ctx      = s_net.listeners[lid].ctx;
-                net_conn_reset_dma_fields(&s_net.conns[cid]);
-                if (s_net.listeners[lid].on_accept) {
-                    s_net.listeners[lid].on_accept(s_net.listeners[lid].ctx, lid, cid,
-                                                   ev.peer_ipv4_be, ev.peer_port);
+                s5_mutex_unlock(&s_net.tx_lock);
+                if (prev_cb)
+                    prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
+
+                s5_net_accept_cb acc_cb = 0;
+                void *acc_ctx = 0;
+                int still_listening = 0;
+                s5_mutex_lock(&s_net.tx_lock);
+                if (s_net.listeners[lid].used) {
+                    s_net.conns[cid].used     = 1u;
+                    s_net.conns[cid].on_event = s_net.listeners[lid].on_event;
+                    s_net.conns[cid].ctx      = s_net.listeners[lid].ctx;
+                    net_conn_reset_dma_fields(&s_net.conns[cid]);
+                    acc_cb  = s_net.listeners[lid].on_accept;
+                    acc_ctx = s_net.listeners[lid].ctx;
+                    still_listening = 1;
+                }
+                s5_mutex_unlock(&s_net.tx_lock);
+                if (still_listening) {
+                    if (acc_cb)
+                        acc_cb(acc_ctx, lid, cid, ev.peer_ipv4_be, ev.peer_port);
+                } else {
+                    (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
                 }
             } else if (cid >= 0 && (uint32_t)cid < S5_NET_INBOUND_MAX) {
                 /* Listener already closed: tell Linux to close the orphaned inbound socket */
@@ -2462,22 +2496,29 @@ int s5_net_poll(void) {
             }
         } else if (fh.type == S5_NET_MSG_CONNECT_ACK) {
             int32_t cid = fh.handle;
-            if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS && s_net.conns[cid].used) {
+            if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
                 int32_t rc = 0;
                 if (fh.len >= 4u) {
                     const uint8_t *s = rx_tmp;
                     uint8_t *d = (uint8_t *)&rc;
                     for (uint32_t i = 0u; i < 4u; ++i) d[i] = s[i];
                 }
-                s5_net_event_cb cb = s_net.conns[cid].on_event;
-                void *ctx = s_net.conns[cid].ctx;
-                if (rc == 0) {
-                    if (cb) cb(ctx, cid, S5_NET_EV_CONNECTED, 0, 0u);
-                } else {
-                    s_net.conns[cid].used = 0u;
-                    net_conn_reset_dma_fields(&s_net.conns[cid]);
-                    if (cb) cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
+                s5_net_event_cb cb = 0;
+                void *ctx = 0;
+                int was_used = 0;
+                s5_mutex_lock(&s_net.tx_lock);
+                if (s_net.conns[cid].used) {
+                    was_used = 1;
+                    cb  = s_net.conns[cid].on_event;
+                    ctx = s_net.conns[cid].ctx;
+                    if (rc != 0) {
+                        /* Keep rx_phys_* & phys_tx_inflight intact (matching CONN_CLOSED) */
+                        s_net.conns[cid].used = 0u;
+                    }
                 }
+                s5_mutex_unlock(&s_net.tx_lock);
+                if (was_used && cb)
+                    cb(ctx, cid, (rc == 0) ? S5_NET_EV_CONNECTED : S5_NET_EV_CLOSED, 0, 0u);
             }
         } else if (fh.type == S5_NET_MSG_RECV_DATA) {
             int32_t cid = fh.handle;
