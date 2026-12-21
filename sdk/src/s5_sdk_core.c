@@ -213,9 +213,38 @@ void s5_file_mkdir_parents(const char *path) {
     fs_io_unlock();
 }
 
+/* Red Line #2 hardware guard: NEVER allow creating MC801E.UPD (factory mode skips
+ * Phase C calibration preservation). Allows A:\S5_DK.BIN, A:\MC801.UPD, and normal 8.3 paths. */
+static int s5_file_is_mc801e_upd(const char *path) {
+    if (!path) return 0;
+    const char *p = path;
+    if (p[0] && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) p += 3;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '\\' && *p != '/') p++;
+        uint32_t slen = (uint32_t)(p - seg);
+        while (slen > 0u && (seg[slen - 1u] == ' ' || seg[slen - 1u] == '.'))
+            slen--;
+        if (slen == 10u) {
+            static const char k_mc801e[10] = { 'M','C','8','0','1','E','.','U','P','D' };
+            int eq = 1;
+            for (uint32_t i = 0u; i < 10u; ++i) {
+                char c = seg[i];
+                if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                if (c != k_mc801e[i]) { eq = 0; break; }
+            }
+            if (eq) return 1;
+        }
+        if (*p == '\\' || *p == '/') p++;
+    }
+    return 0;
+}
+
 int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd) {
     if (!path || !out_fd) return S5_ERR_INVAL;
     *out_fd = 0u;
+    if (s5_file_is_mc801e_upd(path))
+        return S5_ERR_INVAL;
     if (create_dirs)
         s5_file_mkdir_parents(path);
     uint32_t drv = 0u, fd = 0u;

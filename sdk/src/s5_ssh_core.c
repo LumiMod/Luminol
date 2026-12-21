@@ -218,6 +218,7 @@ static void sshc_bind_core_api(S5CoreApi *out) {
     out->hook_inline         = s5_hook_inline;
     out->hook_remove         = s5_hook_remove;
     out->hook_active_count   = s5_hook_active_count;
+    out->hook_heal_stale_bl  = s5_hook_heal_stale_bl;
     out->dcache_clean        = s5_dcache_clean;
     out->dcache_clean_inv    = s5_dcache_clean_inv;
     out->icache_sync_smp     = s5_icache_sync_smp;
@@ -288,8 +289,11 @@ static void sshc_bind_core_api(S5CoreApi *out) {
 }
 
 static void sshc_stop_listener(void) {
-    if (s_rt && s_rt->srv.sess.active)
-        ssh_abort_session(&s_rt->srv);
+    if (s_rt) {
+        s5_ssh_hr_on_abort(&s_rt->api, &s_rt->srv);
+        if (s_rt->srv.sess.active)
+            ssh_abort_session(&s_rt->srv);
+    }
     if (s_listener_id >= 0) {
         (void)s5_net_tcp_unlisten(s_listener_id);
         s_listener_id = -1;
@@ -323,6 +327,7 @@ static void sshc_teardown_active(int drop_net_ref) {
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i)
         if (s_trace_slots[i].active) had_hooks = 1;
     if (s_rt) {
+        s5_ssh_hr_on_abort(&s_rt->api, &s_rt->srv);
         (void)cmd_undo_all_patches(&s_rt->api);
         s5_ssh_debug_cleanup(&s_rt->api);
         s5_ssh_bt_deinit(&s_rt->api);
@@ -518,6 +523,8 @@ void s5_ssh_core_shutdown(void) {
     sshc_teardown_active(1);
     s_ssh_enable = 0;
     s_ssh_kv     = S5_KV_INVALID_HANDLE;
+    volatile char *zp = (volatile char *)s_cfg_pass;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cfg_pass); ++i) zp[i] = '\0';
 }
 
 void s5_ssh_core_shutdown_poweroff(void) {
@@ -528,6 +535,8 @@ void s5_ssh_core_shutdown_poweroff(void) {
         s5_ssh_debug_cleanup_ex(&s_rt->api, 1);
     }
     s5_ssh_hr_poweroff_reset();
+    volatile char *zp = (volatile char *)s_cfg_pass;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_cfg_pass); ++i) zp[i] = '\0';
     s_ssh_patches_box     = 0;
     s_cmd_out_box         = 0;
     s_trace_ring_box      = 0;

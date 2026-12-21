@@ -91,6 +91,7 @@ def _compile_nolibc_arm_elf(
     out_elf: Path,
     label: str,
     max_size: int | None = None,
+    text_addr: str = "0x00010000",
 ) -> bytes:
     gcc = resolve_arm_tool(arm_bin, "arm-none-eabi-gcc")
     strip = resolve_arm_tool(arm_bin, "arm-none-eabi-strip")
@@ -104,7 +105,7 @@ def _compile_nolibc_arm_elf(
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
         "-nostdlib", "-static",
         "-Wl,-e,_start",
-        "-Wl,-Ttext=0x00010000",
+        f"-Wl,-Ttext={text_addr}",
         "-Wl,--gc-sections",
         "-Wl,--build-id=none",
         "-Wl,-z,max-page-size=0x1000",
@@ -112,7 +113,7 @@ def _compile_nolibc_arm_elf(
         str(src), "-o", str(out_elf),
     ]
     subprocess.run(cmd, check=True)
-    subprocess.run([strip, str(out_elf)], check=True)
+    subprocess.run([strip, "-R", ".comment", str(out_elf)], check=True)
     raw = out_elf.read_bytes()
     e_flags = _verify_arm_static_elf(raw, label, max_size=max_size)
     print(f"[PASS] Compiled static zero-glibc ARMv7 Linux {label}: {len(raw)} B (e_flags=0x{e_flags:08X}, 0 PT_DYNAMIC/PT_INTERP)")
@@ -135,6 +136,7 @@ def compile_s5netd(arm_bin: Path | None, out_elf: Path) -> bytes:
         DEVKIT_ROOT / "linux" / "s5netd.c",
         out_elf,
         "s5netd",
+        text_addr="0x00010080",
     )
 
 

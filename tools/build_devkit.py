@@ -111,7 +111,7 @@ S5_BD_TYPE_C3_STAGE2 = 1
 S5_BD_TYPE_C3_ASSET = 2
 S5_BD_FLAG_ONDEMAND = 0
 S5_BD_FLAG_AUTOSTART = 1
-S5_DK_DEVLINK_MAX_BYTES = 256 * 1024  # Single DevLink USB-C staging slot (0x071C0000..0x071FFFFF)
+S5_DK_FILE_MAX_BYTES = 1024 * 1024  # 1 MiB unified S5_DK.BIN file cap (Core payload+BSS still strictly <= 256 KiB MOD_CODE_LIMIT; DevLink streams >256 KiB in chunks)
 MAX_FUNC_STACK = 1024
 
 # ARM ELF relocation types safe to ignore (PC-relative / no-op) vs runtime-patchable (ABS32)
@@ -756,14 +756,14 @@ def main() -> None:
         ])
         s5_dk_bin = mod_hdr + mod_payload + s5bd_trailer
         _require(
-            len(s5_dk_bin) <= S5_DK_DEVLINK_MAX_BYTES,
-            f"S5_DK.BIN ({len(s5_dk_bin):,} B) exceeds {S5_DK_DEVLINK_MAX_BYTES:,} B DevLink USB-C staging buffer (0x071C0000)!",
+            len(s5_dk_bin) <= S5_DK_FILE_MAX_BYTES,
+            f"S5_DK.BIN ({len(s5_dk_bin):,} B) exceeds {S5_DK_FILE_MAX_BYTES:,} B (1 MiB) unified bundle file limit!",
         )
         out_mod.write_bytes(s5_dk_bin)
         print(
             f"[PASS] Gate 3 [S5_DK.BIN unified bundle]: core={len(mod_hdr) + len(mod_payload):,} B "
             f"+ S5BD={len(s5bd_trailer):,} B (s5netd={len(s5netd_bytes):,} B, s5_sae.ko={len(s5_sae_bytes):,} B) "
-            f"= {len(s5_dk_bin):,}/{S5_DK_DEVLINK_MAX_BYTES:,} B"
+            f"= {len(s5_dk_bin):,}/{S5_DK_FILE_MAX_BYTES:,} B"
         )
 
         # 3B: Build Independent Relocatable .S5P Plugins (zero external symbols, R_ARM_ABS32 audited)

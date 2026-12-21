@@ -5889,6 +5889,75 @@ static void test_c3_exec_bridge(void) {
     s5_net_shutdown();
 }
 
+static uint32_t s_rx_phys_done_cnt = 0u;
+static int32_t  s_rx_phys_done_rc  = 0;
+static void mock_rx_phys_ev_cb(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
+    (void)ctx; (void)cid;
+    if (ev == S5_NET_EV_RECV_PHYS_DONE && data && len >= (uint32_t)sizeof(S5NetRecvPhysDone)) {
+        S5NetRecvPhysDone d;
+        memcpy(&d, data, sizeof(d));
+        s_rx_phys_done_cnt++;
+        s_rx_phys_done_rc = d.bytes_or_err;
+    }
+}
+
+static void test_review_hardening_guards(void) {
+    /* 1. Red Line #2: MC801E.UPD MUST be blocked case-insensitively with trailing space/dot trim,
+     *    while A:\S5_DK.BIN and A:\MC801.UPD remain writable! */
+    uint32_t fd = 0u;
+    assert(s5_file_stream_open("A:\\MC801E.UPD", 0, &fd) == S5_ERR_INVAL);
+    assert(s5_file_stream_open("b:/mc801e.upd ", 0, &fd) == S5_ERR_INVAL);
+    assert(s5_file_stream_open("A:\\SUB\\mc801E.upd.", 0, &fd) == S5_ERR_INVAL);
+    assert(s5_file_stream_open("A:\\S5_DK.BIN", 0, &fd) == S5_OK);
+    s5_file_stream_close(fd);
+    assert(s5_file_stream_open("A:\\MC801.UPD", 0, &fd) == S5_OK);
+    s5_file_stream_close(fd);
+
+    /* 2. Zero-copy RECV_PHYS: require 64B alignment + single-in-flight BUSY guard + clean completion */
+    s5_net_shutdown();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_init();
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)s_mock_net_shm;
+    hdr->linux_ready = 1u;
+
+    s_rx_phys_done_cnt = 0u;
+    s_rx_phys_done_rc  = 0;
+    int32_t cid = s5_net_tcp_connect(0x0100007Fu, 2224u, mock_rx_phys_ev_cb, 0);
+    assert(cid >= 0);
+    S5NetFrameHdr fh;
+    uint8_t pay[64];
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+
+    S5NetRecvPhysDesc rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.phys_addr = 0x10000020u; /* 32B-aligned, NOT 64B-aligned -> MUST reject! */
+    rd.max_len   = 4096u;
+    rd.token     = 1u;
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_INVAL);
+
+    rd.phys_addr = 0x10000040u; /* 64B-aligned Bank-0 VA -> OK */
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_OK);
+    assert(mock_shm_pop_tx_frame(s_mock_net_shm, &fh, pay, sizeof(pay)) == 1);
+    assert(fh.type == S5_NET_MSG_RECV_PHYS && fh.handle == cid);
+
+    /* Overlapping RECV_PHYS on same conn MUST return BUSY */
+    rd.token = 2u;
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_ERR_BUSY);
+
+    /* Deliver RECV_PHYS_DONE -> clears in-flight state and invokes callback */
+    S5NetRecvPhysDone done = { 1u, 1024 };
+    mock_shm_push_rx_frame(s_mock_net_shm, S5_NET_MSG_RECV_PHYS_DONE, cid, &done, (uint16_t)sizeof(done));
+    assert(s5_net_poll() > 0);
+    assert(s_rx_phys_done_cnt == 1u && s_rx_phys_done_rc == 1024);
+
+    /* Slot is free again -> next RECV_PHYS succeeds */
+    assert(s5_net_recv_phys(cid, &rd) == S5_NET_OK);
+    assert(s5_net_tcp_close(cid) == S5_NET_OK);
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    s5_net_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -5896,6 +5965,7 @@ int main(void) {
     test_kv_service();
     test_net_and_stream_fs();
     test_c3_exec_bridge();
+    test_review_hardening_guards();
     test_cpu3_bundle_and_hotload();
     test_wifi_ui_osk_and_bench();
     test_fs_v2_ops();

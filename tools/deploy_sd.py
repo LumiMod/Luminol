@@ -44,7 +44,7 @@ S5_DK_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
-S5_DK_DEVLINK_MAX_BYTES = 256 * 1024  # Single DevLink USB-C staging slot (0x071C0000..0x071FFFFF)
+S5_DK_FILE_MAX_BYTES = 1024 * 1024  # 1 MiB unified S5_DK.BIN file cap (Core RAM still strictly <= 256 KiB)
 
 S5_PLG_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI = 3
@@ -216,9 +216,9 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
     raw = path.read_bytes()
     if len(raw) < 32:
         raise RuntimeError(f"S5_DK.BIN truncated ({len(raw)} B): {path}")
-    if len(raw) > S5_DK_DEVLINK_MAX_BYTES:
+    if len(raw) > S5_DK_FILE_MAX_BYTES:
         raise RuntimeError(
-            f"S5_DK.BIN file size {len(raw)} B exceeds 256 KiB DevLink staging cap ({S5_DK_DEVLINK_MAX_BYTES} B): {path}"
+            f"S5_DK.BIN file size {len(raw)} B exceeds 1 MiB unified bundle cap ({S5_DK_FILE_MAX_BYTES} B): {path}"
         )
     magic, abi, load_va, entry_va, payload_sz, bss_sz, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
     if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:

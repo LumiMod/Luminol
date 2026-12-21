@@ -2480,11 +2480,13 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     close_all_sockets();
     c3sh_kill_and_reset(0, 0, 0);
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-        s_conns[i].phys_done_cnt     = 0u;
-        s_conns[i].phys_q_valid      = 0u;
-        s_conns[i].close_pending     = 0u;
-        s_conns[i].rx_eof            = 0u;
-        s_conns[i].tx_stall_ms       = 0u;
+        s_conns[i].phys_done_cnt        = 0u;
+        s_conns[i].phys_q_valid         = 0u;
+        s_conns[i].rx_phys_active       = 0u;
+        s_conns[i].rx_phys_done_pending = 0u;
+        s_conns[i].close_pending        = 0u;
+        s_conns[i].rx_eof               = 0u;
+        s_conns[i].tx_stall_ms          = 0u;
     }
     s_mem_fd = mem_fd;
     bt_close_dev(0, 0);
@@ -2968,9 +2970,11 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     close_all_sockets();
     c3sh_kill_and_reset(0, 0, 0);
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-        s_conns[i].phys_done_cnt     = 0u;
-        s_conns[i].phys_q_valid      = 0u;
-        s_conns[i].close_pending     = 0u;
+        s_conns[i].phys_done_cnt        = 0u;
+        s_conns[i].phys_q_valid         = 0u;
+        s_conns[i].rx_phys_active       = 0u;
+        s_conns[i].rx_phys_done_pending = 0u;
+        s_conns[i].close_pending        = 0u;
     }
     s_mem_fd = -1;
     if (s_proc_dma_fd >= 0) { (void)sys_close(s_proc_dma_fd); s_proc_dma_fd = -1; }

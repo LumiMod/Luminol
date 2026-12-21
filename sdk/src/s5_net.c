@@ -379,7 +379,9 @@ static void net_free_sae_buf(void) {
 
 static void net_free_staged_assets(void) {
     net_free_sae_buf();
-    s5_cpu3_release_stage2_buf();
+    /* Never free stage2_buf while CPU3 s5ldr may still be reading it via /dev/mem */
+    if (!s5_cpu3_is_launch_in_flight())
+        s5_cpu3_release_stage2_buf();
 }
 
 static int net_set_enabled_locked(int enable) {
@@ -663,6 +665,8 @@ static int net_set_enabled_locked(int enable) {
             s_net.conns[i].used = 0u;
             s_net.conns[i].on_event = 0;
             s_net.conns[i].ctx = 0;
+            s_net.conns[i].rx_phys_va = 0u;
+            s_net.conns[i].rx_phys_len = 0u;
         }
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
             s_net.udps[i].used = 0u;
@@ -726,6 +730,7 @@ static int net_set_enabled_locked(int enable) {
         }
 #endif
         if (was_cpu3_launched) {
+            if (!was_linux_ready) s5_cpu3_cancel_launch();
             *(volatile uint32_t *)(volatile void *)(shm + S5_NET_BOOT_MARKER_OFF) = 0u;
             net_dmb();
         }
@@ -794,9 +799,11 @@ void s5_net_shutdown_poweroff(void) {
         s_net.listeners[i].ctx       = 0;
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-        s_net.conns[i].used     = 0u;
-        s_net.conns[i].on_event = 0;
-        s_net.conns[i].ctx      = 0;
+        s_net.conns[i].used        = 0u;
+        s_net.conns[i].on_event    = 0;
+        s_net.conns[i].ctx         = 0;
+        s_net.conns[i].rx_phys_va  = 0u;
+        s_net.conns[i].rx_phys_len = 0u;
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
         s_net.udps[i].used     = 0u;
@@ -1018,7 +1025,9 @@ int s5_net_tcp_close(int32_t conn_id) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS || !s_net.conns[conn_id].used)
         return S5_NET_ERR_NOT_FOUND;
-    s_net.conns[conn_id].used = 0u;
+    s_net.conns[conn_id].used        = 0u;
+    s_net.conns[conn_id].rx_phys_va  = 0u;
+    s_net.conns[conn_id].rx_phys_len = 0u;
     return net_tx_push(S5_NET_MSG_CLOSE_CONN, conn_id, 0, 0u);
 }
 
@@ -1151,9 +1160,11 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
 int s5_net_recv_phys(int32_t conn_id, const S5NetRecvPhysDesc *desc) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
     if (!desc || desc->max_len == 0u || desc->max_len > S5_NET_SEND_PHYS_MAX_LEN) return S5_NET_ERR_INVAL;
-    if ((desc->phys_addr & 31u) != 0u) return S5_NET_ERR_INVAL;
+    if ((desc->phys_addr & 63u) != 0u) return S5_NET_ERR_INVAL;
     if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS || !s_net.conns[conn_id].used)
         return S5_NET_ERR_NOT_FOUND;
+    if (s_net.conns[conn_id].rx_phys_va != 0u)
+        return S5_NET_ERR_BUSY;
 
     uint32_t raw_addr = desc->phys_addr;
     if (raw_addr >= 0x70000000u && raw_addr < 0x80000000u) return S5_NET_ERR_INVAL;
@@ -1163,16 +1174,21 @@ int s5_net_recv_phys(int32_t conn_id, const S5NetRecvPhysDesc *desc) {
     if (!net_phys_range_allowed(bus_pa, desc->max_len)) return S5_NET_ERR_INVAL;
 
 #ifndef S5_HOST_TEST
-    /* Pre-clean dirty RTOS cache lines before CPU3 writes into Bank-0 DRAM */
+    /* Pre-clean+invalidate RTOS cache lines (DCCIMVAC, never DCIMVAC!) before CPU3 writes Bank-0 DRAM */
     if (raw_addr < 0x40000000u)
-        s5_dcache_clean(raw_addr, desc->max_len);
+        s5_dcache_clean_inv(raw_addr, desc->max_len);
 #endif
     s_net.conns[conn_id].rx_phys_va  = raw_addr;
     s_net.conns[conn_id].rx_phys_len = desc->max_len;
     S5NetRecvPhysDesc out = *desc;
     out.phys_addr = bus_pa;
     net_dmb();
-    return net_tx_push(S5_NET_MSG_RECV_PHYS, conn_id, &out, (uint16_t)sizeof(out));
+    int rc = net_tx_push(S5_NET_MSG_RECV_PHYS, conn_id, &out, (uint16_t)sizeof(out));
+    if (rc != S5_NET_OK) {
+        s_net.conns[conn_id].rx_phys_va  = 0u;
+        s_net.conns[conn_id].rx_phys_len = 0u;
+    }
+    return rc;
 }
 
 int s5_net_c3_exec(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq) {
@@ -1955,7 +1971,9 @@ int s5_net_poll(void) {
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS && s_net.conns[cid].used) {
                 s5_net_event_cb cb = s_net.conns[cid].on_event;
                 void *ctx = s_net.conns[cid].ctx;
-                s_net.conns[cid].used = 0u;
+                s_net.conns[cid].used        = 0u;
+                s_net.conns[cid].rx_phys_va  = 0u;
+                s_net.conns[cid].rx_phys_len = 0u;
                 if (cb) cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u);
             }
         } else if (fh.type == S5_NET_MSG_UDP_ACK) {
@@ -2013,8 +2031,10 @@ int s5_net_poll(void) {
 #ifndef S5_HOST_TEST
                 uint32_t rva = s_net.conns[cid].rx_phys_va;
                 uint32_t rln = (done.bytes_or_err > 0) ? (uint32_t)done.bytes_or_err : s_net.conns[cid].rx_phys_len;
+                /* Use DCCIMVAC (never DCIMVAC!) so sibling dirty words sharing a partial 64B tail
+                 * line with an unpadded recv length are NEVER discarded! */
                 if (rva != 0u && rva < 0x40000000u && rln > 0u)
-                    s5_dcache_inval(rva, rln);
+                    s5_dcache_clean_inv(rva, rln);
 #endif
                 s_net.conns[cid].rx_phys_va  = 0u;
                 s_net.conns[cid].rx_phys_len = 0u;

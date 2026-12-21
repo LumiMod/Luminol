@@ -2,14 +2,14 @@
 #define S5_SSH_HOTRUN_H
 
 /* ============================================================================
- * LumiMod DC-S5 Zero-Reboot Hot-Run & Live Module Suite (netssh.s5p)
+ * LumiMod DC-S5 Zero-Reboot Hot-Run & Live Module Suite (Core s5_ssh_core)
  *
  *   Layer 1 (CPU3 Linux):
  *     c3_sh <cmd> / c3 <cmd>  - Run /bin/bash -c on CPU3 Linux via s5netd ICC
  *
  *   Layer 2 (CPU0 RTOS):
  *     mod_list                - Inspect live S5PluginLedger slots & arena usage
- *     mod_unload <name>       - Hot-unload plugin (refuses self-unload of netssh)
+ *     mod_unload <name>       - Hot-unload any .s5p plugin cleanly
  *     mod_reload <name>       - Hot-reload plugin from A:\MODS\ (fallback B:\)
  *     mod_push <name>         - Stream .s5p via stdin directly into RAM & hot-load
  *     hotrun [arg]            - Stream S5P3 (FLAG_HOTRUN) snippet, execute once in
@@ -43,12 +43,6 @@ typedef struct {
 } SshHotRunState;
 
 static SshHotRunState s_hr;
-
-static int hr_is_self_netssh(const char *name) {
-    /* SSH now runs inside Core (S5_DK.BIN), so every .s5p plugin can be hot-unloaded/reloaded! */
-    (void)name;
-    return 0;
-}
 
 static int hr_normalize_mod_name(const char *in, char *out, uint32_t cap) {
     if (!in || !in[0] || !out || cap < 8u) return 0;
@@ -243,11 +237,6 @@ static void cmd_handle_mod_unload(const S5CoreApi *api, SshServer *srv, const ch
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    if (hr_is_self_netssh(name)) {
-        ssh_send_chan_str(srv, "ERR refused: cannot unload active netssh.s5p over itself\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
     int rc = api->plugin_unload(name);
     uint32_t p = 0u;
     if (rc == 0) {
@@ -278,11 +267,6 @@ static void cmd_handle_mod_reload(const S5CoreApi *api, SshServer *srv, const ch
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_reload <plugin[.s5p]>\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
-    if (hr_is_self_netssh(name)) {
-        ssh_send_chan_str(srv, "ERR refused: cannot reload active netssh.s5p over itself\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -355,11 +339,6 @@ static void cmd_handle_mod_push(const S5CoreApi *api, SshServer *srv, const char
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_push <plugin[.s5p]> (stream .s5p on stdin)\n", 1);
-        cmd_finish(srv, from_shell, 1u);
-        return;
-    }
-    if (hr_is_self_netssh(name)) {
-        ssh_send_chan_str(srv, "ERR refused: cannot hot-push active netssh.s5p over itself\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }

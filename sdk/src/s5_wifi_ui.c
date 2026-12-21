@@ -15,6 +15,7 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_net_abi.h"
+#include "s5_sched_abi.h"
 #include "s5_sdk.h"
 
 #define S5_WIFI_FOURCC       0x57494649u /* "WIFI" */
@@ -76,6 +77,7 @@ typedef struct {
     uint8_t  target_sec;
     uint8_t  target_band;    /* 0=auto(prefer 5G), 2=2.4G, 5=5G */
     uint8_t  deferred_release;
+    uint8_t  kv_flush_pending;
 
     uint32_t boot_elapsed_ms;
     char     target_ssid[32];
@@ -246,13 +248,35 @@ static void wifi_kv_load(void) {
     wifi_refresh_saved_labels();
 }
 
+#ifndef S5_HOST_TEST
+static void wifi_deferred_kv_flush_job(void *ctx) {
+    (void)ctx;
+    if (s_wctx) s_wctx->kv_flush_pending = 0u;
+    (void)s5_kv_flush();
+}
+#endif
+
+static void wifi_schedule_kv_flush(void) {
+#ifdef S5_HOST_TEST
+    (void)s5_kv_flush();
+#else
+    if (!s_wctx) { (void)s5_kv_flush(); return; }
+    if (s_wctx->kv_flush_pending) return;
+    s_wctx->kv_flush_pending = 1u;
+    if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, wifi_deferred_kv_flush_job, 0) != S5_OK) {
+        s_wctx->kv_flush_pending = 0u;
+        (void)s5_kv_flush();
+    }
+#endif
+}
+
 static void wifi_kv_save_profiles(int flush_now) {
     if (!s_wctx || s_wctx->kv == S5_KV_INVALID_HANDLE) return;
     s_wctx->store.magic = S5_WIFI_PROF_MAGIC;
     (void)s5_kv_set_blob(s_wctx->kv, S5_WIFI_KV_PROFILES, &s_wctx->store,
                          (uint32_t)sizeof(s_wctx->store));
     s5_ui_mark_cfg_dirty();
-    if (flush_now) (void)s5_kv_flush();
+    if (flush_now) wifi_schedule_kv_flush();
 }
 
 int s5_wifi_ui_find_profile(const char *ssid) {
@@ -354,7 +378,7 @@ int s5_wifi_ui_set_sdio_hs(int enable) {
     if (s_wctx->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(s_wctx->kv, S5_WIFI_KV_SDIO_HS, (int32_t)s_wctx->sdio_hs);
     s5_ui_mark_cfg_dirty();
-    if (s_wctx->net_held && s_wctx->sta_want && s5_net_is_enabled()) {
+    if (s5_net_is_enabled()) {
         S5NetWifiCtrlReq req;
         w_zero(&req, (uint32_t)sizeof(req));
         req.mode  = S5_NET_WIFI_MODE_SDIO_HS;
@@ -385,7 +409,7 @@ int s5_wifi_ui_set_band_pref(int mode) {
     if (s_wctx->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(s_wctx->kv, S5_WIFI_KV_BAND, (int32_t)m);
     s5_ui_mark_cfg_dirty();
-    (void)s5_kv_flush();
+    wifi_schedule_kv_flush();
 
     /* If actively connected/connecting on a mismatched band under an Only mode, switch immediately */
     uint8_t want_ch = wifi_band_pref_to_ch();
@@ -403,7 +427,7 @@ int s5_wifi_ui_set_band_pref(int mode) {
             return 0;
         }
     }
-    s5_ui_invalidate();
+    w_invalidate_if_open();
     return 0;
 }
 
@@ -899,7 +923,7 @@ int s5_wifi_ui_set_bench_enabled(int enable) {
         bench_reset_conn();
         wifi_release_net_if_unused();
     }
-    s5_ui_invalidate();
+    w_invalidate_if_open();
     return 0;
 }
 
@@ -984,7 +1008,7 @@ static void wifi_saved_manage_dlg_cb(void *ctx, int32_t btn) {
             wifi_stop_sta();
         (void)s5_wifi_ui_delete_profile(ssid_copy);
         s5_ui_toast("CORE.net.forgotten", 1400u);
-        s5_ui_invalidate();
+        w_invalidate_if_open();
     } else if (btn == 1) {
         /* Edit password */
         w_strcpy(s_wctx->target_ssid, pr->ssid, sizeof(s_wctx->target_ssid));
@@ -1040,7 +1064,7 @@ int s5_wifi_ui_set_enabled(int enable) {
             wifi_begin_scan(1, 1);
         else
             wifi_begin_scan(0, 1);
-        s5_ui_invalidate();
+        w_invalidate_if_open();
         return S5_NET_OK;
     }
     if (s_wctx) wifi_stop_sta();
@@ -1606,6 +1630,9 @@ void s5_wifi_ui_shutdown(void) {
     bench_free_phys_if_idle();
     S5WifiUiCtx *p = s_wctx;
     s_wctx = 0;
+    /* Wipe saved plaintext Wi-Fi credentials from DRAM before returning slab to heap */
+    volatile uint8_t *zp = (volatile uint8_t *)p;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(*p); ++i) zp[i] = 0u;
 #ifdef S5_HOST_TEST
     if (s_wctx_on_heap) {
         s_wctx_on_heap = 0u;
@@ -1622,6 +1649,12 @@ void s5_wifi_ui_shutdown_poweroff(void) {
     s5_net_set_wifi_scan_cb(0, 0);
     s_l2_wifi_pg  = S5_UI_INVALID_HANDLE;
     s_l2_saved_pg = S5_UI_INVALID_HANDLE;
+    if (s_wctx) {
+        volatile uint8_t *zp = (volatile uint8_t *)s_wctx->target_psk;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_wctx->target_psk); ++i) zp[i] = 0u;
+        volatile uint8_t *zs = (volatile uint8_t *)&s_wctx->store;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_wctx->store); ++i) zs[i] = 0u;
+    }
     s_wctx = 0;
 #ifdef S5_HOST_TEST
     s_wctx_on_heap = 0u;

@@ -46,7 +46,7 @@ S5_PLG_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000
-S5_DK_DEVLINK_MAX_BYTES = 256 * 1024
+S5_DK_FILE_MAX_BYTES = 1024 * 1024
 MOD_CODE_WARN_FREE = 16384
 PLUGIN_BSS_WARN_BYTES = 64 * 1024
 FAT32_83_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}$")
@@ -177,11 +177,11 @@ def _check_artifacts() -> list[dict]:
         raw = mod_path.read_bytes()
         if len(raw) < 32:
             add("artifacts.s5_dk_bin", "FAIL", f"truncated S5_DK.BIN ({len(raw)} B)")
-        elif len(raw) > S5_DK_DEVLINK_MAX_BYTES:
+        elif len(raw) > S5_DK_FILE_MAX_BYTES:
             add(
                 "artifacts.s5_dk_bin",
                 "FAIL",
-                f"S5_DK.BIN file size {len(raw):,} B exceeds 256 KiB DevLink staging cap ({S5_DK_DEVLINK_MAX_BYTES:,} B)",
+                f"S5_DK.BIN file size {len(raw):,} B exceeds 1 MiB unified bundle cap ({S5_DK_FILE_MAX_BYTES:,} B)",
             )
         else:
             magic, abi, load_va, _entry, pay_sz, bss_sz, crc, _flags = struct.unpack_from("<8I", raw, 0)
