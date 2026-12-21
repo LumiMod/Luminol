@@ -58,6 +58,7 @@ static int32_t         s_ssh_port    = S5_SSH_DEFAULT_PORT;
 static int32_t         s_listener_id = -1;
 static uint8_t         s_net_held    = 0u;
 static uint8_t         s_srv_inited  = 0u;
+static uint8_t         s_listening   = 0u;
 static uint8_t         s_custom_pass = 0u;
 static uint8_t         s_retry_left  = 0u;
 static uint32_t        s_sync_acc_ms = 0u;
@@ -337,18 +338,21 @@ static void sshc_bind_core_api(S5CoreApi *out) {
 }
 
 static void sshc_stop_listener(void) {
+    /* Unlisten FIRST, then flip s_listening=0 and abort any active session under s_srv_lock
+     * so no in-flight ACCEPT_EV or DATA command can race subsequent teardown/rebind. */
+    int32_t lid = s_listener_id;
+    s_listener_id = -1;
+    if (lid >= 0)
+        (void)s5_net_tcp_unlisten(lid);
     SshRuntimeSlab *rt = __atomic_load_n(&s_rt, __ATOMIC_ACQUIRE);
+    s5_mutex_lock(&s_srv_lock);
+    s_listening = 0u;
     if (rt) {
-        s5_mutex_lock(&s_srv_lock);
         s5_ssh_hr_on_abort(&rt->api, &rt->srv);
         if (rt->srv.sess.active)
             ssh_abort_session(&rt->srv);
-        s5_mutex_unlock(&s_srv_lock);
     }
-    if (s_listener_id >= 0) {
-        (void)s5_net_tcp_unlisten(s_listener_id);
-        s_listener_id = -1;
-    }
+    s5_mutex_unlock(&s_srv_lock);
 }
 
 static void sshc_reset_ring_counters(void) {
@@ -383,23 +387,24 @@ static void sshc_free_runtime(void) {
 }
 
 static void sshc_teardown_active(int drop_net_ref) {
+    /* 1. Stop listener & abort any active session FIRST under s_srv_lock so no SSH command
+     *    (trace_add/read, mem_snap/diff, patch, udp_echo, bt_on) can run concurrently or after. */
+    sshc_stop_listener();
     int had_hooks = 0;
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i)
         if (s_trace_slots[i].active) had_hooks = 1;
-    /* Detach trace ring pointer atomically BEFORE removing hooks; watch/BT/cmd boxes stay
-     * live until sshc_free_runtime() confirms s_rt_users == 0u. */
+    /* 2. Detach trace ring pointer atomically BEFORE removing hooks; watch/BT/cmd boxes stay
+     *    live until sshc_free_runtime() confirms s_rt_users == 0u. */
     __atomic_store_n(&s_trace_ring_box, (SshTraceRingBox *)0, __ATOMIC_RELEASE);
     s5_dmb_sy();
     SshRuntimeSlab *rt = __atomic_load_n(&s_rt, __ATOMIC_ACQUIRE);
     if (rt) {
         s5_mutex_lock(&s_srv_lock);
-        s5_ssh_hr_on_abort(&rt->api, &rt->srv);
-        s5_mutex_unlock(&s_srv_lock);
         (void)cmd_undo_all_patches(&rt->api);
         s5_ssh_debug_cleanup(&rt->api);
+        s5_mutex_unlock(&s_srv_lock);
         s5_ssh_bt_deinit(&rt->api);
     }
-    sshc_stop_listener();
     if (had_hooks) s5_yield_ms(20u);
     sshc_free_runtime();
     if (drop_net_ref && s_net_held) {
@@ -451,17 +456,24 @@ static void sshc_on_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, uin
         (void)s5_net_tcp_close(cid);
         return;
     }
+    int accepted = 0;
     s5_mutex_lock(&s_srv_lock);
-    ssh_server_on_accept(&rt->srv, cid);
+    if (s_listening) {
+        ssh_server_on_accept(&rt->srv, cid);
+        accepted = 1;
+    }
     s5_mutex_unlock(&s_srv_lock);
     sshc_rt_release();
+    if (!accepted) {
+        (void)s5_net_tcp_close(cid);
+        return;
+    }
     sshc_invalidate_if_open();
 }
 
 static void sshc_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
     (void)ctx;
     int do_force_teardown = 0;
-    int do_reboot = 0;
     int do_inval = 0;
 
     SshRuntimeSlab *rt = sshc_rt_acquire();
@@ -494,8 +506,6 @@ static void sshc_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *da
         }
     }
     if (rt) sshc_rt_release();
-    if (__atomic_exchange_n(&s_reboot_requested, 0u, __ATOMIC_ACQ_REL) != 0u)
-        do_reboot = 1;
 
     if (do_force_teardown) {
         /* Trylock s_ctrl_lock (never block) to avoid AB-BA deadlock with s_net.ctrl_lock;
@@ -510,11 +520,20 @@ static void sshc_on_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *da
     }
     if (do_inval)
         sshc_invalidate_if_open();
-    if (do_reboot) {
-        S5_LOG("[ssh] executing safe cold reboot\n");
-        s5_yield_ms(200u);
-        sshc_cold_reboot();
+}
+
+static int32_t sshc_start_listener(void) {
+    s5_mutex_lock(&s_srv_lock);
+    s_listening = 1u;
+    s5_mutex_unlock(&s_srv_lock);
+    int32_t lid = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
+    if (lid < 0) {
+        s5_mutex_lock(&s_srv_lock);
+        s_listening = 0u;
+        s5_mutex_unlock(&s_srv_lock);
     }
+    s_listener_id = lid;
+    return lid;
 }
 
 /* ========================= ENABLE / DISABLE ============================== */
@@ -539,11 +558,10 @@ static int sshc_apply_state(void) {
     }
     s5_ssh_bt_init(&s_rt->api);
     if (s_listener_id < 0) {
-        s_listener_id = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
-        if (s_listener_id < 0) {
-            int lrc = s_listener_id;
+        int32_t lid = sshc_start_listener();
+        if (lid < 0) {
             sshc_teardown_active(1);
-            return lrc;
+            return lid;
         }
     }
     return S5_NET_OK;
@@ -595,12 +613,11 @@ int s5_ssh_core_set_port(int32_t port) {
     sshc_save_kv();
     if (s_ssh_enable && s_net_held) {
         sshc_stop_listener();
-        s_listener_id = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
-        if (s_listener_id < 0) {
-            int lrc = s_listener_id;
+        int32_t lid = sshc_start_listener();
+        if (lid < 0) {
             S5_LOG("[ssh] tcp_listen rebind failed\n");
             s5_mutex_unlock(&s_ctrl_lock);
-            return lrc;
+            return lid;
         }
     }
     s5_mutex_unlock(&s_ctrl_lock);
@@ -612,8 +629,19 @@ int32_t s5_ssh_core_get_port(void) {
 }
 
 void s5_ssh_core_on_poll_tick(uint32_t elapsed_ms) {
-    if (!s_ssh_enable && !s_net_held && !__atomic_load_n(&s_rt, __ATOMIC_ACQUIRE))
+    if (!s_ssh_enable && !s_net_held &&
+        !__atomic_load_n(&s_rt, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&s_reboot_requested, __ATOMIC_ACQUIRE))
         return;
+
+    /* Execute deferred SSH cold reboot strictly OUTSIDE s5_net_poll() (poll_busy == 0)
+     * so s5_net_release_owner() drains plugin DMA cleanly with zero self-stall! */
+    if (__atomic_exchange_n(&s_reboot_requested, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        S5_LOG("[ssh] executing safe cold reboot\n");
+        s5_yield_ms(200u);
+        sshc_cold_reboot();
+        return;
+    }
 
     /* Run deferred plugin_unload/hot_load/hot_run strictly OUTSIDE s5_net_poll() (poll_busy == 0),
      * serialized across SMP cores (uiTSK + key-poll task) with unified s_rt_users refcount guard. */
@@ -656,7 +684,7 @@ void s5_ssh_core_on_poll_tick(uint32_t elapsed_ms) {
         s_ssh_enable = 0;
         do_inval = 1;
     } else if (s_ssh_enable && s_net_held && s_listener_id < 0 && __atomic_load_n(&s_rt, __ATOMIC_ACQUIRE)) {
-        s_listener_id = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
+        (void)sshc_start_listener();
     }
     s5_mutex_unlock(&s_ctrl_lock);
     if (do_inval)
@@ -696,6 +724,7 @@ void s5_ssh_core_shutdown_poweroff(void) {
     s_ssh_patches_box     = 0;
     s_cmd_out_box         = 0;
     s_listener_id         = -1;
+    s_listening           = 0u;
     s_net_held            = 0u;
     s_ssh_enable          = 0;
     s_retry_left          = 0u;
@@ -817,6 +846,7 @@ void s5_ssh_core_register_ui(S5UiHandle l1_net) {
     s_ssh_enable          = 0; /* Default OFF -> strict zero overhead! */
     s_ssh_port            = S5_SSH_DEFAULT_PORT;
     s_listener_id         = -1;
+    s_listening           = 0u;
     s_net_held            = 0u;
     __atomic_store_n(&s_srv_inited, 0u, __ATOMIC_RELEASE);
     s_custom_pass         = 0u;

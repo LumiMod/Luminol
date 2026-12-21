@@ -220,7 +220,7 @@ static void s5_ssh_debug_cleanup_ex(const S5CoreApi *api, int poweroff) {
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
-    s_udp_echo_api = 0;
+    __atomic_store_n(&s_udp_echo_api, (const S5CoreApi *)0, __ATOMIC_RELEASE);
     if (s_snap_buf) {
         if (!poweroff && api->heap_free)
             api->heap_free(s_snap_buf);
@@ -355,6 +355,12 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
         if (cmd_streq(tok, "--clear") || cmd_streq(tok, "clear")) do_clear = 1;
         else (void)cmd_parse_u32(tok, &want);
     }
+    SshTraceRingBox *rb = __atomic_load_n(&s_trace_ring_box, __ATOMIC_ACQUIRE);
+    if (!rb) {
+        ssh_send_chan_str(srv, "(trace ring unavailable)\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
     uint32_t cur_seq = __atomic_load_n(&s_trace_seq, __ATOMIC_ACQUIRE);
     uint32_t total = (cur_seq < SSH_TRACE_RING_CAP) ? cur_seq : SSH_TRACE_RING_CAP;
     if (total == 0u) {
@@ -365,7 +371,7 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
     if (want == 0u || want > total) want = total;
     uint32_t start = cur_seq - want;
     for (uint32_t k = 0u; k < want; ++k) {
-        const SshTraceEvent *ev = &s_trace_ring[(start + k) % SSH_TRACE_RING_CAP];
+        const SshTraceEvent *ev = &rb->items[(start + k) % SSH_TRACE_RING_CAP];
         uint32_t p = 0u;
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '[');
         sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), ev->tick_ms);
@@ -923,25 +929,31 @@ static void dbg_udp_echo_cb(void *ctx, int32_t udp_id, uint32_t ev_type,
                             uint32_t peer_ipv4_be, uint16_t peer_port,
                             const uint8_t *data, uint32_t len) {
     (void)ctx;
-    if (ev_type == S5_NET_EV_UDP_RECV && s_udp_echo_api) {
+    if (!sshc_rt_try_ref()) return;
+    const S5CoreApi *uapi = __atomic_load_n(&s_udp_echo_api, __ATOMIC_ACQUIRE);
+    if (ev_type == S5_NET_EV_UDP_RECV && uapi) {
         s_udp_echo_pkts++;
         s_udp_echo_bytes += len;
+        int sent_zc = 0;
         /* Prefer Plan A Zero-Copy TX slot (Cached Low-VA write -> single dcache_clean -> 16B desc) */
-        if (len <= S5_NET_ZC_SLOT_SIZE && s_udp_echo_api->net_zc_tx_alloc) {
+        if (len <= S5_NET_ZC_SLOT_SIZE && uapi->net_zc_tx_alloc) {
             int32_t slot = -1;
-            uint8_t *dst = (uint8_t *)s_udp_echo_api->net_zc_tx_alloc(&slot);
+            uint8_t *dst = (uint8_t *)uapi->net_zc_tx_alloc(&slot);
             if (dst && slot >= 0) {
                 for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
-                if (s_udp_echo_api->net_zc_tx_send_udp(slot, udp_id, peer_ipv4_be, peer_port, len) >= 0)
-                    return;
-                s_udp_echo_api->net_zc_tx_free(slot);
+                if (uapi->net_zc_tx_send_udp(slot, udp_id, peer_ipv4_be, peer_port, len) >= 0)
+                    sent_zc = 1;
+                else
+                    uapi->net_zc_tx_free(slot);
             }
         }
-        (void)s_udp_echo_api->net_udp_sendto(udp_id, peer_ipv4_be, peer_port, data, len);
+        if (!sent_zc)
+            (void)uapi->net_udp_sendto(udp_id, peer_ipv4_be, peer_port, data, len);
     } else if (ev_type == S5_NET_EV_CLOSED && udp_id == s_udp_echo_id) {
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
+    sshc_rt_unref();
 }
 
 __attribute__((noinline))
@@ -973,7 +985,7 @@ static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char
             s_udp_echo_id = -1;
             s_udp_echo_port = 0u;
         }
-        s_udp_echo_api = 0;
+        __atomic_store_n(&s_udp_echo_api, (const S5CoreApi *)0, __ATOMIC_RELEASE);
         ssh_send_chan_str(srv, "OK udp_echo stopped\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
@@ -988,7 +1000,7 @@ static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char
         (void)api->net_udp_close(s_udp_echo_id);
         s_udp_echo_id = -1;
     }
-    s_udp_echo_api   = api;
+    __atomic_store_n(&s_udp_echo_api, api, __ATOMIC_RELEASE);
     s_udp_echo_pkts  = 0u;
     s_udp_echo_bytes = 0u;
     int32_t uid = api->net_udp_open((uint16_t)port,
