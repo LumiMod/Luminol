@@ -23,6 +23,7 @@
 #include "../plugins/lumixlab_inc/s5_lab_http.h"
 #pragma GCC diagnostic pop
 #include "../plugins/burst_inc/s5_burst_logic.h"
+#include "../plugins/hzoom_inc/s5_hzoom_logic.h"
 
 extern int s5_hook_test_thumb16_safe(uint16_t hw);
 extern int s5_hook_test_thumb32_safe(uint16_t hw1, uint16_t hw2);
@@ -4937,6 +4938,90 @@ static void test_i18n(void) {
     s5_var_osd_ready_flag_mock = 1u;
 }
 
+static void test_hzoom_logic(void) {
+    /* 1. Bank-0 & any-DRAM pointer validators (alignment + tail overflow margin) */
+    assert(hz_is_valid_dram_ptr(0x08E21ED8u) == 1);
+    assert(hz_is_valid_dram_ptr(0x88E21ED8u) == 1);
+    assert(hz_is_valid_dram_ptr(0x08E21ED9u) == 0); /* unaligned */
+    assert(hz_is_valid_dram_ptr(0x05FFFFFCu) == 0); /* below Bank-0 */
+    assert(hz_is_valid_dram_ptr(0x3FFFFFC0u) == 0); /* inside 1 MiB tail guard */
+    assert(hz_is_valid_any_dram_ptr(0xC1234567u) == 1); /* Bank-1 uncached byte ptr */
+    assert(hz_is_valid_any_dram_ptr(0x00000000u) == 0);
+
+    /* 2. Percentage -> Q10 clamping */
+    assert(hz_pct_to_q10(50)  == 1024u);
+    assert(hz_pct_to_q10(100) == 1024u);
+    assert(hz_pct_to_q10(150) == 1536u);
+    assert(hz_pct_to_q10(200) == 2048u);
+    assert(hz_pct_to_q10(300) == 3072u);
+    assert(hz_pct_to_q10(999) == 3072u);
+
+    /* 3. Hybrid & Crop Q10 interpolation + edge guards */
+    assert(hz_compute_q10(HZ_MODE_OFF,    300, 500u, 24u, 105u) == 1024u);
+    assert(hz_compute_q10(HZ_MODE_CROP,   205, 560u, 24u, 105u) == 2099u);
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 240u, 24u, 105u) == 1024u);
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 1050u, 24u, 105u) == 3072u);
+    uint32_t mid_q = hz_compute_q10(HZ_MODE_HYBRID, 300, 645u, 24u, 105u);
+    assert(mid_q >= 2047u && mid_q <= 2049u); /* midpoint -> 2.00x */
+    /* Prime lens (fmin == fmax), zero telemetry, and fmax > 2000 must fail safe to 1.00x */
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 500u, 50u, 50u) == 1024u);
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 0u,   24u, 105u) == 1024u);
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 500u, 0u,  105u) == 1024u);
+    assert(hz_compute_q10(HZ_MODE_HYBRID, 300, 500u, 24u, 2500u) == 1024u);
+
+    /* 4. 0x0653D6E0 caller-LR still vs LiveView filter */
+    assert(hz_is_still_box2_caller(0x067991D1u) == 1);
+    assert(hz_is_still_box2_caller(0x067992B3u) == 1);
+    assert(hz_is_still_box2_caller(0x065C243Fu) == 0); /* LiveView caller passes */
+
+    /* 5. Native 48x32 3:2 crop sizing + non-3:2 / small / ratio-only passthrough */
+    uint16_t nw, nh, sw, sh;
+    assert(hz_compute_crop_dims(HZ_CROP_TRUE_PIXEL, 6000u, 4000u, 1536u, &nw, &nh, &sw, &sh) == 1);
+    assert(nw == 3984u && nh == 2656u && sw == 5976u && sh == 3984u);
+    assert(hz_compute_crop_dims(HZ_CROP_TRUE_PIXEL, 6000u, 4000u, 2048u, &nw, &nh, &sw, &sh) == 1);
+    assert(nw == 2976u && nh == 1984u && sw == 5952u && sh == 3968u);
+    assert(hz_compute_crop_dims(HZ_CROP_TRUE_PIXEL, 6000u, 4000u, 3072u, &nw, &nh, &sw, &sh) == 1);
+    assert(nw == 1968u && nh == 1312u && sw == 5904u && sh == 3936u);
+    assert(hz_compute_crop_dims(HZ_CROP_RATIO_ONLY, 6000u, 4000u, 2048u, &nw, &nh, &sw, &sh) == 0);
+    assert(hz_compute_crop_dims(HZ_CROP_TRUE_PIXEL, 6000u, 3376u, 2048u, &nw, &nh, &sw, &sh) == 0); /* 16:9 */
+    assert(hz_compute_crop_dims(HZ_CROP_TRUE_PIXEL, 3000u, 2000u, 2048u, &nw, &nh, &sw, &sh) == 0); /* <4000 */
+
+    /* 6. EXIF 0xA405 35mm equivalent focal length (matching real DC-S5 hardware readback!) */
+    assert(hz_compute_exif_35mm(56u, 560u, hz_pct_to_q10(120)) == 67u);  /* 56.0 * 1.20 = 67.2 */
+    assert(hz_compute_exif_35mm(56u, 560u, hz_pct_to_q10(205)) == 115u); /* 56.0 * 2.05 = 114.8 */
+    assert(hz_compute_exif_35mm(24u, 240u, 1536u) == 36u);
+    assert(hz_compute_exif_35mm(24u, 240u, 3072u) == 72u);
+    assert(hz_compute_exif_35mm(75u, 500u, 2048u) == 150u); /* APS-C 1.5x preserved: 75 * 2.0 */
+    assert(hz_compute_exif_35mm(0u,  500u, 2048u) == 100u); /* orig_mm=0 fallback */
+    assert(hz_compute_exif_35mm(50u, 500u, 1024u) == 0u);   /* 1.00x passthrough */
+    assert(hz_compute_exif_35mm(40000u, 0u, 3072u) == 65535u); /* u16 clamp */
+
+    /* 7. Q10 string formatting & wraparound guard */
+    char fmt[16];
+    uint32_t pos = 0u;
+    hz_append_q10_x(fmt, &pos, sizeof(fmt), 1536u);
+    assert(strcmp(fmt, "1.50x") == 0);
+    pos = 0xFFFFFFFFu;
+    hz_append_q10_x(fmt, &pos, sizeof(fmt), 2048u);
+    assert(pos == 0xFFFFFFFFu && strcmp(fmt, "1.50x") == 0);
+
+    /* 8. >4K full-width video QID classifier (6K OG / 5.4K OG / 5.9K vs <=4K) */
+    assert(hz_is_over4k_video_qid(0x00EDu) == 1); /* 6K OG 23.98p */
+    assert(hz_is_over4k_video_qid(0x80EDu) == 1); /* bit15 masked */
+    assert(hz_is_over4k_video_qid(0x00F0u) == 1); /* 5.4K OG */
+    assert(hz_is_over4k_video_qid(0x00F1u) == 1); /* 5.9K 23.98p */
+    assert(hz_is_over4k_video_qid(0x00F3u) == 1); /* 5.9K 25p */
+    assert(hz_is_over4k_video_qid(0x00F4u) == 1); /* 5.9K 29.97p */
+    assert(hz_is_over4k_video_qid(0x00F8u) == 1); /* upper bound */
+    assert(hz_is_over4k_video_qid(0x0000u) == 0);
+    assert(hz_is_over4k_video_qid(0x0007u) == 0);
+    assert(hz_is_over4k_video_qid(0x008Bu) == 0); /* 3K OG 60p */
+    assert(hz_is_over4k_video_qid(0x009Du) == 0); /* 3K OG 48p */
+    assert(hz_is_over4k_video_qid(0x00A3u) == 0); /* 4K 400M ALL-I */
+    assert(hz_is_over4k_video_qid(0x00BCu) == 0); /* FHD 200M ALL-I */
+    assert(hz_is_over4k_video_qid(0x00F9u) == 0); /* outside >4K range */
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -4946,6 +5031,7 @@ int main(void) {
     test_fs_v2_ops();
     test_gl_lookup();
     test_burst_logic();
+    test_hzoom_logic();
     test_devlink_and_ownership();
     test_heap_service();
     test_highres_jpeg_layouts();
