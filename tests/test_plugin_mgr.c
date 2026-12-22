@@ -244,6 +244,7 @@ uint32_t s5_fw_free_dram_pool(uint32_t va) { (void)va; return 0u; }
 void     s5_fw_sha256_init(void *c) { (void)c; }
 void     s5_fw_sha256_update(void *c, const void *d, uint32_t l) { (void)c;(void)d;(void)l; }
 void     s5_fw_sha256_final(void *c, uint8_t *o) { (void)c; memset(o, 0, 32u); }
+void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { (void)d;(void)l; memset(o, 0, 32u); }
 void     s5_fw_hw_reboot(void) {}
 void     s5_fw_wfi(void) {}
 void     s5_fw_icache_inv(void) {}
@@ -373,6 +374,39 @@ static void assert_catalog_order(const char *const *expected_names,
     }
 }
 
+static int32_t mock_hotrun_fn(S5HotRunCtx *ctx, uint32_t load_base) {
+    assert(ctx && ctx->abi_major == S5_PLUGIN_ABI_MAJOR);
+    assert(load_base >= S5_PLUGIN_ARENA_ADDR);
+    ctx->out_str(ctx, "arg=");
+    ctx->out_str(ctx, ctx->arg);
+    ctx->out_str(ctx, " n=");
+    ctx->out_u32(ctx, 12345u);
+    ctx->out_str(ctx, " h=");
+    ctx->out_hex(ctx, 0xCAFEBABEu);
+    return 42;
+}
+
+static uint32_t build_s5p_buf(uint8_t *buf, uint32_t flags, uint32_t reloc_off, int with_reloc) {
+    memset(buf, 0, sizeof(S5PluginHeader) + 32u + 4u);
+    uint8_t *payload = buf + sizeof(S5PluginHeader);
+    for (uint32_t i = 0u; i < 32u; ++i) payload[i] = (uint8_t)(0xB0u + i);
+    uint32_t reloc_cnt = with_reloc ? 1u : 0u;
+    if (with_reloc) memcpy(payload + 32u, &reloc_off, 4u);
+    uint32_t body_len = 32u + reloc_cnt * 4u;
+    S5PluginHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic        = S5_PLUGIN_HDR_MAGIC;
+    hdr.abi_major    = S5_PLUGIN_ABI_MAJOR;
+    hdr.entry_off    = 1u;
+    hdr.payload_size = 32u;
+    hdr.bss_size     = 64u;
+    hdr.reloc_count  = reloc_cnt;
+    hdr.crc32        = ~s5_crc32_update(0xFFFFFFFFu, payload, body_len);
+    hdr.flags        = flags;
+    memcpy(buf, &hdr, sizeof(hdr));
+    return (uint32_t)sizeof(S5PluginHeader) + body_len;
+}
+
 int main(void) {
     vsd_reset();
 
@@ -435,10 +469,11 @@ int main(void) {
     s5_ui_open(S5_UI_PAGE_ROOT);
     S5UiRailView rv;
     s5_ui_get_rail_view(&rv);
-    assert(rv.l1_count == 3u);
+    assert(rv.l1_count == 4u);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[0]), "TabZ") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[1]), "TabA") == 0);
     assert(strcmp(s5_ui_get_page_title(rv.l1_ids[2]), "全局设置") == 0);
+    assert(strcmp(s5_ui_get_page_title(rv.l1_ids[3]), "网络") == 0);
 
     /* Navigate to L1 -> 全局设置 -> L2 插件管理 -> LIST */
     assert(s5_ui_handle_key(S5_UI_KEY_LEFT) == 1);
@@ -709,6 +744,41 @@ int main(void) {
     assert(s5_ui_get_current_page() != S5_UI_PAGE_ROOT); /* Re-anchored cleanly to 全局设置! */
     s5_ui_close(0);
 
+    /* ---- Test 12: One-Shot RAM s5_plugin_hot_run() & FLAG_HOTRUN Mutual Exclusion ---- */
+    {
+        uint8_t hr_buf[sizeof(S5PluginHeader) + 36u];
+        uint8_t norm_buf[sizeof(S5PluginHeader) + 36u];
+        uint32_t hr_len   = build_s5p_buf(hr_buf, S5_PLG_HDR_FLAG_HOTRUN, 4u, 1);
+        uint32_t norm_len = build_s5p_buf(norm_buf, 0u, 0u, 0);
+        uint32_t arena_before = s5_plugin_arena_free_bytes();
+        uint8_t  listed_before = g_plugin_ledger.listed_count;
+        char     out_buf[128];
+        int32_t  out_rc = 0;
+
+        /* Mutual exclusion: hot_load rejects FLAG_HOTRUN, hot_run rejects normal & unknown flags */
+        assert(s5_plugin_hot_load("hr_bad.s5p", hr_buf, hr_len, 0, 0, 0) == (int)S5_PLG_ERR_HDR);
+        assert(s5_plugin_hot_run(norm_buf, norm_len, "", out_buf, sizeof(out_buf), &out_rc) == (int)S5_PLG_ERR_HDR);
+        uint32_t bad_flag_len = build_s5p_buf(norm_buf, 3u, 0u, 0);
+        assert(s5_plugin_hot_run(norm_buf, bad_flag_len, "", out_buf, sizeof(out_buf), &out_rc) == (int)S5_PLG_ERR_HDR);
+
+        /* Bad CRC32 & OOB reloc rejected */
+        hr_buf[sizeof(S5PluginHeader)] ^= 0xFFu;
+        assert(s5_plugin_hot_run(hr_buf, hr_len, "", out_buf, sizeof(out_buf), &out_rc) == (int)S5_PLG_ERR_CRC);
+        hr_buf[sizeof(S5PluginHeader)] ^= 0xFFu;
+        uint32_t bad_rel_len = build_s5p_buf(norm_buf, S5_PLG_HDR_FLAG_HOTRUN, 32u, 1);
+        assert(s5_plugin_hot_run(norm_buf, bad_rel_len, "", out_buf, sizeof(out_buf), &out_rc) == (int)S5_PLG_ERR_RELOC);
+
+        /* Valid one-shot execution: captures output + return code, 0 ledger mutation, 0 arena leak */
+        s5_plugin_host_set_hotrun_resolver(mock_hotrun_fn);
+        assert(s5_plugin_hot_run(hr_buf, hr_len, "probe42", out_buf, sizeof(out_buf), &out_rc) == (int)S5_PLG_OK);
+        assert(out_rc == 42);
+        assert(strcmp(out_buf, "arg=probe42 n=12345 h=0xCAFEBABE") == 0);
+        assert(s5_plugin_arena_free_bytes() == arena_before);
+        assert(g_plugin_ledger.listed_count == listed_before);
+        assert(s5_plugin_get_ledger() == &g_plugin_ledger);
+        s5_plugin_host_set_hotrun_resolver(0);
+    }
+
     /* Clean shutdown */
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_hook_remove_all();
@@ -716,6 +786,6 @@ int main(void) {
     s5_kv_shutdown();
     s5_heap_shutdown();
 
-    printf("[PASS] Tier 1 Plugin Manager E2E: LIST.TXT + Canonical Sort + KV Retention + Auto-Scan + Toggle/Reorder + No-SD Retry/Flush + 24/32 Caps + Drive-B Fallback + Hidden-Root Reanchor\n");
+    printf("[PASS] Tier 1 Plugin Manager E2E: LIST.TXT + Canonical Sort + KV Retention + Auto-Scan + Toggle/Reorder + No-SD Retry/Flush + 24/32 Caps + Drive-B Fallback + Hidden-Root Reanchor + HotRun\n");
     return 0;
 }

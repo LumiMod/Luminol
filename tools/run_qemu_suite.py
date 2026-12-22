@@ -170,7 +170,6 @@ def _save_failure_bundle(
             "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
-            "netssh.s5p": _sha256_if_exists(mods_dir / "netssh.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
         },
     }
