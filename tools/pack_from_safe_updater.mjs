@@ -28,8 +28,10 @@ const ENTRY_SIZE = 0x5C;
 const DATA_BASE = 0x200;
 const PROG_BASE_LOW = 0x06280000;
 const GATE_VA = 0x070F8000;
-const GATE_SIZE = 5224;
-const EXPECTED_GATE_SHA256 = '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668';
+const KNOWN_GATES = [
+  { id: 'v2.2', size: 5384, sha256: '360cba9def93f1cdf01578fd28b6705411480c98121deb14b9d5993fe375efc8' },
+  { id: 'v2.1', size: 5224, sha256: '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668' },
+];
 const AES5_KEY = Buffer.from('194364775255595d04e48de2b15e5c2c', 'hex');
 
 // 5-Round AES-128-CBC T-table engine (matches lumix-s5-safe-updater byte-for-byte)
@@ -199,11 +201,15 @@ function cmdPack(baseBin, progPath, pb3Path, osdPath, rootfs1Path, outBin, versi
     const rec3 = parseEntry(raw, 3);
     progForCheck = aes5Decrypt(raw.subarray(rec3.off, rec3.off + rec3.size), rec3.iv);
   }
-  const gateSlice = progForCheck.subarray(GATE_VA - PROG_BASE_LOW, GATE_VA - PROG_BASE_LOW + GATE_SIZE);
-  const gateSha = sha256(gateSlice);
-  if (gateSha !== EXPECTED_GATE_SHA256) {
-    throw new Error(`ABORT: In-Camera Safe-To-Flash gate @ 0x070F8000 was mutated! got=${gateSha}`);
+  const gateOff = GATE_VA - PROG_BASE_LOW;
+  const matchedGate = KNOWN_GATES.find(
+    (g) => sha256(progForCheck.subarray(gateOff, gateOff + g.size)) === g.sha256,
+  );
+  if (!matchedGate) {
+    const gotSha = sha256(progForCheck.subarray(gateOff, gateOff + KNOWN_GATES[0].size));
+    throw new Error(`ABORT: In-Camera Safe-To-Flash gate @ 0x070F8000 was mutated! got=${gotSha}`);
   }
+  const gateSha = matchedGate.sha256;
 
   // 2. Bump 4 BCD version fields cleanly
   for (const off of [0x01C, 0x01E, 0x2BC, 0x2BE]) raw.writeUInt16LE(versionBcd, off);

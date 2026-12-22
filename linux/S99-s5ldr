@@ -1,13 +1,21 @@
 #!/bin/sh
-# Luminol DC-S5 Network Bridge (zero CPU/RAM/socket overhead until explicitly enabled by RTOS)
+# Luminol DC-S5 Pure Stage-1 CPU3 Loader (0% CPU until RTOS rings /dev/icc2)
 # Strictly uses rootfs1-resident /bin/sh + /bin/kill + PID file (never /mnt/rfs2 pgrep/pkill!)
-PIDFILE=/var/run/s5netd.pid
-BIN=/usr/pvc/bin/s5netd
+PIDFILE=/var/run/s5ldr.pid
+BIN=/usr/pvc/bin/s5ldr
 
 is_running() {
   [ -f "$PIDFILE" ] || return 1
   pid=$(cat "$PIDFILE" 2>/dev/null)
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  comm=$(cat "/proc/$pid/comm" 2>/dev/null)
+  case "$comm" in
+    s5ldr) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 case "$1" in
@@ -22,8 +30,8 @@ case "$1" in
       pid=$(cat "$PIDFILE" 2>/dev/null)
       kill -TERM "$pid" 2>/dev/null || true
       i=0
-      while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do
-        # rootfs1.bin has neither usleep nor sleep in PATH; prefer stock myMsleep, fallback to s5netd --msleep
+      while [ "$i" -lt 150 ] && is_running; do
+        # rootfs1.bin has neither usleep nor sleep in PATH; prefer stock myMsleep, fallback to s5ldr --msleep
         if [ -x /usr/pvc/bin/myMsleep ]; then
           /usr/pvc/bin/myMsleep 50 2>/dev/null || "$BIN" --msleep 50 2>/dev/null || true
         elif [ -x "$BIN" ]; then
@@ -31,7 +39,7 @@ case "$1" in
         fi
         i=$((i + 1))
       done
-      kill -KILL "$pid" 2>/dev/null || true
+      is_running && kill -KILL "$pid" 2>/dev/null || true
     fi
     rm -f "$PIDFILE"
     ;;

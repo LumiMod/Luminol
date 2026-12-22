@@ -182,3 +182,58 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 5. **自动验证门禁**：
    - **Tier 1 主机单测**：`tests/host_mock_test.c`（随 `build_devkit.py` 强制执行），覆盖 Hook 归属隔离、流式多分块 `FILE_WRITE`/`FILE_READ`、MMIO/UPD 防火墙与 `SCREEN_GRAB` 全步幅校验。
    - **Tier 2 Cortex-A7 QEMU 端到端**：`python3 tools/run_qemu_suite.py --tier l2`（包含 [`tools/test_devlink_qemu.py`](../../tools/test_devlink_qemu.py)），在真实编译的 ARMv7 Thumb-2 `S5_DK.BIN` 上验证 `09_postboot5` 自愈 Hook、3 分块热加载/热重载/热卸载 `v_patch.s5p`、心跳线程安全 `KEY_INJECT`、`> 256 KiB` 流式 SD 读写、`1024×640×4` `SCREEN_GRAB` 及 `core_shutdown()` 100% 原厂还原。
+
+---
+
+## 6. Wi-Fi 零重启热运行与实时模块调试（`tools/s5_ssh_dev.py`）
+
+当相机已接入局域网或开启热点并在 Luminol 控制中心 **「网络 → 无线调试」** 中开启 **「调试服务(明文)」**（默认关闭，端口 `2222`，协议详见 [`docs/reference/net-and-bt.md`](../reference/net-and-bt.md)）时，无需 USB 线、无需单独插件也无需反复冷重启相机，可直接通过 [`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py) 完成三类零重启调试（支持环境变量 `S5_SSH_HOST` / `S5_SSH_PASS`）：
+
+### 6.1 Layer 1 — CPU3 Linux 即时 Shell（`c3` / `c3_sh`）
+
+通过 `s5_net` 跨核 ICC 通道在 CPU3 Linux 侧即时执行 `/bin/bash -c`（复用已认证的 `:2222` 会话，不新增端口，15 秒超时自动 `SIGKILL` 返回退出码 `124`）：
+
+```bash
+# 查看 CPU3 内核、中断、Wi-Fi 驱动状态与实时统计（0 重启）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 c3 "cat /proc/version; cat /proc/uptime"
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 c3 "iwpriv wlan0 get_sta_statistics; dmesg | tail -n 20"
+```
+
+### 6.2 Layer 2A — RTOS 插件零重启热推/热重载/热卸载（`mod`）
+
+复用 Core `S5SysSvc` v3 的 `plugin_hot_load()` / `plugin_unload()` / `plugin_get_ledger()`，直接把 `.s5p` 流式推入 RTOS 内存原地热重载（**0 次 SD 卡写入、0 次重启**；因调试服务已内置于 Core，可热重载任意 `.s5p` 插件）：
+
+```bash
+# 查看全部已加载插件槽位、基址与 RWX 竞技场占用
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod list
+
+# 单文件极速编译 (~0.3s) 并直接热推到相机 RAM 生效（不写 SD、不重启）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod push lut17 --build
+
+# 从 SD 卡 A:\MODS\ 热重载或安全热卸载插件
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod reload lut17
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod unload lut17
+```
+
+### 6.3 Layer 2B — RTOS 一次性 C 代码段内存热跑（`hotrun`）
+
+无需写完整插件脚手架，本地 `arm-none-eabi-gcc` 在 ~0.2 秒内将一段 C 代码编译并执行完整 **Gate 3 静态门禁审计**（`max_stack <= 1024 B`、Zero-ARM-BLX、SoftFP、合法 `R_ARM_ABS32` 重定位、CRC32 + `S5_PLG_HDR_FLAG_HOTRUN` 标志），随后通过 Wi-Fi 在相机 RTOS 插件 RWX 竞技场内一次性执行，回传输出文本与退出码，**执行结束立即清零、同步四核 I-Cache 并释放竞技场（0 SD 写入、0 台账残留、0 重启）**：
+
+```bash
+# 方式 1：内联 C 代码段（自动注入 ctx, api, hr_str/hr_u32/hr_hex）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 hotrun -c '
+    hr_str(ctx, "tick="); hr_u32(ctx, api->tick_ms());
+    hr_str(ctx, " arg="); hr_str(ctx, ctx->arg);
+    hr_str(ctx, "\n"); return 0;
+' --arg "probe1"
+
+# 方式 2：独立 C 文件（导出 int32_t s5_hotrun_main(S5HotRunCtx *ctx)）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 hotrun my_probe.c --arg "test"
+
+# 仅本地编译与 Gate 3 审计（不连接相机）
+python3 tools/s5_ssh_dev.py hotrun --compile-only -c 'hr_str(ctx, "ok\n"); return 0;'
+```
+
+> **安全边界**：
+> - `S5_PLG_HDR_FLAG_HOTRUN` 与常规 `.s5p` 严格互斥：`s5_plugin_hot_load()` / 开机 `LIST.TXT` 拒绝加载带 `FLAG_HOTRUN` 的二进制，`s5_plugin_hot_run()` 亦拒绝执行常规持久化插件。
+> - `hotrun` 与 `c3_sh` 均完全受限于已认证的 `netssh` 会话（默认关闭，跨会话失败熔断）；切勿在 `hotrun` 中触碰 `s5_redlines.h` 保护区或 `20_osdover`。

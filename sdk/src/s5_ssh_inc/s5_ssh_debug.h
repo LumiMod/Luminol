@@ -73,25 +73,36 @@ typedef struct {
     uint32_t new_val;
 } SshWatchEvent;
 
-static SshTraceSlot  s_trace_slots[SSH_TRACE_MAX_SLOTS];
-static SshTraceEvent s_trace_ring[SSH_TRACE_RING_CAP];
-static uint32_t      s_trace_seq     = 0u;
-static uint32_t      s_trace_next_id = 1u;
+typedef struct {
+    SshTraceEvent items[SSH_TRACE_RING_CAP];
+} SshTraceRingBox;
 
-static uint8_t      *s_snap_buf  = 0; /* Lazily allocated via api->heap_alloc(16 KiB, 64) */
-static uint32_t      s_snap_addr = 0u;
-static uint32_t      s_snap_len  = 0u;
+typedef struct {
+    SshWatchEvent items[SSH_WATCH_RING_CAP];
+} SshWatchRingBox;
 
-static SshWatchSlot  s_watch_slots[SSH_WATCH_MAX_SLOTS];
-static SshWatchEvent s_watch_ring[SSH_WATCH_RING_CAP];
-static uint32_t      s_watch_seq     = 0u;
-static uint32_t      s_watch_next_id = 1u;
+static SshTraceSlot     s_trace_slots[SSH_TRACE_MAX_SLOTS];
+static SshTraceRingBox *s_trace_ring_box = 0;
+static uint32_t         s_trace_seq      = 0u;
+static uint32_t         s_trace_next_id  = 1u;
+#define s_trace_ring    (s_trace_ring_box->items)
+
+static uint8_t         *s_snap_buf  = 0; /* Lazily allocated via api->heap_alloc(16 KiB, 64) */
+static uint32_t         s_snap_addr = 0u;
+static uint32_t         s_snap_len  = 0u;
+
+static SshWatchSlot     s_watch_slots[SSH_WATCH_MAX_SLOTS];
+static SshWatchRingBox *s_watch_ring_box = 0;
+static uint32_t         s_watch_seq      = 0u;
+static uint32_t         s_watch_next_id  = 1u;
+#define s_watch_ring    (s_watch_ring_box->items)
 
 static int32_t       s_udp_echo_id    = -1;
 static uint16_t      s_udp_echo_port  = 0u;
 static uint32_t      s_udp_echo_pkts  = 0u;
 static uint32_t      s_udp_echo_bytes = 0u;
 static const S5CoreApi *s_udp_echo_api = 0;
+static volatile uint32_t s_trace_ring_users = 0u;
 
 /* ========================= DYNAMIC HOOK TRAMPOLINES ====================== */
 
@@ -103,18 +114,27 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
     uint32_t ret = next ? next(r0, r1, r2, r3) : 0u;
 
     __sync_fetch_and_add(&sl->hits, 1u);
-    uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
-    SshTraceEvent *ev = &s_trace_ring[seq % SSH_TRACE_RING_CAP];
-    ev->seq     = seq + 1u;
-    ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-    ev->slot_id = sl->id;
-    ev->addr    = sl->addr;
-    ev->r0      = r0;
-    ev->r1      = r1;
-    ev->r2      = r2;
-    ev->r3      = r3;
-    ev->lr      = lr;
-    ev->ret     = ret;
+    __atomic_add_fetch(&s_trace_ring_users, 1u, __ATOMIC_ACQ_REL);
+    SshTraceRingBox *rb = __atomic_load_n(&s_trace_ring_box, __ATOMIC_ACQUIRE);
+    if (rb) {
+        uint32_t seq = __sync_fetch_and_add(&s_trace_seq, 1u);
+        SshTraceEvent *ev = &rb->items[seq % SSH_TRACE_RING_CAP];
+        ev->seq     = seq + 1u;
+#ifdef S5_HOST_TEST
+        ev->tick_ms = s5_sys_tick_ms();
+#else
+        ev->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
+        ev->slot_id = sl->id;
+        ev->addr    = sl->addr;
+        ev->r0      = r0;
+        ev->r1      = r1;
+        ev->r2      = r2;
+        ev->r3      = r3;
+        ev->lr      = lr;
+        ev->ret     = ret;
+    }
+    __atomic_sub_fetch(&s_trace_ring_users, 1u, __ATOMIC_RELEASE);
     return ret;
 }
 
@@ -157,15 +177,21 @@ static uint32_t ssh_watch_sample(uint32_t addr, uint8_t width) {
 }
 
 static void s5_ssh_watch_tick(void) {
+    SshWatchRingBox *wb = s_watch_ring_box;
+    if (!wb) return;
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i) {
         SshWatchSlot *w = &s_watch_slots[i];
         if (!w->active) continue;
         uint32_t cur = ssh_watch_sample(w->addr, w->width);
         if (cur != w->last_val) {
             uint32_t seq = s_watch_seq++;
-            SshWatchEvent *ev = &s_watch_ring[seq % SSH_WATCH_RING_CAP];
+            SshWatchEvent *ev = &wb->items[seq % SSH_WATCH_RING_CAP];
             ev->seq      = seq + 1u;
+#ifdef S5_HOST_TEST
+            ev->tick_ms  = s5_sys_tick_ms();
+#else
             ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
             ev->watch_id = w->id;
             ev->addr     = w->addr;
             ev->old_val  = w->last_val;
@@ -177,7 +203,7 @@ static void s5_ssh_watch_tick(void) {
 }
 
 /* Called when user turns OFF network layer -> ensures zero residual hooks/watches! */
-static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
+static void s5_ssh_debug_cleanup_ex(const S5CoreApi *api, int poweroff) {
     if (!api) return;
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
         if (s_trace_slots[i].active) {
@@ -189,16 +215,23 @@ static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
     for (uint32_t i = 0u; i < SSH_WATCH_MAX_SLOTS; ++i)
         s_watch_slots[i].active = 0u;
     if (s_udp_echo_id >= 0) {
-        (void)api->net_udp_close(s_udp_echo_id);
+        if (!poweroff)
+            (void)api->net_udp_close(s_udp_echo_id);
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
+    __atomic_store_n(&s_udp_echo_api, (const S5CoreApi *)0, __ATOMIC_RELEASE);
     if (s_snap_buf) {
-        if (api->heap_free) api->heap_free(s_snap_buf);
+        if (!poweroff && api->heap_free)
+            api->heap_free(s_snap_buf);
         s_snap_buf = 0;
         s_snap_addr = 0u;
         s_snap_len = 0u;
     }
+}
+
+static void s5_ssh_debug_cleanup(const S5CoreApi *api) {
+    s5_ssh_debug_cleanup_ex(api, 0);
 }
 
 /* ========================= TRACE COMMAND HANDLERS ======================== */
@@ -270,7 +303,7 @@ static void dbg_handle_trace_add(const S5CoreApi *api, SshServer *srv, const cha
         sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR hook install failed rc=");
         if (rc < 0) { sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '-'); sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)(-rc)); }
         else sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)rc);
-        if (rc == S5_HOOK_ERR_PROTECTED) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (49-redline protected)");
+        if (rc == S5_HOOK_ERR_PROTECTED) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (68-redline protected)");
         else if (rc == S5_HOOK_ERR_NOT_BL) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (target is not Thumb-2 BL)");
         else if (rc == S5_HOOK_ERR_UNSAFE_PROLOGUE) sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " (PC-relative prologue unsafe)");
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
@@ -322,16 +355,23 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
         if (cmd_streq(tok, "--clear") || cmd_streq(tok, "clear")) do_clear = 1;
         else (void)cmd_parse_u32(tok, &want);
     }
-    uint32_t total = (s_trace_seq < SSH_TRACE_RING_CAP) ? s_trace_seq : SSH_TRACE_RING_CAP;
+    SshTraceRingBox *rb = __atomic_load_n(&s_trace_ring_box, __ATOMIC_ACQUIRE);
+    if (!rb) {
+        ssh_send_chan_str(srv, "(trace ring unavailable)\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
+    uint32_t cur_seq = __atomic_load_n(&s_trace_seq, __ATOMIC_ACQUIRE);
+    uint32_t total = (cur_seq < SSH_TRACE_RING_CAP) ? cur_seq : SSH_TRACE_RING_CAP;
     if (total == 0u) {
         ssh_send_chan_str(srv, "(no trace events captured yet)\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
     }
     if (want == 0u || want > total) want = total;
-    uint32_t start = s_trace_seq - want;
+    uint32_t start = cur_seq - want;
     for (uint32_t k = 0u; k < want; ++k) {
-        const SshTraceEvent *ev = &s_trace_ring[(start + k) % SSH_TRACE_RING_CAP];
+        const SshTraceEvent *ev = &rb->items[(start + k) % SSH_TRACE_RING_CAP];
         uint32_t p = 0u;
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '[');
         sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), ev->tick_ms);
@@ -354,7 +394,7 @@ static void dbg_handle_trace_read(SshServer *srv, const char *arg, int from_shel
         sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
         ssh_send_chan_str(srv, s_cmd_out, 0);
     }
-    if (do_clear) s_trace_seq = 0u;
+    if (do_clear) __atomic_store_n(&s_trace_seq, 0u, __ATOMIC_RELEASE);
     cmd_finish(srv, from_shell, 0u);
 }
 
@@ -745,16 +785,12 @@ static int dbg_call_is_blocked(uint32_t addr) {
     static const struct { uint32_t lo; uint32_t hi; } BLOCKED_RANGES[] = {
         { 0x06878F74u, 0x06879000u }, /* hw_reboot (use `reboot`) */
         { 0x066806D8u, 0x06680780u }, /* hw_reset_ctrl */
-        { 0x0644F9BEu, 0x0644FC80u }, /* power_off_dram_sleep & hard_power_off */
-        { 0x06448B72u, 0x06449520u }, /* usbcharge UART2 burn engine */
-        { 0x06474FB0u, 0x06475660u }, /* async EEPROM flush state machine */
-        { 0x0657A54Eu, 0x0657A660u }, /* mechanical shutter MSHUT driver */
-        { 0x066C0030u, 0x066C1700u }, /* shutdown FSM & EEPROM flush callers */
-        { 0x0686740Eu, 0x06867EC0u }, /* usbcharge phase-D & nand_updater_engine */
-        { 0x068096DAu, 0x06809B30u }, /* nand_erase_all / block IO wrapper */
+        { 0x0644F9BEu, 0x0644FB00u }, /* power_off_dram_sleep */
+        { 0x0686749Eu, 0x06867B00u }, /* nand_updater_engine */
+        { 0x068096DAu, 0x068097A0u }, /* nand_erase_all */
         { 0x065C6CD2u, 0x065C6D00u }, /* vfs_unlink */
         { 0x06839C02u, 0x06839DA0u }, /* poff_save / NAND EEPROM flush */
-        { 0x06832104u, 0x06832650u }, /* eep_flush / calibration NVRAM manager */
+        { 0x068323E6u, 0x06832500u }, /* eep_flush async NAND commit */
     };
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(BLOCKED_RANGES) / sizeof(BLOCKED_RANGES[0])); ++i)
         if (addr >= BLOCKED_RANGES[i].lo && addr < BLOCKED_RANGES[i].hi) return 1;
@@ -790,10 +826,17 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
         return;
     }
 
-    uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#ifdef S5_HOST_TEST
+    uint32_t ret = 0u;
+    uint32_t dt  = 0u;
+    (void)a;
+#else
+    uint32_t t0 = s5_sys_tick_ms();
     ssh_thumb4_fn fn = (ssh_thumb4_fn)(uintptr_t)(aligned | 1u);
     uint32_t ret = fn(a[0], a[1], a[2], a[3]);
-    uint32_t dt  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u - t0;
+    uint32_t t1 = s5_sys_tick_ms();
+    uint32_t dt  = t1 - t0;
+#endif
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK call 0x");
@@ -813,7 +856,12 @@ __attribute__((noinline))
 static void dbg_handle_bootguard(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     char tok[16];
     const char *ap = arg;
+#ifdef S5_HOST_TEST
+    static S5BootGuard s_host_bg = { S5_BOOT_GUARD_MAGIC, 0u, 0u, 0u };
+    volatile S5BootGuard *bg = &s_host_bg;
+#else
     volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
+#endif
     if (cmd_next_tok(&ap, tok, sizeof(tok)) && cmd_streq(tok, "reset")) {
         bg->magic            = S5_BOOT_GUARD_MAGIC;
         bg->consecutive_fail = 0u;
@@ -881,25 +929,31 @@ static void dbg_udp_echo_cb(void *ctx, int32_t udp_id, uint32_t ev_type,
                             uint32_t peer_ipv4_be, uint16_t peer_port,
                             const uint8_t *data, uint32_t len) {
     (void)ctx;
-    if (ev_type == S5_NET_EV_UDP_RECV && s_udp_echo_api) {
+    if (!sshc_rt_try_ref()) return;
+    const S5CoreApi *uapi = __atomic_load_n(&s_udp_echo_api, __ATOMIC_ACQUIRE);
+    if (ev_type == S5_NET_EV_UDP_RECV && uapi) {
         s_udp_echo_pkts++;
         s_udp_echo_bytes += len;
+        int sent_zc = 0;
         /* Prefer Plan A Zero-Copy TX slot (Cached Low-VA write -> single dcache_clean -> 16B desc) */
-        if (len <= S5_NET_ZC_SLOT_SIZE && s_udp_echo_api->net_zc_tx_alloc) {
+        if (len <= S5_NET_ZC_SLOT_SIZE && uapi->net_zc_tx_alloc) {
             int32_t slot = -1;
-            uint8_t *dst = (uint8_t *)s_udp_echo_api->net_zc_tx_alloc(&slot);
+            uint8_t *dst = (uint8_t *)uapi->net_zc_tx_alloc(&slot);
             if (dst && slot >= 0) {
                 for (uint32_t i = 0u; i < len; ++i) dst[i] = data[i];
-                if (s_udp_echo_api->net_zc_tx_send_udp(slot, udp_id, peer_ipv4_be, peer_port, len) >= 0)
-                    return;
-                s_udp_echo_api->net_zc_tx_free(slot);
+                if (uapi->net_zc_tx_send_udp(slot, udp_id, peer_ipv4_be, peer_port, len) >= 0)
+                    sent_zc = 1;
+                else
+                    uapi->net_zc_tx_free(slot);
             }
         }
-        (void)s_udp_echo_api->net_udp_sendto(udp_id, peer_ipv4_be, peer_port, data, len);
+        if (!sent_zc)
+            (void)uapi->net_udp_sendto(udp_id, peer_ipv4_be, peer_port, data, len);
     } else if (ev_type == S5_NET_EV_CLOSED && udp_id == s_udp_echo_id) {
         s_udp_echo_id = -1;
         s_udp_echo_port = 0u;
     }
+    sshc_rt_unref();
 }
 
 __attribute__((noinline))
@@ -931,6 +985,7 @@ static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char
             s_udp_echo_id = -1;
             s_udp_echo_port = 0u;
         }
+        __atomic_store_n(&s_udp_echo_api, (const S5CoreApi *)0, __ATOMIC_RELEASE);
         ssh_send_chan_str(srv, "OK udp_echo stopped\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
@@ -945,7 +1000,7 @@ static void dbg_handle_udp_echo(const S5CoreApi *api, SshServer *srv, const char
         (void)api->net_udp_close(s_udp_echo_id);
         s_udp_echo_id = -1;
     }
-    s_udp_echo_api   = api;
+    __atomic_store_n(&s_udp_echo_api, api, __ATOMIC_RELEASE);
     s_udp_echo_pkts  = 0u;
     s_udp_echo_bytes = 0u;
     int32_t uid = api->net_udp_open((uint16_t)port,
