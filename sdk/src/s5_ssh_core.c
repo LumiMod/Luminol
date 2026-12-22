@@ -156,9 +156,7 @@ static int be_file_open(void *ctx, const char *path, uint32_t wr, uint32_t *out_
 
 static int be_file_read(void *ctx, uint32_t fd, void *dst, uint32_t len, uint32_t *out_r) {
     (void)ctx;
-    uint32_t got = s5_file_stream_read(fd, dst, len);
-    if (out_r) *out_r = got;
-    return 0;
+    return s5_file_stream_read_ex(fd, dst, len, out_r);
 }
 
 static int be_file_write(void *ctx, uint32_t fd, const void *src, uint32_t len, uint32_t *out_w) {

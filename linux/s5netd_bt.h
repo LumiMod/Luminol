@@ -157,7 +157,7 @@ static int bt_send_cmd_wait(volatile uint8_t *shm, uint16_t opcode,
         }
     }
     s_bt_wait_opc = 0u;
-    if (err != 0 || s_bt.fd < 0) return -1;
+    if (err != 0 || s_bt.fd < 0 || !s_bt_wait_done) return -1;
     return 0;
 }
 
@@ -232,7 +232,7 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     static const uint8_t LE_EVT_MASK[8]    = { 0x1Fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
 
     int hci_rc = 0;
-    hci_rc |= bt_send_cmd_wait(shm, 0xFC79u, MTK_RADIO_6630, 6u, 250u);
+    (void)bt_send_cmd_wait(shm, 0xFC79u, MTK_RADIO_6630, 6u, 250u);    /* MT6630 vendor radio cfg (best-effort) */
     hci_rc |= bt_send_cmd_wait(shm, 0x0C03u, 0, 0u, 300u);             /* HCI_Reset */
     hci_rc |= bt_send_cmd_wait(shm, 0x0C01u, EVT_MASK, 8u, 200u);      /* HCI_Set_Event_Mask */
     hci_rc |= bt_send_cmd_wait(shm, 0x2001u, LE_EVT_MASK, 8u, 200u);   /* HCI_LE_Set_Event_Mask */

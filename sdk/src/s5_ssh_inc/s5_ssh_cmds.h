@@ -291,6 +291,9 @@ static void cmd_write_with_cache(const S5CoreApi *api, uint32_t addr, const uint
 #endif
     if (!is_high) {
         api->dcache_clean(addr, len);
+    } else {
+        /* Evict any speculative/concurrent Low-VA L1/L2 cache line after High-VA store */
+        api->dcache_clean_inv(low, len);
     }
     if (is_code) {
         api->icache_sync_smp(addr, len);

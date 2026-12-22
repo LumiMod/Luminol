@@ -386,10 +386,15 @@ def run_budp_upload(
                         if vals[0] == S5_BUDP_SACK_MAGIC and vals[1] >= base:
                             new_base = vals[1]
                             new_mask = list(vals[2:10])
-                            if new_base > base or new_mask != mask:
+                            if new_base > base:
+                                base = new_base
+                                mask = new_mask
                                 last_prog = time.perf_counter()
-                            base = new_base
-                            mask = new_mask
+                            else:
+                                merged = [a | b for a, b in zip(mask, new_mask)]
+                                if merged != mask:
+                                    mask = merged
+                                    last_prog = time.perf_counter()
                             if nxt < base:
                                 nxt = base
                             got_sack = True

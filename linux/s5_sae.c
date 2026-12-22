@@ -2435,7 +2435,6 @@ int init_module(void)
                     *p_feat |= 0x20u;
                     printk(KERN_INFO "[s5_sae] live-patched existing wiphy=%p features=0x%08x\n",
                            wiphy, *p_feat);
-                    s5_patch_wiphy_5g_chans(wiphy, 0u, 0xffffffffu);
                 }
             }
             if (p_rtnl_unlock) p_rtnl_unlock();
@@ -2571,8 +2570,17 @@ int init_module(void)
         }
     }
 
-    /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy AFTER all code patches succeed */
+    /* Live-enable 5 GHz VHT80 + channels on wlan0 primary STA wiphy FIRST so original stock
+     * prAdapter fields are snapshotted before patching an already-registered P2P wiphy. */
     s5_unlock_sta_wiphy_5g(p_wlanGetGlueInfo);
+    if (g_live_wiphy && g_live_bss_sym) {
+        if (p_rtnl_lock) p_rtnl_lock();
+        void *prP2pInfo = *(void **)(g_live_bss_sym + 4u);
+        void *cur_wiphy = prP2pInfo ? *(void **)prP2pInfo : NULL;
+        if (cur_wiphy == g_live_wiphy)
+            s5_patch_wiphy_5g_chans(cur_wiphy, 0u, 0xffffffffu);
+        if (p_rtnl_unlock) p_rtnl_unlock();
+    }
 
     printk(KERN_INFO "[s5_sae] READY: 12 WPA3-SAE(H2E+H&P) + 802.11w MFP/SAQ + 5GHz VHT80 + dma=%u perf=%u(stock)\n",
            (u32)g_proc_dma_created, (u32)g_proc_perf_created);

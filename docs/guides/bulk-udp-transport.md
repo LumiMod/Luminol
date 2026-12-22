@@ -262,8 +262,14 @@ def budp_send_block(sock: socket.socket, dst: tuple[str, int],
             if len(sp) >= 44:
                 magic, xid, nb = struct.unpack_from("<III", sp, 0)
                 if magic == SACK_MAGIC and xid == xfer_id and nb >= base:
-                    base = min(nb, total_pkts)
-                    mask = list(struct.unpack_from("<8I", sp, 12))
+                    m = list(struct.unpack_from("<8I", sp, 12))
+                    if nb > base:
+                        base = min(nb, total_pkts)
+                        mask = m
+                    else:
+                        mask = [a | b for a, b in zip(mask, m)]
+                    if nxt < base:
+                        nxt = base
                     got_sack = True
                     last_sack = now
         if base >= total_pkts:

@@ -478,11 +478,18 @@ static void wifi_apply_kernel_perf(int enable);
 
 static void wifi_sta_teardown(void);
 
+static void wifi_reset_perf_state(void) {
+    s_wifi_high_speed = 0u;
+    s_sta_ps_enable   = 1u;
+    s_sta_sdio_hs     = 0u;
+}
+
 static void wifi_ctrl_teardown(void) {
-    wifi_ap_teardown();
-    wifi_sta_teardown();
     wifi_apply_sdio_hs(0);
     wifi_apply_kernel_perf(0);
+    wifi_reset_perf_state();
+    wifi_ap_teardown();
+    wifi_sta_teardown();
 }
 
 static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
@@ -1006,8 +1013,10 @@ static void wifi_dbg_append_i32(char *buf, uint32_t *pos, uint32_t cap, int32_t 
 static void wifi_apply_sdio_hs(int enable);
 
 static void wifi_sta_stop_daemons_keep_state(void) {
-    if (!s_wifi_sta_owned) return;
     wifi_apply_sdio_hs(0);
+    wifi_apply_kernel_perf(0);
+    wifi_reset_perf_state();
+    if (!s_wifi_sta_owned) return;
     wifi_sta_stop_dhcp();
     wifi_kill_pidfile(S5_WIFI_WPA_PID, "wpa_supplicant");
     char *av_z[5] = { "/sbin/ifconfig", "wlan0", "0.0.0.0", "down", 0 };
@@ -1047,6 +1056,11 @@ static void wifi_sta_fail(volatile uint8_t *shm, S5NetShmHdr *hdr, int8_t err, i
     }
     if (stop_daemons)
         wifi_sta_stop_daemons_keep_state();
+    else {
+        wifi_apply_sdio_hs(0);
+        wifi_apply_kernel_perf(0);
+        wifi_reset_perf_state();
+    }
 }
 
 static const char *wifi_setband_cmd_for(uint8_t want_band) {

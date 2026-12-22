@@ -285,6 +285,7 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
         dfl.sa_handler = (void (*)(int))0; /* SIG_DFL */
         (void)sys_rt_sigaction(SIGTERM, &dfl);
         (void)sys_rt_sigaction(SIGCHLD, &dfl);
+        if (s_sigterm) sys_exit(0);
         for (int fd = 3; fd < 64; ++fd) (void)sys_close(fd);
         char *argv[2];
         argv[0] = S5_C3_TMP_PATH;
@@ -300,15 +301,24 @@ static void handle_boot_msg(int icc_fd, const S5Cpu3BootMsg *msg) {
     int reaped = 0;
     int term_sent = 0;
     uint32_t term_t0_ms = 0u;
+    uint32_t term_last_ms = 0u;
     for (;;) {
         int32_t r = sys_wait4(pid, &wstatus, WNOHANG, 0);
         if (r == pid) { reaped = 1; break; }
         if (r < 0 && r != -EINTR) break;
 
-        if (s_sigterm && !term_sent) {
-            (void)sys_kill(pid, SIGTERM);
-            term_sent = 1;
-            term_t0_ms = sys_mono_ms();
+        if (s_sigterm) {
+            uint32_t now_ms = sys_mono_ms();
+            if (!term_sent) {
+                (void)sys_kill(pid, SIGTERM);
+                term_sent = 1;
+                term_t0_ms = now_ms;
+                term_last_ms = now_ms;
+            } else if ((now_ms - term_last_ms) >= 500u) {
+                /* Re-signal periodically in case SIGTERM raced fork()/execve() startup */
+                (void)sys_kill(pid, SIGTERM);
+                term_last_ms = now_ms;
+            }
         }
         /* Allow up to 6.0 s for s5netd graceful teardown (s5_sae rmmod + netdevstop + umount) */
         if (term_sent && (sys_mono_ms() - term_t0_ms) >= 6000u) {

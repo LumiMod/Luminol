@@ -64,6 +64,15 @@ EXPECTED_KERNEL_SYMS = (
     "cfg80211_new_sta",
     "rtnl_lock",
     "rtnl_unlock",
+    "try_module_get",
+    "module_put",
+    "msleep",
+    "proc_create_data",
+    "remove_proc_entry",
+    "__copy_from_user",
+    "__copy_to_user",
+    "__arm_ioremap",
+    "__arm_iounmap",
     "netif_rx",
     "netif_rx_ni",
     "napi_gro_receive",
@@ -110,17 +119,19 @@ def sh(cmd: list[str]) -> str:
     return subprocess.check_output(cmd, text=True)
 
 
-def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | None, strict: bool) -> None:
-    _require(KO.is_file(), f"Missing {KO}")
+def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | None,
+                    strict: bool, ko_path: Path | None = None) -> None:
+    ko = ko_path if ko_path is not None else KO
+    _require(ko.is_file(), f"Missing {ko}")
     readelf = resolve_arm_tool(arm_bin, "arm-none-eabi-readelf")
     objdump = resolve_arm_tool(arm_bin, "arm-none-eabi-objdump")
     nm = resolve_arm_tool(arm_bin, "arm-none-eabi-nm")
 
-    raw = KO.read_bytes()
+    raw = ko.read_bytes()
     _require(raw[:4] == b"\x7fELF", "s5_sae.ko not ELF")
 
     # 1. Section headers: .gnu.linkonce.this_module == 0x158
-    sec_out = sh([readelf, "-S", "-W", str(KO)])
+    sec_out = sh([readelf, "-S", "-W", str(ko)])
     this_mod_sz = None
     for line in sec_out.splitlines():
         parts = line.split()
@@ -130,7 +141,7 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
     _require(this_mod_sz == 0x158, f"Expected this_module size 0x158, got {this_mod_sz}")
 
     # 2. Relocs in this_module
-    tm_rel = sh([objdump, "-r", "-j", ".gnu.linkonce.this_module", str(KO)])
+    tm_rel = sh([objdump, "-r", "-j", ".gnu.linkonce.this_module", str(ko)])
     _require("000000c0 R_ARM_ABS32       init_module" in tm_rel, "Missing init_module @ 0xc0")
     _require("00000150 R_ARM_ABS32       cleanup_module" in tm_rel, "Missing cleanup_module @ 0x150")
 
@@ -139,14 +150,14 @@ def check_s5_sae_ko(arm_bin: Path | None, zimage: Path | None, wlan_ko: Path | N
     _require(b"license=GPL\x00" in raw, "Missing license=GPL")
 
     # 4. Imports & relocation types
-    undef = sorted(l.split()[-1] for l in sh([nm, "-u", str(KO)]).splitlines() if l.strip())
+    undef = sorted(l.split()[-1] for l in sh([nm, "-u", str(ko)]).splitlines() if l.strip())
     _require(undef == ["kallsyms_lookup_name", "printk"], f"Unexpected imports: {undef}")
-    rel_out = sh([readelf, "-r", str(KO)])
+    rel_out = sh([readelf, "-r", str(ko)])
     rel_types = {l.split()[2] for l in rel_out.splitlines() if "R_ARM_" in l}
     _require(rel_types <= SUPPORTED_RELOCS, f"Unsupported ARM relocs: {rel_types - SUPPORTED_RELOCS}")
 
     # 5. Zero-FPU
-    dis = sh([objdump, "-d", str(KO)])
+    dis = sh([objdump, "-d", str(ko)])
     for m in FPU_MNEMONICS:
         _require(m not in dis, f"FPU instruction {m.strip()} found in s5_sae.ko!")
     print(f"[PASS] s5_sae.ko ELF/this_module(0x158)/vermagic/relocs({sorted(rel_types)})/Zero-FPU OK")

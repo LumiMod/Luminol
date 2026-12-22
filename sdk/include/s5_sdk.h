@@ -45,6 +45,7 @@ int  s5_file_open(const char *path, uint32_t flags, uint32_t *out_fd);
 int  s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);
 int  s5_file_stream_write(uint32_t fd, const void *data, uint32_t len);
 uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len);
+int  s5_file_stream_read_ex(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read);
 int  s5_file_stream_seek(uint32_t fd, int32_t offset, uint32_t whence);
 void s5_file_stream_close(uint32_t fd);
 int s5_file_write_all(const char *path, const void *data, uint32_t len);

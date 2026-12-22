@@ -1524,7 +1524,7 @@ static void handle_budp_open(volatile uint8_t *shm, int32_t bid, const S5NetBudp
         (void)shm_push_rx(shm, S5_NET_MSG_BUDP_OPEN_ACK, bid, &ack, (uint16_t)sizeof(ack));
         return;
     }
-    budp_close_slot(0, (uint32_t)bid, 0, 0);
+    budp_close_slot(shm, (uint32_t)bid, 0, -32);
     int fd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd >= 0) {
         int one = 1, buf_sz = 2097152;
@@ -1660,6 +1660,13 @@ static void c3sh_kill_and_reset(volatile uint8_t *shm, int notify, int32_t exit_
     if (s_c3sh.pid > 0) {
         int32_t wst = 0;
         int32_t r = sys_wait4(s_c3sh.pid, &wst, WNOHANG, 0);
+        if (r == 0 && exit_code == -9999) {
+            /* Pipe EOF fires in exit_files() slightly before exit_notify(): allow brief reap grace */
+            for (int g = 0; g < 10 && r == 0; ++g) {
+                sys_sleep_ms(5u);
+                r = sys_wait4(s_c3sh.pid, &wst, WNOHANG, 0);
+            }
+        }
         if (r == 0) {
             /* Kill entire session/process group so grandchild processes never leak */
             (void)sys_kill(-s_c3sh.pid, SIGKILL);

@@ -148,7 +148,7 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     out_ko.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         gcc,
-        "-march=armv7-a", "-marm", "-mfloat-abi=soft",
+        "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft",
         "-fno-pic", "-fno-stack-protector", "-fno-common",
         "-ffreestanding", "-mword-relocations",
         "-Os", "-Wall", "-Wextra", "-Werror",
@@ -158,15 +158,14 @@ def compile_s5_sae_ko(arm_bin: Path | None, out_ko: Path) -> bytes:
     # Strip unreferenced local symbols (Linux kbuild INSTALL_MOD_STRIP=1)
     subprocess.run([strip, "--strip-unneeded", str(out_ko)], check=True)
     raw = out_ko.read_bytes()
-    _require(raw[:4] == b"\x7fELF", "s5_sae.ko not an ELF!")
-    _require(b"vermagic=3.18.18 SMP mod_unload ARMv7 \x00" in raw, "s5_sae.ko missing exact Linux 3.18.18 vermagic!")
-    _require(b"license=GPL\x00" in raw, "s5_sae.ko missing license=GPL!")
+    # Enforce full offline ELF/this_module(0x158)/reloc/Zero-FPU/imports audit in Gate 3
+    import verify_s5_sae  # noqa: E402
+    verify_s5_sae.check_s5_sae_ko(arm_bin, None, None, strict=False, ko_path=out_ko)
     undef = sorted(
         line.split()[-1]
         for line in subprocess.check_output([nm, "-u", str(out_ko)], text=True).splitlines()
         if line.strip()
     )
-    _require(undef == ["kallsyms_lookup_name", "printk"], f"Unexpected s5_sae.ko imports: {undef}")
     print(f"[PASS] Compiled Linux 3.18.18 WPA3-SAE companion module s5_sae.ko: {len(raw)} B (imports={undef})")
     return raw
 

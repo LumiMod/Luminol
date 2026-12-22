@@ -98,9 +98,9 @@ flowchart LR
   - **门铃聚合与整包原子发送**：仅在 TX 环由空变非空时向 `/dev/icc3`（`0xC003`）发 `S5_NET_ICC_KICK`，避免高频触发 ICC 队列阻塞；`s5_net_tcp_send()` 预先校验完整发送所需 TX 环余量（防 `len >= cap` 回绕）并插入 `dmb sy`，不足时直接返回 `S5_NET_ERR_FULL`。
 - **流式 FAT32 8.3 文件 API（`s5_sdk_core.c`）**：
   - `s5_file_validate_83()` 严格强制总长 `< 64`、大写盘符 `A:\` 或 `B:\`、仅反斜杠 `\`、目录无扩展名、主名 `1..8`、扩展名 `1..3`（拒绝尾点如 `A:\FOO.`、拒绝 `..`/`.`/非 ASCII）。
-  - `s5_file_open/read/write/close` 严格遵守 `AGENTS.md` 铁律：只读强制 `mode = 0x0001`、写打开强制 `s5_fw_fs_seek(fd, 0, 1)`、静态 32B 对齐 DMA 缓冲 + 读写前后 `s5_dcache_clean_inv`/`s5_dcache_clean`、I/O 错误不伪装为正常 EOF。
+  - `s5_file_open/read/write/close` 严格遵守 `AGENTS.md` 铁律：只读强制 `mode = 0x0001`、写打开强制 `s5_fw_fs_seek(fd, 0, 1)`、静态 64B 对齐 DMA 缓冲 + 读写前后 `s5_dcache_clean_inv`/`s5_dcache_clean`、I/O 错误经 `s5_file_stream_read_ex` 返回 `S5_ERR_IO` 不伪装为正常 EOF。
 - **安全冷重启与有序关机（`core/core_main.c`）**：
-  - 关机与重启统一遵循反向依赖顺序：`s5_devlink_shutdown()` → `s5_ui_shutdown()` → `s5_plugin_deinit_all()` → `s5_net_shutdown()` → `s5_kv_flush()` → `s5_hook_remove_all()`，确保插件回调仍在有效期内完成清理且不会在已释放网络状态下访问共享内存。
+  - 关机与重启统一遵循反向依赖顺序：`s5_net_prepare_shutdown()` → `s5_sched_shutdown()` → `s5_devlink_shutdown()` → `s5_ui_shutdown()` → `s5_plugin_deinit_all()` → `s5_service_shutdown()` → `s5_net_shutdown()` → `s5_cpu3_shutdown()` → `s5_key_shutdown()` → `s5_photo_shutdown()` → `s5_hook_remove_all()` → `s5_kv_shutdown()` → `s5_log_shutdown()` → `s5_heap_shutdown()`（冷重启入口在 `s5_net_prepare_shutdown()` 前先执行 `s5_kv_flush()`），确保回调、Wi-Fi/SSH 状态与共享内存有序静默退出。
   - `core_cold_reboot()` 具备 `s_powering_off` 重入防线，清零片上 SRAM `0x70029CF4 = 0; dsb sy;` 后调用 `s5_fw_hw_reboot()`（`0x06878F74`）。
 
 #### 4. 轻量级 S5Wire v2.0 远程调试协议与扩展指令引擎（Core 内置）：[s5_ssh_core.c](../../sdk/src/s5_ssh_core.c)、[s5_ssh_proto.h](../../sdk/src/s5_ssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../../sdk/src/s5_ssh_inc/s5_ssh_cmds.h)、[s5_ssh_debug.h](../../sdk/src/s5_ssh_inc/s5_ssh_debug.h)

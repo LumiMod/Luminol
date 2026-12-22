@@ -381,7 +381,6 @@ void s5_cpu3_mark_healthy(void) {
     s5_mutex_lock(&s_cpu3_lock);
     s_cpu3.consecutive_fail   = 0u;
     s_cpu3.healthy_acked      = 1u;
-    s_cpu3.launched_once      = 0u;
     s_cpu3.launch_in_flight   = 0u;
     s_cpu3.autostart_launched = 0u;
     s5_mutex_unlock(&s_cpu3_lock);
@@ -470,7 +469,6 @@ static int cpu3_launch_stage2_locked(const char *name, int is_autostart) {
             return S5_CPU3_ERR_BREAKER;
         s_cpu3.consecutive_fail   = 0u;
         s_cpu3.healthy_acked      = 1u;
-        s_cpu3.launched_once      = 0u;
         s_cpu3.launch_in_flight   = 0u;
         s_cpu3.autostart_launched = is_autostart ? 1u : 0u;
         cpu3_release_stage2_buf_locked();

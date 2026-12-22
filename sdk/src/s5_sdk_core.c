@@ -358,10 +358,13 @@ void s5_file_stream_close(uint32_t fd) {
     fs_io_unlock();
 }
 
-uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
-    if (!dst || len == 0u) return 0u;
+int s5_file_stream_read_ex(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read) {
+    if (out_read) *out_read = 0u;
+    if (!dst && len > 0u) return S5_ERR_INVAL;
+    if (len == 0u) return S5_OK;
     uint8_t *out = (uint8_t *)dst;
     uint32_t off = 0u;
+    int rc = S5_OK;
     fs_io_lock();
     while (off < len) {
         uint32_t rem = len - off;
@@ -377,8 +380,9 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
             if (chunk >= 64u) {
                 s5_dcache_clean_inv((uint32_t)cur, chunk);
                 uint32_t stat[2] = { 0u, 0u };
-                if (s5_fw_fs_read(fd, out + off, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-                    break;
+                uint32_t frc = s5_fw_fs_read(fd, out + off, 0u, chunk, 0u, stat);
+                if (frc != 0u) { rc = S5_ERR_IO; break; }
+                if (stat[1] == 0u) break;
                 uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
                 s5_dcache_clean_inv((uint32_t)cur, chunk);
                 off += got;
@@ -390,8 +394,9 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
         uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-            break;
+        uint32_t frc = s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat);
+        if (frc != 0u) { rc = S5_ERR_IO; break; }
+        if (stat[1] == 0u) break;
         uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
         s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
         __builtin_memcpy(out + off, s_dma_buf, got);
@@ -399,7 +404,14 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
         if (got < chunk) break;
     }
     fs_io_unlock();
-    return off;
+    if (out_read) *out_read = off;
+    return rc;
+}
+
+uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
+    uint32_t got = 0u;
+    (void)s5_file_stream_read_ex(fd, dst, len, &got);
+    return got;
 }
 
 int s5_file_write_all(const char *path, const void *data, uint32_t len) {
