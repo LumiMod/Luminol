@@ -51,8 +51,13 @@ python3 tools/build_devkit.py --mod-only --sanitize-host
 python3 tools/doctor.py
 python3 tools/check_docs.py
 
-# 4. Full QEMU regression matrix (L2 20 suites + L3 pvc03v + deploy E2E)
+# 4. Full QEMU regression matrix (L2 21 suites + L3 pvc03v + deploy E2E)
 python3 tools/build_devkit.py --mod-only --all-tests
+
+# 5. Live camera zero-reboot debug over Wi-Fi (CPU3 bash, RTOS hot-reload, RAM C hotrun)
+python3 tools/s5_ssh_dev.py --host <IP> c3 "<linux cmd>"
+python3 tools/s5_ssh_dev.py --host <IP> mod push <plugin> --build
+python3 tools/s5_ssh_dev.py --host <IP> hotrun -c '<C body with ctx, api, hr_str/hr_u32/hr_hex>'
 ```
 
 ---
@@ -69,10 +74,11 @@ python3 tools/build_devkit.py --mod-only --all-tests
 | **Reference** | Checking `03_program` / `07_postboot3` / `s5_heap` addresses & budgets | [`docs/reference/memory-map.md`](docs/reference/memory-map.md) |
 | **Reference** | Reverse-engineering SoC, MMU, MMIO, UPD-v2 partitions, or firmware symbols | [`docs/reference/hardware-and-fw.md`](docs/reference/hardware-and-fw.md) |
 | **Reference** | Working on `s5_net`/`s5_bt`/BLE GATT/Wi-Fi AP/Wire v2.0 protocol | [`docs/reference/net-and-bt.md`](docs/reference/net-and-bt.md) |
+| **Guides** | High-speed Wi-Fi Perf Mode (`Stock`/`High Speed`) & Reliable Bulk-UDP (`BUDP`) zero-copy API | [`docs/guides/bulk-udp-transport.md`](docs/guides/bulk-udp-transport.md) |
 | **Guides** | Writing a `.s5p` plugin end-to-end (UI / KV / Heap / Scheduler / Lifecycle) | [`docs/guides/plugin-development.md`](docs/guides/plugin-development.md) |
 | **Guides** | Modifying Core runtime, Hook Engine, OpenVG/FDL UI, or hardware iron rules | [`docs/guides/core-engineering.md`](docs/guides/core-engineering.md) |
 | **Guides** | Building photo CDU / Still-DAG / Live View LUT / 3-core SMP effects | [`docs/guides/photo-pipeline.md`](docs/guides/photo-pipeline.md) |
-| **Guides** | Live USB-C PTP hot-loading, screen grab, or remote debugging (`s5_dev.py`) | [`docs/guides/devlink-debugging.md`](docs/guides/devlink-debugging.md) |
+| **Guides** | Live USB-C DevLink (`s5_dev.py`) or Wi-Fi zero-reboot hot-run (`s5_ssh_dev.py c3/mod/hotrun`) | [`docs/guides/devlink-debugging.md`](docs/guides/devlink-debugging.md) |
 | **Guides** | Adding/debugging L0–L3 QEMU tests or `pvc03v` snapshots | [`docs/guides/testing-and-qemu.md`](docs/guides/testing-and-qemu.md) |
 | **Guides** | Performing AI Code Review on new plugins/modules or PRs (ABI v3 safety checklist & prompt) | [`docs/guides/ai-code-review.md`](docs/guides/ai-code-review.md) |
 | **User** | Installing on a new DC-S5, hot-updating SD, or Ch4 rescue | [`docs/user/install-and-rescue.md`](docs/user/install-and-rescue.md) |

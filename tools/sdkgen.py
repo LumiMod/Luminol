@@ -100,6 +100,9 @@ def verify_against_binaries(reg: dict, dec_dir: Path) -> tuple[bool, list[str]]:
     else:
         ok = False
         lines.append(f"[FAIL] Safe-Updater In-Camera Gate @ 0x{gate_va:08X} SHA-256 mismatch: {got_gate_sha} != {gate_exp_sha}")
+        v21_sha = hashlib.sha256(bins["program"][gate_off:gate_off + 5224]).hexdigest()
+        if v21_sha == "592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668":
+            lines.append("       Hint: build/S5___V29_SAFE_UPDATER_V2.bin is Safe-Updater v2.1 (5,224 B); re-run build_devkit.py --official <S5___V29.bin> to upgrade it to v2.2 (5,384 B).")
 
     # 3. Verify all 7 hooks are outside protected regions & match exact stock instructions
     for h in reg["hooks"]:
@@ -278,9 +281,14 @@ def generate_all(reg: dict, out_dir: Path) -> None:
         "};",
         "static inline int s5_addr_is_protected(uint32_t addr, uint32_t len) {",
         "    if (len == 0u) return 0;",
-        "    /* Normalize Bank-0 High-VA uncached alias (0x80000000..0xBFFFFFFF) to Low-VA */",
-        "    if (addr >= 0x80000000u && addr < 0xC0000000u) addr -= 0x80000000u;",
         "    if (addr > 0xFFFFFFFFu - len) return 1; /* Fail-closed on u32 wraparound */",
+        "    uint32_t raw_end = addr + len;",
+        "    /* Fail-closed on upper unmapped/kernel VA (>= 0xC0000000) or domain-boundary crossing */",
+        "    if (addr >= 0xC0000000u || (addr < 0x80000000u && raw_end > 0x80000000u) ||",
+        "        (addr >= 0x80000000u && raw_end > 0xC0000000u))",
+        "        return 1;",
+        "    /* Normalize Bank-0 High-VA uncached alias (0x80000000..0xBFFFFFFF) to Low-VA */",
+        "    if (addr >= 0x80000000u) addr -= 0x80000000u;",
         "    uint32_t end = addr + len;",
         "    for (uint32_t i = 0; i < S5_PROTECTED_RANGE_COUNT; ++i) {",
         "        if (addr < S5_PROTECTED_RANGES[i].hi && end > S5_PROTECTED_RANGES[i].lo) return 1;",

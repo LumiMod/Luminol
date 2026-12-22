@@ -44,14 +44,13 @@ dualiso.s5p
 ```
 
 ```text
-# 模板 C：全能无线联机版
+# 模板 C：全能无线联机版（无线调试 SSH 已内置于「网络 → 无线调试」，无需单独插件）
 lut17.s5p
 v_patch.s5p
 sfx.s5p
 menu_bg.s5p
 flash.s5p
 lumixlab.s5p
-netssh.s5p
 ```
 
 ---
@@ -143,8 +142,8 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 - **USB-C 有线**与**独立 5GHz/2.4GHz Wi-Fi 热点（内置 HTTPS）**高速传图、传视频
 - **手机端 LUT 直传**：从 App 发送 LUT 自动写入 `A:\LUT\` 并联动 `lut17.s5p` 实时生效。
 
-### 12. 无线文件传输与调试 — `netssh.s5p`（可选）
-开启局域网/热点无线桥接，配合电脑端 [`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py) 实现不插线、不拔卡的 SD 文件收发、日志查看与安全重启。
+### 12. 无线文件传输与调试 — Core 内置「网络 → 无线调试」（默认关闭）
+已直接内置于 Luminol 控制中心 **「网络 → 无线调试」**（无需在 `LIST.TXT` 中加载独立插件，默认关闭零开销）。开启后配合电脑端 [`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py) 即可实现不插线、不拔卡的 SD 文件收发、CPU3 Linux Shell（`c3`）、插件热推（`mod push`）、一次性内存热跑（`hotrun`）、日志查看与安全重启。
 
 ### 13. SpektraFilm 物理胶片模拟 — `spktr.s5p` [Beta]（可选，与 `lut17` 互斥）
 81 波长全光谱物理胶片/放大机/相纸/扫描仪模拟引擎（20 款胶卷 × 8 款相纸、光晕、颗粒、柔光镜、10-bit HLG `.HSP` 管线与 JSON 配方库）。  

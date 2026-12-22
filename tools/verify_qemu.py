@@ -1249,21 +1249,68 @@ def test_in_camera_safe_gate(qemu_bin: Path, fw_bin: Path, prog_bin: Path, comp_
         g.wmem(sp_base + 0xE8, struct.pack("<I", dram_base))
         g.wmem(sp_base + 0x104, struct.pack("<I", tbl_struct_addr))
 
+        # 1) Normal menu path (LR slots = 0): valid DevKit must PASS @ 0x068C7278
+        g.wmem(sp_base + 0x13C, struct.pack("<I", 0))
+        g.wmem(sp_base + 0x2CC, struct.pack("<I", 0))
         t0 = time.perf_counter()
         stop_a, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
         dt_a = time.perf_counter() - t0
-        assert stop_a == TRAP_PASS
+        assert stop_a == TRAP_PASS, f"valid DevKit expected PASS, got {hex(stop_a)}"
 
+        # 2) Normal menu path: 1-bit flip in Channel-4 launcher (0x063CA780) must ABORT @ 0x068C7236
         ch4_off = 0x063CA780 - 0x06280000
-        orig_b = g.rmem(prog_dram_addr + ch4_off, 1)[0]
-        g.wmem(prog_dram_addr + ch4_off, bytes([orig_b ^ 0x01]))
+        orig_ch4 = g.rmem(prog_dram_addr + ch4_off, 1)[0]
+        g.wmem(prog_dram_addr + ch4_off, bytes([orig_ch4 ^ 0x01]))
         t1 = time.perf_counter()
         stop_b, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
         dt_b = time.perf_counter() - t1
-        assert stop_b == TRAP_FAIL
+        assert stop_b == TRAP_FAIL, f"1-bit Ch4 tamper expected ABORT, got {hex(stop_b)}"
+        g.wmem(prog_dram_addr + ch4_off, bytes([orig_ch4]))
 
-    print(f"[PASS] QEMU Test 9 (In-Camera Safe-To-Flash Gate v2 LIVE): Valid DevKit -> PASS @ 0x068C7278 ({dt_a:.2f}s) | 1-bit Ch4 -> ABORT @ 0x068C7236 ({dt_b:.2f}s)")
-    return {"valid_stop": hex(stop_a), "tamper_stop": hex(stop_b), "pass_sec": round(dt_a, 3), "reject_sec": round(dt_b, 3)}
+        # 3) Normal menu path: 1-bit flip in active VFS mount impl (0x063E5264, v2.2 region) must ABORT @ 0x068C7236
+        vfs_off = 0x063E5264 - 0x06280000
+        orig_vfs = g.rmem(prog_dram_addr + vfs_off, 1)[0]
+        g.wmem(prog_dram_addr + vfs_off, bytes([orig_vfs ^ 0x01]))
+        t2 = time.perf_counter()
+        stop_vfs, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
+        dt_vfs = time.perf_counter() - t2
+        assert stop_vfs == TRAP_FAIL, f"1-bit active VFS mount tamper expected ABORT, got {hex(stop_vfs)}"
+
+        # 4) Channel-4 blind-flash fast_pass (Low-VA LRs): MUST bypass menu gate even with tampered/stock DRAM!
+        g.wmem(sp_base + 0x13C, struct.pack("<I", 0x068675B3))
+        g.wmem(sp_base + 0x2CC, struct.pack("<I", 0x063CA895))
+        stop_ch4_lo, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
+        assert stop_ch4_lo == TRAP_PASS, f"Ch4 Low-VA fast_pass expected PASS, got {hex(stop_ch4_lo)}"
+
+        # 5) Channel-4 blind-flash fast_pass (High-VA | 0x80000000 LRs): proves bit-31 masking in ARM gate
+        g.wmem(sp_base + 0x13C, struct.pack("<I", 0x868675B3))
+        g.wmem(sp_base + 0x2CC, struct.pack("<I", 0x863CA895))
+        stop_ch4_hi, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
+        assert stop_ch4_hi == TRAP_PASS, f"Ch4 High-VA fast_pass expected PASS, got {hex(stop_ch4_hi)}"
+
+        # 6) Accessory UPD v2 unpacker fast_pass ([sp+0x13C] == 0x068C749B): MUST bypass menu gate
+        g.wmem(sp_base + 0x13C, struct.pack("<I", 0x068C749B))
+        g.wmem(sp_base + 0x2CC, struct.pack("<I", 0))
+        stop_acc, _ = run_thumb(g, 0x068C7274, sp_base, {TRAP_PASS, TRAP_FAIL}, {}, max_stops=10)
+        assert stop_acc == TRAP_PASS, f"Accessory fast_pass expected PASS, got {hex(stop_acc)}"
+
+        g.wmem(prog_dram_addr + vfs_off, bytes([orig_vfs]))
+
+    print(
+        f"[PASS] QEMU Test 9 (In-Camera Safe-To-Flash Gate v2.2 LIVE): "
+        f"Valid -> PASS ({dt_a:.2f}s) | Ch4 1-bit -> ABORT ({dt_b:.2f}s) | "
+        f"VFS 1-bit -> ABORT ({dt_vfs:.2f}s) | Ch4 Lo/Hi & Acc fast_pass -> PASS"
+    )
+    return {
+        "valid_stop": hex(stop_a),
+        "tamper_stop": hex(stop_b),
+        "vfs_tamper_stop": hex(stop_vfs),
+        "ch4_lo_stop": hex(stop_ch4_lo),
+        "ch4_hi_stop": hex(stop_ch4_hi),
+        "acc_stop": hex(stop_acc),
+        "pass_sec": round(dt_a, 3),
+        "reject_sec": round(dt_b, 3),
+    }
 
 
 def main() -> None:
@@ -1314,6 +1361,7 @@ def main() -> None:
         stock_egl_dctx_bytes = prog_raw[0x064C33EE - 0x06280000:0x064C33EE - 0x06280000 + 4]
         stock_egl_bytes    = prog_raw[0x064C3CDA - 0x06280000:0x064C3CDA - 0x06280000 + 4]
         stock_power_off_bytes = prog_raw[0x0644F9BE - 0x06280000:0x0644F9BE - 0x06280000 + 4]
+        stock_hb_bl        = prog_raw[0x06475E62 - 0x06280000:0x06475E62 - 0x06280000 + 4]
         stock_phys_gate_bl = prog_raw[0x06642F5C - 0x06280000:0x06642F5C - 0x06280000 + 4]
         stock_style_bytes  = prog_raw[0x066A07F4 - 0x06280000:0x066A07F4 - 0x06280000 + 4]
         stock_om_bytes     = prog_raw[0x0685942A - 0x06280000:0x0685942A - 0x06280000 + 4]
@@ -1371,6 +1419,76 @@ def main() -> None:
             run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
             assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00" and c["orig_phys"] == 2
             print("[PASS] QEMU Test 3 (SD Hot-Insert via Physical Key 0x06642F5C): Auto-loaded cleanly")
+
+        # Test 1B: Zero-Button Early-Boot via TID 285 Heartbeat (0x06475E62 -> ldr_ui_heartbeat_boot)
+        #          + Edge-Detection Zero-FS-Spam Guarantee + S5BD Trailer Transparency!
+        VA_STOCK_MOUNT_DRV_A = 0x08C97CB0
+        VA_STOCK_MOUNT_DRV_B = 0x08C97CB4
+        _dk_magic, _dk_abi, _dk_load, _dk_entry, core_payload_sz, _dk_bss, _dk_crc, _dk_flags = struct.unpack_from("<8I", mod_bytes, 0)
+        assert _dk_magic == 0x4B443553 and len(mod_bytes) > 32 + core_payload_sz, "Expected S5BD trailer appended to S5_DK.BIN!"
+        assert mod_bytes[32 + core_payload_sz : 36 + core_payload_sz] == b"S5BD", "Missing S5BD magic at S5_DK.BIN trailer!"
+
+        # 1B-a: Fresh cold boot with Slot 1 mounted (0x08C97CB0 = 0x08AB1234) and ZERO button presses
+        sd_1b_cold = {
+            "A:\\S5_DK.BIN": mod_bytes,
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\nv_patch.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bytes,
+            "A:\\MODS\\v_patch.s5p": vpatch_bytes,
+        }
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t1b_cold") as qb:
+            g, h, c, _ = init_box(qb, sd_1b_cold)
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<I", 0x08AB1234))
+            g.wmem(VA_STOCK_MOUNT_DRV_B, struct.pack("<I", 0))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 1 and c["orig_key"] == 0 and c["orig_phys"] == 0, f"Unexpected counts: {c}"
+            assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00", "Zero-button early-boot failed to load S5_DK.BIN!"
+            eb_probes, eb_mod_sz = struct.unpack("<II", g.rmem(0x070FC000 + 16, 8))
+            eb_drv_a, eb_drv_b = struct.unpack("<II", g.rmem(0x070FC000 + 56, 8))
+            assert eb_probes == 1 and eb_mod_sz == core_payload_sz, f"Stage-1 mod_size={eb_mod_sz} != core_payload={core_payload_sz}"
+            assert eb_drv_a == 0x08AB1234 and eb_drv_b == 0
+            led_1b = read_ledger(g, ledger_addr)
+            assert led_1b["loaded_count"] == 2
+            # Subsequent heartbeat after Core takeover must still chain cleanly to 0x06832C1C
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 2
+
+        # 1B-b: Card lacking S5_DK.BIN -> 1 probe on mount edge, 0 FS spam on steady ticks, fresh probe after eject+reinsert!
+        sd_1b_edge: dict[str, bytes] = {}
+        with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t1b_edge") as qb:
+            g, h, c, _ = init_box(qb, sd_1b_edge)
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<II", 0, 0))
+            # Tick 0 (no card mounted): 0 probes, chains to stock 0x06832C1C
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 1 and struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == 0
+            # Tick 1 (mount card lacking S5_DK.BIN): increments probe_attempts to 1
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<I", 0x08AB1234))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 2
+            assert g.rmem(0x070FC000 + 12, 3) == b"\x00\x00\x01"
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == 1
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 56, 4))[0] == 0x08AB1234
+            # Tick 2 (same 0x08C97CB0): MUST NOT increment probe_attempts (0 FS spam at 100 Hz!)
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 3
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == 1, "FS spam detected on steady 0x08C97CB0!"
+            # Tick 3 (eject card: 0x08C97CB0 = 0): clears last_drv_a to 0, still no probe
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<I", 0))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 4
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == 1
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 56, 4))[0] == 0, "last_drv_a not cleared on eject!"
+            # Tick 4 (re-insert card WITH S5_DK.BIN: 0x08C97CB0 = 0x08AB5678): triggers fresh probe & auto-loads!
+            sd_1b_edge["A:\\S5_DK.BIN"] = mod_bytes
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<I", 0x08AB5678))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert c["orig_ui_heartbeat"] == 5
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 16, 4))[0] == 2
+            assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00"
+            assert struct.unpack("<I", g.rmem(0x070FC000 + 56, 4))[0] == 0x08AB5678
+        print(
+            "[PASS] QEMU Test 1B (Zero-Button Early-Boot 0x06475E62 + S5BD Trailer Transparency + Edge-Detect 0-Spam): "
+            f"cold auto-boot OK (core={core_payload_sz} B, trailer ignored), steady 0-spam & eject+reinsert verified!"
+        )
 
         # Test 2: Corrupt A:\ CRC32 Reject + Dual-Slot B:\ Fallback
         bad_mod = bytearray(mod_bytes); bad_mod[48] ^= 0x01
@@ -1430,11 +1548,11 @@ def main() -> None:
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             assert g.rmem(0x070FC000 + 12, 3) == b"\x01\x00\x00"
-            # Verify M4 Stage-1 14 KiB DMA bounce buffer + ABI v3.1 env fields
+            # Verify Stage-1 14 KiB DMA bounce buffer + ABI v3.2 env fields (with last_drv_a/last_drv_b)
             _env_abi_maj, _env_abi_min, _env_sz = struct.unpack("<HHI", g.rmem(0x070FC000 + 4, 8))
             _dma_sz = struct.unpack("<I", g.rmem(0x070FC000 + 48, 4))[0]
-            assert _env_abi_maj == 3 and _env_abi_min == 1 and _dma_sz == 14336, (
-                f"Unexpected M4 S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
+            assert _env_abi_maj == 3 and _env_abi_min == 2 and _env_sz == 64 and _dma_sz == 14336, (
+                f"Unexpected Stage-1 S5BootstrapEnv: abi={_env_abi_maj}.{_env_abi_min} sz={_env_sz} dma={_dma_sz}"
             )
             # Global Settings -> Debug Log defaults to OFF: zero SD log files even after heartbeat!
             assert "A:\\S5_DK.LOG" not in sd_6
@@ -1471,6 +1589,7 @@ def main() -> None:
             assert g.rmem(0x064C33EE, 4) == stock_egl_dctx_bytes
             assert g.rmem(0x064C3CDA, 4) == stock_egl_bytes
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
+            assert g.rmem(0x06475E62, 4) == stock_hb_bl
             assert g.rmem(0x0685942A, 4) == stock_om_bytes
             assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes
             assert g.rmem(0x073636AC, 4) == stock_osdchr_bytes
@@ -1585,11 +1704,25 @@ def main() -> None:
             _, other_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x0849, lr=RET_TRAP)
             assert other_ptr == 0x0A003400 and read_utf16(other_ptr) == "StockOther"
 
-            # Async 05_postboot1 DMA overwrite self-heal (8 poll ticks @ 0x06642F5C)
+            # Async 05_postboot1 DMA overwrite self-heal:
+            # 1) Physical key poll @ 0x06642F5C must NOT race postboot1/3/5 self-heal
             g.wmem(0x073636F2, stock_osdstr_bytes)
             g.wmem(0x073636AC, stock_osdchr_bytes)
             for _ in range(8):
                 run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes and g.rmem(0x073636AC, 4) == stock_osdchr_bytes
+            # 2) Single-task uiTSK heartbeat @ 0x06475E62: 50 ms throttle must hold (<50ms burst must not spam)
+            cur_ms = struct.unpack("<I", g.rmem(0x08AB6394, 4))[0]
+            base_ms = cur_ms if cur_ms >= 1000 else 1000
+            g.wmem(0x08AB6394, struct.pack("<I", base_ms))
+            for i in range(8):
+                g.wmem(0x08AB6394, struct.pack("<I", base_ms + i * 5))
+                run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert g.rmem(0x073636F2, 4) == stock_osdstr_bytes, "Heartbeat 50ms throttle bypassed when idle!"
+            # 3) Advancing SYSTIM by 50 ms x 8 (=400 ms) triggers single-task postboot1 self-heal cleanly
+            for i in range(1, 9):
+                g.wmem(0x08AB6394, struct.pack("<I", base_ms + i * 50))
+                run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert g.rmem(0x073636F2, 4) != stock_osdstr_bytes and g.rmem(0x073636AC, 4) != stock_osdchr_bytes
             _, healed_ptr = run_thumb(g, 0x073636F2, 0x0A002FF0, {RET_TRAP}, h, r0=0x084A, lr=RET_TRAP)
             assert read_utf16(healed_ptr) == "Luminol"
@@ -1873,13 +2006,16 @@ def main() -> None:
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t14_warm") as qb:
             g, h, c, _ = init_box(qb, sd_14)
 
-            # Boot #1: Stage-1 loads S5_DK.BIN + [lut17, v_patch] via phys key poll (0x06642F5C)
+            # Boot #1: Stage-1 auto-loads S5_DK.BIN + [lut17, v_patch] via zero-button heartbeat (0x06475E62)
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             for va, exp_b in stock_vpatch_sites.items():
                 assert g.rmem(va, 4) == exp_b
-            run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+            g.wmem(VA_STOCK_MOUNT_DRV_A, struct.pack("<I", 0x08AB1234))
+            g.wmem(VA_STOCK_MOUNT_DRV_B, struct.pack("<I", 0))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Boot #1 failed to set env->loaded=1"
+            assert struct.unpack("<II", g.rmem(0x070FC000 + 56, 8)) == (0x08AB1234, 0), "Boot #1 failed to latch env->last_drv_a"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE power-off hook not installed!"
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             for va, exp_b in stock_vpatch_hook_sites.items():
@@ -1899,9 +2035,12 @@ def main() -> None:
             run_thumb(g, 0x0644F9BE, 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             assert c["power_off_dram_sleep"] == 1, "Stock 0x0644F9BE body did not run after teardown!"
             assert g.rmem(0x070FC000 + 12, 1) == b"\x00", "env->loaded was NOT cleared on power-off!"
+            po_drv_a, po_drv_b = struct.unpack("<II", g.rmem(0x070FC000 + 56, 8))
+            assert po_drv_a == 0 and po_drv_b == 0, f"env->last_drv_a/b NOT cleared on power-off: {(po_drv_a, po_drv_b)}"
             assert struct.unpack("<H", g.rmem(0x068261B6, 2))[0] == 0x4628
             assert struct.unpack("<I", g.rmem(0x067E7074, 4))[0] == 0x03FA
             assert g.rmem(0x0644F9BE, 4) == stock_power_off_bytes
+            assert g.rmem(0x06475E62, 4) == stock_hb_bl
             assert g.rmem(0x06642F5C, 4) == stock_phys_gate_bl
             assert g.rmem(0x064C111C, 4) == stock_egl_term_bytes
             assert g.rmem(0x064C33EE, 4) == stock_egl_dctx_bytes
@@ -1915,9 +2054,9 @@ def main() -> None:
             # Update SD card while camera is in dram_sleep (NO DRAM wipe! Battery stays inserted!)
             sd_14["A:\\MODS\\LIST.TXT"] = b"v_patch.s5p\nlut17.s5p\n"
 
-            # Power Switch ON -> Stage-1 MUST automatically reload S5_DK.BIN + UPDATED plugins ([v_patch, lut17])!
-            run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
-            assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Warm-boot reload did not complete!"
+            # Power Switch ON -> Stage-1 MUST automatically reload via 0x06475E62 (same 0x08C97CB0 handle, ZERO buttons!)
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert g.rmem(0x070FC000 + 12, 1) == b"\x01", "Warm-boot reload via 0x06475E62 did not complete!"
             assert g.rmem(0x0644F9BE, 4) != stock_power_off_bytes, "0x0644F9BE hook not re-installed on warm boot!"
             bg_magic, bg_fails, bg_boots, _ = struct.unpack("<4I", g.rmem(0x07202000, 16))
             assert bg_magic == 0x47423553 and bg_fails == 0 and bg_boots == 2, f"Unexpected BootGuard: {(bg_magic, bg_fails, bg_boots)}"
@@ -1928,8 +2067,8 @@ def main() -> None:
             assert led14b["records"][0]["name"] == "v_patch.s5p" and led14b["records"][1]["name"] == "lut17.s5p"
 
         print(
-            "[PASS] QEMU Test 14 (Warm-Reboot / dram_sleep Automatic Plugin & Core Reload Without Pulling Battery): "
-            "0x0644F9BE clean teardown -> env->loaded=0 -> DRAM retained -> Boot #2 auto-reloaded [v_patch, lut17] (bt=2, po=1)!"
+            "[PASS] QEMU Test 14 (Warm-Reboot / dram_sleep Zero-Button Auto-Reload Without Pulling Battery): "
+            "0x0644F9BE clean teardown -> env->loaded=0, last_drv_a/b=0 -> Boot #2 auto-reloaded via 0x06475E62 [v_patch, lut17] (bt=2, po=1)!"
         )
 
     total_dt = round(time.perf_counter() - t_all, 2)
