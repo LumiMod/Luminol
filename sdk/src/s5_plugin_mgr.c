@@ -1327,7 +1327,7 @@ static void hotrun_out_u32(S5HotRunCtx *ctx, uint32_t v) {
 }
 
 static void hotrun_out_hex(S5HotRunCtx *ctx, uint32_t v) {
-    static const char kHex[16] = "0123456789ABCDEF";
+    static const char kHex[] = "0123456789ABCDEF";
     char tmp[11];
     tmp[0] = '0';
     tmp[1] = 'x';
