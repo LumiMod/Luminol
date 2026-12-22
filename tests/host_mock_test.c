@@ -4953,11 +4953,17 @@ static int test_geo_l2_hci_tx(void *ctx, const uint8_t *pkt, uint32_t len) {
     return 0;
 }
 
+static uint32_t s_geo_l2_cp_ev = 0u;
+static uint32_t s_geo_l2_cp_arg = 0xFFFFu;
+
 static void test_geo_l2_on_conn(void *ctx, uint32_t ev, uint32_t arg) {
     (void)ctx;
     if (ev == S5_GATT_EV_CONN_UPDATED) {
         s_geo_l2_upd_ev++;
         s_geo_l2_upd_arg = arg;
+    } else if (ev == S5_GATT_EV_CP_RSP) {
+        s_geo_l2_cp_ev++;
+        s_geo_l2_cp_arg = arg;
     }
 }
 
@@ -5038,6 +5044,8 @@ static void test_geotag_core_and_l2cap(void) {
     assert(did == 3u);
     assert(s_geo_host_gps_apply_calls == 1u && s_geo_host_gps_valid == 1u);
     assert(s_geo_host_clk_calls == 1u && s_geo_host_clk_area == 13u && gs.clk_sync_count == 1u);
+    assert(gs.has_any_gps_ts == 1u && gs.last_sync_ms == 1000u && gs.last_gps_rtc_ok == 1u);
+    assert(gs.has_clk_ts == 1u && gs.last_clk_ms == 1000u && gs.last_clk_rtc_ok == 1u);
 
     uint8_t st8[8];
     geo_pack_status8(&gs, 11000u, 1u, GEO_CMD_INFO, st8);
@@ -5064,6 +5072,7 @@ static void test_geotag_core_and_l2cap(void) {
     S5GattServer g;
     s5_gatt_init(&g, "Luminol-S5", svc, chs, 1u, test_geo_l2_hci_tx, 0, 0, 0, test_geo_l2_on_conn, 0);
     s_geo_l2_tx_len = 0u; s_geo_l2_upd_ev = 0u; s_geo_l2_upd_arg = 0u;
+    s_geo_l2_cp_ev = 0u; s_geo_l2_cp_arg = 0xFFFFu;
 
     /* Reject when disconnected */
     assert(s5_gatt_request_conn_params(&g, 320u, 400u, 4u, 600u) < 0);
@@ -5108,6 +5117,7 @@ static void test_geotag_core_and_l2cap(void) {
     };
     s5_gatt_on_hci_rx(&g, l2_rsp, sizeof(l2_rsp));
     assert(g.conn_param_state == S5_GATT_CP_ACCEPTED);
+    assert(s_geo_l2_cp_ev == 1u && s_geo_l2_cp_arg == 0u);
 
     /* Inject HCI LE Connection Update Complete (0x3E/0x03, interval=400 (500ms), latency=4, timeout=600) */
     uint8_t upd_ev[13] = {

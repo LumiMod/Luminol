@@ -77,6 +77,7 @@
 #define S5_GATT_EV_DISCONNECTED    2u
 #define S5_GATT_EV_MTU_CHANGED     3u
 #define S5_GATT_EV_CONN_UPDATED    4u /* LE Connection Update Complete (arg = interval_1250us) */
+#define S5_GATT_EV_CP_RSP          5u /* L2CAP Conn Param Update Response (arg: 0=OK, 1=Rej) */
 
 /* L2CAP LE Signaling (CID 0x0005) Connection Parameter Update state */
 #define S5_GATT_CP_IDLE            0u
@@ -847,6 +848,7 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
                     g->conn_param_state == S5_GATT_CP_REQUESTED) {
                     uint16_t res = s5_gatt_rd16(g->rx_pdu + 4u);
                     g->conn_param_state = (res == 0x0000u) ? S5_GATT_CP_ACCEPTED : S5_GATT_CP_REJECTED;
+                    if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_CP_RSP, res);
                 }
             } else if (cid == 0x0006u && plen >= 1u) {
                 /* L2CAP SMP (CID 0x0006): reject Pairing Request cleanly with Pairing Failed

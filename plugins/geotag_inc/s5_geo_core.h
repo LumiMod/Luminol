@@ -65,6 +65,7 @@
 #define GEO_VA_CLK_SET_UTC         0x06860286u
 #define GEO_VA_CLK_HOME_AREA_RAM   0x08CC637Eu
 #define GEO_VA_CLK_HOME_AREA_EEP   0x062B08FEu
+#define GEO_VA_RTC_LOCAL           0x08AA047Au /* Live local RTC: u16 y, u8 mo, d, h, mi, s */
 
 /* Validation & timing invariants */
 #define GEO_PROTO_VERSION          1u
@@ -141,7 +142,20 @@ typedef struct {
     uint16_t          gps_rx_count;
     uint16_t          clk_sync_count;
     uint16_t          drop_count;
-    uint16_t          pad1;
+    uint8_t           has_clk_ts;
+    uint8_t           last_gps_rtc_ok;
+    uint8_t           last_gps_h;
+    uint8_t           last_gps_m;
+    uint8_t           last_gps_s;
+    uint8_t           last_clk_rtc_ok;
+    uint8_t           last_clk_h;
+    uint8_t           last_clk_m;
+    uint8_t           last_clk_s;
+    uint8_t           pad1;
+    uint32_t          last_clk_ms;
+    uint32_t          last_sync_ms;
+    uint8_t           has_any_gps_ts;
+    uint8_t           pad2[3];
 } GeoCoreState;
 
 /* IRQ-disabling spinlock (<2 us hold, zero priority inversion on uITRON) */
@@ -376,7 +390,23 @@ static inline void geo_fw_clk_apply_utc(const GeoClkDt12 *dt, int16_t tz_min, ui
     s_geo_host_clk_dst  = dst ? 1u : 0u;
     s_geo_host_clk_dt   = *dt;
 }
+
+static inline int geo_read_local_hms(uint8_t *h, uint8_t *m, uint8_t *s) {
+    if (h) *h = 12u;
+    if (m) *m = 34u;
+    if (s) *s = 56u;
+    return 1;
+}
 #else
+static inline int geo_read_local_hms(uint8_t *h, uint8_t *m, uint8_t *s) {
+    const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)GEO_VA_RTC_LOCAL;
+    uint8_t hh = rtc[4], mm = rtc[5], ss = rtc[6];
+    if (hh > 23u || mm > 59u || ss > 59u) return 0;
+    if (h) *h = hh;
+    if (m) *m = mm;
+    if (s) *s = ss;
+    return 1;
+}
 static inline int32_t geo_fw_gps_apply(const uint8_t *pkt16) {
     typedef int32_t (*fw_gps_apply_fn)(const uint8_t *);
     return ((fw_gps_apply_fn)(uintptr_t)(GEO_VA_GPS_APPLY_16B | 1u))(pkt16);
@@ -449,12 +479,24 @@ static __attribute__((noinline, unused)) uint32_t geo_service_on_ui(GeoCoreState
     uint32_t res = 0u;
     if (gps_op == GEO_OP_APPLY) {
         int32_t rc = geo_fw_gps_apply(pkt);
+        uint8_t rh = 0u, rm = 0u, rs = 0u;
+        int rtc_ok = (rc != 0) ? geo_read_local_hms(&rh, &rm, &rs) : 0;
         fl = geo_core_lock(s);
         if (rc != 0) {
             for (uint32_t i = 0u; i < 16u; ++i) s->active_pkt[i] = pkt[i];
             if (!s->has_rx_ts && hw_now_ms != 0u) {
                 s->last_rx_ms = hw_now_ms;
                 s->has_rx_ts  = 1u;
+            }
+            if (hw_now_ms != 0u) {
+                s->last_sync_ms   = hw_now_ms;
+                s->has_any_gps_ts = 1u;
+            }
+            if (rtc_ok) {
+                s->last_gps_h      = rh;
+                s->last_gps_m      = rm;
+                s->last_gps_s      = rs;
+                s->last_gps_rtc_ok = 1u;
             }
             if (s->pending_gps_op != GEO_OP_CLEAR)
                 s->has_fix = 1u;
@@ -478,8 +520,20 @@ static __attribute__((noinline, unused)) uint32_t geo_service_on_ui(GeoCoreState
 
     if (do_clk) {
         geo_fw_clk_apply_utc(&dt, tz_min, dst);
+        uint8_t ch = 0u, cm = 0u, cs = 0u;
+        int crtc_ok = geo_read_local_hms(&ch, &cm, &cs);
         fl = geo_core_lock(s);
         s->clk_sync_count++;
+        if (hw_now_ms != 0u) {
+            s->last_clk_ms = hw_now_ms;
+            s->has_clk_ts  = 1u;
+        }
+        if (crtc_ok) {
+            s->last_clk_h      = ch;
+            s->last_clk_m      = cm;
+            s->last_clk_s      = cs;
+            s->last_clk_rtc_ok = 1u;
+        }
         geo_core_unlock(s, fl);
         res |= 2u;
     }
@@ -566,6 +620,50 @@ static inline void geo_fmt_i32(char *dst, uint32_t *p, uint32_t cap, int32_t v) 
         geo_fmt_u32(dst, p, cap, (uint32_t)(-(v + 1)) + 1u);
     } else {
         geo_fmt_u32(dst, p, cap, (uint32_t)v);
+    }
+}
+
+static inline void geo_fmt_u2(char *dst, uint32_t *p, uint32_t cap, uint32_t v) {
+    char t[3];
+    t[0] = (char)('0' + ((v / 10u) % 10u));
+    t[1] = (char)('0' + (v % 10u));
+    t[2] = '\0';
+    geo_fmt_str(dst, p, cap, t);
+}
+
+static inline void geo_fmt_hex2(char *dst, uint32_t *p, uint32_t cap, uint8_t v) {
+    static const char k_hx[] = "0123456789ABCDEF";
+    char t[3];
+    t[0] = k_hx[(v >> 4) & 0xFu];
+    t[1] = k_hx[v & 0xFu];
+    t[2] = '\0';
+    geo_fmt_str(dst, p, cap, t);
+}
+
+static inline void geo_fmt_hms(char *dst, uint32_t *p, uint32_t cap, uint8_t h, uint8_t m, uint8_t s) {
+    geo_fmt_u2(dst, p, cap, h);
+    geo_fmt_str(dst, p, cap, ":");
+    geo_fmt_u2(dst, p, cap, m);
+    geo_fmt_str(dst, p, cap, ":");
+    geo_fmt_u2(dst, p, cap, s);
+}
+
+static inline void geo_fmt_age(char *dst, uint32_t *p, uint32_t cap, uint32_t age_s) {
+    if (age_s < 60u) {
+        geo_fmt_u32(dst, p, cap, age_s);
+        geo_fmt_str(dst, p, cap, "s");
+    } else if (age_s < 3600u) {
+        geo_fmt_u32(dst, p, cap, age_s / 60u);
+        geo_fmt_str(dst, p, cap, "m");
+        geo_fmt_u2(dst, p, cap, age_s % 60u);
+        geo_fmt_str(dst, p, cap, "s");
+    } else {
+        uint32_t hr = age_s / 3600u;
+        if (hr > 99u) hr = 99u;
+        geo_fmt_u32(dst, p, cap, hr);
+        geo_fmt_str(dst, p, cap, "h");
+        geo_fmt_u2(dst, p, cap, (age_s % 3600u) / 60u);
+        geo_fmt_str(dst, p, cap, "m");
     }
 }
 
