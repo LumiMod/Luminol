@@ -70,7 +70,7 @@ static int bt_run_helper(const char *path, char *const argv[], int allow_abort) 
                 return -1;
             if ((sys_mono_ms() - t0) >= timeout_ms || (allow_abort && s5netd_should_stop())) {
                 (void)sys_kill(pid, SIGKILL);
-                (void)sys_wait4(pid, &st, 0, 0);
+                while (sys_wait4(pid, &st, 0, 0) == -EINTR) {}
                 return -1;
             }
             s5netd_bump_teardown_ticks();
@@ -145,14 +145,19 @@ static int bt_send_cmd_wait(volatile uint8_t *shm, uint16_t opcode,
         return rc;
     }
     uint32_t t0 = sys_mono_ms();
+    int err = 0;
     while (!s_bt_wait_done && s_bt.fd >= 0 && (sys_mono_ms() - t0) < timeout_ms) {
-        if (s5netd_should_stop()) break;
+        if (s5netd_should_stop()) { err = -1; break; }
         struct linux_pollfd pfd;
         pfd.fd = s_bt.fd; pfd.events = POLLIN; pfd.revents = 0;
-        if (sys_poll(&pfd, 1u, 15) > 0 && (pfd.revents & POLLIN))
-            bt_poll_read(shm);
+        int32_t pr = sys_poll(&pfd, 1u, 15);
+        if (pr > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) { err = -1; break; }
+            if (pfd.revents & POLLIN) bt_poll_read(shm);
+        }
     }
     s_bt_wait_opc = 0u;
+    if (err != 0 || s_bt.fd < 0 || !s_bt_wait_done) return -1;
     return 0;
 }
 
@@ -227,14 +232,14 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
     static const uint8_t LE_EVT_MASK[8]    = { 0x1Fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
 
     int hci_rc = 0;
-    hci_rc |= bt_send_cmd_wait(shm, 0xFC79u, MTK_RADIO_6630, 6u, 250u);
+    (void)bt_send_cmd_wait(shm, 0xFC79u, MTK_RADIO_6630, 6u, 250u);    /* MT6630 vendor radio cfg (best-effort) */
     hci_rc |= bt_send_cmd_wait(shm, 0x0C03u, 0, 0u, 300u);             /* HCI_Reset */
     hci_rc |= bt_send_cmd_wait(shm, 0x0C01u, EVT_MASK, 8u, 200u);      /* HCI_Set_Event_Mask */
     hci_rc |= bt_send_cmd_wait(shm, 0x2001u, LE_EVT_MASK, 8u, 200u);   /* HCI_LE_Set_Event_Mask */
     hci_rc |= bt_send_cmd_wait(shm, 0x2002u, 0, 0u, 200u);             /* HCI_LE_Read_Buffer_Size */
     hci_rc |= bt_send_cmd_wait(shm, 0x1009u, 0, 0u, 200u);             /* HCI_Read_BD_ADDR */
-    if (hci_rc != 0) {
-        (void)sys_close(s_bt.fd);
+    if (hci_rc != 0 || s_bt.fd < 0) {
+        if (s_bt.fd >= 0) (void)sys_close(s_bt.fd);
         s_bt.fd = -1;
         s_bt.st.enabled  = 0u;
         s_bt.st.ready    = 0u;

@@ -258,13 +258,19 @@ def main() -> None:
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
 
             # --- Test 1: Self-healing 09_postboot5.bin BL hook @ 0x07F6943E ---
+            # 1a. Negative gate: without "LOAD" header magic at 0x07F07000, poll_heal must NOT hook
+            g.wmem(0x07F07000, b"\x00\x00\x00\x00")
             g.wmem(VA_PTP_CALLSITE, STOCK_PTP_BL)
+            vq.run_thumb(g, int(exp["s5_devlink_poll_heal"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
+            assert g.rmem(VA_PTP_CALLSITE, 4) == STOCK_PTP_BL, "0x07F6943E hooked before postboot5 LOAD magic!"
+            # 1b. Positive gate: once "LOAD" magic is present at 0x07F07000, poll_heal installs BL hook
+            g.wmem(0x07F07000, b"LOAD")
             vq.run_thumb(g, int(exp["s5_devlink_poll_heal"], 16), 0x0A002FF0, {RET_TRAP}, h, lr=RET_TRAP)
             patched_bl = g.rmem(VA_PTP_CALLSITE, 4)
             assert patched_bl != STOCK_PTP_BL, "0x07F6943E was not hooked by s5_devlink_poll_heal"
             hw1, hw2 = struct.unpack("<HH", patched_bl)
             assert (hw1 & 0xF800) == 0xF000 and (hw2 & 0xD000) == 0xD000, f"Not a Thumb-2 BL: {patched_bl.hex()}"
-            print("[PASS] DevLink Test 1 (09_postboot5 Self-Heal Hook @ 0x07F6943E): valid Thumb-2 BL installed")
+            print("[PASS] DevLink Test 1 (09_postboot5 LOAD Gate + Self-Heal Hook @ 0x07F6943E): valid Thumb-2 BL installed")
 
             # Install mock transport to drive s5_devlink_handle_msg directly
             drv = MockPtpDriver(g, h, int(exp["s5_devlink_handle_msg"], 16))
@@ -275,7 +281,7 @@ def main() -> None:
             rc, _, ping_data = drv.transact(s5_dev.OP_PING)
             assert rc == s5_dev.PTP_RC_OK
             info = s5_dev.parse_devlink_info(ping_data)
-            assert info["version"] == 1 and info["core_abi"] == 3 and info["plugin_abi"] == 3
+            assert info["version"] == 2 and info["core_abi"] == 3 and info["plugin_abi"] == 3
             assert info["plugins_loaded"] == 0 and info["ptp_hook_heals"] == 1
             base_hooks = info["hooks_active"]
 
@@ -716,8 +722,37 @@ def main() -> None:
                 "Bank-0 slab acquired (0x22 @ 0x10000000), 0x07200000 S5HP warm-reboot reclaim=1 (0 leaks), clean shutdown freed!"
             )
 
+            # --- Test 11: Stale orphaned Luminol BL at 0x07F6943E (Core AND Arena 1!) in retained
+            # 09_postboot5 DRAM after firmware update / hw_reboot MUST self-heal to stock 0x07F81578! ---
+            for stale_target in (0x07114808, 0x07148000):  # Core (old main) + Arena 1 (512 KiB plugin)
+                _diff = stale_target - (0x07F6943E + 4)
+                _S = (_diff >> 24) & 1
+                _I1, _I2 = (_diff >> 23) & 1, (_diff >> 22) & 1
+                _J1, _J2 = ((~_I1) ^ _S) & 1, ((~_I2) ^ _S) & 1
+                _hw1 = 0xF000 | (_S << 10) | ((_diff >> 12) & 0x3FF)
+                _hw2 = 0xD000 | (_J1 << 13) | (_J2 << 11) | ((_diff >> 1) & 0x7FF)
+                stale_bl = struct.pack("<HH", _hw1, _hw2)
+                g2.wmem(0x07F07000, b"LOAD")
+                g2.wmem(0x07F6943E, stale_bl)
+                g2.wmem(0x070FC000, b"\x00" * 0x40)  # force fresh Stage-1 boot
+                g2.wmem(0x0A003000, struct.pack("<II", 3, 1))
+                vq.run_thumb(g2, 0x064759C6, 0x0A002FF0, {0x064759CA}, h2, r0=0x0A003000)
+                cur_bl = g2.rmem(0x07F6943E, 4)
+                assert cur_bl != stale_bl and cur_bl != struct.pack("<I", 0xF89BF018), (
+                    f"Expected active DevLink BL at 0x07F6943E for 0x{stale_target:08X}, got {cur_bl.hex()}"
+                )
+                vq.run_thumb(g2, fn_shutdown, 0x0A002FF0, {RET_TRAP}, h2, lr=RET_TRAP)
+                restored_bl = g2.rmem(0x07F6943E, 4)
+                assert restored_bl == struct.pack("<I", 0xF89BF018), (
+                    f"Expected healed stock BL 18f09bf8 after shutdown for 0x{stale_target:08X}, got {restored_bl.hex()}"
+                )
+            print(
+                "[PASS] DevLink Test 11 (Stale Retained-DRAM BL Self-Heal): orphaned Core `0x07114808` & Arena-1 `0x07148000` "
+                "@ 0x07F6943E auto-healed -> stock `0x07F81578`, hooked cleanly, and restored exact stock `18f09bf8` on shutdown!"
+            )
+
     dt = time.perf_counter() - t0
-    print(f"\n[PASS] ALL 10/10 LUMINOL DEVLINK + DRAM HEAP CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
+    print(f"\n[PASS] ALL 11/11 LUMINOL DEVLINK + DRAM HEAP CORTEX-A7 QEMU E2E TESTS PASSED in {dt:.2f}s!")
 
 
 if __name__ == "__main__":

@@ -324,12 +324,18 @@ static inline int s5_gatt_request_conn_params(S5GattServer *g,
                                               uint16_t interval_max_1250us,
                                               uint16_t slave_latency,
                                               uint16_t timeout_10ms) {
-    if (!g || !g->connected) return -1;
+    if (!g || !g->connected || g->conn_handle == 0xFFFFu) return -1;
     if (interval_min_1250us < 0x0006u || interval_max_1250us > 0x0C80u ||
         interval_min_1250us > interval_max_1250us)
         return -2;
     if (slave_latency > 0x01F3u) return -2;
     if (timeout_10ms < 0x000Au || timeout_10ms > 0x0C80u) return -2;
+    /* Core Spec Vol 3 Part C 9.3.12 / Apple Guidelines:
+     * timeout_ms > (1 + latency) * interval_max_ms * 2
+     * <=> 10 * timeout_10ms > (1 + latency) * (interval_max_1250us * 5 / 4) * 2
+     * <=> 4 * timeout_10ms > (1 + latency) * interval_max_1250us */
+    if ((uint32_t)timeout_10ms * 4u <= (uint32_t)(1u + slave_latency) * (uint32_t)interval_max_1250us)
+        return -2;
 
     uint8_t id = (uint8_t)(g->l2cap_sig_id + 1u);
     if (id == 0u) id = 1u;
@@ -837,8 +843,11 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
                 s5_gatt_handle_att(g, g->rx_pdu, plen);
             } else if (cid == 0x0005u && plen >= 6u && g->rx_pdu[0] == 0x13u) {
                 /* L2CAP LE Signaling (CID 0x0005): Connection Parameter Update Response (0x13) */
-                uint16_t res = s5_gatt_rd16(g->rx_pdu + 4u);
-                g->conn_param_state = (res == 0x0000u) ? S5_GATT_CP_ACCEPTED : S5_GATT_CP_REJECTED;
+                if (s5_gatt_rd16(g->rx_pdu + 2u) >= 2u && g->rx_pdu[1] == g->l2cap_sig_id &&
+                    g->conn_param_state == S5_GATT_CP_REQUESTED) {
+                    uint16_t res = s5_gatt_rd16(g->rx_pdu + 4u);
+                    g->conn_param_state = (res == 0x0000u) ? S5_GATT_CP_ACCEPTED : S5_GATT_CP_REJECTED;
+                }
             } else if (cid == 0x0006u && plen >= 1u) {
                 /* L2CAP SMP (CID 0x0006): reject Pairing Request cleanly with Pairing Failed
                  * (0x05, reason 0x05 = Pairing Not Supported) instead of silently timing out! */

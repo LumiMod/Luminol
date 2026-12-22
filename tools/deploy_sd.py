@@ -44,6 +44,7 @@ S5_DK_MAGIC = 0x4B443553   # "S5DK"
 S5_DK_ABI = 3
 MOD_LOAD_VA = 0x07100000
 MOD_CODE_LIMIT = 0x00040000  # 256 KiB (0x07100000..0x0713FFFF)
+S5_DK_FILE_MAX_BYTES = 1024 * 1024  # 1 MiB unified S5_DK.BIN file cap (Core RAM still strictly <= 256 KiB)
 
 S5_PLG_MAGIC = 0x33503553  # "S5P3"
 S5_PLG_ABI = 3
@@ -97,11 +98,20 @@ def copy_and_verify(src: Path, dst: Path, label: str = "") -> dict[str, Any]:
         fout.flush()
         try:
             os.fsync(fout.fileno())
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fout.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         except OSError:
             pass
 
     src_sha = src_hasher.hexdigest()
     dst_size = dst.stat().st_size
+    # Drop page cache before reading back so SHA-256 validates physical SD media, not RAM cache
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            with dst.open("rb") as fdrop:
+                os.posix_fadvise(fdrop.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
     dst_sha = sha256_file(dst)
     if dst_size != src_size or dst_sha != src_sha:
         raise RuntimeError(
@@ -145,7 +155,7 @@ def find_dangerous_mc801e(target: Path) -> list[Path]:
     return hits
 
 
-def inspect_upd_header(path: Path) -> dict[str, Any]:
+def inspect_upd_header(path: Path, verify_crc: bool = False) -> dict[str, Any]:
     if not path.is_file():
         raise RuntimeError(f"Firmware file not found: {path}")
     size = path.stat().st_size
@@ -161,6 +171,17 @@ def inspect_upd_header(path: Path) -> dict[str, Any]:
     outer_crc = struct.unpack_from("<I", head, 0x40)[0]
     ver_bcd = vers[0]
     ver_consistent = len(set(vers)) == 1 and ver_bcd > 0
+    outer_crc_ok = True
+    if verify_crc and size >= 0x200:
+        crc_acc = 0
+        with path.open("rb") as f:
+            f.seek(0x200)
+            while True:
+                buf = f.read(1 << 20)
+                if not buf:
+                    break
+                crc_acc = zlib.crc32(buf, crc_acc)
+        outer_crc_ok = ((crc_acc & 0xFFFFFFFF) == outer_crc)
     return {
         "path": str(path),
         "size_bytes": size,
@@ -175,6 +196,7 @@ def inspect_upd_header(path: Path) -> dict[str, Any]:
         "u_type": f"0x{u_type:08X}",
         "u_type_ok": u_type == 0x00010004,
         "outer_crc32": f"0x{outer_crc:08X}",
+        "outer_crc_ok": outer_crc_ok,
     }
 
 
@@ -194,16 +216,53 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
     raw = path.read_bytes()
     if len(raw) < 32:
         raise RuntimeError(f"S5_DK.BIN truncated ({len(raw)} B): {path}")
+    if len(raw) > S5_DK_FILE_MAX_BYTES:
+        raise RuntimeError(
+            f"S5_DK.BIN file size {len(raw)} B exceeds 1 MiB unified bundle cap ({S5_DK_FILE_MAX_BYTES} B): {path}"
+        )
     magic, abi, load_va, entry_va, payload_sz, bss_sz, crc_hdr, _flags = struct.unpack_from("<8I", raw, 0)
     if magic != S5_DK_MAGIC or abi != S5_DK_ABI or load_va != MOD_LOAD_VA:
         raise RuntimeError(
             f"Invalid S5_DK.BIN header: magic=0x{magic:08X} abi={abi} load_va=0x{load_va:08X}"
         )
-    if len(raw) != 32 + payload_sz:
-        raise RuntimeError(f"S5_DK.BIN size mismatch: file={len(raw)}, header expects {32 + payload_sz}")
-    crc_calc = zlib.crc32(raw[32:]) & 0xFFFFFFFF
+    core_end = 32 + payload_sz
+    if len(raw) < core_end:
+        raise RuntimeError(f"S5_DK.BIN size mismatch: file={len(raw)}, header expects >= {core_end}")
+    crc_calc = zlib.crc32(raw[32:core_end]) & 0xFFFFFFFF
     if crc_calc != crc_hdr:
         raise RuntimeError(f"S5_DK.BIN CRC32 mismatch: hdr=0x{crc_hdr:08X} calc=0x{crc_calc:08X}")
+    bundle_entries = 0
+    bundle_bytes = 0
+    if len(raw) > core_end:
+        b_off = (core_end + 3) & ~3
+        trailer = raw[b_off:]
+        if len(trailer) < 24:
+            raise RuntimeError(f"S5_DK.BIN truncated S5BD trailer ({len(trailer)} B)")
+        b_magic, b_ver, b_cnt, b_tot, b_hcrc, _r0, _r1 = struct.unpack_from("<IHHIIII", trailer, 0)
+        dir_end = 24 + b_cnt * 36
+        if b_magic != 0x44423553 or b_ver != 1 or not (1 <= b_cnt <= 8):
+            raise RuntimeError(f"S5_DK.BIN invalid S5BD header: magic=0x{b_magic:08X} ver={b_ver} cnt={b_cnt}")
+        if b_tot != len(trailer) or dir_end > b_tot:
+            raise RuntimeError(f"S5_DK.BIN S5BD size mismatch: hdr={b_tot}, actual={len(trailer)}")
+        zero_hdr = struct.pack("<IHHIIII", b_magic, b_ver, b_cnt, b_tot, 0, _r0, _r1)
+        calc_hcrc = zlib.crc32(zero_hdr + trailer[24:dir_end]) & 0xFFFFFFFF
+        if calc_hcrc != b_hcrc:
+            raise RuntimeError(f"S5_DK.BIN S5BD header CRC32 mismatch: hdr=0x{b_hcrc:08X} calc=0x{calc_hcrc:08X}")
+        spans: list[tuple[int, int]] = []
+        for ei in range(b_cnt):
+            ename_b, _et, _ef, eoff, esz, ecrc, _ev = struct.unpack_from("<16sHHIIII", trailer, 24 + ei * 36)
+            if ename_b[0] == 0 or ename_b[15] != 0:
+                raise RuntimeError(f"S5_DK.BIN S5BD entry #{ei} name empty or not NUL-terminated")
+            ename = ename_b.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            if (eoff & 15) != 0 or eoff < dir_end or esz == 0 or eoff + esz > b_tot:
+                raise RuntimeError(f"S5_DK.BIN S5BD entry '{ename}' bad bounds: off={eoff} sz={esz}")
+            if any(not (eoff + esz <= s0 or eoff >= s1) for s0, s1 in spans):
+                raise RuntimeError(f"S5_DK.BIN S5BD entry '{ename}' overlaps another entry")
+            spans.append((eoff, eoff + esz))
+            if (zlib.crc32(trailer[eoff:eoff + esz]) & 0xFFFFFFFF) != ecrc:
+                raise RuntimeError(f"S5_DK.BIN S5BD entry '{ename}' CRC32 mismatch")
+        bundle_entries = b_cnt
+        bundle_bytes = b_tot
     total_ram = payload_sz + bss_sz
     if total_ram > MOD_CODE_LIMIT:
         raise RuntimeError(f"S5_DK.BIN RAM footprint {total_ram} B exceeds 256 KiB limit ({MOD_CODE_LIMIT} B)")
@@ -212,6 +271,8 @@ def verify_s5_dk_bin(path: Path) -> dict[str, Any]:
         "size_bytes": len(raw),
         "payload_bytes": payload_sz,
         "bss_bytes": bss_sz,
+        "bundle_entries": bundle_entries,
+        "bundle_bytes": bundle_bytes,
         "ram_bytes": total_ram,
         "headroom_bytes": MOD_CODE_LIMIT - total_ram,
         "entry_va": f"0x{entry_va:08X}",
@@ -588,6 +649,9 @@ def cmd_make_rescue(args: argparse.Namespace) -> int:
         print(f"[1/2] Official MC801 V2.90 SHA-256 verified ({actual_sha[:16]}...)")
         print(f"[2/2] Writing {target / 'MC801.upd'} + full 90 MB read-back SHA-256...")
     copy_info = copy_and_verify(official, target / "MC801.upd", "MC801.upd")
+    audit = run_audit(target)
+    if not audit["ok"]:
+        raise SystemExit(f"Post-rescue SD audit FAILED: {audit}")
 
     result = {
         "ok": True,
@@ -595,6 +659,7 @@ def cmd_make_rescue(args: argparse.Namespace) -> int:
         "rescue_file": str(target / "MC801.upd"),
         "sha256": copy_info["sha256"],
         "size_bytes": copy_info["size_bytes"],
+        "audit": audit,
     }
     if args.json:
         print(json.dumps(result, indent=2))
@@ -641,11 +706,12 @@ def run_audit(target: Path) -> dict[str, Any]:
             add(f"fw.{fw.name}", "FAIL", f"firmware filename '{fw.name}' violates FAT32 8.3 (rename e.g. S5___V30.BIN)")
             continue
         try:
-            hdr = inspect_upd_header(fw)
-            if hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801" and hdr["version_consistent"] and hdr["u_type_ok"]:
-                add(f"fw.{fw.name}", "PASS", f"MC801 UPD ver={hdr['version_bcd']} size={hdr['size_bytes']:,} B crc={hdr['outer_crc32']}")
+            hdr = inspect_upd_header(fw, verify_crc=True)
+            if (hdr["size_ok"] and hdr["magic_ok"] and hdr["model"] == "MC801"
+                    and hdr["version_consistent"] and hdr["u_type_ok"] and hdr["outer_crc_ok"]):
+                add(f"fw.{fw.name}", "PASS", f"MC801 UPD ver={hdr['version_bcd']} size={hdr['size_bytes']:,} B crc={hdr['outer_crc32']} (full CRC32 OK)")
             else:
-                add(f"fw.{fw.name}", "FAIL", f"invalid UPD header: {hdr}")
+                add(f"fw.{fw.name}", "FAIL", f"invalid UPD header or outer CRC32 mismatch: {hdr}")
         except Exception as exc:
             add(f"fw.{fw.name}", "FAIL", str(exc))
 

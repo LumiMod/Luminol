@@ -43,60 +43,75 @@ typedef struct {
     uint8_t  data[SSH_BT_HCI_MAX_LOG];
 } SshBtHciEntry;
 
-static SshBtDev      s_ssh_bt_devs[SSH_BT_MAX_DEVS];
-static uint32_t      s_ssh_bt_dev_cnt = 0u;
-static SshBtHciEntry s_ssh_bt_hci_ring[SSH_BT_HCI_RING];
-static uint32_t      s_ssh_bt_hci_seq = 0u;
-static int32_t       s_ssh_bt_hdl     = -1;
+typedef struct {
+    SshBtDev      devs[SSH_BT_MAX_DEVS];
+    SshBtHciEntry hci_ring[SSH_BT_HCI_RING];
+} SshBtBufBox;
+
+static SshBtBufBox *s_ssh_bt_box     = 0;
+static uint32_t     s_ssh_bt_dev_cnt = 0u;
+static uint32_t     s_ssh_bt_hci_seq = 0u;
+static int32_t      s_ssh_bt_hdl     = -1;
+
+#define s_ssh_bt_devs     (s_ssh_bt_box->devs)
+#define s_ssh_bt_hci_ring (s_ssh_bt_box->hci_ring)
 
 static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint32_t len) {
     (void)ctx;
+    if (!sshc_rt_try_ref()) return;
+    SshBtBufBox *bb = s_ssh_bt_box;
+    if (!bb) { sshc_rt_unref(); return; }
     if (ev_type == S5_BT_EV_ADV_REPORT && len >= sizeof(S5BtAdvReport)) {
         const S5BtAdvReport *rep = (const S5BtAdvReport *)data;
         int idx = -1;
         for (uint32_t i = 0u; i < SSH_BT_MAX_DEVS; ++i) {
-            if (s_ssh_bt_devs[i].used) {
+            if (bb->devs[i].used) {
                 int eq = 1;
-                for (uint32_t k = 0u; k < 6u; ++k) if (s_ssh_bt_devs[i].addr[k] != rep->addr[k]) { eq = 0; break; }
+                for (uint32_t k = 0u; k < 6u; ++k) if (bb->devs[i].addr[k] != rep->addr[k]) { eq = 0; break; }
                 if (eq) { idx = (int)i; break; }
             }
         }
         if (idx < 0) {
             for (uint32_t i = 0u; i < SSH_BT_MAX_DEVS; ++i) {
-                if (!s_ssh_bt_devs[i].used) { idx = (int)i; s_ssh_bt_dev_cnt++; break; }
+                if (!bb->devs[i].used) { idx = (int)i; s_ssh_bt_dev_cnt++; break; }
             }
             if (idx < 0) idx = (int)(SSH_BT_MAX_DEVS - 1u);
-            s_ssh_bt_devs[idx].used = 1u;
-            s_ssh_bt_devs[idx].seen = 0u;
-            s_ssh_bt_devs[idx].name[0] = '\0';
-            for (uint32_t k = 0u; k < 6u; ++k) s_ssh_bt_devs[idx].addr[k] = rep->addr[k];
+            bb->devs[idx].used = 1u;
+            bb->devs[idx].seen = 0u;
+            bb->devs[idx].name[0] = '\0';
+            for (uint32_t k = 0u; k < 6u; ++k) bb->devs[idx].addr[k] = rep->addr[k];
         }
-        s_ssh_bt_devs[idx].is_classic = rep->is_classic;
-        s_ssh_bt_devs[idx].addr_type  = rep->addr_type;
-        s_ssh_bt_devs[idx].rssi       = rep->rssi;
-        s_ssh_bt_devs[idx].seen++;
-        s_ssh_bt_devs[idx].raw_len    = rep->raw_len;
+        bb->devs[idx].is_classic = rep->is_classic;
+        bb->devs[idx].addr_type  = rep->addr_type;
+        bb->devs[idx].rssi       = rep->rssi;
+        bb->devs[idx].seen++;
+        bb->devs[idx].raw_len    = rep->raw_len;
         for (uint32_t k = 0u; k < rep->raw_len && k < S5_BT_REPORT_RAW_MAX; ++k)
-            s_ssh_bt_devs[idx].raw_data[k] = rep->raw_data[k];
+            bb->devs[idx].raw_data[k] = rep->raw_data[k];
         if (rep->name[0]) {
             uint32_t k = 0u;
-            while (rep->name[k] && k + 1u < sizeof(s_ssh_bt_devs[idx].name)) {
-                s_ssh_bt_devs[idx].name[k] = rep->name[k];
+            while (rep->name[k] && k + 1u < sizeof(bb->devs[idx].name)) {
+                bb->devs[idx].name[k] = rep->name[k];
                 k++;
             }
-            s_ssh_bt_devs[idx].name[k] = '\0';
+            bb->devs[idx].name[k] = '\0';
         }
     } else if (ev_type == S5_BT_EV_HCI_RX && len > 0u) {
         uint32_t seq = s_ssh_bt_hci_seq++;
-        SshBtHciEntry *e = &s_ssh_bt_hci_ring[seq % SSH_BT_HCI_RING];
+        SshBtHciEntry *e = &bb->hci_ring[seq % SSH_BT_HCI_RING];
         e->seq     = seq + 1u;
+#ifdef S5_HOST_TEST
+        e->tick_ms = s5_sys_tick_ms();
+#else
         e->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
         e->len     = (uint16_t)len;
         uint32_t cpy = (len > SSH_BT_HCI_MAX_LOG) ? SSH_BT_HCI_MAX_LOG : len;
         e->cap_len = (uint16_t)cpy;
         const uint8_t *p = (const uint8_t *)data;
         for (uint32_t i = 0u; i < cpy; ++i) e->data[i] = p[i];
     }
+    sshc_rt_unref();
 }
 
 static uint8_t s_ssh_bt_scan_started = 0u;
@@ -321,7 +336,7 @@ static int s5_ssh_exec_bt(const S5CoreApi *api, SshServer *srv,
         uint32_t fl = (cmd_next_tok(&ap, tok, sizeof(tok)) && cmd_streq(tok, "wmt"))
                       ? S5_BT_FLAG_FORCE_WMT : S5_BT_FLAG_NONE;
         if (s_ssh_bt_power_held) {
-            ssh_send_chan_str(srv, "OK bt already enabled by netssh\n", 0);
+            ssh_send_chan_str(srv, "OK bt already enabled\n", 0);
             cmd_finish(srv, from_shell, 0u);
             return 1;
         }
