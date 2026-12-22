@@ -363,6 +363,7 @@ def run_budp_upload(
             rtx_cnt = 0
             t0 = time.perf_counter()
             last_sack = t0
+            last_prog = t0
             pace_mbps = 72.0  # Adaptive token-bucket pacing: ramps 72 -> 120 Mbps on 0-rtx, backs off on loss
             last_tok_t = t0
             tokens = 12.0 * S5_BENCH_UDP_PKT_SZ
@@ -383,8 +384,12 @@ def run_budp_upload(
                     if len(sdata) >= 40:
                         vals = struct.unpack("<10I", sdata[:40])
                         if vals[0] == S5_BUDP_SACK_MAGIC and vals[1] >= base:
-                            base = vals[1]
-                            mask = list(vals[2:10])
+                            new_base = vals[1]
+                            new_mask = list(vals[2:10])
+                            if new_base > base or new_mask != mask:
+                                last_prog = time.perf_counter()
+                            base = new_base
+                            mask = new_mask
                             if nxt < base:
                                 nxt = base
                             got_sack = True
@@ -402,20 +407,22 @@ def run_budp_upload(
                     last_step_t = now
                     last_step_rtx = rtx_cnt
                     last_step_nxt = nxt
-                rto_due = (now - last_sack) >= 0.040
+                rto_due = (nxt > base) and ((now - last_sack) >= 0.040 or (now - last_prog) >= 0.060)
                 if got_sack or rto_due:
                     hi = min(nxt, base + S5_BUDP_WIN)
                     lim = hi
                     min_age = 0.040
                     if not rto_due:
-                        max_seen = base
-                        for d in range(hi - base):
-                            if mask[d >> 5] & (1 << (d & 31)):
-                                max_seen = base + d
-                        lim = max(base, max_seen - 16)
+                        if nxt < total_pkts:
+                            max_seen = base
+                            for d in range(hi - base):
+                                if mask[d >> 5] & (1 << (d & 31)):
+                                    max_seen = base + d
+                            lim = max(base, max_seen - 16)
                         min_age = 0.025
                     else:
                         last_sack = now
+                        last_prog = now
                     rtx_b = 0
                     for seq in range(base, lim):
                         d = seq - base
@@ -637,11 +644,23 @@ def main() -> int:
                     _, out, _ = cli.exec_cmd(f"c3_sh {cmd}")
                     return out.decode("utf-8", errors="replace").strip()
 
+            stock_sh = (
+                "echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs; "
+                "iwpriv wlan0 set_power_mode 1 2>/dev/null || iwconfig wlan0 power on 2>/dev/null || true; "
+                "echo 1048576 > /proc/sys/net/core/rmem_max; echo 1048576 > /proc/sys/net/core/wmem_max; "
+                "echo 64 > /proc/sys/net/core/dev_weight; echo 1 > /proc/sys/net/ipv4/tcp_timestamps"
+            )
+            fast_sh = (
+                "iwpriv wlan0 set_power_mode 0 2>/dev/null || iwconfig wlan0 power off 2>/dev/null || true; "
+                "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs; "
+                "echo 2097152 > /proc/sys/net/core/rmem_max; echo 2097152 > /proc/sys/net/core/wmem_max; "
+                "echo 128 > /proc/sys/net/core/dev_weight; echo 0 > /proc/sys/net/ipv4/tcp_timestamps"
+            )
             rows: list[tuple[str, float, float, float, float, float, float]] = []
             try:
                 configs = [
-                    ("1. Stock (24.75M)",     "echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs", 0x00),
-                    ("2. High Speed (49.5M)", "echo 1 > /proc/s5_perf; echo 1 > /proc/s5_sdio_hs", 0xA0),
+                    ("1. Stock (24.75M)",     stock_sh, 0x00),
+                    ("2. High Speed (49.5M)", fast_sh,  0xA0),
                 ]
                 for name, sh_cmd, pc_tos in configs:
                     print(f"\n================ {name} ================")
@@ -665,7 +684,7 @@ def main() -> int:
                     print(f"  [STABILITY {rep}/3] RTT={sr:.2f}ms  BUDP_DN={sb:.2f} MiB/s")
             finally:
                 try:
-                    c3_set("echo 0 > /proc/s5_perf; echo 0 > /proc/s5_sdio_hs")
+                    c3_set(stock_sh)
                 except Exception:
                     pass
             print("\n==================== SUITE SUMMARY ====================")
