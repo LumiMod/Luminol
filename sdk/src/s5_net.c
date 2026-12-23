@@ -123,7 +123,7 @@ static inline void net_zc_rx_mask_set(uint32_t sid) {
     (void)__sync_fetch_and_or(&s_net.zc_rx_retained_mask[sid >> 5], 1u << (sid & 31u));
 }
 
-static inline void net_zc_rx_mask_clear(uint32_t sid) {
+static inline __attribute__((unused)) void net_zc_rx_mask_clear(uint32_t sid) {
     (void)__sync_fetch_and_and(&s_net.zc_rx_retained_mask[sid >> 5], ~(1u << (sid & 31u)));
 }
 

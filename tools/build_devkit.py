@@ -636,6 +636,15 @@ def main() -> None:
         nroff_test_src, "-o", str(nroff_exe),
     ], check=True)
     subprocess.run([str(nroff_exe)], check=True)
+    galios_test_src = str(DEVKIT_ROOT / "tests" / "test_galios.c")
+    galios_exe = build_dir / _exe("test_galios")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include" / "generated"),
+        galios_test_src, "-o", str(galios_exe),
+    ], check=True)
+    subprocess.run([str(galios_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -680,6 +689,15 @@ def main() -> None:
             nroff_test_src, "-o", str(nroff_san_exe),
         ], check=True)
         subprocess.run([str(nroff_san_exe)], check=True)
+        galios_san_exe = build_dir / _exe("test_galios_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+            "-I", str(DEVKIT_ROOT / "sdk" / "include" / "generated"),
+            galios_test_src, "-o", str(galios_san_exe),
+        ], check=True)
+        subprocess.run([str(galios_san_exe)], check=True)
 
     internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
     legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
@@ -797,6 +815,7 @@ def main() -> None:
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
+            "# galios.s5p    # Luminol iOS high-speed BUDP photo gallery, EXIF+GPS & download server\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
