@@ -259,8 +259,10 @@ static void gal_tcp_flush(void) {
         uint32_t rem = s_srv.tcp_tx_len - s_srv.tcp_tx_off;
         if (rem > 2048u) rem = 2048u;
         int rc = s_api->net_tcp_send(s_srv.conn_id, s_srv.tcp_tx + s_srv.tcp_tx_off, rem);
-        if (rc == S5_NET_OK) {
-            s_srv.tcp_tx_off += rem;
+        if (rc > 0) {
+            uint32_t adv = (uint32_t)rc;
+            if (adv > rem) adv = rem;
+            s_srv.tcp_tx_off += adv;
         } else {
             break;
         }
@@ -1198,24 +1200,8 @@ static void on_tcp_ev(void *ctx, int32_t cid, uint32_t ev,
     }
 }
 
-static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
-                           uint32_t peer_ip_be, uint16_t peer_port,
-                           const uint8_t *data, uint32_t len) {
-    (void)ctx;
-    if (uid != s_srv.disc_udp_id || ev != S5_NET_EV_UDP_RECV || !data || len < 4u) return;
-    if (gal_rd_u32le(data) != GAL_DISC_MAGIC) return;
-
-    /* Reply 48 B discovery beacon:
-     *   +0  u32 magic ("LGLD")
-     *   +4  u16 proto_ver
-     *   +6  u16 tcp_port (5588)
-     *   +8  u16 budp_port
-     *   +10 u16 flags (bit0=budp_ready, bit1=high_speed)
-     *   +12 u32 sd1_count
-     *   +16 u32 sd2_count
-     *   +20 char name[28] */
-    uint8_t rsp[GAL_DISC_RSP_SZ];
-    for (uint32_t i = 0u; i < sizeof(rsp); ++i) rsp[i] = 0u;
+static void gal_build_disc_beacon(uint8_t rsp[GAL_DISC_RSP_SZ]) {
+    for (uint32_t i = 0u; i < GAL_DISC_RSP_SZ; ++i) rsp[i] = 0u;
     gal_wr_u32le(rsp + 0u, GAL_DISC_MAGIC);
     gal_wr_u16le(rsp + 4u, GAL_PROTO_VERSION);
     gal_wr_u16le(rsp + 6u, GAL_TCP_PORT_DEFAULT);
@@ -1228,6 +1214,20 @@ static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
     gal_wr_u32le(rsp + 16u, s_store.slots[1].item_count);
     const char *nm = "LUMIX DC-S5";
     for (uint32_t i = 0u; nm[i] && i < 27u; ++i) rsp[20u + i] = (uint8_t)nm[i];
+}
+
+static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
+                           uint32_t peer_ip_be, uint16_t peer_port,
+                           const uint8_t *data, uint32_t len) {
+    (void)ctx;
+    if (uid != s_srv.disc_udp_id || ev != S5_NET_EV_UDP_RECV || !data || len < 4u) return;
+    if (gal_rd_u32le(data) != GAL_DISC_MAGIC) return;
+
+    /* Ignore our own broadcast beacons echoed back */
+    if (len >= GAL_DISC_RSP_SZ) return;
+
+    uint8_t rsp[GAL_DISC_RSP_SZ];
+    gal_build_disc_beacon(rsp);
 
     if (s_api && s_api->net_udp_sendto)
         (void)s_api->net_udp_sendto(uid, peer_ip_be, peer_port, rsp, sizeof(rsp));
@@ -1237,33 +1237,49 @@ static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
  * Service Start / Stop Lifecycle (Lazy Resources, 0 Overhead When OFF)
  * ============================================================================ */
 
+static uint32_t s_beacon_ticks = 0u;
+
 static void gal_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
     (void)now_ms;
     if (!s_running || s_tearing_down || !s_api) return;
     gal_keep_awake_tick();
 
+    S5NetStatus ns;
+    memset(&ns, 0, sizeof(ns));
+    int has_ns = (s_api->net_get_status && s_api->net_get_status(&ns) == 0) ? 1 : 0;
+
     /* Lazy-open listeners once CPU3 s5netd is ready */
-    if (s_srv.listener_id < 0 || s_srv.disc_udp_id < 0 ||
-        (s_api->net_budp_open && s_srv.budp_id < 0)) {
-        S5NetStatus ns;
-        memset(&ns, 0, sizeof(ns));
-        if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 && ns.linux_ready) {
-            if (s_srv.listener_id < 0 && s_api->net_tcp_listen)
-                s_srv.listener_id = s_api->net_tcp_listen(GAL_TCP_PORT_DEFAULT, on_tcp_accept, on_tcp_ev, 0);
-            if (s_srv.disc_udp_id < 0 && s_api->net_udp_open)
-                s_srv.disc_udp_id = s_api->net_udp_open(
-                    GAL_UDP_DISC_PORT,
-                    S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST,
-                    on_disc_udp_ev, 0);
-            if (s_srv.budp_id < 0 && s_api->net_budp_open)
-                s_srv.budp_id = s_api->net_budp_open(
-                    0u,
-                    S5_NET_BUDP_F_AC_VI | S5_NET_BUDP_F_REUSEADDR,
-                    on_budp_ev, 0);
-            if (s_ap_en && !s_srv.ap_started)
-                gal_apply_ap(1);
-            if (s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
+    if (has_ns && ns.linux_ready &&
+        (s_srv.listener_id < 0 || s_srv.disc_udp_id < 0 ||
+         (s_api->net_budp_open && s_srv.budp_id < 0))) {
+        if (s_srv.listener_id < 0 && s_api->net_tcp_listen)
+            s_srv.listener_id = s_api->net_tcp_listen(GAL_TCP_PORT_DEFAULT, on_tcp_accept, on_tcp_ev, 0);
+        if (s_srv.disc_udp_id < 0 && s_api->net_udp_open)
+            s_srv.disc_udp_id = s_api->net_udp_open(
+                GAL_UDP_DISC_PORT,
+                S5_NET_UDP_FLAG_REUSEADDR | S5_NET_UDP_FLAG_BROADCAST,
+                on_disc_udp_ev, 0);
+        if (s_srv.budp_id < 0 && s_api->net_budp_open)
+            s_srv.budp_id = s_api->net_budp_open(
+                0u,
+                S5_NET_BUDP_F_AC_VI | S5_NET_BUDP_F_REUSEADDR,
+                on_budp_ev, 0);
+        if (s_ap_en && !s_srv.ap_started)
+            gal_apply_ap(1);
+        if (s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
+    }
+
+    /* While idle with Wi-Fi up, emit a 48B LGLD beacon every 2s so iOS auto-discovers immediately */
+    if (has_ns && ns.linux_ready && ns.wifi_up && ns.ipv4_be != 0u &&
+        s_srv.conn_id < 0 && s_srv.disc_udp_id >= 0 && s_api->net_udp_sendto) {
+        s_beacon_ticks++;
+        if ((s_beacon_ticks & 3u) == 1u) {
+            uint8_t bcn[GAL_DISC_RSP_SZ];
+            gal_build_disc_beacon(bcn);
+            uint32_t sub_bcast = (ns.ipv4_be & 0x00FFFFFFu) | 0xFF000000u;
+            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, sub_bcast, GAL_UDP_DISC_PORT, bcn, sizeof(bcn));
+            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, 0xFFFFFFFFu, GAL_UDP_DISC_PORT, bcn, sizeof(bcn));
         }
     }
 }
