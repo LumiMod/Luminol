@@ -76,6 +76,14 @@
 #define S5_GATT_EV_CONNECTED       1u
 #define S5_GATT_EV_DISCONNECTED    2u
 #define S5_GATT_EV_MTU_CHANGED     3u
+#define S5_GATT_EV_CONN_UPDATED    4u /* LE Connection Update Complete (arg = interval_1250us) */
+#define S5_GATT_EV_CP_RSP          5u /* L2CAP Conn Param Update Response (arg: 0=OK, 1=Rej) */
+
+/* L2CAP LE Signaling (CID 0x0005) Connection Parameter Update state */
+#define S5_GATT_CP_IDLE            0u
+#define S5_GATT_CP_REQUESTED       1u
+#define S5_GATT_CP_ACCEPTED        2u
+#define S5_GATT_CP_REJECTED        3u
 
 typedef struct {
     uint16_t id;            /* Caller-assigned characteristic ID */
@@ -126,6 +134,11 @@ typedef struct {
     uint16_t          att_mtu;
     uint16_t          le_acl_mtu;
     uint8_t           le_acl_max_pkts;
+    uint8_t           l2cap_sig_id;
+    uint16_t          conn_interval;    /* Active LE interval (units of 1.25 ms) */
+    uint16_t          conn_latency;     /* Active LE slave latency (events) */
+    uint16_t          conn_timeout;     /* Active LE supervision timeout (units of 10 ms) */
+    uint8_t           conn_param_state; /* S5_GATT_CP_* */
     uint8_t           pad0;
 
     /* L2CAP RX reassembly buffer */
@@ -301,6 +314,46 @@ static __attribute__((noinline, unused)) int s5_gatt_send_l2cap(S5GattServer *g,
 
 static inline int s5_gatt_send_att(S5GattServer *g, const uint8_t *pdu, uint32_t len) {
     return s5_gatt_send_l2cap(g, 0x0004u, pdu, len);
+}
+
+/* Request low-power BLE connection parameters from Central (iOS/Android) via
+ * L2CAP LE Signaling Channel (CID 0x0005), Connection Parameter Update Request (0x12).
+ * Units: interval in 1.25 ms (0x0006..0x0C80), latency in events (0..499),
+ *        supervision timeout in 10 ms (0x000A..0x0C80). */
+static inline int s5_gatt_request_conn_params(S5GattServer *g,
+                                              uint16_t interval_min_1250us,
+                                              uint16_t interval_max_1250us,
+                                              uint16_t slave_latency,
+                                              uint16_t timeout_10ms) {
+    if (!g || !g->connected || g->conn_handle == 0xFFFFu) return -1;
+    if (interval_min_1250us < 0x0006u || interval_max_1250us > 0x0C80u ||
+        interval_min_1250us > interval_max_1250us)
+        return -2;
+    if (slave_latency > 0x01F3u) return -2;
+    if (timeout_10ms < 0x000Au || timeout_10ms > 0x0C80u) return -2;
+    /* Core Spec Vol 3 Part C 9.3.12 / Apple Guidelines:
+     * timeout_ms > (1 + latency) * interval_max_ms * 2
+     * <=> 10 * timeout_10ms > (1 + latency) * (interval_max_1250us * 5 / 4) * 2
+     * <=> 4 * timeout_10ms > (1 + latency) * interval_max_1250us */
+    if ((uint32_t)timeout_10ms * 4u <= (uint32_t)(1u + slave_latency) * (uint32_t)interval_max_1250us)
+        return -2;
+
+    uint8_t id = (uint8_t)(g->l2cap_sig_id + 1u);
+    if (id == 0u) id = 1u;
+    g->l2cap_sig_id = id;
+
+    uint8_t req[12];
+    req[0] = 0x12u; /* L2CAP Connection Parameter Update Request */
+    req[1] = id;
+    s5_gatt_wr16(req + 2u, 8u);
+    s5_gatt_wr16(req + 4u, interval_min_1250us);
+    s5_gatt_wr16(req + 6u, interval_max_1250us);
+    s5_gatt_wr16(req + 8u, slave_latency);
+    s5_gatt_wr16(req + 10u, timeout_10ms);
+
+    int rc = s5_gatt_send_l2cap(g, 0x0005u, req, (uint32_t)sizeof(req));
+    if (rc == 0) g->conn_param_state = S5_GATT_CP_REQUESTED;
+    return rc;
 }
 
 static inline void s5_gatt_send_err(S5GattServer *g, uint8_t req_op, uint16_t handle, uint8_t err) {
@@ -677,15 +730,32 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
         /* LE Meta Event (0x3E), Subevent 0x01 (LE Connection Complete) */
         if (evt == 0x3Eu && elen >= 19u && p[0] == 0x01u) {
             if (p[1] == 0x00u) {
-                g->conn_handle    = s5_gatt_rd16(p + 2u) & 0x0FFFu;
-                g->peer_addr_type = p[5];
+                g->conn_handle      = s5_gatt_rd16(p + 2u) & 0x0FFFu;
+                g->peer_addr_type   = p[5];
                 s5_gatt_memcpy(g->peer_addr, p + 6u, 6u);
-                g->connected      = 1u;
-                g->att_mtu        = 23u;
-                g->rx_expected    = 0u;
-                g->rx_got         = 0u;
+                g->conn_interval    = s5_gatt_rd16(p + 12u);
+                g->conn_latency     = s5_gatt_rd16(p + 14u);
+                g->conn_timeout     = s5_gatt_rd16(p + 16u);
+                g->conn_param_state = S5_GATT_CP_IDLE;
+                g->connected        = 1u;
+                g->att_mtu          = 23u;
+                g->rx_expected      = 0u;
+                g->rx_got           = 0u;
                 g->conn_count++;
                 if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_CONNECTED, g->conn_handle);
+            }
+            return;
+        }
+        /* LE Meta Event (0x3E), Subevent 0x03 (LE Connection Update Complete) */
+        if (evt == 0x3Eu && elen >= 10u && p[0] == 0x03u) {
+            if (p[1] == 0x00u) {
+                uint16_t hnd = s5_gatt_rd16(p + 2u) & 0x0FFFu;
+                if (g->connected && hnd == g->conn_handle) {
+                    g->conn_interval = s5_gatt_rd16(p + 4u);
+                    g->conn_latency  = s5_gatt_rd16(p + 6u);
+                    g->conn_timeout  = s5_gatt_rd16(p + 8u);
+                    if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_CONN_UPDATED, g->conn_interval);
+                }
             }
             return;
         }
@@ -711,11 +781,15 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
             uint16_t hnd = s5_gatt_rd16(p + 1u) & 0x0FFFu;
             uint8_t reason = p[3];
             if (g->connected && hnd == g->conn_handle) {
-                g->connected   = 0u;
-                g->conn_handle = 0xFFFFu;
-                g->att_mtu     = 23u;
-                g->rx_expected = 0u;
-                g->rx_got      = 0u;
+                g->connected        = 0u;
+                g->conn_handle      = 0xFFFFu;
+                g->att_mtu          = 23u;
+                g->conn_interval    = 0u;
+                g->conn_latency     = 0u;
+                g->conn_timeout     = 0u;
+                g->conn_param_state = S5_GATT_CP_IDLE;
+                g->rx_expected      = 0u;
+                g->rx_got           = 0u;
                 s5_gatt_memset(g->char_cccd, 0u, sizeof(g->char_cccd));
                 if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_DISCONNECTED, reason);
             }
@@ -768,6 +842,14 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
             g->rx_got      = 0u;
             if (cid == 0x0004u) {
                 s5_gatt_handle_att(g, g->rx_pdu, plen);
+            } else if (cid == 0x0005u && plen >= 6u && g->rx_pdu[0] == 0x13u) {
+                /* L2CAP LE Signaling (CID 0x0005): Connection Parameter Update Response (0x13) */
+                if (s5_gatt_rd16(g->rx_pdu + 2u) >= 2u && g->rx_pdu[1] == g->l2cap_sig_id &&
+                    g->conn_param_state == S5_GATT_CP_REQUESTED) {
+                    uint16_t res = s5_gatt_rd16(g->rx_pdu + 4u);
+                    g->conn_param_state = (res == 0x0000u) ? S5_GATT_CP_ACCEPTED : S5_GATT_CP_REJECTED;
+                    if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_CP_RSP, res);
+                }
             } else if (cid == 0x0006u && plen >= 1u) {
                 /* L2CAP SMP (CID 0x0006): reject Pairing Request cleanly with Pairing Failed
                  * (0x05, reason 0x05 = Pairing Not Supported) instead of silently timing out! */

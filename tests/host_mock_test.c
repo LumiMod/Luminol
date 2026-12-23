@@ -15,6 +15,7 @@
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
 #include "common/s5_ble_gatt.h"
+#include "../plugins/geotag_inc/s5_geo_core.h"
 #include "common/s5_photo_cdu.h"
 #include "common/s5_lv_lut.h"
 #include "common/s5_smp_pool.h"
@@ -4938,6 +4939,243 @@ static void test_i18n(void) {
     s5_var_osd_ready_flag_mock = 1u;
 }
 
+static uint8_t s_geo_l2_tx[64];
+static uint32_t s_geo_l2_tx_len = 0u;
+static uint32_t s_geo_l2_upd_ev = 0u;
+static uint32_t s_geo_l2_upd_arg = 0u;
+
+static int test_geo_l2_hci_tx(void *ctx, const uint8_t *pkt, uint32_t len) {
+    (void)ctx;
+    if (len <= sizeof(s_geo_l2_tx)) {
+        memcpy(s_geo_l2_tx, pkt, len);
+        s_geo_l2_tx_len = len;
+    }
+    return 0;
+}
+
+static uint32_t s_geo_l2_cp_ev = 0u;
+static uint32_t s_geo_l2_cp_arg = 0xFFFFu;
+
+static void test_geo_l2_on_conn(void *ctx, uint32_t ev, uint32_t arg) {
+    (void)ctx;
+    if (ev == S5_GATT_EV_CONN_UPDATED) {
+        s_geo_l2_upd_ev++;
+        s_geo_l2_upd_arg = arg;
+    } else if (ev == S5_GATT_EV_CP_RSP) {
+        s_geo_l2_cp_ev++;
+        s_geo_l2_cp_arg = arg;
+    }
+}
+
+static void test_geotag_core_and_l2cap(void) {
+    /* 1. GPS 16B parser: valid fix, explicit 'V' clear, & malformed rejection */
+    uint8_t raw16[16], out16[16];
+    GeoFix fix;
+    s5_wr_u32le(raw16 + 0u,  1450000000u);
+    s5_wr_u32le(raw16 + 4u,  (uint32_t)356812362);
+    s5_wr_u32le(raw16 + 8u,  (uint32_t)1397671248);
+    s5_wr_u16le(raw16 + 12u, (uint16_t)42);
+    raw16[14] = 'A';
+    raw16[15] = 0xAAu; /* must normalize to 0 */
+    assert(geo_parse_gps16(raw16, 16u, out16, &fix) == 0);
+    assert(fix.epoch_sec == 1450000000u && fix.lat_1e7 == 356812362 &&
+           fix.lon_1e7 == 1397671248 && fix.alt_m == 42 && out16[14] == 'A' && out16[15] == 0u);
+
+    /* Explicit 'V' clear returns 1 */
+    raw16[14] = 'V';
+    assert(geo_parse_gps16(raw16, 16u, out16, &fix) == 1);
+    raw16[14] = 'X';
+    assert(geo_parse_gps16(raw16, 16u, out16, &fix) < 0);
+    raw16[14] = 'A';
+    assert(geo_parse_gps16(raw16, 15u, out16, &fix) < 0);
+
+    uint8_t bad16[16];
+    memset(bad16, 0, sizeof(bad16));
+    s5_wr_u32le(bad16 + 0u, 1450000000u);
+    bad16[14] = 'A';
+    assert(geo_parse_gps16(bad16, 16u, out16, &fix) < 0); /* Null Island */
+    memcpy(bad16, raw16, 16u);
+    s5_wr_u32le(bad16 + 4u, (uint32_t)900000001);
+    assert(geo_parse_gps16(bad16, 16u, out16, &fix) < 0);
+    s5_wr_u32le(bad16 + 4u, 0x80000000u);
+    assert(geo_parse_gps16(bad16, 16u, out16, &fix) < 0);
+    memcpy(bad16, raw16, 16u);
+    s5_wr_u32le(bad16 + 8u, (uint32_t)(-1800000001));
+    assert(geo_parse_gps16(bad16, 16u, out16, &fix) < 0);
+    memcpy(bad16, raw16, 16u);
+    s5_wr_u32le(bad16 + 0u, GEO_EPOCH_MAX + 1u);
+    assert(geo_parse_gps16(bad16, 16u, out16, &fix) < 0);
+
+    /* 2. Time 10B parser: valid UTC+TZ+DST, negative TZ, leap year, invalid rejection */
+    uint8_t t10[10];
+    GeoClkDt12 dt;
+    int16_t tz = 0;
+    uint8_t dst = 0u;
+    s5_wr_u16le(t10 + 0u, 2026u);
+    t10[2] = 12u; t10[3] = 20u; t10[4] = 9u; t10[5] = 15u; t10[6] = 30u;
+    s5_wr_u16le(t10 + 7u, (uint16_t)(int16_t)480);
+    t10[9] = 0u;
+    assert(geo_parse_time10(t10, 10u, &dt, &tz, &dst) == 0);
+    assert(dt.year == 2026u && dt.month == 12u && dt.day == 20u && tz == 480 && dst == 0u);
+    s5_wr_u16le(t10 + 0u, 2024u); t10[2] = 2u; t10[3] = 29u;
+    s5_wr_u16le(t10 + 7u, (uint16_t)(int16_t)-300); t10[9] = 1u;
+    assert(geo_parse_time10(t10, 10u, &dt, &tz, &dst) == 0 && tz == -300 && dst == 1u);
+    s5_wr_u16le(t10 + 0u, 2026u); /* non-leap 2026-02-29 */
+    assert(geo_parse_time10(t10, 10u, &dt, &tz, &dst) < 0);
+    assert(geo_parse_time10(t10, 9u, &dt, &tz, &dst) < 0);
+
+    /* 3. State machine: staging -> uiTSK apply -> status8 -> clear -> unload */
+    GeoCoreState gs;
+    geo_core_init(&gs);
+    s_geo_host_gps_apply_calls = 0u;
+    s_geo_host_gps_clear_calls = 0u;
+    s_geo_host_gps_valid       = 0u;
+    s_geo_host_clk_calls       = 0u;
+
+    /* Rejected while disabled */
+    assert(geo_stage_gps16(&gs, raw16, 16u, 1000u) == -7);
+    gs.enabled = 1u;
+    assert(geo_stage_gps16(&gs, raw16, 16u, 1000u) == 0);
+    s5_wr_u16le(t10 + 0u, 2026u); t10[2] = 12u; t10[3] = 20u;
+    s5_wr_u16le(t10 + 7u, (uint16_t)(int16_t)480); t10[9] = 0u;
+    assert(geo_stage_time10(&gs, t10, 10u) == 0);
+
+    uint32_t did = geo_service_on_ui(&gs, 1000u);
+    assert(did == 3u);
+    assert(s_geo_host_gps_apply_calls == 1u && s_geo_host_gps_valid == 1u);
+    assert(s_geo_host_clk_calls == 1u && s_geo_host_clk_area == 13u && gs.clk_sync_count == 1u);
+    assert(gs.has_any_gps_ts == 1u && gs.last_sync_ms == 1000u && gs.last_gps_rtc_ok == 1u);
+    assert(gs.has_clk_ts == 1u && gs.last_clk_ms == 1000u && gs.last_clk_rtc_ok == 1u);
+
+    uint8_t st8[8];
+    geo_pack_status8(&gs, 11000u, 1u, GEO_CMD_INFO, st8);
+    assert(st8[0] == GEO_PROTO_VERSION && (st8[1] & (GEO_ST_F_HAS_FIX | GEO_ST_F_LP_ACTIVE | GEO_ST_F_GPS_EN)));
+    assert(st8[3] == 5u); /* (11000 - 1000) / 1000 / 2 == 5 */
+    assert(s5_rd_u16le(st8 + 4u) == 1u && s5_rd_u16le(st8 + 6u) == 1u);
+
+    /* Explicit 'V' clears fix AND resets last_sync_ms / has_any_gps_ts */
+    raw16[14] = 'V';
+    assert(geo_stage_gps16(&gs, raw16, 16u, 12000u) == 1);
+    assert((geo_service_on_ui(&gs, 12000u) & 1u) != 0u);
+    assert(s_geo_host_gps_clear_calls == 1u && s_geo_host_gps_valid == 0u && gs.has_fix == 0u);
+    assert(gs.has_any_gps_ts == 0u && gs.last_sync_ms == 0u && gs.last_gps_rtc_ok == 0u);
+
+    /* Unload clear after re-apply also clears has_any_gps_ts */
+    raw16[14] = 'A';
+    assert(geo_stage_gps16(&gs, raw16, 16u, 13000u) == 0);
+    assert((geo_service_on_ui(&gs, 13000u) & 1u) != 0u);
+    assert(gs.has_fix == 1u && gs.has_any_gps_ts == 1u);
+    geo_clear_now_on_unload(&gs);
+    assert(s_geo_host_gps_valid == 0u && gs.has_fix == 0u && gs.fw_dirty == 0u);
+    assert(gs.has_any_gps_ts == 0u && gs.last_sync_ms == 0u);
+
+    /* 3b. Formatters: geo_fmt_u2, geo_fmt_hex2, geo_fmt_hms, geo_fmt_age, geo_fmt_deg4 */
+    {
+        char fb[48];
+        uint32_t fp = 0u;
+        fb[0] = '\0';
+        geo_fmt_hms(fb, &fp, sizeof(fb), 8u, 5u, 9u);
+        assert(strcmp(fb, "08:05:09") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_hex2(fb, &fp, sizeof(fb), 0x0Au);
+        geo_fmt_hex2(fb, &fp, sizeof(fb), 0xF5u);
+        assert(strcmp(fb, "0AF5") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 45u);
+        assert(strcmp(fb, "45s") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 125u);
+        assert(strcmp(fb, "2m05s") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 3660u);
+        assert(strcmp(fb, "1h01m") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_deg4(fb, &fp, sizeof(fb), -338688197, GEO_LAT_MAX_1E7, 'N', 'S');
+        assert(strcmp(fb, "33.8688S") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_deg4(fb, &fp, sizeof(fb), 1214737000, GEO_LON_MAX_1E7, 'E', 'W');
+        assert(strcmp(fb, "121.4737E") == 0);
+    }
+
+    /* 4. s5_ble_gatt.h L2CAP CID 0x0005 Connection Parameter Update + LE Conn Update Complete */
+    static const uint8_t svc[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    static const S5GattCharDef chs[1] = { { 1u, S5_GATT_PROP_READ, 0u, { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 } } };
+    S5GattServer g;
+    s5_gatt_init(&g, "Luminol-S5", svc, chs, 1u, test_geo_l2_hci_tx, 0, 0, 0, test_geo_l2_on_conn, 0);
+    s_geo_l2_tx_len = 0u; s_geo_l2_upd_ev = 0u; s_geo_l2_upd_arg = 0u;
+    s_geo_l2_cp_ev = 0u; s_geo_l2_cp_arg = 0xFFFFu;
+
+    /* Reject when disconnected */
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 600u) < 0);
+
+    /* Inject LE Connection Complete (handle=0x0040, interval=24 (30ms), latency=0, timeout=72) */
+    uint8_t conn_ev[22] = {
+        0x04u, 0x3Eu, 19u,
+        0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x01u,
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u,
+        24u, 0u, 0u, 0u, 72u, 0u, 0u
+    };
+    s5_gatt_on_hci_rx(&g, conn_ev, sizeof(conn_ev));
+    assert(g.connected == 1u && g.conn_interval == 24u && g.conn_latency == 0u && g.conn_timeout == 72u);
+
+    /* Reject invalid supervision timeout: 4*timeout <= (1+latency)*intv_max -> 4*300=1200 <= 4*320=1280 */
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 300u) == -2);
+
+    /* Send Apple-compliant LP L2CAP Connection Parameter Update Request: 300-400ms, latency 3, timeout 6000ms */
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 600u) == 0);
+    assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
+    /* Verify H4 ACL packet: 5B H4 + 4B L2CAP(len=12, cid=0x0005) + 12B SigReq(0x12) = 21B */
+    assert(s_geo_l2_tx_len == 21u);
+    assert(s_geo_l2_tx[0] == 0x02u && s5_rd_u16le(s_geo_l2_tx + 7u) == 0x0005u);
+    assert(s_geo_l2_tx[9] == 0x12u && s5_rd_u16le(s_geo_l2_tx + 13u) == 240u &&
+           s5_rd_u16le(s_geo_l2_tx + 15u) == 320u && s5_rd_u16le(s_geo_l2_tx + 17u) == 3u &&
+           s5_rd_u16le(s_geo_l2_tx + 19u) == 600u);
+
+    /* Mismatched L2CAP signaling ID MUST be ignored (state stays REQUESTED) */
+    uint8_t l2_bad_id[15] = {
+        0x02u, 0x40u, 0x20u, 10u, 0u,
+        6u, 0u, 0x05u, 0x00u,
+        0x13u, (uint8_t)(g.l2cap_sig_id + 7u), 2u, 0u, 0x01u, 0x00u
+    };
+    s5_gatt_on_hci_rx(&g, l2_bad_id, sizeof(l2_bad_id));
+    assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
+    assert(s_geo_l2_cp_ev == 0u);
+
+    /* Inject L2CAP Connection Parameter Update Response (0x13, accepted = 0x0000) */
+    uint8_t l2_rsp[15] = {
+        0x02u, 0x40u, 0x20u, 10u, 0u, /* H4 ACL PB=02, len=10 */
+        6u, 0u, 0x05u, 0x00u,         /* L2CAP len=6, CID=0x0005 */
+        0x13u, g.l2cap_sig_id, 2u, 0u, 0x00u, 0x00u
+    };
+    s5_gatt_on_hci_rx(&g, l2_rsp, sizeof(l2_rsp));
+    assert(g.conn_param_state == S5_GATT_CP_ACCEPTED);
+    assert(s_geo_l2_cp_ev == 1u && s_geo_l2_cp_arg == 0u);
+
+    /* Inject HCI LE Connection Update Complete (0x3E/0x03, interval=312 (390ms), latency=3, timeout=600) */
+    uint8_t upd_ev[13] = {
+        0x04u, 0x3Eu, 10u,
+        0x03u, 0x00u, 0x40u, 0x00u,
+        0x38u, 0x01u, /* 312 */
+        0x03u, 0x00u, /* 3 */
+        0x58u, 0x02u  /* 600 */
+    };
+    s5_gatt_on_hci_rx(&g, upd_ev, sizeof(upd_ev));
+    assert(g.conn_interval == 312u && g.conn_latency == 3u && g.conn_timeout == 600u);
+    assert(s_geo_l2_upd_ev == 1u && s_geo_l2_upd_arg == 312u);
+
+    /* Send FAST mode L2CAP request (100-150ms, latency 2, timeout 4000ms) and test REJECTED (0x0001) */
+    assert(s5_gatt_request_conn_params(&g, 80u, 120u, 2u, 400u) == 0);
+    assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
+    uint8_t l2_rej[15] = {
+        0x02u, 0x40u, 0x20u, 10u, 0u,
+        6u, 0u, 0x05u, 0x00u,
+        0x13u, g.l2cap_sig_id, 2u, 0u, 0x01u, 0x00u
+    };
+    s5_gatt_on_hci_rx(&g, l2_rej, sizeof(l2_rej));
+    assert(g.conn_param_state == S5_GATT_CP_REJECTED);
+    assert(s_geo_l2_cp_ev == 2u && s_geo_l2_cp_arg == 1u);
+}
+
 static int  s_osk_test_ok = -1;
 static char s_osk_test_out[64];
 
@@ -6145,6 +6383,7 @@ int main(void) {
     test_dir_list();
     test_key_service();
     test_ble_gatt_generic();
+    test_geotag_core_and_l2cap();
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();
     test_lab_gallery_video_and_thumb();
