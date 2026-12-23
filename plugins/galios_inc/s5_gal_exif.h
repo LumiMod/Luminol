@@ -158,7 +158,7 @@ static void gal_ex_parse_gps_ifd(const uint8_t *buf, uint32_t n,
             alt_ref = ep[8];
         } else if (tag == 0x0006u && typ == 5u) {
             has_alt = gal_ex_read_rat(buf, n, tiff, ep, le, &alt_num, &alt_den);
-        } else if (tag == 0x0007u && typ == 5u) {
+        } else if (tag == 0x0007u && typ == 5u && gal_ex_u32(ep + 4u, le) >= 3u) {
             /* GPSTimeStamp: 3 rationals [H, M, S] */
             uint32_t rel = gal_ex_u32(ep + 8u, le);
             if (rel <= n && tiff <= n - rel) {
@@ -180,9 +180,15 @@ static void gal_ex_parse_gps_ifd(const uint8_t *buf, uint32_t n,
             }
         } else if (tag == 0x001Du && typ == 2u) {
             char ds[16];
-            ds[0] = '\0';
+            for (uint32_t zi = 0u; zi < (uint32_t)sizeof(ds); ++zi) ds[zi] = '\0';
             gal_ex_copy_ascii(ds, sizeof(ds), buf, n, tiff, ep, le);
-            if (ds[0] >= '0' && ds[0] <= '9' && ds[4] == ':' && ds[7] == ':') {
+            int digits_ok = (ds[4] == ':' && ds[7] == ':');
+            static const uint8_t k_dpos[8] = { 0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u };
+            for (uint32_t di = 0u; di < 8u && digits_ok; ++di) {
+                char c = ds[k_dpos[di]];
+                if (c < '0' || c > '9') digits_ok = 0;
+            }
+            if (digits_ok) {
                 uint16_t y = (uint16_t)((ds[0]-'0')*1000 + (ds[1]-'0')*100 + (ds[2]-'0')*10 + (ds[3]-'0'));
                 uint8_t  m = (uint8_t)((ds[5]-'0')*10 + (ds[6]-'0'));
                 uint8_t  d = (uint8_t)((ds[8]-'0')*10 + (ds[9]-'0'));
@@ -344,7 +350,7 @@ static int gal_ex_parse_tiff(const uint8_t *buf, uint32_t n, uint32_t tiff,
         } else if (tag == 0x002Eu && tmagic == 0x0055u) {
             uint32_t jlen = gal_ex_u32(ep + 4u, le);
             uint32_t joff = gal_ex_u32(ep + 8u, le);
-            if (joff > 0u && jlen >= 1024u) {
+            if (joff > 0u && jlen >= 1024u && joff <= 0x7FFFFFFFu - tiff) {
                 if (out_jfr_off) *out_jfr_off = tiff + joff;
                 if (out_jfr_len) *out_jfr_len = jlen;
             }
@@ -375,7 +381,8 @@ static int gal_ex_parse_tiff(const uint8_t *buf, uint32_t n, uint32_t tiff,
             for (uint32_t k = 0u; k < cnt1; ++k) {
                 const uint8_t *ep = buf + ifd1 + 2u + k * 12u;
                 uint16_t tag = gal_ex_u16(ep, le);
-                uint32_t val = gal_ex_u32(ep + 8u, le);
+                uint16_t typ = gal_ex_u16(ep + 2u, le);
+                uint32_t val = gal_ex_short_or_long(ep, le, typ);
                 if (tag == 0x0201u && val <= 0x7FFFFFFFu - tiff) toff = tiff + val;
                 else if (tag == 0x0202u) tlen = val;
             }
@@ -394,21 +401,24 @@ static int gal_ex_parse_jpeg(const uint8_t *buf, uint32_t n, S5GalExifInfo *out,
     if (!buf || n < 32u || buf[0] != 0xFFu || buf[1] != 0xD8u) return 0;
     int got_exif = 0;
     uint32_t pos = 2u;
-    while (pos + 4u <= n && buf[pos] == 0xFFu) {
+    while (pos + 2u <= n && buf[pos] == 0xFFu) {
         while (pos + 1u < n && buf[pos + 1u] == 0xFFu) pos++;
-        if (pos + 4u > n) break;
+        if (pos + 2u > n) break;
         uint8_t mk = buf[pos + 1u];
         if (mk == 0xDAu || mk == 0xD9u) break;
+        if (mk == 0x01u || (mk >= 0xD0u && mk <= 0xD8u)) { pos += 2u; continue; }
+        if (pos + 4u > n) break;
         uint32_t seglen = ((uint32_t)buf[pos + 2u] << 8) | buf[pos + 3u];
         if (seglen < 2u) break;
+        uint32_t seg_end = (seglen <= n - pos - 2u) ? (pos + 2u + seglen) : n;
 
-        if (mk == 0xE1u && !got_exif && pos + 18u <= n &&
+        if (mk == 0xE1u && !got_exif && pos + 18u <= seg_end &&
             buf[pos + 4u] == 'E' && buf[pos + 5u] == 'x' &&
             buf[pos + 6u] == 'i' && buf[pos + 7u] == 'f' &&
             buf[pos + 8u] == 0u  && buf[pos + 9u] == 0u) {
-            got_exif = gal_ex_parse_tiff(buf, n, pos + 10u, out,
+            got_exif = gal_ex_parse_tiff(buf, seg_end, pos + 10u, out,
                                          out_thumb_off, out_thumb_len, 0, 0);
-        } else if ((mk == 0xC0u || mk == 0xC2u) && out && pos + 9u <= n) {
+        } else if ((mk == 0xC0u || mk == 0xC2u) && out && pos + 9u <= seg_end) {
             uint16_t h = (uint16_t)(((uint16_t)buf[pos + 5u] << 8) | buf[pos + 6u]);
             uint16_t w = (uint16_t)(((uint16_t)buf[pos + 7u] << 8) | buf[pos + 8u]);
             if (w >= 64u && h >= 64u) {

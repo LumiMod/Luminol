@@ -22,7 +22,7 @@
 #include "s5_gal_exif.h"
 
 #define GAL_STORE_HEAP_CAP       4096u
-#define GAL_STORE_FALLBACK_CAP   64u
+#define GAL_STORE_FALLBACK_CAP   32u
 #define GAL_STORE_SD2_ID_BASE    100000u
 #define GAL_STORE_MAX_DIRS       64u
 
@@ -79,10 +79,12 @@ typedef struct {
 typedef struct {
     const S5CoreApi *api;
     GalSlotCache     slots[2];
-    GalItem          fallback_items[GAL_STORE_FALLBACK_CAP];
+    GalItem          fallback_items[2][GAL_STORE_FALLBACK_CAP];
     uint8_t          scan_slot;
     uint8_t          scan_dir_idx;
-    uint8_t          pad0[2];
+    uint8_t          scan_in_prog;
+    uint8_t          scan_cur_slot;
+    uint32_t         scan_next_dir;
 
     /* Lazily allocated caches & I/O scratch (all in s5_heap; 0 B when OFF) */
     uint8_t         *io_scratch;       /* 128 KiB aligned scratch for EXIF/thumb read */
@@ -203,11 +205,13 @@ static void gal_store_free_ex(GalStore *st, int call_heap_free) {
         if (st->thumb_hdrs) st->api->heap_free(st->thumb_hdrs);
         if (st->meta_slots) st->api->heap_free(st->meta_slots);
     }
-    st->io_scratch = 0;
-    st->thumb_slab = 0;
-    st->thumb_hdrs = 0;
-    st->thumb_cap  = 0u;
-    st->meta_slots = 0;
+    st->io_scratch    = 0;
+    st->thumb_slab    = 0;
+    st->thumb_hdrs    = 0;
+    st->thumb_cap     = 0u;
+    st->meta_slots    = 0;
+    st->scan_in_prog  = 0u;
+    st->scan_next_dir = 0u;
 }
 
 static int gal_store_ensure_slot_buf(GalStore *st, uint8_t slot) {
@@ -223,14 +227,7 @@ static int gal_store_ensure_slot_buf(GalStore *st, uint8_t slot) {
             return 0;
         }
     }
-    GalSlotCache *other = &st->slots[slot ^ 1u];
-    if (!other->on_heap && other->items == st->fallback_items) {
-        other->items      = 0;
-        other->item_cap   = 0u;
-        other->item_count = 0u;
-        other->scanned    = 0u;
-    }
-    sc->items    = st->fallback_items;
+    sc->items    = st->fallback_items[slot];
     sc->item_cap = GAL_STORE_FALLBACK_CAP;
     sc->on_heap  = 0u;
     return 0;
@@ -266,7 +263,8 @@ static void gal_store_build_path(const GalStore *st, char out[56], const GalItem
 
 static int gal_store_file_cb(const S5DirEntry *e, void *ctx) {
     GalStore *st = (GalStore *)ctx;
-    if (!e || !st || (e->attr & S5_DIR_ATTR_DIR) || e->size == 0u) return 1;
+    /* Skip dirs, empty files, and >4 GiB exFAT videos that cannot be represented in 32-bit wire sizes */
+    if (!e || !st || (e->attr & S5_DIR_ATTR_DIR) || e->size == 0u || e->size > 0xFFFFFFFFULL) return 1;
     GalSlotCache *sc = &st->slots[st->scan_slot];
     if (!sc->items) return 0;
 
@@ -398,18 +396,23 @@ static void gal_store_sort_slot(GalSlotCache *sc, uint8_t slot) {
         sc->items[i].obj_id = id_base + i + 1u;
 }
 
-static void gal_store_scan_slot(GalStore *st, uint8_t slot, int force) {
-    if (!st || !st->api || !st->api->dir_list) return;
+/* Begin a sliced DCIM scan for `slot` (0=SD1, 1=SD2).
+ * Returns 1 if incremental directory steps remain (call gal_store_scan_step), 0 if already done. */
+static int gal_store_scan_begin(GalStore *st, uint8_t slot, int force) {
+    if (!st || !st->api || !st->api->dir_list) return 0;
     slot = (slot == 1u) ? 1u : 0u;
     GalSlotCache *sc = &st->slots[slot];
-    if (!force && sc->scanned && sc->items) return;
-    if (gal_store_ensure_slot_buf(st, slot) != 0) return;
+    if (!force && sc->scanned && sc->items) return 0;
+    if (gal_store_ensure_slot_buf(st, slot) != 0) return 0;
 
     if (force) gal_store_invalidate_caches(st);
-    sc->item_count = 0u;
-    sc->dir_count  = 0u;
-    sc->scanned    = 0u;
-    st->scan_slot  = slot;
+    sc->item_count    = 0u;
+    sc->dir_count     = 0u;
+    sc->scanned       = 0u;
+    st->scan_slot     = slot;
+    st->scan_cur_slot = slot;
+    st->scan_next_dir = 0u;
+    st->scan_in_prog  = 1u;
 
     char root[12];
     root[0] = (slot == 1u) ? 'B' : 'A';
@@ -431,20 +434,56 @@ static void gal_store_scan_slot(GalStore *st, uint8_t slot, int force) {
         for (uint32_t k = 0u; k < 16u; ++k) sc->dirs[j][k] = key[k];
     }
 
-    for (uint32_t d = 0u; d < sc->dir_count && sc->item_count < sc->item_cap; ++d) {
+    if (sc->dir_count == 0u || sc->item_count >= sc->item_cap) {
+        gal_store_sort_slot(sc, slot);
+        sc->scanned      = 1u;
+        sc->last_scan_ms = (st->api && st->api->tick_ms) ? st->api->tick_ms() : 1u;
+        st->scan_in_prog = 0u;
+        return 0;
+    }
+    return 1;
+}
+
+/* Execute ONE subdirectory step of an in-progress DCIM scan (keeps s5_sched <= 4 ms budget).
+ * Returns 1 while more subdirs remain, 0 once the slot scan is sorted and complete. */
+static int gal_store_scan_step(GalStore *st) {
+    if (!st || !st->scan_in_prog || !st->api || !st->api->dir_list) return 0;
+    uint8_t slot = st->scan_cur_slot;
+    GalSlotCache *sc = &st->slots[slot];
+    if (!sc->items) {
+        st->scan_in_prog = 0u;
+        return 0;
+    }
+
+    if (st->scan_next_dir < sc->dir_count && sc->item_count < sc->item_cap) {
+        uint32_t d = st->scan_next_dir++;
+        st->scan_slot    = slot;
         st->scan_dir_idx = (uint8_t)d;
         char sub[32];
         uint32_t p = 0u;
-        for (uint32_t k = 0u; root[k]; ++k) sub[p++] = root[k];
+        sub[p++] = (slot == 1u) ? 'B' : 'A';
+        sub[p++] = ':'; sub[p++] = '\\';
+        sub[p++] = 'D'; sub[p++] = 'C'; sub[p++] = 'I'; sub[p++] = 'M';
         sub[p++] = '\\';
         for (uint32_t k = 0u; sc->dirs[d][k] && p + 1u < sizeof(sub); ++k) sub[p++] = sc->dirs[d][k];
         sub[p] = '\0';
         (void)st->api->dir_list(sub, gal_store_file_cb, st);
     }
 
+    if (st->scan_next_dir < sc->dir_count && sc->item_count < sc->item_cap)
+        return 1;
+
     gal_store_sort_slot(sc, slot);
-    sc->scanned = 1u;
+    sc->scanned      = 1u;
     sc->last_scan_ms = (st->api && st->api->tick_ms) ? st->api->tick_ms() : 1u;
+    st->scan_in_prog = 0u;
+    return 0;
+}
+
+static void gal_store_scan_slot(GalStore *st, uint8_t slot, int force) {
+    if (gal_store_scan_begin(st, slot, force)) {
+        while (gal_store_scan_step(st)) {}
+    }
 }
 
 static GalItem *gal_store_find(GalStore *st, uint32_t obj_id) {
@@ -492,7 +531,7 @@ static uint32_t gal_store_measure_jpeg(const uint8_t *buf, uint32_t n) {
         if (mk == 0xDAu) {
             if (pos + 4u > n) return 0u;
             uint32_t sl = ((uint32_t)buf[pos + 2u] << 8) | buf[pos + 3u];
-            if (sl < 2u || pos + 2u + sl > n) return 0u;
+            if (sl < 2u || sl > n - pos - 2u) return 0u;
             pos += 2u + sl;
             while (pos + 1u < n) {
                 if (buf[pos] == 0xFFu) {
@@ -507,7 +546,7 @@ static uint32_t gal_store_measure_jpeg(const uint8_t *buf, uint32_t n) {
         if (mk == 0x01u || (mk >= 0xD0u && mk <= 0xD8u)) { pos += 2u; continue; }
         if (pos + 4u > n) return 0u;
         uint32_t seglen = ((uint32_t)buf[pos + 2u] << 8) | buf[pos + 3u];
-        if (seglen < 2u || pos + 2u + seglen > n) return 0u;
+        if (seglen < 2u || seglen > n - pos - 2u) return 0u;
         pos += 2u + seglen;
     }
     return 0u;
@@ -582,9 +621,10 @@ static inline uint32_t gal_rd_u32be(const uint8_t *p) {
 
 /* Single-pass extraction of EXIF + GPS + RW2 preview offset + optional thumbnail!
  * Reading once populates BOTH the metadata cache and thumbnail cache for zero redundant SD reads. */
-static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
-                                          S5GalExifInfo *out_meta,
-                                          uint8_t *out_thumb, uint32_t thumb_cap) {
+static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
+                                             S5GalExifInfo *out_meta,
+                                             uint8_t *out_thumb, uint32_t thumb_cap,
+                                             int check_thumb_cache) {
     if (!st || !st->api || !st->api->file_open) return 0u;
     GalItem *it = gal_store_find(st, obj_id);
     if (!it) return 0u;
@@ -593,7 +633,7 @@ static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
     if (!out_thumb && out_meta) {
         if (gal_store_cache_get_meta(st, obj_id, out_meta)) return 1u;
     }
-    if (out_thumb && !out_meta) {
+    if (check_thumb_cache && out_thumb && !out_meta) {
         uint32_t hit = gal_store_cache_get_thumb(st, obj_id, out_thumb, thumb_cap);
         if (hit > 0u) return hit;
     }
@@ -701,7 +741,8 @@ static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
                 }
             }
         }
-        if (jfr_off > 0u) {
+        if (jfr_off > 0u && jfr_off < it->raw_size) {
+            if (jfr_len > it->raw_size - jfr_off) jfr_len = 0u;
             meta.preview_off = jfr_off;
             meta.preview_len = jfr_len;
             if (jfr_len >= 1024u) meta.flags |= GAL_EXIF_F_HAS_PREVIEW;
@@ -723,10 +764,12 @@ static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
                 (void)gal_ex_parse_jpeg(jptr, javail, &meta, &jtoff, &jtlen);
                 if (jtoff > 0u && jtlen >= 64u) {
                     if (jtoff <= javail && jtlen <= javail - jtoff) {
-                        gal_store_cache_put_thumb(st, obj_id, jptr + jtoff, jtlen);
-                        if (out_thumb && jtlen <= thumb_cap) {
-                            for (uint32_t k = 0u; k < jtlen; ++k) out_thumb[k] = jptr[jtoff + k];
-                            thumb_len_out = jtlen;
+                        if (jptr[jtoff] == 0xFFu && jptr[jtoff + 1u] == 0xD8u) {
+                            gal_store_cache_put_thumb(st, obj_id, jptr + jtoff, jtlen);
+                            if (out_thumb && jtlen <= thumb_cap) {
+                                for (uint32_t k = 0u; k < jtlen; ++k) out_thumb[k] = jptr[jtoff + k];
+                                thumb_len_out = jtlen;
+                            }
                         }
                     } else if (jbase <= 0x7FFFFFFFu && jtoff <= 0x7FFFFFFFu - jbase &&
                                jtlen <= scap && st->api->file_seek &&
@@ -754,10 +797,12 @@ static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
         }
         if (toff > 0u && tlen >= 64u) {
             if (toff <= nr && tlen <= nr - toff) {
-                gal_store_cache_put_thumb(st, obj_id, scratch + toff, tlen);
-                if (out_thumb && tlen <= thumb_cap) {
-                    for (uint32_t k = 0u; k < tlen; ++k) out_thumb[k] = scratch[toff + k];
-                    thumb_len_out = tlen;
+                if (scratch[toff] == 0xFFu && scratch[toff + 1u] == 0xD8u) {
+                    gal_store_cache_put_thumb(st, obj_id, scratch + toff, tlen);
+                    if (out_thumb && tlen <= thumb_cap) {
+                        for (uint32_t k = 0u; k < tlen; ++k) out_thumb[k] = scratch[toff + k];
+                        thumb_len_out = tlen;
+                    }
                 }
             } else if (toff <= 0x7FFFFFFFu && tlen <= scap && st->api->file_seek &&
                        st->api->file_seek(fd, (int32_t)toff, S5_SEEK_SET) == 0) {
@@ -781,6 +826,12 @@ static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
     gal_store_cache_put_meta(st, &meta);
     if (out_meta) *out_meta = meta;
     return out_thumb ? thumb_len_out : 1u;
+}
+
+static uint32_t gal_store_probe_and_thumb(GalStore *st, uint32_t obj_id,
+                                          S5GalExifInfo *out_meta,
+                                          uint8_t *out_thumb, uint32_t thumb_cap) {
+    return gal_store_probe_and_thumb_ex(st, obj_id, out_meta, out_thumb, thumb_cap, 1);
 }
 
 #endif /* S5_GAL_STORE_H */

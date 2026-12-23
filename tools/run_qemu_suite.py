@@ -83,6 +83,7 @@ SUITE_META = (
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
     ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("lumixlab","L2"," ~6s", "7 LUMIX Lab v3.1.0 compat (BLE GATT pairing, USB-C PTP LUT/Gallery/Style, TLS 1.2 HTTPS :443, 0B leak)"),
+    ("galios", "L2", " ~4s", "3 ABI v3 iOS High-Speed BUDP Gallery (galios.s5p) boot, AP creds, unload & poweroff tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
@@ -92,7 +93,7 @@ TIER_MAP = {
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
-        "devlink", "allplg", "netssh", "lumixlab",
+        "devlink", "allplg", "netssh", "lumixlab", "galios",
     ),
     "l3": ("pvc03v", "deploy"),
 
@@ -171,6 +172,7 @@ def _save_failure_bundle(
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
+            "galios.s5p": _sha256_if_exists(mods_dir / "galios.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -227,6 +229,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "lumixlab":
         return [sys.executable, str(TOOLS_DIR / "test_lumixlab_qemu.py"), *common]
+    if suite == "galios":
+        return [sys.executable, str(TOOLS_DIR / "test_galios_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),

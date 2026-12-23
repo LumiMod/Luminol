@@ -6,10 +6,10 @@
  *   - LAN Discovery  : Broadcast/unicast probe ("LGLD") on UDP :5589
  *   - Data Plane     : S5NetSvc v3 Reliable Bulk-UDP (BUDP, ~8.5 MiB/s lossless)
  *                      with 2 x 512 KiB double-buffered DRAM slabs + deferred SD
- *                      pre-read + automatic TCP fallback if BUDP is absent.
+ *                      pre-read (<= 64 KiB/tick) + automatic TCP fallback.
  *   - Fast Previews  :
  *       1) On-camera DRAM LRU Thumbnail Cache (96 x 24 KiB) + Batch BUDP burst
- *          (up to 24 EXIF thumbnails in ONE single BUDP transfer!)
+ *          (up to 24 EXIF thumbnails in ONE single BUDP transfer, 1 cold read/tick)
  *       2) On-camera DRAM LRU EXIF+GPS Cache (256 entries) parsing exposure
  *          parameters, lens model, and exact WGS-84 coordinates in < 5 ms
  *       3) 128 KiB fast first chunk (~18 ms time-to-first-scanline) followed by
@@ -24,6 +24,7 @@
 #include "galios_inc/s5_gal_exif.h"
 #include "galios_inc/s5_gal_store.h"
 
+#ifndef S5_HOST_TEST
 /* Freestanding struct-copy helpers (zero external libc dependencies) */
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
@@ -37,6 +38,9 @@ void *memset(void *dst, int c, size_t n) {
     while (n--) *d++ = (uint8_t)c;
     return dst;
 }
+#else
+#include <string.h>
+#endif
 
 #define FOURCC_GALIOS            0x494C4147u /* "GALI" */
 #define VA_FW_PHYS_KEY_GATE      0x066BFD22u
@@ -46,12 +50,14 @@ void *memset(void *dst, int c, size_t n) {
 #define GAL_RX_BUF_CAP           2048u
 #define GAL_TCP_TX_CAP           8192u
 #define GAL_TCP_FALLBACK_SLICE   2048u
-#define GAL_SD_PREREAD_SLICE     (128u * 1024u)
+#define GAL_SD_PREREAD_SLICE     (64u * 1024u) /* <= 64 KiB/tick to respect s5_sched 4 ms budget */
 #define GAL_TIMER_MS             500u
 #define GAL_KEEP_AWAKE_MS        20000u
+#define GAL_ACTIVE_PROTECT_MS    10000u /* Reject cross-IP takeover while active client < 10s */
+#define GAL_BUDP_DRAIN_MAX_MS    500u   /* Bounded drain wait before freeing DMA slabs */
 
 /* ============================================================================
- * Bilingual Translation Table (Prefix: "gal.", mandatory EN + ZH)
+ * Bilingual Translation Table (Prefix: "gal.", sorted ascending, EN + ZH)
  * ============================================================================ */
 static const S5TrEntry k_gal_tr[] = {
     TRANSLATION("gal.dlg.no_net.m",   S5_LANG_EN, "CPU3 s5netd not found.\nFlash S5___V29_DEVKIT_NET.bin\nto enable Wi-Fi & BUDP."),
@@ -64,6 +70,8 @@ static const S5TrEntry k_gal_tr[] = {
     TRANSLATION("gal.item.addr",      S5_LANG_ZH, "服务地址"),
     TRANSLATION("gal.item.ap",        S5_LANG_EN, "Standalone 5G AP"),
     TRANSLATION("gal.item.ap",        S5_LANG_ZH, "独立 5G 热点"),
+    TRANSLATION("gal.item.ap_info",   S5_LANG_EN, "AP SSID / PSK"),
+    TRANSLATION("gal.item.ap_info",   S5_LANG_ZH, "热点名称 / 密码"),
     TRANSLATION("gal.item.client",    S5_LANG_EN, "iOS Client"),
     TRANSLATION("gal.item.client",    S5_LANG_ZH, "客户端状态"),
     TRANSLATION("gal.item.en",        S5_LANG_EN, "Gallery Server"),
@@ -104,25 +112,35 @@ static const S5TrEntry k_gal_tr[] = {
 
 #define GAL_STREAM_IDLE         0u
 #define GAL_STREAM_THUMB_READY  1u /* tx_buf[0] holds packed thumb batch, waiting STREAM_GO */
-#define GAL_STREAM_ASSET_WAIT   2u /* chunk 0 pre-read in tx_buf[0], waiting STREAM_GO */
-#define GAL_STREAM_ASSET_RUN    3u /* active double-buffered BUDP or TCP asset stream */
+#define GAL_STREAM_CHUNK0_LOAD  2u /* deferred job loading chunk 0 before sending RSP_ASSET_META */
+#define GAL_STREAM_ASSET_WAIT   3u /* chunk 0 pre-read in tx_buf[0], waiting STREAM_GO */
+#define GAL_STREAM_ASSET_RUN    4u /* active double-buffered BUDP or TCP asset stream */
+
+#define GAL_SCAN_WAIT_NONE      0u
+#define GAL_SCAN_WAIT_HELLO     1u
+#define GAL_SCAN_WAIT_LIST      2u
+#define GAL_SCAN_WAIT_UI_RESCAN 3u
 
 typedef struct {
     uint8_t  mode;             /* GAL_STREAM_* */
     uint8_t  xport;            /* GAL_XPORT_TCP or GAL_XPORT_BUDP */
+    uint8_t  asset_kind;       /* GAL_ASSET_* */
     uint8_t  tx_slot;          /* Current transmitting slab (0 or 1) */
     uint8_t  tx_busy;          /* 1 = CPU3 BUDP TX currently in flight */
     uint8_t  cancel_pending;   /* 1 = client sent CMD_CANCEL while TX in flight */
     uint8_t  preread_active;   /* 1 = deferred job is reading next chunk */
     uint8_t  preread_slot;     /* Explicit slot (0/1) owned by deferred preread job */
     uint8_t  waiting_preread;  /* 1 = TX finished before preread completed */
+    uint8_t  preread_retry;    /* 1 = sched_post_deferred full, retry on timer */
+    uint8_t  done_pending;     /* 1 = TCP EVT_CHUNK_DONE queued retry on next TICK */
+    uint8_t  done_status;      /* Status code for pending EVT_CHUNK_DONE */
     uint8_t  file_eof;
-    uint8_t  pad0;
+    uint8_t  fd_open;
     uint16_t req_id;
 
+    uint32_t obj_id;
     uint32_t fd;
-    uint8_t  fd_open;
-    uint8_t  pad1[3];
+    uint32_t preread_gen;      /* Monotonic generation guarding stale deferred jobs */
     uint32_t total_size;
     uint32_t file_rem;         /* Bytes remaining to read from fd */
     uint32_t first_chunk_sz;
@@ -160,6 +178,12 @@ typedef struct {
     uint32_t tx_total_kb;
     uint32_t last_speed_kbps;
 
+    /* Per-camera generated Standalone AP credentials (never hardcoded "12345678") */
+    char     ap_ssid[24];
+    char     ap_psk[16];
+    uint8_t  ap_creds_ready;
+    uint8_t  pad_ap[3];
+
     /* TCP RX reassembly & TX ring buffer */
     uint8_t  rx_buf[GAL_RX_BUF_CAP];
     uint32_t rx_len;
@@ -169,13 +193,30 @@ typedef struct {
 
     /* Pending async batch-thumb job state */
     uint8_t  batch_active;
+    uint8_t  batch_retry;
     uint8_t  batch_count;
     uint8_t  batch_idx;
     uint8_t  batch_packed;
+    uint8_t  pad_b0;
     uint16_t batch_req_id;
-    uint16_t pad_b;
+    uint32_t batch_gen;
     uint32_t batch_off;
     uint32_t batch_ids[GAL_THUMB_BATCH_MAX];
+
+    /* Pending sliced async DCIM scan job state (respects s5_sched <= 4 ms budget) */
+    uint8_t  scan_active;
+    uint8_t  scan_retry;
+    uint8_t  scan_slot_mask;   /* bit0=SD1, bit1=SD2 */
+    uint8_t  scan_force;
+    uint8_t  scan_wait_kind;   /* GAL_SCAN_WAIT_* */
+    uint8_t  scan_list_slot;
+    uint16_t scan_req_id;
+    uint16_t scan_list_limit;
+    uint16_t pad_s0;
+    uint32_t scan_list_start;
+    uint32_t scan_gen;
+    uint8_t  ui_rescan_deferred;
+    uint8_t  pad_s1[3];
 
     GalStream strm;
 } GalServer;
@@ -187,14 +228,23 @@ static S5SchedHandle    s_timer      = S5_SCHED_INVALID_HANDLE;
 static int32_t          s_enable     = 0; /* Default OFF -> zero overhead */
 static int32_t          s_auto_perf  = 1; /* Auto High-Speed Wi-Fi while connected */
 static int32_t          s_ap_en      = 0; /* Optional standalone 5 GHz AP */
+static uint8_t          s_boot_ready = 0u;
 static uint8_t          s_running    = 0u;
 static uint8_t          s_tearing_down = 0u;
 
 static GalStore         s_store;
 static GalServer        s_srv;
 
+static inline uint8_t gal_load_u8(const uint8_t *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static inline void gal_store_u8(uint8_t *p, uint8_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
 /* ============================================================================
- * Small Formatting & Hardware Keep-Awake Helpers
+ * Small Formatting, Per-Camera AP Creds & Hardware Keep-Awake Helpers
  * ============================================================================ */
 
 static uint32_t gal_now_ms(void) {
@@ -234,6 +284,39 @@ static uint32_t gal_append_ipv4(char *dst, uint32_t pos, uint32_t cap, uint32_t 
     pos = gal_append_str(dst, pos, cap, ".");
     pos = gal_append_u32(dst, pos, cap, b3);
     return pos;
+}
+
+/* Generate (and persist in KV) a unique per-camera SSID suffix + 10-char WPA2/3 PSK. */
+static void gal_ensure_ap_creds(void) {
+    if (s_srv.ap_creds_ready) return;
+    int32_t seed_i32 = 0;
+    uint32_t seed = 0u;
+    if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_get_i32 &&
+        s_api->kv_get_i32(s_kv, "ap_seed", &seed_i32) == 0 && seed_i32 != 0) {
+        seed = (uint32_t)seed_i32;
+    } else {
+        seed = gal_now_ms() ^ ((uint32_t)(uintptr_t)&s_srv * 2654435761u) ^ 0xA51F7C3Du;
+        if (seed == 0u) seed = 0x5EED1234u;
+        if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_set_i32)
+            (void)s_api->kv_set_i32(s_kv, "ap_seed", (int32_t)seed);
+    }
+
+    static const char k_hex[17] = "0123456789ABCDEF";
+    static const char k_psk[33] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    uint32_t x = seed;
+    uint32_t pos = gal_append_str(s_srv.ap_ssid, 0u, sizeof(s_srv.ap_ssid), "Luminol-S5-");
+    for (uint32_t i = 0u; i < 4u && pos + 1u < sizeof(s_srv.ap_ssid); ++i) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        s_srv.ap_ssid[pos++] = k_hex[x & 15u];
+    }
+    s_srv.ap_ssid[pos] = '\0';
+
+    for (uint32_t i = 0u; i < 10u; ++i) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        s_srv.ap_psk[i] = k_psk[x & 31u];
+    }
+    s_srv.ap_psk[10] = '\0';
+    s_srv.ap_creds_ready = 1u;
 }
 
 static void gal_keep_awake_tick(void) {
@@ -316,6 +399,8 @@ static void gal_apply_perf(int enable_fast) {
         if (s_api->net_wifi_ctrl(&req) == S5_NET_OK)
             s_srv.perf_boosted = 1u;
     } else if (!enable_fast && s_srv.perf_boosted) {
+        /* Only restore Stock if galios itself boosted Perf mode; if user disabled
+         * Auto High-Speed or disconnected, release our boost cleanly. */
         S5NetWifiCtrlReq req;
         memset(&req, 0, sizeof(req));
         req.mode  = S5_NET_WIFI_MODE_PERF;
@@ -329,16 +414,22 @@ static void gal_apply_ap(int enable_ap) {
     if (!s_api || !s_api->net_wifi_ctrl || !s_api->net_is_enabled || !s_api->net_is_enabled())
         return;
     if (enable_ap && !s_srv.ap_started) {
+        /* Never tear down an already-connected Wi-Fi STA link (e.g. home LAN) */
+        S5NetStatus ns;
+        memset(&ns, 0, sizeof(ns));
+        if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
+            ns.wifi_up && ns.ipv4_be != 0u && ns.ipv4_be != 0x0136A8C0u) {
+            return;
+        }
+        gal_ensure_ap_creds();
         S5NetWifiCtrlReq req;
         memset(&req, 0, sizeof(req));
         req.mode    = S5_NET_WIFI_MODE_AP;
         req.channel = 36u; /* 5 GHz non-DFS VHT80 */
         req.flags   = 0u;  /* Auto WPA3-SAE / WPA2 */
         req.ipv4_be = 0u;  /* Default 192.168.54.1 */
-        const char *ssid = "Luminol-S5-Gal";
-        const char *psk  = "12345678";
-        for (uint32_t i = 0u; ssid[i] && i < 31u; ++i) req.ssid[i] = ssid[i];
-        for (uint32_t i = 0u; psk[i] && i < 63u; ++i)  req.psk[i]  = psk[i];
+        for (uint32_t i = 0u; s_srv.ap_ssid[i] && i < 31u; ++i) req.ssid[i] = s_srv.ap_ssid[i];
+        for (uint32_t i = 0u; s_srv.ap_psk[i]  && i < 63u; ++i) req.psk[i]  = s_srv.ap_psk[i];
         if (s_api->net_wifi_ctrl(&req) == S5_NET_OK)
             s_srv.ap_started = 1u;
     } else if (!enable_ap && s_srv.ap_started) {
@@ -354,21 +445,26 @@ static void gal_apply_ap(int enable_ap) {
  * Double-Buffered BUDP + TCP-Fallback Streaming Engine
  * ============================================================================ */
 
-static void gal_stream_close_fd(GalStream *st) {
-    if (st->fd_open && s_api && s_api->file_close) {
+static void gal_stream_close_fd(GalStream *st, int is_power_off) {
+    if (!is_power_off && st->fd_open && s_api && s_api->file_close) {
         s_api->file_close(st->fd);
     }
     st->fd = 0u;
     st->fd_open = 0u;
 }
 
-static void gal_stream_reset(int force_clear_busy) {
+static void gal_stream_reset_ex(int force_clear_busy, int is_power_off) {
     GalStream *st = &s_srv.strm;
-    gal_stream_close_fd(st);
+    gal_stream_close_fd(st, is_power_off);
+    st->preread_gen++;
+    s_srv.batch_gen++;
     st->mode            = GAL_STREAM_IDLE;
     st->cancel_pending  = 0u;
     st->preread_active  = 0u;
     st->waiting_preread = 0u;
+    st->preread_retry   = 0u;
+    st->done_pending    = 0u;
+    st->done_status     = GAL_ST_OK;
     st->file_eof        = 0u;
     st->filled[0]       = 0u;
     st->filled[1]       = 0u;
@@ -377,6 +473,11 @@ static void gal_stream_reset(int force_clear_busy) {
     st->tcp_sent_off    = 0u;
     if (force_clear_busy) st->tx_busy = 0u;
     s_srv.batch_active  = 0u;
+    s_srv.batch_retry   = 0u;
+}
+
+static void gal_stream_reset(int force_clear_busy) {
+    gal_stream_reset_ex(force_clear_busy, 0);
 }
 
 static uint32_t gal_next_xfer_id(void) {
@@ -385,21 +486,44 @@ static uint32_t gal_next_xfer_id(void) {
     return s_srv.next_xfer_id;
 }
 
+static void gal_stream_kick_preread_slot(uint8_t target_slot, uint32_t chunk_idx, uint32_t csz);
 static void gal_stream_kick_preread(void);
 static void gal_stream_submit_current(void);
+static void gal_stream_finish_chunk0(void);
 
-/* Deferred sliced SD reader (<= 128 KiB per tick) so CPU0 UI stays buttery smooth */
-static void gal_preread_job(void *ctx) {
-    (void)ctx;
+static void gal_stream_emit_chunk_done_or_retry(uint32_t xid, uint8_t status) {
     GalStream *st = &s_srv.strm;
-    if (!s_running || s_tearing_down || st->cancel_pending || !st->preread_active || !st->fd_open) {
+    uint8_t done[8];
+    gal_wr_u32le(done + 0u, xid);
+    gal_wr_u32le(done + 4u, status);
+    if (gal_tcp_queue_frame(GAL_EVT_CHUNK_DONE, 0u, st->req_id, done, sizeof(done)) == 0) {
+        gal_stream_reset(1);
+    } else {
+        /* TCP TX buffer momentarily full: retry on next S5_NET_EV_TICK before resetting */
+        st->done_pending = 1u;
+        st->done_status  = status;
+    }
+}
+
+/* Deferred sliced SD reader (<= 64 KiB per tick) so CPU0 UI stays buttery smooth */
+static void gal_preread_job(void *ctx) {
+    uint32_t gen = (uint32_t)(uintptr_t)ctx;
+    GalStream *st = &s_srv.strm;
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down)) {
         st->preread_active = 0u;
         return;
     }
+    if (gen != st->preread_gen || st->cancel_pending || !st->preread_active || !st->fd_open) {
+        return;
+    }
+    st->preread_retry = 0u;
+
     uint8_t slot = st->preread_slot;
     if (!st->tx_buf[slot] || st->filled[slot] >= st->target_len[slot] || st->file_rem == 0u) {
         st->preread_active = 0u;
-        if (st->waiting_preread && !st->tx_busy) {
+        if (st->mode == GAL_STREAM_CHUNK0_LOAD) {
+            gal_stream_finish_chunk0();
+        } else if (st->waiting_preread && !st->tx_busy) {
             st->waiting_preread = 0u;
             gal_stream_submit_current();
         }
@@ -419,39 +543,99 @@ static void gal_preread_job(void *ctx) {
     }
     if (nr == 0u || st->file_rem == 0u) {
         st->file_eof = 1u;
-        gal_stream_close_fd(st);
+        gal_stream_close_fd(st, 0);
     }
 
-    if (st->filled[slot] < st->target_len[slot] && !st->file_eof && s_api && s_api->sched_post_deferred) {
-        if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job, 0) == 0)
+    if (st->filled[slot] < st->target_len[slot] && !st->file_eof) {
+        if (s_api && s_api->sched_post_deferred &&
+            s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job,
+                                       (void *)(uintptr_t)st->preread_gen) == 0) {
             return;
+        }
+        /* Scheduler queue momentarily full: never block synchronously; retry on timer tick */
+        st->preread_retry = 1u;
+        return;
     }
 
     st->preread_active = 0u;
-    if (st->waiting_preread && !st->tx_busy) {
+    if (st->mode == GAL_STREAM_CHUNK0_LOAD) {
+        gal_stream_finish_chunk0();
+    } else if (st->waiting_preread && !st->tx_busy) {
         st->waiting_preread = 0u;
         gal_stream_submit_current();
     }
 }
 
-static void gal_stream_kick_preread(void) {
+static void gal_stream_kick_preread_slot(uint8_t target_slot, uint32_t chunk_idx, uint32_t csz) {
     GalStream *st = &s_srv.strm;
     if (st->preread_active || st->file_eof || !st->fd_open || st->file_rem == 0u) return;
-    if (st->cur_chunk + 1u >= st->total_chunks) return;
-    uint8_t nxt = st->tx_slot ^ 1u;
-    if (!st->tx_buf[nxt] || st->filled[nxt] > 0u) return;
+    if (!st->tx_buf[target_slot] || st->filled[target_slot] > 0u) return;
 
-    uint32_t csz = (st->file_rem < st->next_chunk_sz) ? st->file_rem : st->next_chunk_sz;
-    st->preread_slot    = nxt;
-    st->target_len[nxt] = csz;
-    st->xfer_id[nxt]    = st->base_xfer_id + st->cur_chunk + 1u;
-    st->preread_active  = 1u;
+    if (csz > st->file_rem) csz = st->file_rem;
+    if (csz == 0u) return;
+
+    st->preread_gen++;
+    st->preread_slot            = target_slot;
+    st->target_len[target_slot] = csz;
+    st->xfer_id[target_slot]    = st->base_xfer_id + chunk_idx;
+    st->preread_active          = 1u;
+    st->preread_retry           = 0u;
     if (s_api && s_api->sched_post_deferred &&
-        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job, 0) == 0) {
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job,
+                                   (void *)(uintptr_t)st->preread_gen) == 0) {
         return;
     }
-    /* Synchronous fallback if deferred queue is full */
-    while (st->preread_active) gal_preread_job(0);
+    /* Never fall back to a blocking synchronous read loop; timer retries cleanly */
+    st->preread_retry = 1u;
+}
+
+static void gal_stream_kick_preread(void) {
+    GalStream *st = &s_srv.strm;
+    if (st->cur_chunk + 1u >= st->total_chunks) return;
+    uint8_t nxt = st->tx_slot ^ 1u;
+    uint32_t csz = (st->file_rem < st->next_chunk_sz) ? st->file_rem : st->next_chunk_sz;
+    gal_stream_kick_preread_slot(nxt, st->cur_chunk + 1u, csz);
+}
+
+static void gal_stream_finish_chunk0(void) {
+    GalStream *st = &s_srv.strm;
+    if (st->mode != GAL_STREAM_CHUNK0_LOAD) return;
+    if (s_srv.conn_id < 0 || st->cancel_pending) {
+        gal_stream_reset(1);
+        return;
+    }
+    uint32_t nr = st->filled[0];
+    if (nr == 0u) {
+        gal_send_err(st->req_id, GAL_ST_ERR_IO);
+        gal_stream_reset(1);
+        return;
+    }
+    if (nr < st->first_chunk_sz) {
+        /* File shorter than catalog size: clamp cleanly to single chunk */
+        st->total_size     = nr;
+        st->first_chunk_sz = nr;
+        st->total_chunks   = 1u;
+        st->file_rem       = 0u;
+        st->file_eof       = 1u;
+        gal_stream_close_fd(st, 0);
+    }
+
+    st->mode = GAL_STREAM_ASSET_WAIT;
+    uint8_t rsp[28];
+    rsp[0] = GAL_ST_OK; rsp[1] = st->xport; rsp[2] = st->asset_kind; rsp[3] = 0u;
+    gal_wr_u32le(rsp + 4u,  st->total_size);
+    gal_wr_u32le(rsp + 8u,  st->first_chunk_sz);
+    gal_wr_u32le(rsp + 12u, st->next_chunk_sz);
+    gal_wr_u32le(rsp + 16u, st->base_xfer_id);
+    gal_wr_u32le(rsp + 20u, st->total_chunks);
+    gal_wr_u32le(rsp + 24u, st->obj_id);
+    if (gal_tcp_queue_frame(GAL_RSP_ASSET_META, 0u, st->req_id, rsp, sizeof(rsp)) != 0) {
+        gal_stream_reset(1);
+        return;
+    }
+
+    /* Start pre-reading chunk 1 while iOS arms its BUDP receiver! */
+    gal_stream_kick_preread();
 }
 
 static void gal_stream_pump_tcp(void) {
@@ -462,17 +646,47 @@ static void gal_stream_pump_tcp(void) {
         return;
     }
 
+    /* Retry deferred EVT_CHUNK_DONE if previous tick had a full TCP TX ring */
+    if (st->done_pending) {
+        gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, st->done_status);
+        return;
+    }
+
     uint8_t cur = st->tx_slot;
+    /* P0-5: Never transmit a slot that gal_preread_job is still populating! */
+    if (st->preread_active && st->preread_slot == cur) {
+        st->waiting_preread = 1u;
+        return;
+    }
+    if (!st->tx_buf[cur]) {
+        gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_ERR_IO);
+        return;
+    }
     uint32_t len = st->filled[cur];
-    if (len == 0u) return;
+    if (len == 0u) {
+        if (st->preread_active) {
+            st->waiting_preread = 1u;
+            return;
+        }
+        if (st->fd_open && !st->file_eof && st->file_rem > 0u) {
+            uint32_t csz = (st->file_rem < st->next_chunk_sz) ? st->file_rem : st->next_chunk_sz;
+            st->waiting_preread = 1u;
+            gal_stream_kick_preread_slot(cur, st->cur_chunk, csz);
+            return;
+        }
+        gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_ERR_IO);
+        return;
+    }
 
     for (uint32_t iter = 0u; iter < 4u && st->tcp_sent_off < len; ++iter) {
         gal_tcp_flush();
         uint32_t free_sp = GAL_TCP_TX_CAP - s_srv.tcp_tx_len;
-        if (free_sp < GAL_FRAME_HDR_SZ + 8u + 512u) break;
+        /* Leave headroom (>= 32 B) for trailing EVT_CHUNK_DONE */
+        if (free_sp < GAL_FRAME_HDR_SZ + 8u + 512u + 32u) break;
         uint32_t slice = len - st->tcp_sent_off;
         if (slice > GAL_TCP_FALLBACK_SLICE) slice = GAL_TCP_FALLBACK_SLICE;
-        if (slice > free_sp - GAL_FRAME_HDR_SZ - 8u) slice = free_sp - GAL_FRAME_HDR_SZ - 8u;
+        uint32_t max_payload = free_sp - GAL_FRAME_HDR_SZ - 8u - 32u;
+        if (slice > max_payload) slice = max_payload;
 
         /* Frame payload: [u32 xfer_id][u32 offset_in_chunk][bytes...] */
         uint8_t *dst = s_srv.tcp_tx + s_srv.tcp_tx_len;
@@ -492,27 +706,23 @@ static void gal_stream_pump_tcp(void) {
         st->tcp_sent_off  = 0u;
         st->cur_chunk++;
         if (st->cur_chunk >= st->total_chunks) {
-            uint8_t done[8];
-            gal_wr_u32le(done + 0u, st->base_xfer_id);
-            gal_wr_u32le(done + 4u, GAL_ST_OK);
-            (void)gal_tcp_queue_frame(GAL_EVT_CHUNK_DONE, 0u, st->req_id, done, sizeof(done));
-            gal_stream_reset(1);
+            gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_OK);
             return;
         }
         st->tx_slot ^= 1u;
-        if (st->filled[st->tx_slot] == 0u && !st->preread_active && st->fd_open) {
-            /* Read next chunk into tx_slot synchronously if preread wasn't scheduled */
+        uint8_t nxt = st->tx_slot;
+        if (st->preread_active && st->preread_slot == nxt) {
+            st->waiting_preread = 1u;
+        } else if (st->filled[nxt] > 0u) {
+            gal_stream_kick_preread();
+        } else if (st->fd_open && !st->file_eof && st->file_rem > 0u) {
+            /* Schedule non-blocking deferred read into nxt instead of blocking s5_net_poll */
             uint32_t csz = (st->file_rem < st->next_chunk_sz) ? st->file_rem : st->next_chunk_sz;
-            uint32_t nr = s_api->file_read(st->fd, st->tx_buf[st->tx_slot], csz);
-            st->filled[st->tx_slot]  = nr;
-            st->xfer_id[st->tx_slot] = st->base_xfer_id + st->cur_chunk;
-            st->file_rem -= nr;
-            if (nr == 0u || st->file_rem == 0u) {
-                st->file_eof = 1u;
-                gal_stream_close_fd(st);
-            }
+            st->waiting_preread = 1u;
+            gal_stream_kick_preread_slot(nxt, st->cur_chunk, csz);
+        } else {
+            gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_ERR_IO);
         }
-        if (st->filled[st->tx_slot] > 0u) gal_stream_kick_preread();
     }
 }
 
@@ -534,7 +744,7 @@ static void gal_stream_submit_current(void) {
             st->waiting_preread = 1u;
             return;
         }
-        gal_stream_reset(1);
+        gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_ERR_IO);
         return;
     }
 
@@ -593,16 +803,12 @@ static void on_budp_ev(void *ctx, int32_t bid, uint32_t ev, const S5NetBudpDone 
         st->tx_busy = 0u;
         s_srv.last_activity_ms = gal_now_ms();
 
-        if (st->cancel_pending) {
+        if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down) || st->cancel_pending) {
             gal_stream_reset(1);
             return;
         }
         if (done->bytes_or_err < 0) {
-            uint8_t errp[8];
-            gal_wr_u32le(errp + 0u, done->token);
-            gal_wr_u32le(errp + 4u, GAL_ST_ERR_IO);
-            (void)gal_tcp_queue_frame(GAL_EVT_CHUNK_DONE, 0u, st->req_id, errp, sizeof(errp));
-            gal_stream_reset(1);
+            gal_stream_emit_chunk_done_or_retry(done->token, GAL_ST_ERR_IO);
             return;
         }
 
@@ -625,21 +831,118 @@ static void on_budp_ev(void *ctx, int32_t bid, uint32_t ev, const S5NetBudpDone 
         } else if (st->filled[st->tx_slot] > 0u) {
             gal_stream_submit_current();
         } else {
-            gal_stream_reset(1);
+            gal_stream_emit_chunk_done_or_retry(st->base_xfer_id, GAL_ST_ERR_IO);
         }
     }
 }
 
 /* ============================================================================
- * Batch Thumbnail Builder (Deferred so SD bursts never stall UI/RTOS)
+ * Sliced Async DCIM Scanner (1 subdir per s5_sched tick, <= 4 ms budget)
+ * ============================================================================ */
+
+static void gal_emit_hello_rsp(uint16_t req_id);
+static void gal_emit_list_rsp(uint16_t req_id, uint8_t slot, uint16_t limit, uint32_t start);
+
+static void gal_finish_async_scan(void) {
+    uint8_t  wait_kind = s_srv.scan_wait_kind;
+    uint16_t req_id    = s_srv.scan_req_id;
+    uint8_t  lslot     = s_srv.scan_list_slot;
+    uint16_t llim      = s_srv.scan_list_limit;
+    uint32_t lstart    = s_srv.scan_list_start;
+
+    s_srv.scan_active    = 0u;
+    s_srv.scan_retry     = 0u;
+    s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
+
+    if (wait_kind == GAL_SCAN_WAIT_HELLO) {
+        if (s_srv.conn_id >= 0) gal_emit_hello_rsp(req_id);
+    } else if (wait_kind == GAL_SCAN_WAIT_LIST) {
+        if (s_srv.conn_id >= 0) gal_emit_list_rsp(req_id, lslot, llim, lstart);
+    } else if (wait_kind == GAL_SCAN_WAIT_UI_RESCAN) {
+        if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.rescan", 1500u);
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
+    }
+}
+
+static void gal_scan_job(void *ctx) {
+    uint32_t gen = (uint32_t)(uintptr_t)ctx;
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down)) {
+        s_srv.scan_active = 0u;
+        return;
+    }
+    if (!s_srv.scan_active || gen != s_srv.scan_gen) return;
+    s_srv.scan_retry = 0u;
+
+    /* Execute ONE sliced step: either one subdir of current slot, or begin next slot */
+    if (s_store.scan_in_prog) {
+        if (gal_store_scan_step(&s_store)) {
+            if (s_api && s_api->sched_post_deferred &&
+                s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_scan_job,
+                                           (void *)(uintptr_t)s_srv.scan_gen) == 0) {
+                return;
+            }
+            s_srv.scan_retry = 1u;
+            return;
+        }
+    }
+
+    while (s_srv.scan_slot_mask != 0u) {
+        uint8_t slot = (s_srv.scan_slot_mask & 1u) ? 0u : 1u;
+        s_srv.scan_slot_mask &= (uint8_t)~(1u << slot);
+        if (gal_store_scan_begin(&s_store, slot, s_srv.scan_force ? 1 : 0)) {
+            if (s_api && s_api->sched_post_deferred &&
+                s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_scan_job,
+                                           (void *)(uintptr_t)s_srv.scan_gen) == 0) {
+                return;
+            }
+            s_srv.scan_retry = 1u;
+            return;
+        }
+    }
+
+    gal_finish_async_scan();
+}
+
+static int gal_start_async_scan(uint8_t slot_mask, int force, uint8_t wait_kind,
+                                uint16_t req_id, uint8_t list_slot,
+                                uint16_t list_limit, uint32_t list_start) {
+    if (s_srv.scan_active) return -1;
+    s_srv.scan_gen++;
+    s_srv.scan_active     = 1u;
+    s_srv.scan_retry      = 0u;
+    s_srv.scan_slot_mask  = slot_mask;
+    s_srv.scan_force      = force ? 1u : 0u;
+    s_srv.scan_wait_kind  = wait_kind;
+    s_srv.scan_req_id     = req_id;
+    s_srv.scan_list_slot  = list_slot;
+    s_srv.scan_list_limit = list_limit;
+    s_srv.scan_list_start = list_start;
+
+    if (s_api && s_api->sched_post_deferred &&
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_scan_job,
+                                   (void *)(uintptr_t)s_srv.scan_gen) == 0) {
+        return 0;
+    }
+    s_srv.scan_retry = 1u;
+    return 0;
+}
+
+/* ============================================================================
+ * Batch Thumbnail Builder (Deferred: 1 cold SD read/tick so UI never stalls)
  * ============================================================================ */
 
 static void gal_batch_thumb_job(void *ctx) {
-    (void)ctx;
-    if (!s_running || s_tearing_down || !s_srv.batch_active || s_srv.conn_id < 0) {
+    uint32_t gen = (uint32_t)(uintptr_t)ctx;
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down)) {
         s_srv.batch_active = 0u;
         return;
     }
+    if (!s_srv.batch_active || gen != s_srv.batch_gen || s_srv.conn_id < 0) {
+        return;
+    }
+    s_srv.batch_retry = 0u;
+
     GalStream *st = &s_srv.strm;
     uint8_t *slab = st->tx_buf[0];
     if (!slab) {
@@ -654,10 +957,10 @@ static void gal_batch_thumb_job(void *ctx) {
         uint32_t rem = GAL_STREAM_CHUNK_SZ - s_srv.batch_off;
         if (rem < 8u + 1024u) break; /* Slab full for this single BUDP burst */
 
-        /* Check DRAM cache first (0 ms); only count cold SD reads toward per-tick yield budget */
+        /* Check DRAM cache first (0 ms); yield after 1 cold SD read to stay <= 4 ms/tick */
         uint32_t tlen = gal_store_cache_get_thumb(&s_store, oid, slab + s_srv.batch_off + 8u, rem - 8u);
         if (tlen == 0u) {
-            tlen = gal_store_probe_and_thumb(&s_store, oid, 0, slab + s_srv.batch_off + 8u, rem - 8u);
+            tlen = gal_store_probe_and_thumb_ex(&s_store, oid, 0, slab + s_srv.batch_off + 8u, rem - 8u, 0);
             cold_reads++;
         }
         gal_wr_u32le(slab + s_srv.batch_off + 0u, oid);
@@ -666,10 +969,15 @@ static void gal_batch_thumb_job(void *ctx) {
         s_srv.batch_packed++;
         s_srv.batch_idx++;
 
-        if (cold_reads >= 4u && s_srv.batch_idx < s_srv.batch_count &&
-            s_api && s_api->sched_post_deferred) {
-            if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_batch_thumb_job, 0) == 0)
+        if (cold_reads >= 1u && s_srv.batch_idx < s_srv.batch_count) {
+            if (s_api && s_api->sched_post_deferred &&
+                s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_batch_thumb_job,
+                                           (void *)(uintptr_t)s_srv.batch_gen) == 0) {
                 return;
+            }
+            /* Scheduler queue full: retry cleanly on timer tick, never block synchronously */
+            s_srv.batch_retry = 1u;
+            return;
         }
     }
 
@@ -699,43 +1007,22 @@ static void gal_batch_thumb_job(void *ctx) {
     gal_wr_u16le(rsp + 2u, s_srv.batch_packed);
     gal_wr_u32le(rsp + 4u, s_srv.batch_off);
     gal_wr_u32le(rsp + 8u, xid);
-    (void)gal_tcp_queue_frame(GAL_RSP_THUMB_BATCH, 0u, s_srv.batch_req_id, rsp, sizeof(rsp));
+    if (gal_tcp_queue_frame(GAL_RSP_THUMB_BATCH, 0u, s_srv.batch_req_id, rsp, sizeof(rsp)) != 0) {
+        gal_stream_reset(1);
+    }
 }
 
 /* ============================================================================
  * TCP Control Command Dispatcher
  * ============================================================================ */
 
-static void gal_handle_hello(uint16_t req_id, const uint8_t *p, uint32_t plen) {
-    /* Request: [u16 proto_ver][u16 client_budp_port][u32 client_flags] (8 B) */
-    uint16_t cli_port  = (plen >= 4u) ? gal_rd_u16le(p + 2u) : 0u;
-    uint32_t cli_flags = (plen >= 8u) ? gal_rd_u32le(p + 4u) : 0u;
-
-    s_srv.client_hello     = 1u;
-    s_srv.client_budp_port = cli_port;
-    s_srv.client_use_budp  = ((cli_flags & GAL_CLI_F_USE_BUDP) && cli_port != 0u && s_srv.budp_opened) ? 1u : 0u;
-
-    if (s_auto_perf || (cli_flags & GAL_CLI_F_REQ_HIGH_SPEED))
-        gal_apply_perf(1);
-
-    /* Ensure both SD slots have been scanned at least once (fast cached if already done) */
-    gal_store_scan_slot(&s_store, 0u, 0);
-    gal_store_scan_slot(&s_store, 1u, 0);
-
+static void gal_emit_hello_rsp(uint16_t req_id) {
     uint32_t caps = GAL_CAP_RW2_PREVIEW | GAL_CAP_EXIF_GPS;
     if (s_srv.budp_opened)                caps |= GAL_CAP_BUDP;
     if (s_srv.perf_boosted)               caps |= GAL_CAP_HIGH_SPEED;
     if (s_store.slots[0].item_count > 0u) caps |= GAL_CAP_SD1;
     if (s_store.slots[1].item_count > 0u) caps |= GAL_CAP_SD2;
 
-    /* RSP_HELLO (48 B):
-     *   +0  u16 proto_ver
-     *   +2  u16 cam_budp_port
-     *   +4  u32 caps
-     *   +8  u32 max_chunk_sz
-     *   +12 u32 sd1_count
-     *   +16 u32 sd2_count
-     *   +20 char model[28] */
     uint8_t rsp[48];
     for (uint32_t i = 0u; i < sizeof(rsp); ++i) rsp[i] = 0u;
     gal_wr_u16le(rsp + 0u,  GAL_PROTO_VERSION);
@@ -751,22 +1038,34 @@ static void gal_handle_hello(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
 }
 
-static void gal_handle_list(uint16_t req_id, const uint8_t *p, uint32_t plen) {
-    /* Request (8 B): [u8 slot][u8 force_rescan][u16 limit][u32 start_idx] */
-    if (plen < 8u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
-    uint8_t  slot  = p[0];
-    uint8_t  force = p[1];
-    uint16_t limit = gal_rd_u16le(p + 2u);
-    uint32_t start = gal_rd_u32le(p + 4u);
+static void gal_handle_hello(uint16_t req_id, const uint8_t *p, uint32_t plen) {
+    /* Request: [u16 proto_ver][u16 client_budp_port][u32 client_flags] (8 B) */
+    uint16_t cli_port  = (plen >= 4u) ? gal_rd_u16le(p + 2u) : 0u;
+    uint32_t cli_flags = (plen >= 8u) ? gal_rd_u32le(p + 4u) : 0u;
 
-    if (slot == GAL_SLOT_SD1 || slot == GAL_SLOT_ALL) gal_store_scan_slot(&s_store, 0u, force ? 1 : 0);
-    if (slot == GAL_SLOT_SD2 || slot == GAL_SLOT_ALL) gal_store_scan_slot(&s_store, 1u, force ? 1 : 0);
+    s_srv.client_hello     = 1u;
+    s_srv.client_budp_port = cli_port;
+    s_srv.client_use_budp  = ((cli_flags & GAL_CLI_F_USE_BUDP) && cli_port != 0u && s_srv.budp_opened) ? 1u : 0u;
 
+    if (s_auto_perf || (cli_flags & GAL_CLI_F_REQ_HIGH_SPEED))
+        gal_apply_perf(1);
+
+    uint8_t need_mask = 0u;
+    if (!s_store.slots[0].scanned || !s_store.slots[0].items) need_mask |= 1u;
+    if (!s_store.slots[1].scanned || !s_store.slots[1].items) need_mask |= 2u;
+
+    if (need_mask != 0u && !s_srv.scan_active) {
+        (void)gal_start_async_scan(need_mask, 0, GAL_SCAN_WAIT_HELLO, req_id, 0u, 0u, 0u);
+        return;
+    }
+    gal_emit_hello_rsp(req_id);
+}
+
+static void gal_emit_list_rsp(uint16_t req_id, uint8_t slot, uint16_t limit, uint32_t start) {
     uint32_t n0 = (slot == GAL_SLOT_SD1 || slot == GAL_SLOT_ALL) ? s_store.slots[0].item_count : 0u;
     uint32_t n1 = (slot == GAL_SLOT_SD2 || slot == GAL_SLOT_ALL) ? s_store.slots[1].item_count : 0u;
     uint32_t total = n0 + n1;
 
-    /* Fit cleanly in TCP TX buffer (leave room for 12B frame hdr + 12B list hdr) */
     uint32_t max_entries = (GAL_TCP_TX_CAP - 128u) / GAL_LIST_ENTRY_WIRE_SZ;
     if (max_entries > 120u) max_entries = 120u;
     if (limit == 0u || limit > max_entries) limit = (uint16_t)max_entries;
@@ -813,10 +1112,42 @@ static void gal_handle_list(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     gal_tcp_flush();
 }
 
+static void gal_handle_list(uint16_t req_id, const uint8_t *p, uint32_t plen) {
+    /* Request (8 B): [u8 slot][u8 force_rescan][u16 limit][u32 start_idx] */
+    if (plen < 8u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
+    uint8_t  slot  = p[0];
+    uint8_t  force = p[1];
+    uint16_t limit = gal_rd_u16le(p + 2u);
+    uint32_t start = gal_rd_u32le(p + 4u);
+
+    uint8_t want_mask = 0u;
+    if (slot == GAL_SLOT_SD1 || slot == GAL_SLOT_ALL) {
+        if (force || !s_store.slots[0].scanned || !s_store.slots[0].items) want_mask |= 1u;
+    }
+    if (slot == GAL_SLOT_SD2 || slot == GAL_SLOT_ALL) {
+        if (force || !s_store.slots[1].scanned || !s_store.slots[1].items) want_mask |= 2u;
+    }
+
+    if (want_mask != 0u) {
+        /* Reject force rescan while a transfer/batch/scan is active so obj_ids don't shift mid-flight */
+        if (s_srv.scan_active || s_srv.batch_active ||
+            s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy) {
+            gal_send_err(req_id, GAL_ST_ERR_BUSY);
+            return;
+        }
+        (void)gal_start_async_scan(want_mask, force ? 1 : 0, GAL_SCAN_WAIT_LIST,
+                                   req_id, slot, limit, start);
+        return;
+    }
+
+    gal_emit_list_rsp(req_id, slot, limit, start);
+}
+
 static void gal_handle_thumb_batch(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     /* Request: [u16 count][u16 reserved][u32 obj_id[0..count-1]] */
     if (plen < 4u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
-    if (s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy || s_srv.batch_active) {
+    if (s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy ||
+        s_srv.batch_active || s_srv.scan_active) {
         gal_send_err(req_id, GAL_ST_ERR_BUSY);
         return;
     }
@@ -827,7 +1158,9 @@ static void gal_handle_thumb_batch(uint16_t req_id, const uint8_t *p, uint32_t p
     }
     if (cnt > GAL_THUMB_BATCH_MAX) cnt = GAL_THUMB_BATCH_MAX;
 
+    s_srv.batch_gen++;
     s_srv.batch_active = 1u;
+    s_srv.batch_retry  = 0u;
     s_srv.batch_count  = (uint8_t)cnt;
     s_srv.batch_idx    = 0u;
     s_srv.batch_packed = 0u;
@@ -836,12 +1169,19 @@ static void gal_handle_thumb_batch(uint16_t req_id, const uint8_t *p, uint32_t p
     for (uint32_t i = 0u; i < cnt; ++i)
         s_srv.batch_ids[i] = gal_rd_u32le(p + 4u + i * 4u);
 
-    gal_batch_thumb_job(0);
+    /* Always defer so cold SD reads never block s5_net_poll */
+    if (s_api && s_api->sched_post_deferred &&
+        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_batch_thumb_job,
+                                   (void *)(uintptr_t)s_srv.batch_gen) == 0) {
+        return;
+    }
+    s_srv.batch_retry = 1u;
 }
 
 static void gal_handle_meta(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     /* Request (4 B): [u32 obj_id] */
     if (plen < 4u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
+    if (s_srv.scan_active) { gal_send_err(req_id, GAL_ST_ERR_BUSY); return; }
     uint32_t oid = gal_rd_u32le(p);
     S5GalExifInfo info;
     if (gal_store_probe_and_thumb(&s_store, oid, &info, 0, 0u) == 0u) {
@@ -856,7 +1196,8 @@ static void gal_handle_meta(uint16_t req_id, const uint8_t *p, uint32_t plen) {
 static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     /* Request (8 B): [u32 obj_id][u8 asset_kind][u8 flags][u16 reserved] */
     if (plen < 8u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
-    if (s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy || s_srv.batch_active) {
+    if (s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy ||
+        s_srv.batch_active || s_srv.scan_active) {
         gal_send_err(req_id, GAL_ST_ERR_BUSY);
         return;
     }
@@ -866,7 +1207,7 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
     if (!it) { gal_send_err(req_id, GAL_ST_ERR_NOT_FOUND); return; }
 
     GalStream *st = &s_srv.strm;
-    if (!st->tx_buf[0]) { gal_send_err(req_id, GAL_ST_ERR_OOM); return; }
+    if (!st->tx_buf[0] || !st->tx_buf[1]) { gal_send_err(req_id, GAL_ST_ERR_OOM); return; }
 
     uint8_t use_budp = (s_srv.client_use_budp && s_srv.budp_opened && s_srv.client_budp_port != 0u)
                      ? GAL_XPORT_BUDP : GAL_XPORT_TCP;
@@ -875,13 +1216,15 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
     if (kind == GAL_ASSET_THUMB) {
         uint32_t tlen = gal_store_cache_get_thumb(&s_store, oid, st->tx_buf[0], GAL_STREAM_CHUNK_SZ);
         if (tlen == 0u)
-            tlen = gal_store_probe_and_thumb(&s_store, oid, 0, st->tx_buf[0], GAL_STREAM_CHUNK_SZ);
+            tlen = gal_store_probe_and_thumb_ex(&s_store, oid, 0, st->tx_buf[0], GAL_STREAM_CHUNK_SZ, 0);
         if (tlen == 0u) { gal_send_err(req_id, GAL_ST_ERR_NOT_FOUND); return; }
 
         uint32_t xid = gal_next_xfer_id();
         st->mode           = GAL_STREAM_ASSET_WAIT;
         st->xport          = use_budp;
+        st->asset_kind     = kind;
         st->req_id         = req_id;
+        st->obj_id         = oid;
         st->tx_slot        = 0u;
         st->total_size     = tlen;
         st->file_rem       = 0u;
@@ -903,7 +1246,8 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
         gal_wr_u32le(rsp + 16u, xid);
         gal_wr_u32le(rsp + 20u, 1u);
         gal_wr_u32le(rsp + 24u, oid);
-        (void)gal_tcp_queue_frame(GAL_RSP_ASSET_META, 0u, req_id, rsp, sizeof(rsp));
+        if (gal_tcp_queue_frame(GAL_RSP_ASSET_META, 0u, req_id, rsp, sizeof(rsp)) != 0)
+            gal_stream_reset(1);
         return;
     }
 
@@ -921,7 +1265,6 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
             want_raw = 0;
             total_sz = it->jpg_size;
         } else if (it->has_raw) {
-            /* Fall back to RW2 embedded JpgFromRaw if no standalone JPG exists */
             S5GalExifInfo info;
             if (gal_store_probe_and_thumb(&s_store, oid, &info, 0, 0u) &&
                 (info.flags & GAL_EXIF_F_HAS_PREVIEW) && info.preview_len >= 1024u) {
@@ -937,10 +1280,6 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
             return;
         }
     } else {
-        /* GAL_ASSET_PREVIEW:
-         *   - For RAW-only .RW2: stream embedded JpgFromRaw (~1 MiB) instead of 40 MiB RAW!
-         *   - For JPG / RAW+JPG: stream the .JPG with 128 KiB fast first chunk!
-         *   - For Video: return thumbnail as preview! */
         if (is_vid) {
             uint8_t p2[8];
             gal_wr_u32le(p2, oid); p2[4] = GAL_ASSET_THUMB; p2[5] = p2[6] = p2[7] = 0u;
@@ -993,71 +1332,37 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
                       : ((total_sz < GAL_STREAM_CHUNK_SZ) ? total_sz : GAL_STREAM_CHUNK_SZ);
     uint32_t next_sz  = GAL_STREAM_CHUNK_SZ;
     uint32_t rem_after_first = total_sz - first_sz;
-    uint32_t total_chunks = 1u + ((rem_after_first + next_sz - 1u) / next_sz);
-
-    /* Pre-read chunk 0 right into tx_buf[0] before sending RSP_ASSET_META so GO fires in 0 ms! */
-    uint32_t nr = s_api->file_read(fd, st->tx_buf[0], first_sz);
-    if (nr == 0u) {
-        s_api->file_close(fd);
-        gal_send_err(req_id, GAL_ST_ERR_IO);
-        return;
-    }
-    if (nr < first_sz) {
-        /* File shorter than catalog size: clamp cleanly */
-        total_sz     = nr;
-        first_sz     = nr;
-        total_chunks = 1u;
-    }
+    /* P0-4: Overflow-free ceiling division even near 4 GiB */
+    uint32_t total_chunks = 1u + (rem_after_first == 0u ? 0u : (1u + (rem_after_first - 1u) / next_sz));
 
     uint32_t base_xid = gal_next_xfer_id();
-    /* Guard against 32-bit wrap across 0 so every chunk xfer_id is strictly non-zero */
     if (base_xid > 0xFFFFFFFFu - total_chunks) base_xid = 1u;
     s_srv.next_xfer_id = base_xid + total_chunks;
     if (s_srv.next_xfer_id == 0u) s_srv.next_xfer_id = 1u;
 
-    st->mode            = GAL_STREAM_ASSET_WAIT;
+    st->mode            = GAL_STREAM_CHUNK0_LOAD;
     st->xport           = use_budp;
+    st->asset_kind      = kind;
     st->req_id          = req_id;
+    st->obj_id          = oid;
     st->tx_slot         = 0u;
     st->fd              = fd;
     st->fd_open         = 1u;
     st->total_size      = total_sz;
-    st->file_rem        = total_sz - nr;
-    st->file_eof        = (st->file_rem == 0u) ? 1u : 0u;
+    st->file_rem        = total_sz;
+    st->file_eof        = 0u;
     st->first_chunk_sz  = first_sz;
     st->next_chunk_sz   = next_sz;
     st->base_xfer_id    = base_xid;
     st->total_chunks    = total_chunks;
     st->cur_chunk       = 0u;
-    st->filled[0]       = nr;
+    st->filled[0]       = 0u;
     st->filled[1]       = 0u;
     st->xfer_id[0]      = base_xid;
     st->tcp_sent_off    = 0u;
-    if (st->file_eof) gal_stream_close_fd(st);
 
-    /* RSP_ASSET_META (28 B):
-     *   +0  u8  status
-     *   +1  u8  xport (0=TCP, 1=BUDP)
-     *   +2  u8  asset_kind
-     *   +3  u8  reserved
-     *   +4  u32 total_size
-     *   +8  u32 first_chunk_sz
-     *   +12 u32 next_chunk_sz
-     *   +16 u32 base_xfer_id
-     *   +20 u32 total_chunks
-     *   +24 u32 obj_id */
-    uint8_t rsp[28];
-    rsp[0] = GAL_ST_OK; rsp[1] = use_budp; rsp[2] = kind; rsp[3] = 0u;
-    gal_wr_u32le(rsp + 4u,  total_sz);
-    gal_wr_u32le(rsp + 8u,  first_sz);
-    gal_wr_u32le(rsp + 12u, next_sz);
-    gal_wr_u32le(rsp + 16u, base_xid);
-    gal_wr_u32le(rsp + 20u, total_chunks);
-    gal_wr_u32le(rsp + 24u, oid);
-    (void)gal_tcp_queue_frame(GAL_RSP_ASSET_META, 0u, req_id, rsp, sizeof(rsp));
-
-    /* Start pre-reading chunk 1 while iOS arms its BUDP receiver! */
-    gal_stream_kick_preread();
+    /* Load chunk 0 via sliced deferred SD reads (<= 64 KiB/tick) so s5_net_poll stays < 1 ms! */
+    gal_stream_kick_preread_slot(0u, 0u, first_sz);
 }
 
 static void gal_handle_stream_go(uint16_t req_id, const uint8_t *p, uint32_t plen) {
@@ -1076,12 +1381,16 @@ static void gal_handle_stream_go(uint16_t req_id, const uint8_t *p, uint32_t ple
 static void gal_handle_cancel(uint16_t req_id) {
     (void)req_id;
     GalStream *st = &s_srv.strm;
+    s_srv.batch_gen++;
     s_srv.batch_active = 0u;
+    s_srv.batch_retry  = 0u;
     if (st->tx_busy) {
         /* CPU3 BUDP TX is in flight; close fd and await TX_DONE (iOS sends instant cancel-SACK) */
+        st->preread_gen++;
         st->cancel_pending = 1u;
         st->preread_active = 0u;
-        gal_stream_close_fd(st);
+        st->preread_retry  = 0u;
+        gal_stream_close_fd(st, 0);
     } else {
         gal_stream_reset(0);
     }
@@ -1098,6 +1407,11 @@ static void gal_dispatch_frame(uint8_t type, uint8_t flags, uint16_t req_id,
                                const uint8_t *payload, uint32_t plen) {
     (void)flags;
     s_srv.last_activity_ms = gal_now_ms();
+    /* Require HELLO handshake before serving any gallery data commands */
+    if (!s_srv.client_hello && type != GAL_CMD_HELLO && type != GAL_CMD_PING) {
+        gal_send_err(req_id, GAL_ST_ERR_INVAL);
+        return;
+    }
     switch (type) {
         case GAL_CMD_HELLO:       gal_handle_hello(req_id, payload, plen);       break;
         case GAL_CMD_LIST:        gal_handle_list(req_id, payload, plen);        break;
@@ -1132,6 +1446,8 @@ static void gal_drop_client(int close_socket) {
     s_srv.rx_len           = 0u;
     s_srv.tcp_tx_len       = 0u;
     s_srv.tcp_tx_off       = 0u;
+    if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_HELLO || s_srv.scan_wait_kind == GAL_SCAN_WAIT_LIST)
+        s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
     gal_handle_cancel(0u);
     gal_apply_perf(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
@@ -1141,9 +1457,15 @@ static void on_tcp_accept(void *ctx, int32_t lid, int32_t cid,
                           uint32_t peer_ip_be, uint16_t peer_port) {
     (void)ctx;
     if (lid != s_srv.listener_id) return;
-    /* Single active gallery client: replace stale client cleanly */
-    if (s_srv.conn_id >= 0 && s_srv.conn_id != cid)
+    /* Protect active client from cross-IP kick DoS while allowing same-IP reconnects */
+    if (s_srv.conn_id >= 0 && s_srv.conn_id != cid) {
+        uint32_t idle_ms = gal_now_ms() - s_srv.last_activity_ms;
+        if (peer_ip_be != s_srv.peer_ip_be && idle_ms < GAL_ACTIVE_PROTECT_MS) {
+            if (s_api && s_api->net_tcp_close) (void)s_api->net_tcp_close(cid);
+            return;
+        }
         gal_drop_client(1);
+    }
     s_srv.conn_id          = cid;
     s_srv.peer_ip_be       = peer_ip_be;
     s_srv.peer_tcp_port    = peer_port;
@@ -1160,6 +1482,11 @@ static void on_tcp_accept(void *ctx, int32_t lid, int32_t cid,
 static void on_tcp_ev(void *ctx, int32_t cid, uint32_t ev,
                       const uint8_t *data, uint32_t len) {
     (void)ctx;
+    /* P1-3: Handle listener open failure / close so listener_id never goes stale */
+    if (cid == s_srv.listener_id && ev == S5_NET_EV_CLOSED) {
+        s_srv.listener_id = -1;
+        return;
+    }
     if (cid != s_srv.conn_id) return;
     if (ev == S5_NET_EV_CLOSED) {
         gal_drop_client(0);
@@ -1193,7 +1520,6 @@ static void on_tcp_ev(void *ctx, int32_t cid, uint32_t ev,
                 }
                 if (s_srv.rx_len < GAL_FRAME_HDR_SZ + plen) break;
 
-                /* Copy small frame payload? Dispatch directly before shifting rx_buf */
                 uint32_t total_f = GAL_FRAME_HDR_SZ + plen;
                 gal_dispatch_frame(ftype, fflags, req_id, s_srv.rx_buf + GAL_FRAME_HDR_SZ, plen);
                 if (s_srv.conn_id != cid) return;
@@ -1226,7 +1552,13 @@ static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
                            uint32_t peer_ip_be, uint16_t peer_port,
                            const uint8_t *data, uint32_t len) {
     (void)ctx;
-    if (uid != s_srv.disc_udp_id || ev != S5_NET_EV_UDP_RECV || !data || len < 4u) return;
+    if (uid != s_srv.disc_udp_id) return;
+    /* P1-3: Clear disc_udp_id on UDP_ACK failure / close */
+    if (ev == S5_NET_EV_CLOSED) {
+        s_srv.disc_udp_id = -1;
+        return;
+    }
+    if (ev != S5_NET_EV_UDP_RECV || !data || len < 4u) return;
     if (gal_rd_u32le(data) != GAL_DISC_MAGIC) return;
 
     /* Ignore our own broadcast beacons echoed back */
@@ -1245,15 +1577,54 @@ static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
 
 static uint32_t s_beacon_ticks = 0u;
 
+static void gal_stop_service(int is_power_off);
+
 static void gal_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
     (void)now_ms;
-    if (!s_running || s_tearing_down || !s_api) return;
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down) || !s_api) return;
     gal_keep_awake_tick();
+
+    /* Retry deferred jobs that previously encountered a full s5_sched queue */
+    if (s_srv.strm.preread_retry && s_srv.strm.preread_active && s_api->sched_post_deferred) {
+        if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job,
+                                       (void *)(uintptr_t)s_srv.strm.preread_gen) == 0)
+            s_srv.strm.preread_retry = 0u;
+    }
+    if (s_srv.batch_retry && s_srv.batch_active && s_api->sched_post_deferred) {
+        if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_batch_thumb_job,
+                                       (void *)(uintptr_t)s_srv.batch_gen) == 0)
+            s_srv.batch_retry = 0u;
+    }
+    if (s_srv.scan_retry && s_srv.scan_active && s_api->sched_post_deferred) {
+        if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_scan_job,
+                                       (void *)(uintptr_t)s_srv.scan_gen) == 0)
+            s_srv.scan_retry = 0u;
+    }
+    if (s_srv.ui_rescan_deferred && !s_srv.scan_active && !s_srv.batch_active &&
+        s_srv.strm.mode == GAL_STREAM_IDLE && !s_srv.strm.tx_busy) {
+        s_srv.ui_rescan_deferred = 0u;
+        (void)gal_start_async_scan(3u, 1, GAL_SCAN_WAIT_UI_RESCAN, 0u, 0u, 0u, 0u);
+    }
 
     S5NetStatus ns;
     memset(&ns, 0, sizeof(ns));
     int has_ns = (s_api->net_get_status && s_api->net_get_status(&ns) == 0) ? 1 : 0;
+
+    /* P1-3: If s5_net unexpectedly went down (s5netd crash/abort), clear stale handles & refcount */
+    if (has_ns && !ns.enabled) {
+        s_srv.net_ref_held = 0u;
+        s_srv.listener_id  = -1;
+        s_srv.conn_id      = -1;
+        s_srv.disc_udp_id  = -1;
+        s_srv.budp_id      = -1;
+        s_srv.budp_opened  = 0u;
+        s_srv.budp_port    = 0u;
+        s_srv.perf_boosted = 0u;
+        s_srv.ap_started   = 0u;
+        gal_stream_reset(1);
+        return;
+    }
 
     /* Lazy-open listeners once CPU3 s5netd is ready */
     if (has_ns && ns.linux_ready &&
@@ -1291,7 +1662,7 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
 }
 
 static int gal_start_service(int from_ui) {
-    if (s_running) return 0;
+    if (gal_load_u8(&s_running)) return 0;
     if (!s_api || !s_api->net_set_enabled) return -1;
 
     int nrc = s_api->net_set_enabled(1);
@@ -1320,25 +1691,43 @@ static int gal_start_service(int from_ui) {
     }
     gal_store_caches_alloc(&s_store);
 
-    s_running = 1u;
+    /* P1-5: Require both TX slabs and io_scratch; roll back cleanly on partial OOM */
+    if (!s_srv.strm.tx_buf[0] || !s_srv.strm.tx_buf[1] || !s_store.io_scratch) {
+        gal_stop_service(0);
+        return -1;
+    }
+
+    gal_store_u8(&s_running, 1u);
     if (s_api->sched_add_timer && s_timer == S5_SCHED_INVALID_HANDLE)
         s_timer = s_api->sched_add_timer(GAL_TIMER_MS, gal_timer_cb, 0);
 
     gal_timer_cb(0, gal_now_ms());
-    S5_API_LOG(s_api, "galios: started (:5588 TCP / :5589 UDP / BUDP)");
+    S5_API_LOG(s_api, "galios: started (:5588 TCP / :5589 UDP / BUDP)\n");
     return 0;
 }
 
 static void gal_stop_service(int is_power_off) {
-    s_running = 0u;
-    s_srv.batch_active = 0u;
+    gal_store_u8(&s_running, 0u);
+    s_srv.batch_gen++;
+    s_srv.scan_gen++;
+    s_srv.batch_active       = 0u;
+    s_srv.batch_retry        = 0u;
+    s_srv.scan_active        = 0u;
+    s_srv.scan_retry         = 0u;
+    s_srv.scan_wait_kind     = GAL_SCAN_WAIT_NONE;
+    s_srv.ui_rescan_deferred = 0u;
 
-    if (s_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
+    /* P0-1: In dram_sleep (POWER_OFF), skip sched_del_timer & VFS file_close (pure-RAM only!) */
+    if (is_power_off) {
+        s_timer = S5_SCHED_INVALID_HANDLE;
+    } else if (s_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
         s_api->sched_del_timer(s_timer);
         s_timer = S5_SCHED_INVALID_HANDLE;
     }
 
-    gal_stream_reset(1);
+    /* P0-2: Capture whether a CPU3 BUDP DMA TX is currently in flight BEFORE resetting state */
+    uint8_t budp_dma_active = (!is_power_off && s_srv.strm.tx_busy && s_srv.budp_id >= 0) ? 1u : 0u;
+    gal_stream_reset_ex(is_power_off ? 1 : 0, is_power_off);
 
     if (!is_power_off && s_api) {
         if (s_srv.conn_id >= 0 && s_api->net_tcp_close)
@@ -1349,6 +1738,19 @@ static void gal_stop_service(int is_power_off) {
             (void)s_api->net_udp_close(s_srv.disc_udp_id);
         if (s_srv.budp_id >= 0 && s_api->net_budp_close)
             (void)s_api->net_budp_close(s_srv.budp_id);
+
+        /* P0-2: Drain in-flight CPU3 BUDP DMA before freeing tx_buf[0/1] so /proc/s5_dma cannot UAF! */
+        if (budp_dma_active && s_api->net_is_enabled && s_api->net_is_enabled()) {
+            uint32_t t0 = gal_now_ms();
+            for (uint32_t iter = 0u; iter < 250u && s_srv.strm.tx_busy; ++iter) {
+                if (s_api->net_poll) (void)s_api->net_poll();
+                if (!s_srv.strm.tx_busy) break;
+                if (gal_now_ms() - t0 >= GAL_BUDP_DRAIN_MAX_MS) break;
+                if (s_api->yield_ms) s_api->yield_ms(2u);
+                else break;
+            }
+        }
+
         gal_apply_perf(0);
         gal_apply_ap(0);
         if (s_srv.net_ref_held && s_api->net_set_enabled)
@@ -1371,10 +1773,11 @@ static void gal_stop_service(int is_power_off) {
     s_srv.tcp_tx_len       = 0u;
     s_srv.tcp_tx_off       = 0u;
 
-    if (!is_power_off && s_api && s_api->heap_free) {
+    /* Only free DMA slabs after verified quiescence (never free if CPU3 DMA drain timed out) */
+    if (!is_power_off && !s_srv.strm.tx_busy && s_api && s_api->heap_free) {
         if (s_srv.strm.tx_buf[0]) { s_api->heap_free(s_srv.strm.tx_buf[0]); s_srv.strm.tx_buf[0] = 0; }
         if (s_srv.strm.tx_buf[1]) { s_api->heap_free(s_srv.strm.tx_buf[1]); s_srv.strm.tx_buf[1] = 0; }
-    } else {
+    } else if (is_power_off) {
         s_srv.strm.tx_buf[0] = 0;
         s_srv.strm.tx_buf[1] = 0;
     }
@@ -1383,8 +1786,13 @@ static void gal_stop_service(int is_power_off) {
 
 static void gal_deferred_autostart(void *ctx) {
     (void)ctx;
-    if (s_tearing_down || !s_enable || s_running) return;
-    (void)gal_start_service(0);
+    if (gal_load_u8(&s_tearing_down) || !s_enable || gal_load_u8(&s_running)) return;
+    if (gal_start_service(0) != 0) {
+        /* P1-5: Keep UI toggle synchronized with actual running state on permanent startup failure */
+        s_enable = 0;
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
+    }
 }
 
 /* ============================================================================
@@ -1398,17 +1806,20 @@ static int32_t ui_get_ap(void *ctx)   { (void)ctx; return s_ap_en; }
 static void ui_set_en(void *ctx, int32_t v) {
     (void)ctx;
     int32_t nv = v ? 1 : 0;
+    if (!s_boot_ready) {
+        /* Boot KV replay: record flag only; actual network startup is deferred in on_config_ready */
+        s_enable = nv;
+        return;
+    }
     if (nv == s_enable) return;
     if (nv) {
         if (gal_start_service(1) == 0) {
             s_enable = 1;
-            if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) s_api->kv_set_i32(s_kv, "en", 1);
             if (s_api->ui_toast) s_api->ui_toast("gal.toast.on", 1500u);
         }
     } else {
         s_enable = 0;
         gal_stop_service(0);
-        if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) s_api->kv_set_i32(s_kv, "en", 0);
         if (s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
     }
     if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
@@ -1418,23 +1829,23 @@ static void ui_set_en(void *ctx, int32_t v) {
 static void ui_set_perf(void *ctx, int32_t v) {
     (void)ctx;
     s_auto_perf = v ? 1 : 0;
-    if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) s_api->kv_set_i32(s_kv, "perf", s_auto_perf);
-    if (s_running && s_srv.conn_id >= 0) gal_apply_perf(s_auto_perf);
+    if (!s_boot_ready) return;
+    if (gal_load_u8(&s_running) && s_srv.conn_id >= 0) gal_apply_perf(s_auto_perf);
     if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
 }
 
 static void ui_set_ap(void *ctx, int32_t v) {
     (void)ctx;
     s_ap_en = v ? 1 : 0;
-    if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) s_api->kv_set_i32(s_kv, "ap", s_ap_en);
-    if (s_running) gal_apply_ap(s_ap_en);
+    if (!s_boot_ready) return;
+    if (gal_load_u8(&s_running)) gal_apply_ap(s_ap_en);
     if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
 }
 
 static void ui_fmt_addr(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    if (!s_running) {
+    if (!gal_load_u8(&s_running)) {
         (void)gal_append_str(buf, 0u, cap, S5_API_TR(s_api, "gal.st.off"));
         return;
     }
@@ -1454,9 +1865,22 @@ static void ui_fmt_addr(void *ctx, char *buf, uint32_t cap) {
     (void)gal_append_u32(buf, pos, cap, GAL_TCP_PORT_DEFAULT);
 }
 
+static void ui_fmt_ap_info(void *ctx, char *buf, uint32_t cap) {
+    (void)ctx;
+    if (!s_ap_en) {
+        (void)gal_append_str(buf, 0u, cap, "-");
+        return;
+    }
+    gal_ensure_ap_creds();
+    uint32_t pos = 0u;
+    pos = gal_append_str(buf, pos, cap, s_srv.ap_ssid);
+    pos = gal_append_str(buf, pos, cap, " / ");
+    (void)gal_append_str(buf, pos, cap, s_srv.ap_psk);
+}
+
 static void ui_fmt_client(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    if (!s_running) {
+    if (!gal_load_u8(&s_running)) {
         (void)gal_append_str(buf, 0u, cap, "-");
         return;
     }
@@ -1472,7 +1896,7 @@ static void ui_fmt_client(void *ctx, char *buf, uint32_t cap) {
 
 static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
-    if (!s_running) {
+    if (!gal_load_u8(&s_running)) {
         (void)gal_append_str(buf, 0u, cap, "-");
         return;
     }
@@ -1487,24 +1911,16 @@ static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
     (void)gal_append_u32(buf, pos, cap, s_store.thumb_hits);
 }
 
-static void gal_deferred_rescan(void *ctx) {
-    (void)ctx;
-    if (!s_running || s_tearing_down) return;
-    gal_store_scan_slot(&s_store, 0u, 1);
-    gal_store_scan_slot(&s_store, 1u, 1);
-    if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.rescan", 1500u);
-    if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
-        s_api->ui_invalidate();
-}
-
 static void ui_act_rescan(void *ctx) {
     (void)ctx;
-    if (!s_running || s_tearing_down) return;
-    if (s_api && s_api->sched_post_deferred &&
-        s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_deferred_rescan, 0) == 0) {
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down)) return;
+    /* P1-8: Never invalidate obj_ids mid-transfer; defer until stream/batch is idle */
+    if (s_srv.scan_active || s_srv.batch_active ||
+        s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy) {
+        s_srv.ui_rescan_deferred = 1u;
         return;
     }
-    gal_deferred_rescan(0);
+    (void)gal_start_async_scan(3u, 1, GAL_SCAN_WAIT_UI_RESCAN, 0u, 0u, 0u, 0u);
 }
 
 /* ============================================================================
@@ -1514,8 +1930,13 @@ static void ui_act_rescan(void *ctx) {
 static int gal_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0) return -1;
     s_api = &s_api_store;
-    s_tearing_down = 0u;
-    s_running      = 0u;
+    s_boot_ready = 0u;
+    s_enable     = 0;
+    s_auto_perf  = 1;
+    s_ap_en      = 0;
+    gal_store_u8(&s_tearing_down, 0u);
+    gal_store_u8(&s_running, 0u);
+    s_timer      = S5_SCHED_INVALID_HANDLE;
 
     memset(&s_store, 0, sizeof(s_store));
     memset(&s_srv, 0, sizeof(s_srv));
@@ -1535,10 +1956,12 @@ static int gal_on_register(const S5PluginCtx *ctx) {
         if (page != S5_UI_INVALID_HANDLE) {
             S5UiItemSpec it;
 
+            /* P2-1: Use native Core S5_UI_FLAG_PERSIST so Reset to Defaults works cleanly */
             memset(&it, 0, sizeof(it));
             it.plugin_fourcc = FOURCC_GALIOS;
             it.item_id       = 1u;
             it.kind          = S5_UI_TOGGLE;
+            it.flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON;
             it.label         = "gal.item.en";
             it.get_val       = ui_get_en;
             it.set_val       = ui_set_en;
@@ -1548,6 +1971,7 @@ static int gal_on_register(const S5PluginCtx *ctx) {
             it.plugin_fourcc = FOURCC_GALIOS;
             it.item_id       = 2u;
             it.kind          = S5_UI_TOGGLE;
+            it.flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON;
             it.label         = "gal.item.perf";
             it.get_val       = ui_get_perf;
             it.set_val       = ui_set_perf;
@@ -1557,6 +1981,7 @@ static int gal_on_register(const S5PluginCtx *ctx) {
             it.plugin_fourcc = FOURCC_GALIOS;
             it.item_id       = 3u;
             it.kind          = S5_UI_TOGGLE;
+            it.flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON;
             it.label         = "gal.item.ap";
             it.get_val       = ui_get_ap;
             it.set_val       = ui_set_ap;
@@ -1570,6 +1995,16 @@ static int gal_on_register(const S5PluginCtx *ctx) {
             it.refresh_ms    = 1000u;
             it.label         = "gal.item.addr";
             it.format_val    = ui_fmt_addr;
+            (void)s_api->ui_register_item(page, &it);
+
+            memset(&it, 0, sizeof(it));
+            it.plugin_fourcc = FOURCC_GALIOS;
+            it.item_id       = 8u;
+            it.kind          = S5_UI_INFO;
+            it.flags         = S5_UI_FLAG_LIVE;
+            it.refresh_ms    = 1000u;
+            it.label         = "gal.item.ap_info";
+            it.format_val    = ui_fmt_ap_info;
             (void)s_api->ui_register_item(page, &it);
 
             memset(&it, 0, sizeof(it));
@@ -1607,12 +2042,7 @@ static int gal_on_register(const S5PluginCtx *ctx) {
 static void gal_on_config_ready(const S5PluginCtx *ctx) {
     (void)ctx;
     if (!s_api) return;
-    int32_t v = 0;
-    if (s_kv != S5_KV_INVALID_HANDLE && s_api->kv_get_i32) {
-        if (s_api->kv_get_i32(s_kv, "en", &v) == 0)   s_enable    = v ? 1 : 0;
-        if (s_api->kv_get_i32(s_kv, "perf", &v) == 0) s_auto_perf = v ? 1 : 0;
-        if (s_api->kv_get_i32(s_kv, "ap", &v) == 0)   s_ap_en     = v ? 1 : 0;
-    }
+    s_boot_ready = 1u;
     /* Strict fast-boot: defer network/heap startup to low-priority job */
     if (s_enable && s_api->sched_post_deferred)
         (void)s_api->sched_post_deferred(200u, S5_SCHED_PRIO_LOW, gal_deferred_autostart, 0);
@@ -1620,10 +2050,11 @@ static void gal_on_config_ready(const S5PluginCtx *ctx) {
 
 static void gal_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
-    s_tearing_down = 1u;
+    gal_store_u8(&s_tearing_down, 1u);
     gal_stop_service(reason == S5_DEINIT_POWER_OFF ? 1 : 0);
 }
 
+#ifndef S5_HOST_TEST
 static const S5PluginDesc s_galios_desc = {
     .magic           = S5_PLUGIN_DESC_MAGIC,
     .abi_major       = S5_PLUGIN_ABI_MAJOR,
@@ -1638,3 +2069,4 @@ __attribute__((section(".text.s5_plugin_entry"), used))
 const S5PluginDesc *s5_plugin_entry(void) {
     return &s_galios_desc;
 }
+#endif
