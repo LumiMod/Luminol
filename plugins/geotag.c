@@ -7,11 +7,14 @@
  *   - Places full 128-bit Service UUID inside the 31B ADV_IND primary packet so iOS
  *     CoreBluetooth background state preservation & auto-reconnect work reliably.
  *   - Fast -> Slow advertising (120 ms for 30 s on boot/disconnect -> 640 ms idle) and
- *     automatic L2CAP CID 0x0005 Connection Parameter Update (400-500 ms, Latency 4 ->
- *     ~2.0-2.5 s idle radio wake) ~2 s after connect so discovery stays fast and idle
- *     radio power drops ~85%.
+ *     automatic L2CAP CID 0x0005 Connection Parameter Update (300-400 ms, Latency 3,
+ *     Timeout 6000 ms, Apple Accessory Design Guidelines Sec 41.6 compliant -> ~1.6 s
+ *     idle radio wake) ~2 s after connect so discovery stays fast and idle radio power
+ *     drops ~85%.
  *   - Writes directly to DC-S5 V2.90 native EXIF GPS double-buffer (0x066F0D72, JPEG+RAW
  *     + native OSD GPS icon) and native RTC/TZ/DST/EXIF OffsetTime functions.
+ *   - Once a valid GPS fix is received after boot, EXIF retains the latest coordinates
+ *     indefinitely until a newer fix arrives, explicit clear ('V'/UI), disable, or power-off.
  */
 #include "s5_plugin_abi.h"
 #include "common/s5_ble_gatt.h"
@@ -205,10 +208,20 @@ static uint8_t          s_bt_retries = 0u;
 static uint8_t          s_last_notified_fix = 0u;
 static uint32_t         s_adv_start_ms = 0u;
 static uint32_t         s_conn_ms      = 0u;
-static uint32_t         s_bt_retry_ms  = 0u;
-static uint32_t         s_hud_last_col = 0u;
-static uint8_t          s_hud_last_con = 0xFFu;
-static char             s_dev_name[16]; /* "Luminol-S5-XXXX" */
+static uint32_t          s_bt_retry_ms      = 0u;
+static volatile uint32_t s_hud_rendered_col = 0u;
+static volatile uint8_t  s_hud_rendered_con = 0xFFu;
+static uint8_t           s_bt_ui_dirty      = 0u;
+static char              s_dev_name[16]; /* "Luminol-S5-XXXX" */
+
+static void geo_publish_link_snap(void) {
+    uint32_t fl = geo_core_lock(&s_geo);
+    s_geo.link_connected = s_gatt.connected ? 1u : 0u;
+    s_geo.link_cp_state  = s_gatt.conn_param_state;
+    s_geo.link_interval  = s_gatt.conn_interval;
+    s_geo.link_latency   = s_gatt.conn_latency;
+    geo_core_unlock(&s_geo, fl);
+}
 
 static uint32_t geo_now_ms(void) {
     if (s_api && s_api->tick_ms) {
@@ -224,9 +237,12 @@ static void geo_ui_refresh_if_open(void) {
 }
 
 static void geo_sync_hud_vis(void) {
-    if (!s_api || !s_api->ui_set_hud_visible || s_hud == S5_UI_INVALID_HANDLE)
+    if (s_deinited || !s_api || !s_api->ui_set_hud_visible || s_hud == S5_UI_INVALID_HANDLE)
         return;
-    int want = (!s_deinited && s_enable && s_hud_en) ? 1 : 0;
+    uint32_t fl = geo_core_lock(&s_geo);
+    uint8_t geo_en = s_geo.enabled;
+    geo_core_unlock(&s_geo, fl);
+    int want = (geo_en && s_hud_en) ? 1 : 0;
     (void)s_api->ui_set_hud_visible(s_hud, want);
 }
 
@@ -249,31 +265,35 @@ static int geo_is_clean_live_view(void) {
     return 1;
 }
 
-static uint32_t geo_hud_pick_color(void) {
+static uint32_t geo_hud_pick_color(uint8_t *out_con) {
     uint32_t fl = geo_core_lock(&s_geo);
+    uint8_t  has_fix  = s_geo.has_fix;
     uint8_t  has_any  = s_geo.has_any_gps_ts;
     uint32_t sync_ms  = s_geo.last_sync_ms;
+    uint8_t  link_con = s_geo.link_connected;
     geo_core_unlock(&s_geo, fl);
 
+    if (out_con) *out_con = link_con;
+
     /* Explicit BT fault / busy -> Red */
-    if (!s_gatt.connected && s_api && s_api->bt_get_status) {
+    if (!link_con && s_api && s_api->bt_get_status) {
         S5BtStatus bst;
         if (s_api->bt_get_status(&bst) == 0 && bst.last_err == S5_BT_ERR_BUSY)
             return GEO_RGBA_RED;
     }
 
-    if (has_any) {
+    if (has_fix && has_any) {
         int32_t delta = (int32_t)(geo_now_ms() - sync_ms);
         uint32_t age_s = (delta > 0) ? ((uint32_t)delta / 1000u) : 0u;
         if (age_s <= GEO_HUD_FRESH_SEC)
-            return GEO_RGBA_GREEN; /* <= 3 min */
+            return GEO_RGBA_GREEN; /* <= 5 min */
         if (age_s <= GEO_HUD_STALE_SEC)
-            return GEO_RGBA_AMBER; /* 3..10 min */
-        return GEO_RGBA_RED;       /* > 10 min */
+            return GEO_RGBA_AMBER; /* 5..30 min */
+        return GEO_RGBA_RED;       /* > 30 min */
     }
 
-    /* No GPS fix received yet since boot */
-    return s_gatt.connected ? GEO_RGBA_CYAN : GEO_RGBA_WAIT;
+    /* No active GPS fix (boot wait or cleared) */
+    return link_con ? GEO_RGBA_CYAN : GEO_RGBA_WAIT;
 }
 
 /* Exact 24x24 iOS-style 45-deg NE location pointer (polygon: (23,0)->(0,10)->(11,12)->(13,23)) */
@@ -315,10 +335,11 @@ static __attribute__((noinline)) void geo_hud_render(void *ctx, int32_t vp_w, in
     if (!geo_is_clean_live_view())
         return;
 
-    uint32_t col = geo_hud_pick_color();
-    int connected = s_gatt.connected ? 1 : 0;
-    s_hud_last_col = col;
-    s_hud_last_con = (uint8_t)connected;
+    uint8_t con_u8 = 0u;
+    uint32_t col = geo_hud_pick_color(&con_u8);
+    int connected = con_u8 ? 1 : 0;
+    s_hud_rendered_col = col;
+    s_hud_rendered_con = con_u8;
 
     /* Subtle 34x34 circular dark halo in top-right corner + crisp 24x24 45-deg location arrow.
      * Filled arrow = BLE connected; hollow outline arrow = BLE waiting/disconnected. */
@@ -353,25 +374,19 @@ static __attribute__((noinline)) void geo_hud_render(void *ctx, int32_t vp_w, in
 static void geo_hud_poke_if_changed(void) {
     if (s_deinited || !s_enable || !s_hud_en || s_hud == S5_UI_INVALID_HANDLE)
         return;
-    uint32_t col = geo_hud_pick_color();
-    uint8_t  con = s_gatt.connected ? 1u : 0u;
-    if (col != s_hud_last_col || con != s_hud_last_con) {
-        s_hud_last_col = col;
-        s_hud_last_con = con;
-        if (geo_is_clean_live_view() && s_api && s_api->ui_set_hud_visible)
+    if (!geo_is_clean_live_view())
+        return;
+    uint8_t con = 0u;
+    uint32_t col = geo_hud_pick_color(&con);
+    if (col != s_hud_rendered_col || con != s_hud_rendered_con) {
+        if (s_api && s_api->ui_set_hud_visible)
             (void)s_api->ui_set_hud_visible(s_hud, 1);
     }
 }
 
-static inline int geo_dbg_on(void) {
-    if (!s_api) return 0;
-    if (s_api->log_is_enabled && !s_api->log_is_enabled()) return 0;
-    return 1;
-}
-
 static __attribute__((noinline)) void geo_log_kv2(const char *tag, const char *k1, int32_t v1,
                                                    const char *k2, int32_t v2) {
-    if (!geo_dbg_on()) return;
+    if (!S5_API_LOG_ENABLED(s_api)) return;
     char b[96];
     uint32_t p = 0u;
     b[0] = '\0';
@@ -396,7 +411,7 @@ static __attribute__((noinline)) void geo_log_kv2(const char *tag, const char *k
 static __attribute__((noinline)) void geo_log_conn_params(const char *tag, uint16_t intv,
                                                           uint16_t lat, uint16_t tout,
                                                           int32_t extra) {
-    if (!geo_dbg_on()) return;
+    if (!S5_API_LOG_ENABLED(s_api)) return;
     char b[112];
     uint32_t p = 0u;
     b[0] = '\0';
@@ -415,7 +430,7 @@ static __attribute__((noinline)) void geo_log_conn_params(const char *tag, uint1
 }
 
 static __attribute__((noinline)) void geo_log_bt_status(const S5BtStatus *st) {
-    if (!geo_dbg_on() || !st) return;
+    if (!S5_API_LOG_ENABLED(s_api) || !st) return;
     char b[112];
     uint32_t p = 0u;
     b[0] = '\0';
@@ -437,7 +452,7 @@ static __attribute__((noinline)) void geo_log_bt_status(const S5BtStatus *st) {
 }
 
 static __attribute__((noinline)) void geo_log_gps_rx(void) {
-    if (!geo_dbg_on()) return;
+    if (!S5_API_LOG_ENABLED(s_api)) return;
     uint32_t fl = geo_core_lock(&s_geo);
     int32_t  lat = s_geo.lat_1e7;
     int32_t  lon = s_geo.lon_1e7;
@@ -461,7 +476,7 @@ static __attribute__((noinline)) void geo_log_gps_rx(void) {
 }
 
 static __attribute__((noinline)) void geo_log_time_rx(void) {
-    if (!geo_dbg_on()) return;
+    if (!S5_API_LOG_ENABLED(s_api)) return;
     uint32_t fl = geo_core_lock(&s_geo);
     GeoClkDt12 dt = s_geo.pending_dt;
     int16_t tz    = s_geo.clk_tz_min;
@@ -490,7 +505,7 @@ static __attribute__((noinline)) void geo_log_time_rx(void) {
 static __attribute__((noinline)) void geo_log_fw_applied(const char *what, uint8_t ok,
                                                          uint8_t h, uint8_t m, uint8_t s,
                                                          uint32_t cnt) {
-    if (!geo_dbg_on()) return;
+    if (!S5_API_LOG_ENABLED(s_api)) return;
     char b[96];
     uint32_t p = 0u;
     b[0] = '\0';
@@ -550,7 +565,7 @@ static void geo_start_adv(int slow_mode) {
     /* 17-byte Scan Response: Complete Local Name ("Luminol-S5-XXXX") */
     uint8_t sr[24];
     uint32_t nlen = 0u;
-    while (s_dev_name[nlen] && nlen < 20u) nlen++;
+    while (s_dev_name[nlen] && nlen < (uint32_t)(sizeof(s_dev_name) - 1u)) nlen++;
     sr[0] = (uint8_t)(nlen + 1u);
     sr[1] = 0x09u; /* Complete Local Name */
     memcpy(sr + 2u, s_dev_name, nlen);
@@ -585,6 +600,7 @@ static void geo_request_conn_params_now(void) {
                                          GEO_FAST_LATENCY, GEO_FAST_TIMEOUT);
         geo_log_conn_params("cp_req_fast", GEO_FAST_INTV_MAX, GEO_FAST_LATENCY, GEO_FAST_TIMEOUT, rc);
     }
+    geo_publish_link_snap();
 }
 
 static int geo_gatt_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint32_t cap) {
@@ -640,25 +656,36 @@ static void geo_gatt_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
                             s_gatt.conn_timeout, (int32_t)s_gatt.conn_param_state);
         geo_send_status_notify(GEO_CMD_INFO);
     }
-    geo_ui_refresh_if_open();
+    geo_publish_link_snap();
+    s_bt_ui_dirty = 1u;
 }
 
 static void geo_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint32_t len) {
     (void)ctx;
-    if (!s_bt_active || s_deinited) return;
+    if (s_deinited) return;
 
-    if (ev_type == S5_BT_EV_STATUS && data && len >= sizeof(S5BtStatus)) {
-        const S5BtStatus *st = (const S5BtStatus *)data;
-        geo_log_bt_status(st);
-        if (st->ready) {
-            s_bt_retries = 0u;
-            if (!st->advertising && !s_gatt.connected)
-                geo_start_adv(0);
+    int need_ui = 0;
+    geo_ctrl_lock();
+    if (s_bt_active && !s_deinited) {
+        s_bt_ui_dirty = 0u;
+        if (ev_type == S5_BT_EV_STATUS && data && len >= sizeof(S5BtStatus)) {
+            const S5BtStatus *st = (const S5BtStatus *)data;
+            geo_log_bt_status(st);
+            if (st->ready) {
+                s_bt_retries = 0u;
+                if (!st->advertising && !s_gatt.connected)
+                    geo_start_adv(0);
+            }
+            need_ui = 1;
+        } else if (ev_type == S5_BT_EV_HCI_RX && data && len > 0u) {
+            s5_gatt_on_hci_rx(&s_gatt, (const uint8_t *)data, len);
+            if (s_bt_ui_dirty) need_ui = 1;
         }
-        geo_ui_refresh_if_open();
-    } else if (ev_type == S5_BT_EV_HCI_RX && data && len > 0u) {
-        s5_gatt_on_hci_rx(&s_gatt, (const uint8_t *)data, len);
     }
+    geo_ctrl_unlock();
+
+    if (need_ui)
+        geo_ui_refresh_if_open();
 }
 
 /* ============================================================================
@@ -675,6 +702,7 @@ static void geo_reset_gatt_link_state(void) {
     s_gatt.rx_expected      = 0u;
     s_gatt.rx_got           = 0u;
     memset(s_gatt.char_cccd, 0, sizeof(s_gatt.char_cccd));
+    geo_publish_link_snap();
 }
 
 static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
@@ -682,6 +710,14 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
     if (!s_enable || s_deinited) return;
 
     uint32_t now_ms = (tick_ms != 0u) ? tick_ms : geo_now_ms();
+    int need_ui  = 0;
+    int fused    = 0;
+
+    geo_ctrl_lock();
+    if (!s_enable || s_deinited) {
+        geo_ctrl_unlock();
+        return;
+    }
 
     /* 1. Apply staged GPS / Clock updates on uiTSK (sole writer to 0x066F0D72 & RTC) */
     uint32_t did = geo_service_on_ui(&s_geo, now_ms);
@@ -693,11 +729,10 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
         uint16_t gcnt = s_geo.gps_rx_count;
         geo_core_unlock(&s_geo, fl_g);
         geo_log_fw_applied(cur_fix ? "gps_ok" : "gps_clr", rok, rh, rm, rs, gcnt);
-        if (!(did & 2u)) {
-            if (cur_fix != s_last_notified_fix) {
-                s_last_notified_fix = cur_fix;
+        if (cur_fix != s_last_notified_fix) {
+            s_last_notified_fix = cur_fix;
+            if (!(did & 2u))
                 geo_send_status_notify(GEO_CMD_INFO);
-            }
         }
     }
     if (did & 2u) {
@@ -710,7 +745,7 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
         geo_send_status_notify(GEO_CMD_TIME_ACK);
     }
     if (did != 0u)
-        geo_ui_refresh_if_open();
+        need_ui = 1;
 
     /* 2. Auto-fuse check: if Core s5_net disabled (e.g. plain DEVKIT_BASE), cleanly sync local state */
     if (s_net_held && s_api && s_api->net_is_enabled && !s_api->net_is_enabled()) {
@@ -733,13 +768,12 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
             (void)s_api->sched_del_timer(s_timer);
             s_timer = S5_SCHED_INVALID_HANDLE;
         }
-        geo_sync_hud_vis();
-        geo_ui_refresh_if_open();
-        return;
+        fused   = 1;
+        need_ui = 1;
     }
 
     /* 3. Cold-boot /dev/stpbt retry ONLY after explicit CPU3 error or 6s silent grace timeout */
-    if (s_bt_active && !s_gatt.connected && s_api && s_api->bt_get_status && s_api->bt_set_enabled) {
+    if (!fused && s_bt_active && !s_gatt.connected && s_api && s_api->bt_get_status && s_api->bt_set_enabled) {
         S5BtStatus bst;
         if (s_api->bt_get_status(&bst) == 0 && !bst.ready) {
             uint32_t wait_ms = (bst.last_err != S5_BT_ERR_NONE) ? GEO_BT_RETRY_MS : GEO_BT_INIT_GRACE_MS;
@@ -748,68 +782,71 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
                 (int32_t)(now_ms - s_bt_retry_ms) >= (int32_t)wait_ms) {
                 s_bt_retry_ms = now_ms;
                 s_bt_retries++;
-                (void)s_api->bt_set_enabled(0, 0u);
-                int brc = s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
-                geo_log_kv2("bt_retry", "try", (int32_t)s_bt_retries, "rc", brc);
-                if (brc != S5_NET_OK) {
-                    /* Avoid bt_refcnt mismatch on later teardown if re-enable failed */
-                    s_bt_active = 0u;
-                    geo_ui_refresh_if_open();
+                int drc = s_api->bt_set_enabled(0, 0u);
+                if (drc == S5_NET_OK) {
+                    int brc = s_api->bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT);
+                    geo_log_kv2("bt_retry", "try", (int32_t)s_bt_retries, "rc", brc);
+                    if (brc != S5_NET_OK) {
+                        /* Avoid bt_refcnt mismatch on later teardown if re-enable failed */
+                        s_bt_active = 0u;
+                        need_ui = 1;
+                    }
+                } else {
+                    /* Disable failed -> bt_refcnt still held; never stack another enable */
+                    geo_log_kv2("bt_retry_dis", "try", (int32_t)s_bt_retries, "rc", drc);
                 }
             }
         }
     }
 
     /* 4. Fast -> Slow BLE advertising step-down after 30 s unconnected */
-    if (s_bt_active && !s_gatt.connected && !s_adv_slow && s_adv_start_ms != 0u) {
+    if (!fused && s_bt_active && !s_gatt.connected && !s_adv_slow && s_adv_start_ms != 0u) {
         if ((int32_t)(now_ms - s_adv_start_ms) >= (int32_t)GEO_ADV_SLOW_DELAY_MS) {
             geo_start_adv(1);
-            geo_ui_refresh_if_open();
+            need_ui = 1;
         }
     }
 
     /* 5. Low-Power L2CAP Connection Parameter Update ~2 s after connect */
-    if (s_gatt.connected && s_cp_armed) {
+    if (!fused && s_gatt.connected && s_cp_armed) {
         if ((int32_t)(now_ms - s_conn_ms) >= (int32_t)GEO_CP_REQ_DELAY_MS) {
             s_cp_armed = 0u;
             geo_request_conn_params_now();
         }
     }
 
-    /* 6. Stale GPS guard (150 s NEED_FIX notify nudge, 180 s auto-clear EXIF buffer) */
-    uint8_t send_nudge = 0u;
-    uint8_t do_expire  = 0u;
-    uint16_t log_gps_cnt = 0u;
-    uint32_t fl = geo_core_lock(&s_geo);
-    log_gps_cnt = s_geo.gps_rx_count;
-    if (s_geo.has_fix && s_geo.has_rx_ts) {
-        int32_t age = (int32_t)(now_ms - s_geo.last_rx_ms);
-        if (age >= (int32_t)GEO_GPS_STALE_MS) {
-            s_geo.pending_gps_op = GEO_OP_CLEAR;
-            s_geo.refresh_sent   = 0u;
-            do_expire = 1u;
-        } else if (age >= (int32_t)GEO_GPS_REFRESH_MS && !s_geo.refresh_sent) {
-            s_geo.refresh_sent = 1u;
-            send_nudge = 1u;
+    /* 6. Gentle 3-min NEED_FIX keepalive nudge (EXIF fix NEVER auto-expires until new fix / clear / off) */
+    if (!fused && s_gatt.connected) {
+        uint8_t send_nudge = 0u;
+        uint16_t log_gps_cnt = 0u;
+        uint32_t fl = geo_core_lock(&s_geo);
+        log_gps_cnt = s_geo.gps_rx_count;
+        if (s_geo.has_fix && s_geo.has_rx_ts) {
+            int32_t age = (int32_t)(now_ms - s_geo.last_rx_ms);
+            int32_t nudge_age = s_geo.refresh_sent ? (int32_t)(now_ms - s_geo.last_nudge_ms) : age;
+            if (age >= (int32_t)GEO_GPS_REFRESH_MS && nudge_age >= (int32_t)GEO_GPS_REFRESH_MS) {
+                s_geo.refresh_sent  = 1u;
+                s_geo.last_nudge_ms = now_ms;
+                send_nudge          = 1u;
+            }
+        }
+        geo_core_unlock(&s_geo, fl);
+
+        if (send_nudge) {
+            geo_send_status_notify(GEO_CMD_NEED_FIX);
+            geo_log_kv2("need_fix_sent", "gps_cnt", (int32_t)log_gps_cnt, 0, 0);
         }
     }
-    geo_core_unlock(&s_geo, fl);
+    geo_ctrl_unlock();
 
-    if (send_nudge && s_gatt.connected) {
-        geo_send_status_notify(GEO_CMD_NEED_FIX);
-        geo_log_kv2("need_fix_sent", "gps_cnt", (int32_t)log_gps_cnt, 0, 0);
-    }
-    if (do_expire) {
-        (void)geo_service_on_ui(&s_geo, now_ms);
-        s_last_notified_fix = 0u;
-        if (s_gatt.connected)
-            geo_send_status_notify(GEO_CMD_INFO);
-        geo_log_kv2("fix_expired", "gps_cnt", (int32_t)log_gps_cnt, 0, 0);
+    if (fused)
+        geo_sync_hud_vis();
+    if (need_ui)
         geo_ui_refresh_if_open();
-    }
 
     /* 7. Event-driven HUD redraw ONLY when arrow color or BLE link state actually changes */
-    geo_hud_poke_if_changed();
+    if (!fused)
+        geo_hud_poke_if_changed();
 }
 
 /* ============================================================================
@@ -1010,8 +1047,10 @@ static void    ui_set_lp_ble(void *ctx, int32_t v) {
     if (!s_boot_ready) return;
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "lp_ble", s_lp_ble);
     if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
+    geo_ctrl_lock();
     if (s_gatt.connected)
         geo_request_conn_params_now();
+    geo_ctrl_unlock();
     geo_ui_refresh_if_open();
 }
 
@@ -1036,14 +1075,21 @@ static void ui_fmt_ble_status(void *ctx, char *buf, uint32_t cap) {
         geo_fmt_str(buf, &p, cap, S5_API_TR(s_api, "geo.st.off"));
         return;
     }
-    if (s_gatt.connected) {
+    uint32_t fl = geo_core_lock(&s_geo);
+    uint8_t  link_con = s_geo.link_connected;
+    uint16_t link_itv = s_geo.link_interval;
+    uint16_t link_lat = s_geo.link_latency;
+    uint8_t  link_cp  = s_geo.link_cp_state;
+    geo_core_unlock(&s_geo, fl);
+
+    if (link_con) {
         geo_fmt_str(buf, &p, cap, S5_API_TR(s_api, "geo.st.conn"));
-        uint32_t intv_ms = ((uint32_t)s_gatt.conn_interval * 5u) >> 2;
+        uint32_t intv_ms = ((uint32_t)link_itv * 5u) >> 2;
         if (intv_ms > 0u) {
             geo_fmt_u32(buf, &p, cap, intv_ms);
             geo_fmt_str(buf, &p, cap, "ms L");
-            geo_fmt_u32(buf, &p, cap, s_gatt.conn_latency);
-            if (s_gatt.conn_param_state == S5_GATT_CP_REJECTED)
+            geo_fmt_u32(buf, &p, cap, link_lat);
+            if (link_cp == S5_GATT_CP_REJECTED)
                 geo_fmt_str(buf, &p, cap, "!");
         } else {
             geo_fmt_str(buf, &p, cap, s_dev_name);
@@ -1074,12 +1120,13 @@ static void ui_fmt_location(void *ctx, char *buf, uint32_t cap) {
     buf[0] = '\0';
 
     uint32_t fl = geo_core_lock(&s_geo);
-    uint8_t  en      = s_geo.enabled;
-    uint8_t  has_fix = s_geo.has_fix;
-    uint8_t  has_ts  = s_geo.has_rx_ts;
-    int32_t  lat     = s_geo.lat_1e7;
-    int32_t  lon     = s_geo.lon_1e7;
-    uint32_t last_ms = s_geo.last_rx_ms;
+    uint8_t  en       = s_geo.enabled;
+    uint8_t  has_fix  = s_geo.has_fix;
+    uint8_t  has_ts   = s_geo.has_rx_ts;
+    uint8_t  link_con = s_geo.link_connected;
+    int32_t  lat      = s_geo.lat_1e7;
+    int32_t  lon      = s_geo.lon_1e7;
+    uint32_t last_ms  = s_geo.last_rx_ms;
     geo_core_unlock(&s_geo, fl);
 
     if (!en) {
@@ -1088,7 +1135,7 @@ static void ui_fmt_location(void *ctx, char *buf, uint32_t cap) {
     }
     if (!has_fix) {
         geo_fmt_str(buf, &p, cap,
-                    S5_API_TR(s_api, s_gatt.connected ? "geo.st.wait_fix" : "geo.st.wait_phone"));
+                    S5_API_TR(s_api, link_con ? "geo.st.wait_fix" : "geo.st.wait_phone"));
         return;
     }
     geo_fmt_deg4(buf, &p, cap, lat, GEO_LAT_MAX_1E7, 'N', 'S');
@@ -1132,7 +1179,7 @@ static void ui_fmt_last_sync(void *ctx, char *buf, uint32_t cap) {
     geo_core_unlock(&s_geo, fl);
 
     uint32_t now_ms = geo_now_ms();
-    if (has_gps) {
+    if (has_fix && has_gps) {
         if (gps_rtc) {
             geo_fmt_hms(buf, &p, cap, gh, gm, gs);
             geo_fmt_str(buf, &p, cap, " (");
@@ -1142,8 +1189,6 @@ static void ui_fmt_last_sync(void *ctx, char *buf, uint32_t cap) {
         geo_fmt_age(buf, &p, cap, age_s);
         if (gps_rtc)
             geo_fmt_str(buf, &p, cap, ")");
-        if (!has_fix)
-            geo_fmt_str(buf, &p, cap, " EXP");
         return;
     }
     if (has_clk) {
@@ -1193,6 +1238,7 @@ static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
 
 static void ui_action_clear(void *ctx) {
     (void)ctx;
+    if (!s_enable) return;
     /* Stage clear ONLY; uiTSK single consumer (geo_timer_cb) applies 0x066F0D72(NULL). */
     geo_stage_clear_fix(&s_geo);
     s_api->ui_toast("geo.toast.cleared", 1200u);
@@ -1227,8 +1273,9 @@ static int geotag_on_register(const S5PluginCtx *ctx) {
     s_adv_start_ms      = 0u;
     s_conn_ms           = 0u;
     s_bt_retry_ms       = 0u;
-    s_hud_last_col      = 0u;
-    s_hud_last_con      = 0xFFu;
+    s_hud_rendered_col  = 0u;
+    s_hud_rendered_con  = 0xFFu;
+    s_bt_ui_dirty       = 0u;
     s_timer             = S5_SCHED_INVALID_HANDLE;
     s_hud               = S5_UI_INVALID_HANDLE;
 
@@ -1258,8 +1305,6 @@ static int geotag_on_register(const S5PluginCtx *ctx) {
             .on_key        = 0,
         };
         s_hud = api->ui_register_hud(&hs);
-        if (s_hud != S5_UI_INVALID_HANDLE && api->ui_set_hud_visible)
-            (void)api->ui_set_hud_visible(s_hud, 0);
     }
 
     S5UiHandle tab = api->ui_add_l1_tab("geo.tab", FOURCC_GEOTAG);
@@ -1353,7 +1398,6 @@ static void geotag_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
             geo_fw_gps_clear_poweroff();
         return;
     }
-    geo_sync_hud_vis();
     (void)geo_apply_enable(0);
 }
 

@@ -75,8 +75,7 @@
 #define GEO_TZ_MIN_LO              (-720)      /* UTC-12:00 */
 #define GEO_TZ_MIN_HI              840         /* UTC+14:00 */
 
-#define GEO_GPS_REFRESH_MS         150000u     /* Send NEED_FIX notify after 150 s without fix */
-#define GEO_GPS_STALE_MS           180000u     /* Expire & clear firmware GPS after 180 s */
+#define GEO_GPS_REFRESH_MS         180000u     /* Send gentle NEED_FIX notify after 3 min without fix (never clears EXIF) */
 
 /* Status characteristic flags & commands */
 #define GEO_ST_F_HAS_FIX           (1u << 0)
@@ -154,8 +153,14 @@ typedef struct {
     uint8_t           pad1;
     uint32_t          last_clk_ms;
     uint32_t          last_sync_ms;
+    uint32_t          last_nudge_ms;
     uint8_t           has_any_gps_ts;
-    uint8_t           pad2[3];
+    /* Lock-protected snapshot of BLE link state for lock-free UI/HUD readers */
+    uint8_t           link_connected;
+    uint8_t           link_cp_state;
+    uint8_t           pad2;
+    uint16_t          link_interval;
+    uint16_t          link_latency;
 } GeoCoreState;
 
 /* IRQ-disabling spinlock (<2 us hold, zero priority inversion on uITRON) */
@@ -400,12 +405,24 @@ static inline int geo_read_local_hms(uint8_t *h, uint8_t *m, uint8_t *s) {
 #else
 static inline int geo_read_local_hms(uint8_t *h, uint8_t *m, uint8_t *s) {
     const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)GEO_VA_RTC_LOCAL;
-    uint8_t hh = rtc[4], mm = rtc[5], ss = rtc[6];
-    if (hh > 23u || mm > 59u || ss > 59u) return 0;
-    if (h) *h = hh;
-    if (m) *m = mm;
-    if (s) *s = ss;
-    return 1;
+    for (uint32_t tries = 0u; tries < 4u; ++tries) {
+        uint8_t a[7], b[7];
+        for (uint32_t i = 0u; i < 7u; ++i) a[i] = rtc[i];
+        s5_dmb_sy();
+        for (uint32_t i = 0u; i < 7u; ++i) b[i] = rtc[i];
+        int same = 1;
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            if (a[i] != b[i]) { same = 0; break; }
+        }
+        if (!same) continue;
+        uint16_t y = (uint16_t)a[0] | ((uint16_t)a[1] << 8);
+        if (!geo_valid_ymdhms(y, a[2], a[3], a[4], a[5], a[6])) return 0;
+        if (h) *h = a[4];
+        if (m) *m = a[5];
+        if (s) *s = a[6];
+        return 1;
+    }
+    return 0;
 }
 static inline int32_t geo_fw_gps_apply(const uint8_t *pkt16) {
     typedef int32_t (*fw_gps_apply_fn)(const uint8_t *);
@@ -509,9 +526,13 @@ static __attribute__((noinline, unused)) uint32_t geo_service_on_ui(GeoCoreState
         (void)geo_fw_gps_apply(0);
         fl = geo_core_lock(s);
         if (s->pending_gps_op != GEO_OP_APPLY) {
-            s->has_fix   = 0u;
-            s->fw_dirty  = 0u;
-            s->has_rx_ts = 0u;
+            s->has_fix         = 0u;
+            s->fw_dirty        = 0u;
+            s->has_rx_ts       = 0u;
+            s->has_any_gps_ts  = 0u;
+            s->last_sync_ms    = 0u;
+            s->last_gps_rtc_ok = 0u;
+            s->last_nudge_ms   = 0u;
             for (uint32_t i = 0u; i < 16u; ++i) s->active_pkt[i] = 0u;
         }
         geo_core_unlock(s, fl);
@@ -546,12 +567,16 @@ static inline void geo_clear_now_on_unload(GeoCoreState *s) {
     uint32_t fl = geo_core_lock(s);
     int need_fw = (s->has_fix || s->fw_dirty ||
                    s->pending_gps_op == GEO_OP_APPLY || s->pending_gps_op == GEO_OP_CLEAR);
-    s->has_fix        = 0u;
-    s->fw_dirty       = 0u;
-    s->has_rx_ts      = 0u;
-    s->pending_gps_op = GEO_OP_NONE;
-    s->pending_clk    = 0u;
-    s->refresh_sent   = 0u;
+    s->has_fix         = 0u;
+    s->fw_dirty        = 0u;
+    s->has_rx_ts       = 0u;
+    s->has_any_gps_ts  = 0u;
+    s->last_sync_ms    = 0u;
+    s->last_gps_rtc_ok = 0u;
+    s->last_nudge_ms   = 0u;
+    s->pending_gps_op  = GEO_OP_NONE;
+    s->pending_clk     = 0u;
+    s->refresh_sent    = 0u;
     for (uint32_t i = 0u; i < 16u; ++i) {
         s->pending_pkt[i] = 0u;
         s->active_pkt[i]  = 0u;

@@ -5053,18 +5053,49 @@ static void test_geotag_core_and_l2cap(void) {
     assert(st8[3] == 5u); /* (11000 - 1000) / 1000 / 2 == 5 */
     assert(s5_rd_u16le(st8 + 4u) == 1u && s5_rd_u16le(st8 + 6u) == 1u);
 
-    /* Explicit 'V' clears fix */
+    /* Explicit 'V' clears fix AND resets last_sync_ms / has_any_gps_ts */
     raw16[14] = 'V';
     assert(geo_stage_gps16(&gs, raw16, 16u, 12000u) == 1);
     assert((geo_service_on_ui(&gs, 12000u) & 1u) != 0u);
     assert(s_geo_host_gps_clear_calls == 1u && s_geo_host_gps_valid == 0u && gs.has_fix == 0u);
+    assert(gs.has_any_gps_ts == 0u && gs.last_sync_ms == 0u && gs.last_gps_rtc_ok == 0u);
 
-    /* Unload clear after re-apply */
+    /* Unload clear after re-apply also clears has_any_gps_ts */
     raw16[14] = 'A';
     assert(geo_stage_gps16(&gs, raw16, 16u, 13000u) == 0);
     assert((geo_service_on_ui(&gs, 13000u) & 1u) != 0u);
+    assert(gs.has_fix == 1u && gs.has_any_gps_ts == 1u);
     geo_clear_now_on_unload(&gs);
     assert(s_geo_host_gps_valid == 0u && gs.has_fix == 0u && gs.fw_dirty == 0u);
+    assert(gs.has_any_gps_ts == 0u && gs.last_sync_ms == 0u);
+
+    /* 3b. Formatters: geo_fmt_u2, geo_fmt_hex2, geo_fmt_hms, geo_fmt_age, geo_fmt_deg4 */
+    {
+        char fb[48];
+        uint32_t fp = 0u;
+        fb[0] = '\0';
+        geo_fmt_hms(fb, &fp, sizeof(fb), 8u, 5u, 9u);
+        assert(strcmp(fb, "08:05:09") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_hex2(fb, &fp, sizeof(fb), 0x0Au);
+        geo_fmt_hex2(fb, &fp, sizeof(fb), 0xF5u);
+        assert(strcmp(fb, "0AF5") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 45u);
+        assert(strcmp(fb, "45s") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 125u);
+        assert(strcmp(fb, "2m05s") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_age(fb, &fp, sizeof(fb), 3660u);
+        assert(strcmp(fb, "1h01m") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_deg4(fb, &fp, sizeof(fb), -338688197, GEO_LAT_MAX_1E7, 'N', 'S');
+        assert(strcmp(fb, "33.8688S") == 0);
+        fp = 0u; fb[0] = '\0';
+        geo_fmt_deg4(fb, &fp, sizeof(fb), 1214737000, GEO_LON_MAX_1E7, 'E', 'W');
+        assert(strcmp(fb, "121.4737E") == 0);
+    }
 
     /* 4. s5_ble_gatt.h L2CAP CID 0x0005 Connection Parameter Update + LE Conn Update Complete */
     static const uint8_t svc[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
@@ -5075,7 +5106,7 @@ static void test_geotag_core_and_l2cap(void) {
     s_geo_l2_cp_ev = 0u; s_geo_l2_cp_arg = 0xFFFFu;
 
     /* Reject when disconnected */
-    assert(s5_gatt_request_conn_params(&g, 320u, 400u, 4u, 600u) < 0);
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 600u) < 0);
 
     /* Inject LE Connection Complete (handle=0x0040, interval=24 (30ms), latency=0, timeout=72) */
     uint8_t conn_ev[22] = {
@@ -5087,17 +5118,17 @@ static void test_geotag_core_and_l2cap(void) {
     s5_gatt_on_hci_rx(&g, conn_ev, sizeof(conn_ev));
     assert(g.connected == 1u && g.conn_interval == 24u && g.conn_latency == 0u && g.conn_timeout == 72u);
 
-    /* Reject invalid supervision timeout: 4*timeout <= (1+latency)*intv_max -> 4*500=2000 <= 5*400=2000 */
-    assert(s5_gatt_request_conn_params(&g, 320u, 400u, 4u, 500u) == -2);
+    /* Reject invalid supervision timeout: 4*timeout <= (1+latency)*intv_max -> 4*300=1200 <= 4*320=1280 */
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 300u) == -2);
 
-    /* Send L2CAP Connection Parameter Update Request: 400-500ms, latency 4, timeout 6000ms */
-    assert(s5_gatt_request_conn_params(&g, 320u, 400u, 4u, 600u) == 0);
+    /* Send Apple-compliant LP L2CAP Connection Parameter Update Request: 300-400ms, latency 3, timeout 6000ms */
+    assert(s5_gatt_request_conn_params(&g, 240u, 320u, 3u, 600u) == 0);
     assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
     /* Verify H4 ACL packet: 5B H4 + 4B L2CAP(len=12, cid=0x0005) + 12B SigReq(0x12) = 21B */
     assert(s_geo_l2_tx_len == 21u);
     assert(s_geo_l2_tx[0] == 0x02u && s5_rd_u16le(s_geo_l2_tx + 7u) == 0x0005u);
-    assert(s_geo_l2_tx[9] == 0x12u && s5_rd_u16le(s_geo_l2_tx + 13u) == 320u &&
-           s5_rd_u16le(s_geo_l2_tx + 15u) == 400u && s5_rd_u16le(s_geo_l2_tx + 17u) == 4u &&
+    assert(s_geo_l2_tx[9] == 0x12u && s5_rd_u16le(s_geo_l2_tx + 13u) == 240u &&
+           s5_rd_u16le(s_geo_l2_tx + 15u) == 320u && s5_rd_u16le(s_geo_l2_tx + 17u) == 3u &&
            s5_rd_u16le(s_geo_l2_tx + 19u) == 600u);
 
     /* Mismatched L2CAP signaling ID MUST be ignored (state stays REQUESTED) */
@@ -5108,6 +5139,7 @@ static void test_geotag_core_and_l2cap(void) {
     };
     s5_gatt_on_hci_rx(&g, l2_bad_id, sizeof(l2_bad_id));
     assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
+    assert(s_geo_l2_cp_ev == 0u);
 
     /* Inject L2CAP Connection Parameter Update Response (0x13, accepted = 0x0000) */
     uint8_t l2_rsp[15] = {
@@ -5119,17 +5151,29 @@ static void test_geotag_core_and_l2cap(void) {
     assert(g.conn_param_state == S5_GATT_CP_ACCEPTED);
     assert(s_geo_l2_cp_ev == 1u && s_geo_l2_cp_arg == 0u);
 
-    /* Inject HCI LE Connection Update Complete (0x3E/0x03, interval=400 (500ms), latency=4, timeout=600) */
+    /* Inject HCI LE Connection Update Complete (0x3E/0x03, interval=312 (390ms), latency=3, timeout=600) */
     uint8_t upd_ev[13] = {
         0x04u, 0x3Eu, 10u,
         0x03u, 0x00u, 0x40u, 0x00u,
-        0x90u, 0x01u, /* 400 */
-        0x04u, 0x00u, /* 4 */
+        0x38u, 0x01u, /* 312 */
+        0x03u, 0x00u, /* 3 */
         0x58u, 0x02u  /* 600 */
     };
     s5_gatt_on_hci_rx(&g, upd_ev, sizeof(upd_ev));
-    assert(g.conn_interval == 400u && g.conn_latency == 4u && g.conn_timeout == 600u);
-    assert(s_geo_l2_upd_ev == 1u && s_geo_l2_upd_arg == 400u);
+    assert(g.conn_interval == 312u && g.conn_latency == 3u && g.conn_timeout == 600u);
+    assert(s_geo_l2_upd_ev == 1u && s_geo_l2_upd_arg == 312u);
+
+    /* Send FAST mode L2CAP request (100-150ms, latency 2, timeout 4000ms) and test REJECTED (0x0001) */
+    assert(s5_gatt_request_conn_params(&g, 80u, 120u, 2u, 400u) == 0);
+    assert(g.conn_param_state == S5_GATT_CP_REQUESTED);
+    uint8_t l2_rej[15] = {
+        0x02u, 0x40u, 0x20u, 10u, 0u,
+        6u, 0u, 0x05u, 0x00u,
+        0x13u, g.l2cap_sig_id, 2u, 0u, 0x01u, 0x00u
+    };
+    s5_gatt_on_hci_rx(&g, l2_rej, sizeof(l2_rej));
+    assert(g.conn_param_state == S5_GATT_CP_REJECTED);
+    assert(s_geo_l2_cp_ev == 2u && s_geo_l2_cp_arg == 1u);
 }
 
 static int  s_osk_test_ok = -1;
