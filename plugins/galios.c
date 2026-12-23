@@ -60,50 +60,50 @@ void *memset(void *dst, int c, size_t n) {
  * Bilingual Translation Table (Prefix: "gal.", sorted ascending, EN + ZH)
  * ============================================================================ */
 static const S5TrEntry k_gal_tr[] = {
-    TRANSLATION("gal.dlg.no_net.m",   S5_LANG_EN, "CPU3 s5netd not found.\nFlash S5___V29_DEVKIT_NET.bin\nto enable Wi-Fi & BUDP."),
-    TRANSLATION("gal.dlg.no_net.m",   S5_LANG_ZH, "未检测到 CPU3 网络桥接 (s5netd)\n请刷入 S5___V29_DEVKIT_NET.bin\n以启用 Wi-Fi 与 BUDP 高速相册。"),
-    TRANSLATION("gal.dlg.no_net.t",   S5_LANG_EN, "NET Base FW Required"),
-    TRANSLATION("gal.dlg.no_net.t",   S5_LANG_ZH, "需要 NET 底座固件"),
+    TRANSLATION("gal.dlg.no_net.m",   S5_LANG_EN, "Wireless network support missing.\nPlease install the Network base FW\nto use Wireless Album."),
+    TRANSLATION("gal.dlg.no_net.m",   S5_LANG_ZH, "当前底座未包含无线网络支持。\n请刷入网络版底座固件后再开启\n无线相册功能。"),
+    TRANSLATION("gal.dlg.no_net.t",   S5_LANG_EN, "Network FW Needed"),
+    TRANSLATION("gal.dlg.no_net.t",   S5_LANG_ZH, "需要网络版固件"),
     TRANSLATION("gal.dlg.ok",         S5_LANG_EN, "OK"),
     TRANSLATION("gal.dlg.ok",         S5_LANG_ZH, "知道了"),
-    TRANSLATION("gal.item.addr",      S5_LANG_EN, "Server Addr"),
-    TRANSLATION("gal.item.addr",      S5_LANG_ZH, "服务地址"),
-    TRANSLATION("gal.item.ap",        S5_LANG_EN, "Standalone 5G AP"),
-    TRANSLATION("gal.item.ap",        S5_LANG_ZH, "独立 5G 热点"),
-    TRANSLATION("gal.item.ap_info",   S5_LANG_EN, "AP SSID / PSK"),
+    TRANSLATION("gal.item.addr",      S5_LANG_EN, "Camera Address"),
+    TRANSLATION("gal.item.addr",      S5_LANG_ZH, "相机地址"),
+    TRANSLATION("gal.item.ap",        S5_LANG_EN, "Camera Hotspot"),
+    TRANSLATION("gal.item.ap",        S5_LANG_ZH, "相机直连热点"),
+    TRANSLATION("gal.item.ap_info",   S5_LANG_EN, "Hotspot / Pass"),
     TRANSLATION("gal.item.ap_info",   S5_LANG_ZH, "热点名称 / 密码"),
-    TRANSLATION("gal.item.client",    S5_LANG_EN, "iOS Client"),
-    TRANSLATION("gal.item.client",    S5_LANG_ZH, "客户端状态"),
-    TRANSLATION("gal.item.en",        S5_LANG_EN, "Gallery Server"),
-    TRANSLATION("gal.item.en",        S5_LANG_ZH, "相册服务"),
-    TRANSLATION("gal.item.perf",      S5_LANG_EN, "Auto High-Speed"),
-    TRANSLATION("gal.item.perf",      S5_LANG_ZH, "自动高速 Wi-Fi"),
-    TRANSLATION("gal.item.rescan",    S5_LANG_EN, "Rescan SD Cards"),
-    TRANSLATION("gal.item.rescan",    S5_LANG_ZH, "重新扫描 SD 卡"),
-    TRANSLATION("gal.item.stats",     S5_LANG_EN, "BUDP & Cache"),
-    TRANSLATION("gal.item.stats",     S5_LANG_ZH, "传输与缓存"),
-    TRANSLATION("gal.st.conn_budp",   S5_LANG_EN, "Connected (BUDP)"),
-    TRANSLATION("gal.st.conn_budp",   S5_LANG_ZH, "已连接 (BUDP)"),
-    TRANSLATION("gal.st.conn_tcp",    S5_LANG_EN, "Connected (TCP)"),
-    TRANSLATION("gal.st.conn_tcp",    S5_LANG_ZH, "已连接 (TCP)"),
-    TRANSLATION("gal.st.idle",        S5_LANG_EN, "Waiting for iOS"),
-    TRANSLATION("gal.st.idle",        S5_LANG_ZH, "等待 iOS 连接"),
-    TRANSLATION("gal.st.off",         S5_LANG_EN, "OFF (0 overhead)"),
-    TRANSLATION("gal.st.off",         S5_LANG_ZH, "已关闭 (零开销)"),
+    TRANSLATION("gal.item.client",    S5_LANG_EN, "Connection"),
+    TRANSLATION("gal.item.client",    S5_LANG_ZH, "连接状态"),
+    TRANSLATION("gal.item.en",        S5_LANG_EN, "Wireless Album"),
+    TRANSLATION("gal.item.en",        S5_LANG_ZH, "无线相册开关"),
+    TRANSLATION("gal.item.perf",      S5_LANG_EN, "High-Speed Mode"),
+    TRANSLATION("gal.item.perf",      S5_LANG_ZH, "高速传输模式"),
+    TRANSLATION("gal.item.rescan",    S5_LANG_EN, "Refresh Photos"),
+    TRANSLATION("gal.item.rescan",    S5_LANG_ZH, "刷新照片列表"),
+    TRANSLATION("gal.item.stats",     S5_LANG_EN, "Photos Indexed"),
+    TRANSLATION("gal.item.stats",     S5_LANG_ZH, "已索引照片"),
+    TRANSLATION("gal.st.conn_budp",   S5_LANG_EN, "Connected (Fast)"),
+    TRANSLATION("gal.st.conn_budp",   S5_LANG_ZH, "已连接 (高速)"),
+    TRANSLATION("gal.st.conn_tcp",    S5_LANG_EN, "Connected"),
+    TRANSLATION("gal.st.conn_tcp",    S5_LANG_ZH, "已连接"),
+    TRANSLATION("gal.st.idle",        S5_LANG_EN, "Waiting for phone"),
+    TRANSLATION("gal.st.idle",        S5_LANG_ZH, "等待手机连接"),
+    TRANSLATION("gal.st.off",         S5_LANG_EN, "OFF"),
+    TRANSLATION("gal.st.off",         S5_LANG_ZH, "已关闭"),
     TRANSLATION("gal.st.starting",    S5_LANG_EN, "Starting..."),
     TRANSLATION("gal.st.starting",    S5_LANG_ZH, "正在启动..."),
     TRANSLATION("gal.st.wait_wifi",   S5_LANG_EN, "Waiting for Wi-Fi..."),
     TRANSLATION("gal.st.wait_wifi",   S5_LANG_ZH, "等待 Wi-Fi 就绪..."),
-    TRANSLATION("gal.tab",            S5_LANG_EN, "iOS Gallery"),
-    TRANSLATION("gal.tab",            S5_LANG_ZH, "iOS 相册"),
-    TRANSLATION("gal.toast.no_net",   S5_LANG_EN, "NET base FW required"),
-    TRANSLATION("gal.toast.no_net",   S5_LANG_ZH, "需要刷入 NET 底座固件"),
-    TRANSLATION("gal.toast.off",      S5_LANG_EN, "iOS Gallery OFF"),
-    TRANSLATION("gal.toast.off",      S5_LANG_ZH, "iOS 相册服务已关闭"),
-    TRANSLATION("gal.toast.on",       S5_LANG_EN, "iOS Gallery ON (:5588)"),
-    TRANSLATION("gal.toast.on",       S5_LANG_ZH, "iOS 相册服务已开启 (:5588)"),
-    TRANSLATION("gal.toast.rescan",   S5_LANG_EN, "SD catalog rescanned"),
-    TRANSLATION("gal.toast.rescan",   S5_LANG_ZH, "SD 卡相册索引已刷新"),
+    TRANSLATION("gal.tab",            S5_LANG_EN, "Wireless Album"),
+    TRANSLATION("gal.tab",            S5_LANG_ZH, "无线相册"),
+    TRANSLATION("gal.toast.no_net",   S5_LANG_EN, "Network base FW needed"),
+    TRANSLATION("gal.toast.no_net",   S5_LANG_ZH, "需要网络版底座固件"),
+    TRANSLATION("gal.toast.off",      S5_LANG_EN, "Wireless Album OFF"),
+    TRANSLATION("gal.toast.off",      S5_LANG_ZH, "无线相册已关闭"),
+    TRANSLATION("gal.toast.on",       S5_LANG_EN, "Wireless Album ON"),
+    TRANSLATION("gal.toast.on",       S5_LANG_ZH, "无线相册已开启"),
+    TRANSLATION("gal.toast.rescan",   S5_LANG_EN, "Photo list refreshed"),
+    TRANSLATION("gal.toast.rescan",   S5_LANG_ZH, "照片列表已刷新"),
 };
 
 /* ============================================================================
@@ -1859,10 +1859,7 @@ static void ui_fmt_addr(void *ctx, char *buf, uint32_t cap) {
         (void)gal_append_str(buf, 0u, cap, S5_API_TR(s_api, "gal.st.wait_wifi"));
         return;
     }
-    uint32_t pos = 0u;
-    pos = gal_append_ipv4(buf, pos, cap, ns.ipv4_be);
-    pos = gal_append_str(buf, pos, cap, ":");
-    (void)gal_append_u32(buf, pos, cap, GAL_TCP_PORT_DEFAULT);
+    (void)gal_append_ipv4(buf, 0u, cap, ns.ipv4_be);
 }
 
 static void ui_fmt_ap_info(void *ctx, char *buf, uint32_t cap) {
@@ -1900,15 +1897,8 @@ static void ui_fmt_stats(void *ctx, char *buf, uint32_t cap) {
         (void)gal_append_str(buf, 0u, cap, "-");
         return;
     }
-    uint32_t pos = 0u;
-    uint32_t mb10 = (s_srv.last_speed_kbps * 10u) / 1024u;
-    pos = gal_append_u32(buf, pos, cap, mb10 / 10u);
-    pos = gal_append_str(buf, pos, cap, ".");
-    pos = gal_append_u32(buf, pos, cap, mb10 % 10u);
-    pos = gal_append_str(buf, pos, cap, "MB/s ");
-    pos = gal_append_u32(buf, pos, cap, s_store.slots[0].item_count + s_store.slots[1].item_count);
-    pos = gal_append_str(buf, pos, cap, "p H:");
-    (void)gal_append_u32(buf, pos, cap, s_store.thumb_hits);
+    uint32_t total = s_store.slots[0].item_count + s_store.slots[1].item_count;
+    (void)gal_append_u32(buf, 0u, cap, total);
 }
 
 static void ui_act_rescan(void *ctx) {
