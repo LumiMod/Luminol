@@ -114,10 +114,11 @@ typedef struct {
     uint8_t  tx_busy;          /* 1 = CPU3 BUDP TX currently in flight */
     uint8_t  cancel_pending;   /* 1 = client sent CMD_CANCEL while TX in flight */
     uint8_t  preread_active;   /* 1 = deferred job is reading next chunk */
+    uint8_t  preread_slot;     /* Explicit slot (0/1) owned by deferred preread job */
     uint8_t  waiting_preread;  /* 1 = TX finished before preread completed */
     uint8_t  file_eof;
+    uint8_t  pad0;
     uint16_t req_id;
-    uint16_t pad0;
 
     uint32_t fd;
     uint8_t  fd_open;
@@ -395,8 +396,8 @@ static void gal_preread_job(void *ctx) {
         st->preread_active = 0u;
         return;
     }
-    uint8_t nxt = st->tx_slot ^ 1u;
-    if (!st->tx_buf[nxt] || st->filled[nxt] >= st->target_len[nxt] || st->file_rem == 0u) {
+    uint8_t slot = st->preread_slot;
+    if (!st->tx_buf[slot] || st->filled[slot] >= st->target_len[slot] || st->file_rem == 0u) {
         st->preread_active = 0u;
         if (st->waiting_preread && !st->tx_busy) {
             st->waiting_preread = 0u;
@@ -405,23 +406,23 @@ static void gal_preread_job(void *ctx) {
         return;
     }
 
-    uint32_t want = st->target_len[nxt] - st->filled[nxt];
+    uint32_t want = st->target_len[slot] - st->filled[slot];
     if (want > GAL_SD_PREREAD_SLICE) want = GAL_SD_PREREAD_SLICE;
     if (want > st->file_rem) want = st->file_rem;
 
     uint32_t nr = (s_api && s_api->file_read)
-                ? s_api->file_read(st->fd, st->tx_buf[nxt] + st->filled[nxt], want)
+                ? s_api->file_read(st->fd, st->tx_buf[slot] + st->filled[slot], want)
                 : 0u;
     if (nr > 0u) {
-        st->filled[nxt] += nr;
-        st->file_rem    -= nr;
+        st->filled[slot] += nr;
+        st->file_rem     -= nr;
     }
     if (nr == 0u || st->file_rem == 0u) {
         st->file_eof = 1u;
         gal_stream_close_fd(st);
     }
 
-    if (st->filled[nxt] < st->target_len[nxt] && !st->file_eof && s_api && s_api->sched_post_deferred) {
+    if (st->filled[slot] < st->target_len[slot] && !st->file_eof && s_api && s_api->sched_post_deferred) {
         if (s_api->sched_post_deferred(0u, S5_SCHED_PRIO_NORMAL, gal_preread_job, 0) == 0)
             return;
     }
@@ -441,6 +442,7 @@ static void gal_stream_kick_preread(void) {
     if (!st->tx_buf[nxt] || st->filled[nxt] > 0u) return;
 
     uint32_t csz = (st->file_rem < st->next_chunk_sz) ? st->file_rem : st->next_chunk_sz;
+    st->preread_slot    = nxt;
     st->target_len[nxt] = csz;
     st->xfer_id[nxt]    = st->base_xfer_id + st->cur_chunk + 1u;
     st->preread_active  = 1u;
@@ -523,6 +525,10 @@ static void gal_stream_submit_current(void) {
     }
 
     uint8_t cur = st->tx_slot;
+    if (st->preread_active && st->preread_slot == cur) {
+        st->waiting_preread = 1u;
+        return;
+    }
     if (st->filled[cur] == 0u) {
         if (st->preread_active) {
             st->waiting_preread = 1u;
@@ -614,10 +620,10 @@ static void on_budp_ev(void *ctx, int32_t bid, uint32_t ev, const S5NetBudpDone 
             return;
         }
         st->tx_slot ^= 1u;
-        if (st->filled[st->tx_slot] > 0u) {
-            gal_stream_submit_current();
-        } else if (st->preread_active) {
+        if (st->preread_active && st->preread_slot == st->tx_slot) {
             st->waiting_preread = 1u;
+        } else if (st->filled[st->tx_slot] > 0u) {
+            gal_stream_submit_current();
         } else {
             gal_stream_reset(1);
         }
