@@ -310,6 +310,15 @@
     { "id": "osd_get_char_prologue",      "domain": "postboot1", "addr": "0x073636AC", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "osd_get_str_prologue",       "domain": "postboot1", "addr": "0x073636F2", "kind": "inline_prologue", "expected_hex": "70b50446" },
     { "id": "pb3_jpeg_desc_call",         "domain": "postboot3", "addr": "0x877537A2", "kind": "bl_callsite",     "expected_target": "0x87864ACC" },
-    { "id": "pb3_exif_sw_call",           "domain": "postboot3", "addr": "0x078B25EA", "kind": "bl_callsite",     "expected_target": "0x078B043E", "note": "07_postboot3 IFD0 Software (0x0131) handler 0x078B25D8 string getter BL (stock bytes fd f7 28 ff)" }
+    { "id": "pb3_exif_sw_call",           "domain": "postboot3", "addr": "0x078B25EA", "kind": "bl_callsite",     "expected_target": "0x078B043E", "note": "07_postboot3 IFD0 Software (0x0131) handler 0x078B25D8 string getter BL (stock bytes fd f7 28 ff)" },
+    {"id": "longlv_commit_call", "domain": "program", "addr": "0x066F6414", "kind": "bl_callsite", "expected_target": "0x066F7BE6", "note": "Monitor timing and gain commit from 0x066F63A4"},
+    {"id": "longlv_tv_lines_prologue", "domain": "program", "addr": "0x066F4E7E", "kind": "inline_prologue", "expected_hex": "70b50c46", "note": "Tv-to-monitor timing conversion, called read-only"},
+    {"id": "longlv_af_calc_call", "domain": "program", "addr": "0x065A05FC", "kind": "bl_callsite", "expected_target": "0x0659FED2", "note": "AF reference selection and exposure calculation (caller-local metering copy)"},
+    {"id": "longlv_q_enter_call", "domain": "program", "addr": "0x068B5960", "kind": "bl_callsite", "expected_target": "0x0667B798", "note": "Q menu layout decrease request"},
+    {"id": "longlv_q_exit_call", "domain": "program", "addr": "0x068B6C60", "kind": "bl_callsite", "expected_target": "0x0667B798", "note": "Q menu layout restore request"},
+    {"id": "longlv_q_layout_call", "domain": "program", "addr": "0x0679F712", "kind": "bl_callsite", "expected_target": "0x0679F648", "note": "Native display geometry setter"},
+    {"id": "longlv_lcd_direct_call", "domain": "program", "addr": "0x06819F12", "kind": "bl_callsite", "expected_target": "0x06591B0C", "note": "Direct LCD frame handoff"},
+    {"id": "longlv_lcd_async_call", "domain": "program", "addr": "0x0681981E", "kind": "bl_callsite", "expected_target": "0x06591B0C", "note": "Async LCD frame handoff"},
+    {"id": "longlv_q_resize_prologue", "domain": "program", "addr": "0x06608268", "kind": "inline_prologue", "expected_hex": "2de9f14f", "note": "Native resize callback"}
   ]
 }
