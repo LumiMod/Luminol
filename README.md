@@ -1,6 +1,12 @@
 <div align="center">
 
-# Luminol
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/luminol-logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/luminol-logo.png">
+  <img src="docs/assets/luminol-logo.png" alt="Luminol — Much Better LUMIX S5" width="560">
+</picture>
+
+<br>
 
 面向 **Panasonic LUMIX DC-S5(D)（官方 V2.90）** 的功能增强套件。<br>
 仅需一次刷入底座固件，免刷机SD卡插件加载。
