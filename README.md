@@ -8,8 +8,8 @@
 
 <br>
 
-面向 **Panasonic LUMIX DC-S5(D)（官方 V2.90）** 的功能增强套件。<br>
-仅需一次刷入底座固件，免刷机SD卡插件加载。
+为 **Panasonic LUMIX DC-S5(D)** 打造的功能增强套件<br>
+仅需一次刷入底座固件，免刷机SD卡插件加载
 
 [![License](https://img.shields.io/github/license/LumiMod/Luminol?style=flat-square)](LICENSE)
 ![Target](https://img.shields.io/badge/target-DC--S5%20%2F%20S5D%20V2.90-2b3137?style=flat-square)
@@ -47,7 +47,6 @@
 新机从官方 V2.90 首次刷入底座前，部署工具会强制先备份你的 **机身唯一出厂校准（EEPROM）**，再经安全校验与纯内存解锁由官方菜单完成刷写。请使用电量 `>= 80%` 的原厂电池，完整分步指南与应急救砖见 [`docs/user/install-and-rescue.md`](docs/user/install-and-rescue.md)。
 
 **千万注意：**
-
 1. **严禁放置 `MC801e.upd`**：切勿在任何 SD 卡根目录创建或保留名为 `MC801e.upd` 的文件（会跳过出厂校准保护）；通道 4 盲刷救砖仅使用 `MC801.upd`。
 2. **FAT32 8.3 短文件名**：`<= 32 GB` 的 FAT32 卡须遵守纯 ASCII 8.3 短文件名（主名 `<= 8`、后缀 `<= 3`）；刷机时保持卡槽 1 根目录简洁并清理 `._*` 隐藏文件。
 
