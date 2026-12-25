@@ -25,6 +25,7 @@
   - **视频规格、时长与 0% 降噪解锁（`v_patch`）**：解除 30 分钟录制上限，解锁 MOV 6K Open Gate 23.98p（200M）、5.9K（200M / 可选 250M / 265M）、4K / C4K / 4:3 变形 400M ALL-I 与 1080p 200M ALL-I 等 10-bit 规格；另提供可选的 0% 视频 NR/锐化开关（开机应用、重启生效）。
   - **LUMIX Lab 兼容与无线调试（`lumixlab` / Core 内置无线调试）**：内置零开销 CPU3 跨核桥接，直接连接原版官方 LUMIX Lab App（BLE 配对、USB-C 有线与独立 Wi-Fi 热点传图/传 LUT）与无线调试。
   - **蓝牙 GPS 定位与时间同步（`geotag`）**：配合开源 iOS 客户端 **[Luminol-iOS](https://github.com/LumiMod/Luminol-iOS)**，开机后台自动重连，实时为 JPEG 与 RAW 照片写入地理坐标并自动校准机身时间与时区；全程不开启相机 Wi-Fi，支持取景界面状态指示。详见[`使用说明`](docs/user/plugins.md#19-超低功耗蓝牙-gps-同步--geotags5p可选)。
+  - **机内实况照片（`liveph`）**：把 3 秒短视频直接合成为 Apple Live Photo（HEIC / JPG）或 Android Motion Photo，首帧由相机硬件解码得到（无需回放选帧）；iOS / 安卓可分别选择 HEIC / JPG，拍完自动合成或稍后批量合成，并保留 HSP → HEIF、RW2 → S5M2 等格式转换。详见[`使用说明`](docs/user/plugins.md#20-机内实况照片--livephs5p可选)。
   - **更多实用插件**：涵括闪光灯四合一优化（`flash`，缩短 TTL 时滞、解除 60fps 锁频、修复 M 档连拍锁速）、28 槽提示音静音/自定义（`sfx`）、硬件波形图/矢量示波器（`wfm`）、录制红框与温度 HUD（`cinhud`）、双原生 ISO 手动锁定（`dualiso`）、菜单壁纸（`menu_bg`）、关机快门帘保护（`shutoff`）与纯内存 27 国语言解锁（`cn_lang`）等
   - **延时摄影自定义曝光** (`timelaps`)：DC-S5 V2.90 在 A 档和自动 ISO 下可选 ISO 优先或快门优先，并可设参数范围和切换条件。参见[使用说明](docs/user/plugins.md#18-延时摄影自定义曝光)。
 - **SD 卡与插件热插拔**：可以按 `LIST.TXT` 自由开关与排序插件，连续异常重启自动熔断退回原厂。

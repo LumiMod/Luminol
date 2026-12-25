@@ -797,6 +797,7 @@ def main() -> None:
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
+            "# liveph.s5p    # In-camera live photo (3s clip + hardware first-frame; needs no extra assets)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
