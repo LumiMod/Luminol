@@ -40,12 +40,10 @@ typedef struct {
     uint32_t struct_size; /* sizeof(S5GaliosSvc) */
     /* Start Wireless Album + optional standalone AP.
      * band: 5 = 5 GHz AP (ch 36 VHT80), 2 = 2.4 GHz AP (ch 6), 0 = keep LAN / no AP.
-     * Returns 0 on success, negative error code on failure. */
+     * Returns 0 on success, S5_NET_ERR_BUSY (-7) if stock Wi-Fi owns radio, <0 on error. */
     int (*remote_start)(uint8_t band, uint8_t high_speed);
     /* Stop camera AP (and stop Wireless Album service when stop_service != 0). */
     int (*remote_stop)(uint8_t stop_service);
-    /* Toggle High-Speed Wi-Fi profile (1 = High-Speed, 0 = Stock). */
-    int (*remote_set_perf)(uint8_t high_speed);
     /* Fill snapshot of current Wireless Album & AP state + camera AP credentials. */
     int (*get_wifi_info)(S5GaliosWifiInfo *out);
 } S5GaliosSvc;

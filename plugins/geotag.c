@@ -30,34 +30,33 @@
 #define GEO_CH_WIFI_CTRL          4u
 
 /* BLE Remote Wi-Fi Control Protocol (7C4E0005, v1) */
-#define GEO_WIFI_PROTO_VER        1u
-#define GEO_WIFI_CMD_QUERY        0x00u
-#define GEO_WIFI_CMD_START_AP_5G  0x01u
-#define GEO_WIFI_CMD_START_AP_2G  0x02u
-#define GEO_WIFI_CMD_STOP         0x03u
-#define GEO_WIFI_CMD_SET_PERF     0x04u
-#define GEO_WIFI_CMD_START_GAL    0x05u
+#define GEO_WIFI_PROTO_VER          1u
+#define GEO_WIFI_CMD_QUERY          0x00u
+#define GEO_WIFI_CMD_START_AP_5G    0x01u
+#define GEO_WIFI_CMD_START_AP_2G    0x02u
+#define GEO_WIFI_CMD_STOP           0x03u
 
-#define GEO_WIFI_CF_HIGH_SPEED    (1u << 0)
-#define GEO_WIFI_CF_STOP_GAL      (1u << 1)
+#define GEO_WIFI_CF_HIGH_SPEED      (1u << 0)
+#define GEO_WIFI_CF_STOP_GAL        (1u << 1)
 
-#define GEO_WIFI_ST_OFF           0u
-#define GEO_WIFI_ST_STARTING      1u
-#define GEO_WIFI_ST_AP_READY      2u
-#define GEO_WIFI_ST_STA_READY     3u
-#define GEO_WIFI_ST_ERROR         4u
+#define GEO_WIFI_ST_OFF             0u
+#define GEO_WIFI_ST_STARTING        1u
+#define GEO_WIFI_ST_AP_READY        2u
+#define GEO_WIFI_ST_STA_READY       3u
+#define GEO_WIFI_ST_ERROR           4u
 
-#define GEO_WIFI_SF_GALIOS_LOADED (1u << 0)
-#define GEO_WIFI_SF_GALIOS_RUN    (1u << 1)
-#define GEO_WIFI_SF_HIGH_SPEED    (1u << 2)
-#define GEO_WIFI_SF_AP_OWNED      (1u << 3)
+#define GEO_WIFI_SF_GALIOS_LOADED   (1u << 0)
+#define GEO_WIFI_SF_GALIOS_RUN      (1u << 1)
+#define GEO_WIFI_SF_HIGH_SPEED      (1u << 2)
+#define GEO_WIFI_SF_AP_OWNED        (1u << 3)
 
-#define GEO_WIFI_ERR_NONE         0u
-#define GEO_WIFI_ERR_NO_NET       1u
-#define GEO_WIFI_ERR_BUSY         2u
-#define GEO_WIFI_ERR_FAILED       3u
+#define GEO_WIFI_ERR_NONE           0u
+#define GEO_WIFI_ERR_NO_NET         1u
+#define GEO_WIFI_ERR_BUSY           2u
+#define GEO_WIFI_ERR_FAILED         3u
 
-#define GEO_WIFI_START_TIMEOUT_MS 15000u
+#define GEO_WIFI_START_TIMEOUT_MS   22000u /* Covers cold MT6630 WMT + 4-tier hostapd bringup (~18 s) */
+#define GEO_WIFI_SWITCH_SETTLE_MS   3500u  /* Wait for CPU3 s5netd hostapd restart on 5G <-> 2.4G switch */
 
 /* Advertising & L2CAP Low-Power Timings */
 #define GEO_ADV_FAST_MS           120u
@@ -218,6 +217,7 @@ static uint8_t  s_wifi_starting    = 0u;
 static uint8_t  s_wifi_want_ch     = 0u;
 static uint8_t  s_wifi_snap_dirty  = 0u;
 static uint32_t s_wifi_start_ms    = 0u;
+static uint32_t s_wifi_min_ready_ms = 0u;
 static uint8_t  s_wifi_fb_ap_owned = 0u; /* Standalone fallback AP when galios.s5p is absent */
 static uint8_t  s_wifi_fb_ch       = 0u;
 static uint8_t  s_wifi_fb_perf     = 0u;
@@ -698,18 +698,20 @@ static void geo_wifi_ensure_fb_creds(void) {
     s_wifi_fb_creds_ok = 1u;
 }
 
-/* Build compact binary WIFI_CTRL status packet (16B header + ssid + optional AP psk) into s_wifi_pkt_buf.
- * MUST run on uiTSK (outside geo_ctrl_lock if querying galios/s5_net, then publish under lock). */
-static uint32_t geo_wifi_build_pkt_ui(uint8_t out_buf[80]) {
-    const S5GaliosSvc *gal = geo_query_galios_svc();
-    S5GaliosWifiInfo gi;
-    memset(&gi, 0, sizeof(gi));
-    int has_gi = (gal && gal->get_wifi_info && gal->get_wifi_info(&gi) == 0) ? 1 : 0;
+static int geo_is_ap_iface(const S5NetStatus *ns) {
+    if (!ns) return 0;
+    if (ns->if_name[0] != '\0') {
+        return (ns->if_name[0] == 'a' && ns->if_name[1] == 'p' &&
+                ns->if_name[2] == '0' && ns->if_name[3] == '\0') ? 1 : 0;
+    }
+    return (ns->ipv4_be == 0x0136A8C0u) ? 1 : 0;
+}
 
-    S5NetStatus ns;
-    memset(&ns, 0, sizeof(ns));
-    int has_ns = (s_api && s_api->net_get_status && s_api->net_get_status(&ns) == 0) ? 1 : 0;
-
+/* Build compact binary WIFI_CTRL status packet (16B header + ssid + optional AP psk).
+ * Accepts pre-queried galios & s5_net snapshots so geo_wifi_process_ui() avoids double IPC reads. */
+static uint32_t geo_wifi_build_pkt_ui(uint8_t out_buf[80], const S5GaliosSvc *gal,
+                                      int has_gi, const S5GaliosWifiInfo *gi,
+                                      int has_ns, const S5NetStatus *ns) {
     uint8_t  flags    = 0u;
     uint32_t ipv4_be  = 0u;
     uint16_t tcp_port = 0u;
@@ -719,52 +721,46 @@ static uint32_t geo_wifi_build_pkt_ui(uint8_t out_buf[80]) {
     const char *psk   = 0;
 
     if (gal) flags |= GEO_WIFI_SF_GALIOS_LOADED;
-    if (has_gi) {
-        if (gi.flags & S5_GAL_WIFI_F_RUNNING)    flags |= GEO_WIFI_SF_GALIOS_RUN;
-        if (gi.flags & S5_GAL_WIFI_F_HIGH_SPEED) flags |= GEO_WIFI_SF_HIGH_SPEED;
-        if (gi.flags & S5_GAL_WIFI_F_AP_ACTIVE)  flags |= GEO_WIFI_SF_AP_OWNED;
-        ipv4_be  = gi.ipv4_be;
-        tcp_port = gi.tcp_port;
-        band     = gi.band;
-        channel  = gi.channel;
-        if (gi.ssid[0]) ssid = gi.ssid;
-        if ((gi.flags & S5_GAL_WIFI_F_AP_ACTIVE) || s_wifi_starting) {
-            if (gi.psk[0]) psk = gi.psk;
-        }
-        /* P2-5: If geotag started a fallback AP before galios was hot-loaded, keep exposing it */
-        if ((gi.flags & S5_GAL_WIFI_F_AP_ACTIVE) == 0u && s_wifi_fb_ap_owned) {
-            flags  |= GEO_WIFI_SF_AP_OWNED;
-            channel = s_wifi_fb_ch;
-            band    = (s_wifi_fb_ch == 6u) ? 2u : 5u;
-            geo_wifi_ensure_fb_creds();
-            ssid = s_wifi_fb_ssid;
-            psk  = s_wifi_fb_psk;
+    if (has_gi && gi) {
+        if (gi->flags & S5_GAL_WIFI_F_RUNNING)    flags |= GEO_WIFI_SF_GALIOS_RUN;
+        if (gi->flags & S5_GAL_WIFI_F_HIGH_SPEED) flags |= GEO_WIFI_SF_HIGH_SPEED;
+        if (gi->flags & S5_GAL_WIFI_F_AP_ACTIVE)  flags |= GEO_WIFI_SF_AP_OWNED;
+        if (gi->flags & S5_GAL_WIFI_F_WIFI_UP)    ipv4_be = gi->ipv4_be;
+        tcp_port = gi->tcp_port;
+        band     = gi->band;
+        channel  = gi->channel;
+        if (gi->ssid[0]) ssid = gi->ssid;
+        if ((gi->flags & S5_GAL_WIFI_F_AP_ACTIVE) || s_wifi_starting) {
+            if (gi->psk[0]) psk = gi->psk;
         }
     } else {
-        if (has_ns && ns.wifi_up && ns.ipv4_be != 0u) ipv4_be = ns.ipv4_be;
+        if (has_ns && ns && ns->wifi_up && ns->ipv4_be != 0u) ipv4_be = ns->ipv4_be;
         if (s_wifi_fb_perf) flags |= GEO_WIFI_SF_HIGH_SPEED;
-        if (s_wifi_fb_ap_owned) {
-            flags  |= GEO_WIFI_SF_AP_OWNED;
-            channel = s_wifi_fb_ch;
-            band    = (s_wifi_fb_ch == 6u) ? 2u : 5u;
-            geo_wifi_ensure_fb_creds();
-            ssid = s_wifi_fb_ssid;
-            psk  = s_wifi_fb_psk;
-        }
+    }
+
+    /* Single unified fallback AP credential fill (covers both galios-absent & hot-loaded-after-fb) */
+    if ((flags & GEO_WIFI_SF_AP_OWNED) == 0u && s_wifi_fb_ap_owned) {
+        flags  |= GEO_WIFI_SF_AP_OWNED;
+        channel = s_wifi_fb_ch;
+        band    = (s_wifi_fb_ch == 6u) ? 2u : 5u;
+        geo_wifi_ensure_fb_creds();
+        ssid = s_wifi_fb_ssid;
+        psk  = s_wifi_fb_psk;
     }
 
     uint8_t wifi_up = (ipv4_be != 0u) ? 1u : 0u;
     uint8_t state   = GEO_WIFI_ST_OFF;
     if (s_wifi_err_code != GEO_WIFI_ERR_NONE) {
         state = GEO_WIFI_ST_ERROR;
+    } else if (s_wifi_starting) {
+        /* Report STARTING while AP bringup or 5G <-> 2.4G band switch settle is in progress */
+        state = GEO_WIFI_ST_STARTING;
     } else if (wifi_up) {
         state = (flags & GEO_WIFI_SF_AP_OWNED) ? GEO_WIFI_ST_AP_READY : GEO_WIFI_ST_STA_READY;
         if (state == GEO_WIFI_ST_STA_READY) {
             /* NEVER transmit any PSK for external STA / home LAN Wi-Fi! */
             psk = 0;
         }
-    } else if (s_wifi_starting) {
-        state = GEO_WIFI_ST_STARTING;
     }
 
     uint32_t slen = 0u;
@@ -809,12 +805,13 @@ static void geo_wifi_publish_and_notify(const uint8_t pkt[80], uint32_t len, int
 }
 
 static void geo_wifi_clear_state_locked(void) {
-    s_wifi_cmd_pend   = 0u;
-    s_wifi_starting   = 0u;
-    s_wifi_want_ch    = 0u;
-    s_wifi_snap_dirty = 0u;
-    s_wifi_err_code   = GEO_WIFI_ERR_NONE;
-    s_wifi_pkt_len    = 0u;
+    s_wifi_cmd_pend     = 0u;
+    s_wifi_starting     = 0u;
+    s_wifi_want_ch      = 0u;
+    s_wifi_snap_dirty   = 0u;
+    s_wifi_err_code     = GEO_WIFI_ERR_NONE;
+    s_wifi_min_ready_ms = 0u;
+    s_wifi_pkt_len      = 0u;
     memset(s_wifi_pkt_buf, 0, sizeof(s_wifi_pkt_buf));
 }
 
@@ -822,82 +819,81 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
                                                           uint8_t op, uint8_t cmd_flags,
                                                           uint8_t seq, int refresh_snap) {
     int should_notify = 0;
+    const S5GaliosSvc *gal = geo_query_galios_svc();
 
     if (has_cmd) {
         s_wifi_last_seq = seq;
         s_wifi_err_code = GEO_WIFI_ERR_NONE;
-        const S5GaliosSvc *gal = geo_query_galios_svc();
         uint8_t want_hs = (cmd_flags & GEO_WIFI_CF_HIGH_SPEED) ? 1u : 0u;
         geo_log_kv2("wifi_cmd", "op", (int32_t)op, "seq", (int32_t)seq);
 
         if (op == GEO_WIFI_CMD_QUERY) {
             should_notify = 1;
-        } else if (op == GEO_WIFI_CMD_START_AP_5G || op == GEO_WIFI_CMD_START_AP_2G ||
-                   op == GEO_WIFI_CMD_START_GAL) {
-            uint8_t band = (op == GEO_WIFI_CMD_START_AP_5G) ? 5u
-                         : (op == GEO_WIFI_CMD_START_AP_2G) ? 2u : 0u;
-            uint8_t want_ch = (band == 2u) ? 6u : ((band == 5u) ? 36u : 0u);
+        } else if (op == GEO_WIFI_CMD_START_AP_5G || op == GEO_WIFI_CMD_START_AP_2G) {
+            uint8_t band    = (op == GEO_WIFI_CMD_START_AP_2G) ? 2u : 5u;
+            uint8_t want_ch = (band == 2u) ? 6u : 36u;
             int net_up = (s_api && s_api->net_is_enabled && s_api->net_is_enabled()) ? 1 : 0;
-            int rc = -1;
+
+            /* Snapshot pre-command channel & link state so 5G <-> 2.4G switches wait for CPU3 hostapd restart */
+            uint8_t prev_ap_ch = 0u;
+            int     was_wifi_up = 0;
+            if (net_up) {
+                S5NetStatus pns;
+                memset(&pns, 0, sizeof(pns));
+                if (s_api->net_get_status && s_api->net_get_status(&pns) == 0 &&
+                    pns.wifi_up && pns.ipv4_be != 0u) {
+                    was_wifi_up = 1;
+                }
+                if (gal && gal->get_wifi_info) {
+                    S5GaliosWifiInfo pgi;
+                    memset(&pgi, 0, sizeof(pgi));
+                    if (gal->get_wifi_info(&pgi) == 0 && (pgi.flags & S5_GAL_WIFI_F_AP_ACTIVE))
+                        prev_ap_ch = pgi.channel;
+                } else if (s_wifi_fb_ap_owned) {
+                    prev_ap_ch = s_wifi_fb_ch;
+                }
+            }
+
             if (!net_up) {
                 s_wifi_starting = 0u;
                 s_wifi_want_ch  = 0u;
                 s_wifi_err_code = GEO_WIFI_ERR_NO_NET;
-                should_notify   = 1;
             } else if (gal && gal->remote_start) {
-                /* P2-5: Release any geotag-owned fallback AP before handing off to galios */
-                if (band != 0u && s_wifi_fb_ap_owned && s_api->net_wifi_ctrl) {
-                    S5NetWifiCtrlReq sreq;
-                    memset(&sreq, 0, sizeof(sreq));
-                    sreq.mode = S5_NET_WIFI_MODE_STOP;
-                    (void)s_api->net_wifi_ctrl(&sreq);
-                    s_wifi_fb_ap_owned = 0u;
-                    s_wifi_fb_ch       = 0u;
-                    s_wifi_fb_perf     = 0u;
-                }
-                rc = gal->remote_start(band, want_hs);
+                int rc = gal->remote_start(band, want_hs);
                 if (rc == 0) {
-                    if (band != 0u) {
-                        s_wifi_starting = 1u;
-                        s_wifi_want_ch  = want_ch;
-                        s_wifi_start_ms = now_ms;
-                    } else {
-                        /* START_GAL (band=0): never arm AP bringup timeout */
-                        s_wifi_starting = 0u;
-                        s_wifi_want_ch  = 0u;
+                    if (s_wifi_fb_ap_owned) {
+                        s_wifi_fb_ap_owned = 0u;
+                        s_wifi_fb_ch       = 0u;
+                        s_wifi_fb_perf     = 0u;
                     }
+                    s_wifi_starting     = 1u;
+                    s_wifi_want_ch      = want_ch;
+                    s_wifi_start_ms     = now_ms;
+                    s_wifi_min_ready_ms = (was_wifi_up && prev_ap_ch != 0u && prev_ap_ch != want_ch)
+                                        ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
                 } else {
                     s_wifi_starting = 0u;
                     s_wifi_want_ch  = 0u;
-                    s_wifi_err_code = GEO_WIFI_ERR_FAILED;
+                    s_wifi_err_code = (rc == S5_NET_ERR_BUSY) ? GEO_WIFI_ERR_BUSY : GEO_WIFI_ERR_FAILED;
                 }
-                should_notify = 1;
-            } else if (band != 0u && s_api->net_wifi_ctrl) {
-                /* P1-2: Preserve already-connected external STA/home LAN link */
-                S5NetStatus ns;
-                memset(&ns, 0, sizeof(ns));
+            } else if (s_api->net_wifi_ctrl) {
+                S5NetStatus ns0;
+                memset(&ns0, 0, sizeof(ns0));
                 int ext_sta = (!s_wifi_fb_ap_owned && s_api->net_get_status &&
-                               s_api->net_get_status(&ns) == 0 &&
-                               ns.wifi_up && ns.ipv4_be != 0u && ns.ipv4_be != 0x0136A8C0u) ? 1 : 0;
+                               s_api->net_get_status(&ns0) == 0 &&
+                               ns0.wifi_up && ns0.ipv4_be != 0u && !geo_is_ap_iface(&ns0)) ? 1 : 0;
                 if (ext_sta) {
                     s_wifi_starting = 0u;
                     s_wifi_want_ch  = 0u;
                 } else {
-                    if (s_wifi_fb_ap_owned && s_wifi_fb_ch != want_ch) {
-                        S5NetWifiCtrlReq sreq;
-                        memset(&sreq, 0, sizeof(sreq));
-                        sreq.mode = S5_NET_WIFI_MODE_STOP;
-                        (void)s_api->net_wifi_ctrl(&sreq);
-                        s_wifi_fb_ap_owned = 0u;
-                        s_wifi_fb_ch       = 0u;
-                    }
-                    if (!s_wifi_fb_ap_owned) {
+                    int rc = S5_NET_OK;
+                    if (!s_wifi_fb_ap_owned || s_wifi_fb_ch != want_ch) {
                         geo_wifi_ensure_fb_creds();
                         S5NetWifiCtrlReq req;
                         memset(&req, 0, sizeof(req));
                         req.mode    = S5_NET_WIFI_MODE_AP;
                         req.channel = want_ch;
-                        req.flags   = 0u;
+                        req.flags   = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
                         req.ipv4_be = 0u;
                         for (uint32_t i = 0u; s_wifi_fb_ssid[i] && i < 31u; ++i) req.ssid[i] = s_wifi_fb_ssid[i];
                         for (uint32_t i = 0u; s_wifi_fb_psk[i]  && i < 63u; ++i) req.psk[i]  = s_wifi_fb_psk[i];
@@ -905,34 +901,33 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
                         if (rc == S5_NET_OK) {
                             s_wifi_fb_ap_owned = 1u;
                             s_wifi_fb_ch       = want_ch;
+                            s_wifi_fb_perf     = want_hs;
                         }
-                    } else {
-                        rc = S5_NET_OK;
+                    } else if (want_hs != s_wifi_fb_perf) {
+                        S5NetWifiCtrlReq preq;
+                        memset(&preq, 0, sizeof(preq));
+                        preq.mode  = S5_NET_WIFI_MODE_PERF;
+                        preq.flags = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
+                        if (s_api->net_wifi_ctrl(&preq) == S5_NET_OK) s_wifi_fb_perf = want_hs;
                     }
                     if (rc == S5_NET_OK) {
-                        if (want_hs != s_wifi_fb_perf) {
-                            S5NetWifiCtrlReq preq;
-                            memset(&preq, 0, sizeof(preq));
-                            preq.mode  = S5_NET_WIFI_MODE_PERF;
-                            preq.flags = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
-                            if (s_api->net_wifi_ctrl(&preq) == S5_NET_OK) s_wifi_fb_perf = want_hs;
-                        }
-                        s_wifi_starting = 1u;
-                        s_wifi_want_ch  = want_ch;
-                        s_wifi_start_ms = now_ms;
+                        s_wifi_starting     = 1u;
+                        s_wifi_want_ch      = want_ch;
+                        s_wifi_start_ms     = now_ms;
+                        s_wifi_min_ready_ms = (was_wifi_up && prev_ap_ch != 0u && prev_ap_ch != want_ch)
+                                            ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
                     } else {
                         s_wifi_starting = 0u;
                         s_wifi_want_ch  = 0u;
-                        s_wifi_err_code = GEO_WIFI_ERR_FAILED;
+                        s_wifi_err_code = (rc == S5_NET_ERR_BUSY) ? GEO_WIFI_ERR_BUSY : GEO_WIFI_ERR_FAILED;
                     }
                 }
-                should_notify = 1;
             } else {
                 s_wifi_starting = 0u;
                 s_wifi_want_ch  = 0u;
                 s_wifi_err_code = GEO_WIFI_ERR_FAILED;
-                should_notify   = 1;
             }
+            should_notify = 1;
         } else if (op == GEO_WIFI_CMD_STOP) {
             s_wifi_starting = 0u;
             s_wifi_want_ch  = 0u;
@@ -950,41 +945,36 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
                 s_wifi_fb_perf     = 0u;
             }
             should_notify = 1;
-        } else if (op == GEO_WIFI_CMD_SET_PERF) {
-            if (gal && gal->remote_set_perf) {
-                if (gal->remote_set_perf(want_hs) != 0) s_wifi_err_code = GEO_WIFI_ERR_FAILED;
-            } else if (s_api && s_api->net_wifi_ctrl && s_api->net_is_enabled && s_api->net_is_enabled()) {
-                S5NetWifiCtrlReq preq;
-                memset(&preq, 0, sizeof(preq));
-                preq.mode  = S5_NET_WIFI_MODE_PERF;
-                preq.flags = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
-                if (s_api->net_wifi_ctrl(&preq) == S5_NET_OK) s_wifi_fb_perf = want_hs;
-                else s_wifi_err_code = GEO_WIFI_ERR_FAILED;
-            } else {
-                s_wifi_err_code = GEO_WIFI_ERR_NO_NET;
-            }
-            should_notify = 1;
         }
     }
 
+    if (!s_wifi_starting && !should_notify && !refresh_snap && s_wifi_err_code == GEO_WIFI_ERR_NONE)
+        return;
+
+    /* Single snapshot fetch reused for both state transition check and packet build */
+    S5GaliosWifiInfo gi;
+    memset(&gi, 0, sizeof(gi));
+    int has_gi = (gal && gal->get_wifi_info && gal->get_wifi_info(&gi) == 0) ? 1 : 0;
+
+    S5NetStatus ns;
+    memset(&ns, 0, sizeof(ns));
+    int has_ns = (s_api && s_api->net_get_status && s_api->net_get_status(&ns) == 0) ? 1 : 0;
+    int wifi_up = (has_ns && ns.wifi_up && ns.ipv4_be != 0u) ? 1 : 0;
+
+    /* BUG-4: Never stay permanently stuck in ERROR if Wi-Fi comes up cleanly afterwards */
+    if (!s_wifi_starting && s_wifi_err_code != GEO_WIFI_ERR_NONE && wifi_up) {
+        s_wifi_err_code = GEO_WIFI_ERR_NONE;
+        should_notify   = 1;
+    }
+
     if (s_wifi_starting) {
-        const S5GaliosSvc *gal = geo_query_galios_svc();
-        S5GaliosWifiInfo gi;
-        memset(&gi, 0, sizeof(gi));
-        int has_gi = (gal && gal->get_wifi_info && gal->get_wifi_info(&gi) == 0) ? 1 : 0;
-
-        S5NetStatus ns;
-        memset(&ns, 0, sizeof(ns));
-        int wifi_up = (s_api && s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
-                       ns.wifi_up && ns.ipv4_be != 0u) ? 1 : 0;
-
         int ready = 0;
-        if (wifi_up) {
+        if (wifi_up && (int32_t)(now_ms - s_wifi_min_ready_ms) >= 0) {
             uint8_t ap_active = has_gi ? ((gi.flags & S5_GAL_WIFI_F_AP_ACTIVE) ? 1u : 0u)
                                        : s_wifi_fb_ap_owned;
             uint8_t cur_ch    = has_gi ? gi.channel : s_wifi_fb_ch;
-            /* Ready if external STA is up (non-AP IPv4) OR our AP is active on the requested channel */
-            if (!ap_active && ns.ipv4_be != 0x0136A8C0u) {
+            /* Ready if external STA is up OR our AP is active on the requested channel */
+            if (!ap_active && !geo_is_ap_iface(&ns)) {
                 ready = 1;
             } else if (ap_active && (s_wifi_want_ch == 0u || cur_ch == s_wifi_want_ch)) {
                 ready = 1;
@@ -1004,7 +994,7 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
 
     if (should_notify || refresh_snap) {
         uint8_t tmp[80];
-        uint32_t n = geo_wifi_build_pkt_ui(tmp);
+        uint32_t n = geo_wifi_build_pkt_ui(tmp, gal, has_gi, &gi, has_ns, &ns);
         geo_wifi_publish_and_notify(tmp, n, should_notify);
     }
 }
@@ -1288,7 +1278,8 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
     }
     geo_ctrl_unlock();
 
-    if (!fused && (wifi_has_cmd || s_wifi_starting || wifi_refresh))
+    if (!fused && (wifi_has_cmd || s_wifi_starting || wifi_refresh ||
+                   s_wifi_err_code == GEO_WIFI_ERR_FAILED))
         geo_wifi_process_ui(now_ms, wifi_has_cmd, wifi_op, wifi_flags, wifi_seq, wifi_refresh);
 
     if (fused)
