@@ -74,6 +74,7 @@ SUITE_META = (
     ("shutoff","L2", " ~8s", "6 Power-Off Shutter Curtain Close (Off/Once/Always KV, real stock MSHUT, guards, teardown) tests"),
     ("burst",  "L2", " ~5s", "7 E-Shutter burst unlock (0/1/2/stock VD) + telemetry + unified S5_DK.LOG + hot-unload/reload tests"),
     ("sdfix",  "L2", " ~3s", "6 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, playback UHS-II guard, Wi-Fi UHS-II, unload) tests"),
+    ("lvcnd",  "L2", " ~4s", "8 Live View Composite ND (lvcnd.s5p: running mean, equal-weight shift, 14/17-bit NEON, hot-unload) tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
@@ -91,7 +92,7 @@ TIER_MAP = {
     "all": ALL_SUITES,
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-        "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
+        "shutoff", "burst", "sdfix", "lvcnd", "menubg", "cnlang", "wfm", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab",
     ),
     "l3": ("pvc03v", "deploy"),
@@ -170,6 +171,7 @@ def _save_failure_bundle(
             "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
+            "lvcnd.s5p": _sha256_if_exists(mods_dir / "lvcnd.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
         },
     }
@@ -207,6 +209,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_burst_qemu.py"), *common]
     if suite == "sdfix":
         return [sys.executable, str(TOOLS_DIR / "test_sdfix_qemu.py"), *common]
+    if suite == "lvcnd":
+        return [sys.executable, str(TOOLS_DIR / "test_lvcnd_qemu.py"), *common]
     if suite == "menubg":
         return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
     if suite == "wfm":
