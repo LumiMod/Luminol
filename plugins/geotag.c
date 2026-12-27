@@ -6,7 +6,7 @@
  *       * S5_BLE_EP_GPS        (7C4E0002 raw GPS fix write + link lifecycle)
  *       * S5_BLE_EP_TIME       (7C4E0003 raw 10B TimeSync write)
  *       * S5_BLE_EP_CAM_STATUS (7C4E0004 raw 8B status read/notify)
- *   - Remote Wi-Fi AP control (`7C4E0005` / `'WF'` tunnel) lives in Core `S5_SVC_BLEBUS`,
+ *   - Remote Wi-Fi AP control (`7C4E0005`) lives in Core `S5_SVC_BLEBUS`,
  *     so `galios.s5p` works 100% standalone even when `geotag.s5p` is absent or OFF.
  *   - Writes directly to DC-S5 V2.90 native EXIF GPS double-buffer (0x066F0D72, JPEG+RAW
  *     + native OSD GPS icon) and native RTC/TZ/DST/EXIF OffsetTime functions.
@@ -117,33 +117,12 @@ static S5KvHandle         s_kv         = S5_KV_INVALID_HANDLE;
 static S5SchedHandle      s_timer      = S5_SCHED_INVALID_HANDLE;
 static S5UiHandle         s_hud        = S5_UI_INVALID_HANDLE;
 static GeoCoreState       s_geo;
-static volatile uint32_t  s_ctrl_lock  = 0u;
-
-static void geo_ctrl_lock(void) {
-    uint32_t spins = 0u;
-    while (__sync_lock_test_and_set(&s_ctrl_lock, 1u) != 0u) {
-        if (++spins >= 64u) {
-            spins = 0u;
-            if (s_api && s_api->yield_ms) s_api->yield_ms(1u);
-            else __asm__ volatile("yield" ::: "memory");
-        } else {
-            __asm__ volatile("yield" ::: "memory");
-        }
-    }
-    s5_dmb_sy();
-}
-
-static void geo_ctrl_unlock(void) {
-    s5_dmb_sy();
-    __sync_lock_release(&s_ctrl_lock);
-}
 
 static int32_t          s_enable            = 0; /* Default OFF -> strict zero overhead */
 static int32_t          s_clk_en            = 1;
 static int32_t          s_lp_ble            = 1;
 static int32_t          s_hud_en            = 1;
 static uint8_t          s_boot_ready        = 0u;
-static uint8_t          s_ep_reg_mask       = 0u; /* bit0=GPS, bit1=TIME, bit2=STATUS */
 static uint8_t          s_ep_active         = 0u;
 static uint8_t          s_last_notified_fix = 0u;
 static volatile uint8_t s_deinited          = 0u;
@@ -170,11 +149,9 @@ static void geo_publish_link_snap(void) {
         (void)s_ble_bus->get_link_info(&info);
     uint32_t fl = geo_core_lock(&s_geo);
     s_geo.link_connected  = info.connected ? 1u : 0u;
-    s_geo.link_cp_state   = info.cp_state;
     s_geo.link_lease_busy = info.lease_busy;
     s_geo.link_bt_err     = (int8_t)((info.bt_last_err < -127) ? -127 : ((info.bt_last_err > 127) ? 127 : info.bt_last_err));
     s_geo.link_interval   = info.conn_interval;
-    s_geo.link_latency    = info.conn_latency;
     geo_core_unlock(&s_geo, fl);
 }
 
@@ -361,29 +338,19 @@ static void geo_ep_time_rx(void *ctx, uint8_t ep_id, uint8_t seq, uint8_t flags,
     if (rc < 0) geo_log_kv2("rx_time_drop", "rc", rc, "len", (int32_t)len);
 }
 
-static int geo_ep_status_read(void *ctx, uint8_t ep_id, uint8_t *out, uint32_t cap) {
-    (void)ctx; (void)ep_id;
-    if (!out || cap < 8u) return 0;
-    uint32_t fl = geo_core_lock(&s_geo);
-    uint8_t lp_act = (s_geo.link_interval >= 160u) ? 1u : 0u;
-    geo_core_unlock(&s_geo, fl);
-    geo_pack_status8(&s_geo, geo_now_ms(), lp_act, GEO_CMD_INFO, out);
-    return 8;
-}
-
 static void geo_ep_on_link(void *ctx, uint32_t ev, uint32_t arg) {
     (void)ctx;
     if (s_deinited) return;
     geo_publish_link_snap();
     if (ev == S5_BLE_EV_CONNECTED) {
         geo_log_kv2("BLE_conn", "hdl", (int32_t)arg, 0, 0);
+        if (s_enable) geo_send_status_notify(GEO_CMD_INFO);
     } else if (ev == S5_BLE_EV_DISCONNECTED) {
         geo_log_kv2("BLE_disc", "rsn", (int32_t)arg, 0, 0);
     } else if (ev == S5_BLE_EV_CONN_UPDATED) {
         geo_log_kv2("BLE_upd", "intv", (int32_t)arg, 0, 0);
         if (s_enable) geo_send_status_notify(GEO_CMD_INFO);
     } else if (ev == S5_BLE_EV_BUS_STOPPED) {
-        geo_ctrl_lock();
         s_ep_active = 0u;
         s_enable    = 0;
         s_last_notified_fix = 0u;
@@ -395,7 +362,6 @@ static void geo_ep_on_link(void *ctx, uint32_t ev, uint32_t arg) {
             (void)s_api->sched_del_timer(s_timer);
             s_timer = S5_SCHED_INVALID_HANDLE;
         }
-        geo_ctrl_unlock();
         geo_sync_hud_vis();
     }
     geo_ui_refresh_if_open();
@@ -403,19 +369,16 @@ static void geo_ep_on_link(void *ctx, uint32_t ev, uint32_t arg) {
 
 static const S5BleEpOps k_geo_gps_ops = {
     .on_rx   = geo_ep_gps_rx,
-    .on_read = 0,
     .on_link = geo_ep_on_link,
 };
 
 static const S5BleEpOps k_geo_time_ops = {
     .on_rx   = geo_ep_time_rx,
-    .on_read = 0,
     .on_link = 0,
 };
 
 static const S5BleEpOps k_geo_status_ops = {
     .on_rx   = 0,
-    .on_read = geo_ep_status_read,
     .on_link = 0,
 };
 
@@ -429,12 +392,6 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
 
     uint32_t now_ms = (tick_ms != 0u) ? tick_ms : geo_now_ms();
     int need_ui = 0;
-
-    geo_ctrl_lock();
-    if (!s_enable || s_deinited) {
-        geo_ctrl_unlock();
-        return;
-    }
 
     uint32_t did = geo_service_on_ui(&s_geo, now_ms);
     uint8_t notify_cmd = 0u;
@@ -476,7 +433,6 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
         }
     }
     geo_core_unlock(&s_geo, fl);
-    geo_ctrl_unlock();
 
     if (notify_cmd != 0u) {
         geo_send_status_notify(notify_cmd);
@@ -493,37 +449,24 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
 
 static int geo_register_eps(void) {
     if (!s_ble_bus || !s_ble_bus->register_ep) return S5_NET_ERR_DISABLED;
-    if (!(s_ep_reg_mask & 1u)) {
-        int rc = s_ble_bus->register_ep(S5_BLE_EP_GPS, &k_geo_gps_ops, 0);
-        if (rc != 0) return rc;
-        s_ep_reg_mask |= 1u;
-    }
-    if (!(s_ep_reg_mask & 2u)) {
-        int rc = s_ble_bus->register_ep(S5_BLE_EP_TIME, &k_geo_time_ops, 0);
-        if (rc != 0) return rc;
-        s_ep_reg_mask |= 2u;
-    }
-    if (!(s_ep_reg_mask & 4u)) {
-        int rc = s_ble_bus->register_ep(S5_BLE_EP_CAM_STATUS, &k_geo_status_ops, 0);
-        if (rc != 0) return rc;
-        s_ep_reg_mask |= 4u;
-    }
-    return 0;
+    int rc = s_ble_bus->register_ep(S5_BLE_EP_GPS, &k_geo_gps_ops, 0);
+    if (rc != 0) return rc;
+    rc = s_ble_bus->register_ep(S5_BLE_EP_TIME, &k_geo_time_ops, 0);
+    if (rc != 0) return rc;
+    return s_ble_bus->register_ep(S5_BLE_EP_CAM_STATUS, &k_geo_status_ops, 0);
 }
 
 static void geo_unregister_eps(void) {
     if (!s_ble_bus || !s_ble_bus->unregister_ep) return;
-    if (s_ep_reg_mask & 1u) (void)s_ble_bus->unregister_ep(S5_BLE_EP_GPS);
-    if (s_ep_reg_mask & 2u) (void)s_ble_bus->unregister_ep(S5_BLE_EP_TIME);
-    if (s_ep_reg_mask & 4u) (void)s_ble_bus->unregister_ep(S5_BLE_EP_CAM_STATUS);
-    s_ep_reg_mask = 0u;
+    (void)s_ble_bus->unregister_ep(S5_BLE_EP_GPS);
+    (void)s_ble_bus->unregister_ep(S5_BLE_EP_TIME);
+    (void)s_ble_bus->unregister_ep(S5_BLE_EP_CAM_STATUS);
 }
 
 static int geo_apply_enable(int enable) {
     if (!s_api) return -1;
 
     if (!enable) {
-        geo_ctrl_lock();
         if (s_timer != S5_SCHED_INVALID_HANDLE && s_api->sched_del_timer) {
             (void)s_api->sched_del_timer(s_timer);
             s_timer = S5_SCHED_INVALID_HANDLE;
@@ -535,7 +478,6 @@ static int geo_apply_enable(int enable) {
         s_geo.enabled = 0u;
         geo_core_unlock(&s_geo, fl);
         geo_clear_now_on_unload(&s_geo);
-        geo_ctrl_unlock();
 
         if (was_act && s_ble_bus && s_ble_bus->set_active)
             (void)s_ble_bus->set_active(S5_BLE_EP_GPS, 0);
@@ -547,9 +489,6 @@ static int geo_apply_enable(int enable) {
     if (s_deinited) return S5_NET_ERR_DISABLED;
     if (!s_ble_bus || !s_ble_bus->set_active) return S5_NET_ERR_DISABLED;
 
-    int rrc = geo_register_eps();
-    if (rrc != 0) return rrc;
-
     if (!s_ep_active) {
         int rc = s_ble_bus->set_active(S5_BLE_EP_GPS, 1);
         if (rc != 0) return rc;
@@ -559,14 +498,12 @@ static int geo_apply_enable(int enable) {
     if (s_ble_bus->set_low_power)
         (void)s_ble_bus->set_low_power(s_lp_ble);
 
-    geo_ctrl_lock();
     uint32_t fl = geo_core_lock(&s_geo);
     s_geo.enabled     = 1u;
     s_geo.clk_enabled = s_clk_en ? 1u : 0u;
     geo_core_unlock(&s_geo, fl);
     if (s_timer == S5_SCHED_INVALID_HANDLE && s_api->sched_add_timer)
         s_timer = s_api->sched_add_timer(GEO_TIMER_PERIOD_MS, geo_timer_cb, 0);
-    geo_ctrl_unlock();
 
     geo_publish_link_snap();
     geo_sync_hud_vis();
@@ -808,14 +745,12 @@ static int geotag_on_register(const S5PluginCtx *ctx) {
                 : 0;
 
     (void)S5_API_REG_TR(s_api, k_geo_tr);
-    s_ctrl_lock         = 0u;
     s_boot_ready        = 0u;
     s_deinited          = 0u;
     s_enable            = 0;
     s_clk_en            = 1;
     s_lp_ble            = 1;
     s_hud_en            = 1;
-    s_ep_reg_mask       = 0u;
     s_ep_active         = 0u;
     s_last_notified_fix = 0u;
     s_hud_rendered_col  = 0u;

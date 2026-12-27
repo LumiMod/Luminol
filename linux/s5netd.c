@@ -3397,7 +3397,6 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     hdr->ap_state = 0u; hdr->ap_err = 0;
     wifi_sta_publish_shm(hdr);
     bt_close_dev(shm, 0);
-    c3sh_kill_and_reset(0, 0, 0);
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         s_conns[i].phys_done_cnt        = 0u;
         s_conns[i].phys_q_valid         = 0u;

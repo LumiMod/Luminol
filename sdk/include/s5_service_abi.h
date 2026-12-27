@@ -262,10 +262,10 @@ typedef struct {
     int      (*adv_raw)(uint8_t connectable, uint16_t interval_ms,
                         const uint8_t *adv_data, uint8_t adv_len,
                         const uint8_t *scan_rsp, uint8_t scan_rsp_len);
-    /* v2 extensions: peripheral lease arbitration */
-    int      (*lease_acquire)(uint8_t mode, const char *tag);
+    /* v2 extensions: exclusive peripheral lease arbitration */
+    int      (*lease_acquire)(const char *tag);
     int      (*lease_release)(void);
-    int      (*lease_get_owner)(uint8_t *out_mode, char *out_tag, uint32_t tag_cap);
+    int      (*lease_get_owner)(uint8_t *out_active, char *out_tag, uint32_t tag_cap);
 } S5BtSvc;
 
 /* Core-internal Service Registry API */

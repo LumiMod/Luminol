@@ -256,7 +256,6 @@ static const S5BleBusSvc g_svc_blebus = {
     .send          = s5_ble_bus_send,
     .get_link_info = s5_ble_bus_get_link_info,
     .set_low_power = s5_ble_bus_set_low_power,
-    .get_caps      = s5_ble_bus_get_caps,
 };
 
 static void core_register_services(void) {

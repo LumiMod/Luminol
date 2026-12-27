@@ -80,10 +80,10 @@ typedef struct {
     uint8_t       last_linux_ready;
     uint8_t       fast_shutdown;
     uint8_t       bt_refcnt;
-    uint8_t       bt_lease_mode;
+    uint8_t       bt_owner_refs[S5_PLUGIN_MAX_COUNT + 2u];
+    uint8_t       bt_lease_active;
     int8_t        bt_lease_owner;
     char          bt_lease_tag[S5_BT_LEASE_TAG_MAX];
-    uint8_t       bt_owner_refs[S5_PLUGIN_MAX_COUNT + 2u];
     uint8_t       no_daemon;
     uint8_t       cpu3_launched;
     uint8_t       cpu3_seen_running;
@@ -116,7 +116,6 @@ typedef struct {
 #define S5_NET_ENABLE_RETRY_TICKS 100u /* ~1.0s between cold-boot ICC_ENABLE retries */
 #define S5_NET_ENABLE_RETRY_MAX     2u /* initial + 2 retries = 3 slots << 8-slot global icc_localbuf */
 #define S5_BT_OWNER_NONE          (-2)
-#define S5_BT_OWNER_SLOTS         (S5_PLUGIN_MAX_COUNT + 2u)
 
 static S5NetCoreState s_net;
 
@@ -137,20 +136,26 @@ static int32_t bt_resolve_caller_owner(uintptr_t ret_pc) {
 }
 
 static uint32_t bt_owner_idx(int32_t owner) {
-    if (owner < 0) return 0u; /* Core (-1) */
-    uint32_t idx = (uint32_t)owner + 1u;
-    return (idx < S5_BT_OWNER_SLOTS) ? idx : 0u;
+    if (owner == -1) return 0u;
+    if (owner >= 0 && (uint32_t)owner < S5_PLUGIN_MAX_COUNT) return (uint32_t)owner + 1u;
+    return (uint32_t)S5_PLUGIN_MAX_COUNT + 1u;
+}
+
+static void bt_reset_owner_refs(void) {
+    s_net.bt_refcnt = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)(S5_PLUGIN_MAX_COUNT + 2u); ++i)
+        s_net.bt_owner_refs[i] = 0u;
 }
 
 static void bt_reset_lease_and_refs(void) {
-    s_net.bt_lease_mode  = S5_BT_LEASE_NONE;
-    s_net.bt_lease_owner = S5_BT_OWNER_NONE;
+    bt_reset_owner_refs();
+    s_net.bt_lease_active = 0u;
+    s_net.bt_lease_owner  = S5_BT_OWNER_NONE;
     for (uint32_t i = 0u; i < S5_BT_LEASE_TAG_MAX; ++i) s_net.bt_lease_tag[i] = '\0';
-    for (uint32_t i = 0u; i < S5_BT_OWNER_SLOTS; ++i) s_net.bt_owner_refs[i] = 0u;
 }
 
 static int bt_lease_allows_owner_locked(int32_t owner) {
-    if (s_net.bt_lease_mode == S5_BT_LEASE_NONE) return 1;
+    if (!s_net.bt_lease_active) return 1;
     return ((int32_t)s_net.bt_lease_owner == owner) ? 1 : 0;
 }
 
@@ -669,8 +674,7 @@ static int net_set_enabled_locked(int enable) {
         s_net.c3_exec_cb  = 0;
         s_net.c3_exec_ctx = 0;
         s5_mutex_unlock(&s_net.tx_lock);
-        s_net.bt_refcnt         = 0u;
-        bt_reset_lease_and_refs();
+        bt_reset_owner_refs();
         s_net.cpu3_launched     = 0u;
         s_net.cpu3_seen_running = 0u;
         s_net.pure_shm_compat   = (uint8_t)pure_shm_compat;
@@ -1942,12 +1946,12 @@ static void bt_dispatch_event(uint32_t ev_type, const void *data, uint32_t len) 
 
 int s5_bt_set_enabled(int enable, uint32_t flags) {
     int32_t owner = bt_resolve_caller_owner((uintptr_t)__builtin_return_address(0));
-    uint32_t oidx = bt_owner_idx(owner);
     s5_mutex_lock(&s_net.ctrl_lock);
     if (!s_net.enabled) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_DISABLED;
     }
+    uint32_t oidx = bt_owner_idx(owner);
     if (enable) {
         if (!bt_lease_allows_owner_locked(owner)) {
             s5_mutex_unlock(&s_net.ctrl_lock);
@@ -1962,9 +1966,9 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
         if (s_net.bt_refcnt > 0u) {
             if ((flags & S5_BT_FLAG_FORCE_WMT) != 0u && !s_net.mt6630_hw_on)
                 net_mt6630_hw_power_on();
-            if (s_net.bt_refcnt < 255u) {
+            if (s_net.bt_refcnt < 255u && s_net.bt_owner_refs[oidx] < 255u) {
                 s_net.bt_refcnt++;
-                if (s_net.bt_owner_refs[oidx] < 255u) s_net.bt_owner_refs[oidx]++;
+                s_net.bt_owner_refs[oidx]++;
             }
             s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
@@ -1977,25 +1981,24 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
         req.reserved = 0u;
         int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
         if (rc == S5_NET_OK) {
-            s_net.bt_refcnt = 1u;
+            s_net.bt_refcnt           = 1u;
             s_net.bt_owner_refs[oidx] = 1u;
-            s_net.bt_status.enabled = 1u;
+            s_net.bt_status.enabled   = 1u;
         }
         s5_mutex_unlock(&s_net.ctrl_lock);
         return rc;
     } else {
-        if (s_net.bt_owner_refs[oidx] == 0u) {
+        if (!bt_lease_allows_owner_locked(owner)) {
             s5_mutex_unlock(&s_net.ctrl_lock);
-            return (s_net.bt_refcnt == 0u) ? S5_NET_OK : S5_NET_ERR_BUSY;
+            return S5_NET_ERR_BUSY;
         }
-        if (s_net.bt_refcnt == 0u) {
-            s_net.bt_owner_refs[oidx] = 0u;
+        if (s_net.bt_owner_refs[oidx] == 0u || s_net.bt_refcnt == 0u) {
             s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
         if (s_net.bt_refcnt > 1u) {
-            s_net.bt_refcnt--;
             s_net.bt_owner_refs[oidx]--;
+            s_net.bt_refcnt--;
             s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
@@ -2005,8 +2008,8 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
         req.reserved = 0u;
         int rc = net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
         if (rc == S5_NET_OK) {
-            s_net.bt_refcnt             = 0u;
             s_net.bt_owner_refs[oidx]   = 0u;
+            s_net.bt_refcnt             = 0u;
             s_net.bt_status.enabled     = 0u;
             s_net.bt_status.ready       = 0u;
             s_net.bt_status.scanning    = 0u;
@@ -2017,26 +2020,24 @@ int s5_bt_set_enabled(int enable, uint32_t flags) {
     }
 }
 
-int s5_bt_lease_acquire(uint8_t mode, const char *tag) {
-    if (mode != S5_BT_LEASE_SHARED && mode != S5_BT_LEASE_EXCLUSIVE)
-        return S5_NET_ERR_INVAL;
+int s5_bt_lease_acquire(const char *tag) {
     int32_t owner = bt_resolve_caller_owner((uintptr_t)__builtin_return_address(0));
+    uint32_t oidx = bt_owner_idx(owner);
     s5_mutex_lock(&s_net.ctrl_lock);
-    if (s_net.bt_lease_mode != S5_BT_LEASE_NONE) {
-        if (s_net.bt_lease_mode == mode && (int32_t)s_net.bt_lease_owner == owner) {
+    if (s_net.bt_lease_active) {
+        if ((int32_t)s_net.bt_lease_owner == owner) {
             s5_mutex_unlock(&s_net.ctrl_lock);
             return S5_NET_OK;
         }
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_BUSY;
     }
-    /* Never steal BT from an active legacy non-lease owner */
-    if (s_net.bt_refcnt > s_net.bt_owner_refs[bt_owner_idx(owner)]) {
+    if (s_net.bt_refcnt > s_net.bt_owner_refs[oidx]) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_BUSY;
     }
-    s_net.bt_lease_mode  = mode;
-    s_net.bt_lease_owner = (int8_t)owner;
+    s_net.bt_lease_active = 1u;
+    s_net.bt_lease_owner  = (int8_t)owner;
     uint32_t i = 0u;
     if (tag) {
         while (tag[i] && i + 1u < S5_BT_LEASE_TAG_MAX) {
@@ -2052,7 +2053,7 @@ int s5_bt_lease_acquire(uint8_t mode, const char *tag) {
 int s5_bt_lease_release(void) {
     int32_t owner = bt_resolve_caller_owner((uintptr_t)__builtin_return_address(0));
     s5_mutex_lock(&s_net.ctrl_lock);
-    if (s_net.bt_lease_mode == S5_BT_LEASE_NONE) {
+    if (!s_net.bt_lease_active) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_OK;
     }
@@ -2060,20 +2061,20 @@ int s5_bt_lease_release(void) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_BUSY;
     }
-    s_net.bt_lease_mode  = S5_BT_LEASE_NONE;
-    s_net.bt_lease_owner = S5_BT_OWNER_NONE;
+    s_net.bt_lease_active = 0u;
+    s_net.bt_lease_owner  = S5_BT_OWNER_NONE;
     s_net.bt_lease_tag[0] = '\0';
     s5_mutex_unlock(&s_net.ctrl_lock);
     return S5_NET_OK;
 }
 
-int s5_bt_lease_get_owner(uint8_t *out_mode, char *out_tag, uint32_t tag_cap) {
+int s5_bt_lease_get_owner(uint8_t *out_active, char *out_tag, uint32_t tag_cap) {
     s5_mutex_lock(&s_net.ctrl_lock);
-    uint8_t mode = s_net.bt_lease_mode;
-    if (out_mode) *out_mode = mode;
+    uint8_t active = s_net.bt_lease_active;
+    if (out_active) *out_active = active;
     if (out_tag && tag_cap > 0u) {
         uint32_t i = 0u;
-        if (mode != S5_BT_LEASE_NONE) {
+        if (active) {
             while (s_net.bt_lease_tag[i] && i + 1u < tag_cap && i + 1u < S5_BT_LEASE_TAG_MAX) {
                 out_tag[i] = s_net.bt_lease_tag[i];
                 i++;
@@ -2135,9 +2136,7 @@ void s5_net_release_owner(int32_t owner_slot) {
              net_cb_owned_by((const void *)s_net.bt_listeners[i].on_event, owner_slot)))
             has_any = 1;
     }
-    if (!has_any &&
-        ((s_net.bt_lease_mode != S5_BT_LEASE_NONE && (int32_t)s_net.bt_lease_owner == owner_slot) ||
-         s_net.bt_owner_refs[bt_owner_idx(owner_slot)] > 0u))
+    if (!has_any && s_net.bt_lease_active && (int32_t)s_net.bt_lease_owner == owner_slot)
         has_any = 1;
     if (!has_any && net_cb_owned_by((const void *)s_net.c3_exec_cb, owner_slot))
         has_any = 1;
@@ -2289,27 +2288,22 @@ void s5_net_release_owner(int32_t owner_slot) {
     if (held_poll_busy)
         __sync_lock_release(&s_net.poll_busy);
 
-    /* Clean up any leaked BT peripheral lease & BT power refcount owned by owner_slot.
+    /* Clean up any leaked BT refcount / exclusive lease owned by owner_slot.
      * Runs strictly AFTER releasing poll_busy to preserve ctrl_lock -> poll_busy hierarchy. */
     {
         uint32_t oidx = bt_owner_idx(owner_slot);
         s5_mutex_lock(&s_net.ctrl_lock);
-        if (s_net.bt_lease_mode != S5_BT_LEASE_NONE && (int32_t)s_net.bt_lease_owner == owner_slot) {
-            if (s_net.enabled) {
-                S5BtAdvRawCfg acfg;
-                uint8_t *ap = (uint8_t *)&acfg;
-                for (uint32_t i = 0u; i < sizeof(acfg); ++i) ap[i] = 0u;
-                (void)net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &acfg, (uint16_t)sizeof(acfg));
-            }
-            s_net.bt_lease_mode   = S5_BT_LEASE_NONE;
-            s_net.bt_lease_owner  = S5_BT_OWNER_NONE;
-            s_net.bt_lease_tag[0] = '\0';
+        uint8_t is_lease_owner = (s_net.bt_lease_active && (int32_t)s_net.bt_lease_owner == owner_slot) ? 1u : 0u;
+        uint8_t owned_refs = s_net.bt_owner_refs[oidx];
+        if (is_lease_owner && s_net.enabled) {
+            S5BtAdvRawCfg acfg;
+            uint8_t *ap = (uint8_t *)&acfg;
+            for (uint32_t i = 0u; i < sizeof(acfg); ++i) ap[i] = 0u;
+            (void)net_tx_push(S5_NET_MSG_BT_ADV_RAW, 0, &acfg, (uint16_t)sizeof(acfg));
         }
-        uint8_t leaked = s_net.bt_owner_refs[oidx];
-        if (leaked > 0u) {
+        if (owned_refs > 0u) {
             s_net.bt_owner_refs[oidx] = 0u;
-            if (leaked >= s_net.bt_refcnt) {
-                s_net.bt_refcnt = 0u;
+            if (owned_refs >= s_net.bt_refcnt) {
                 if (s_net.enabled) {
                     S5BtCtrlReq req;
                     req.enable   = 0u;
@@ -2317,13 +2311,19 @@ void s5_net_release_owner(int32_t owner_slot) {
                     req.reserved = 0u;
                     (void)net_tx_push(S5_NET_MSG_BT_CTRL, 0, &req, (uint16_t)sizeof(req));
                 }
+                s_net.bt_refcnt             = 0u;
                 s_net.bt_status.enabled     = 0u;
                 s_net.bt_status.ready       = 0u;
                 s_net.bt_status.scanning    = 0u;
                 s_net.bt_status.advertising = 0u;
             } else {
-                s_net.bt_refcnt = (uint8_t)(s_net.bt_refcnt - leaked);
+                s_net.bt_refcnt = (uint8_t)(s_net.bt_refcnt - owned_refs);
             }
+        }
+        if (is_lease_owner) {
+            s_net.bt_lease_active = 0u;
+            s_net.bt_lease_owner  = S5_BT_OWNER_NONE;
+            s_net.bt_lease_tag[0] = '\0';
         }
         s5_mutex_unlock(&s_net.ctrl_lock);
     }
