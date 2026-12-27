@@ -854,15 +854,17 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
             uint8_t want_ch = (band == 2u) ? 6u : 36u;
             int net_up = (s_api && s_api->net_is_enabled && s_api->net_is_enabled()) ? 1 : 0;
 
-            /* Snapshot pre-command channel & link state so 5G <-> 2.4G switches wait for CPU3 hostapd restart */
-            uint8_t prev_ap_ch = 0u;
-            int     was_wifi_up = 0;
+            /* Snapshot pre-command channel & link state so STA->AP or 5G<->2.4G switches wait for CPU3 */
+            uint8_t prev_ap_ch   = 0u;
+            int     was_wifi_up  = 0;
+            int     was_ap_iface = 0;
             if (net_up) {
                 S5NetStatus pns;
                 memset(&pns, 0, sizeof(pns));
                 if (s_api->net_get_status && s_api->net_get_status(&pns) == 0 &&
                     pns.wifi_up && pns.ipv4_be != 0u) {
-                    was_wifi_up = 1;
+                    was_wifi_up  = 1;
+                    was_ap_iface = geo_is_ap_iface(&pns);
                 }
                 if (gal && gal->get_wifi_info) {
                     S5GaliosWifiInfo pgi;
@@ -873,6 +875,7 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
                     prev_ap_ch = s_wifi_fb_ch;
                 }
             }
+            int need_settle = (was_wifi_up && (!was_ap_iface || (prev_ap_ch != 0u && prev_ap_ch != want_ch))) ? 1 : 0;
 
             if (!net_up) {
                 s_wifi_starting = 0u;
@@ -889,58 +892,46 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
                     s_wifi_starting     = 1u;
                     s_wifi_want_ch      = want_ch;
                     s_wifi_start_ms     = now_ms;
-                    s_wifi_min_ready_ms = (was_wifi_up && prev_ap_ch != 0u && prev_ap_ch != want_ch)
-                                        ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
+                    s_wifi_min_ready_ms = need_settle ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
                 } else {
                     s_wifi_starting = 0u;
                     s_wifi_want_ch  = 0u;
                     s_wifi_err_code = (rc == S5_NET_ERR_BUSY) ? GEO_WIFI_ERR_BUSY : GEO_WIFI_ERR_FAILED;
                 }
             } else if (s_api->net_wifi_ctrl) {
-                S5NetStatus ns0;
-                memset(&ns0, 0, sizeof(ns0));
-                int ext_sta = (!s_wifi_fb_ap_owned && s_api->net_get_status &&
-                               s_api->net_get_status(&ns0) == 0 &&
-                               ns0.wifi_up && ns0.ipv4_be != 0u && !geo_is_ap_iface(&ns0)) ? 1 : 0;
-                if (ext_sta) {
+                int rc = S5_NET_OK;
+                if (!s_wifi_fb_ap_owned || s_wifi_fb_ch != want_ch) {
+                    geo_wifi_ensure_fb_creds();
+                    S5NetWifiCtrlReq req;
+                    memset(&req, 0, sizeof(req));
+                    req.mode    = S5_NET_WIFI_MODE_AP;
+                    req.channel = want_ch;
+                    req.flags   = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
+                    req.ipv4_be = 0u;
+                    for (uint32_t i = 0u; s_wifi_fb_ssid[i] && i < 31u; ++i) req.ssid[i] = s_wifi_fb_ssid[i];
+                    for (uint32_t i = 0u; s_wifi_fb_psk[i]  && i < 63u; ++i) req.psk[i]  = s_wifi_fb_psk[i];
+                    rc = s_api->net_wifi_ctrl(&req);
+                    if (rc == S5_NET_OK) {
+                        s_wifi_fb_ap_owned = 1u;
+                        s_wifi_fb_ch       = want_ch;
+                        s_wifi_fb_perf     = want_hs;
+                    }
+                } else if (want_hs != s_wifi_fb_perf) {
+                    S5NetWifiCtrlReq preq;
+                    memset(&preq, 0, sizeof(preq));
+                    preq.mode  = S5_NET_WIFI_MODE_PERF;
+                    preq.flags = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
+                    if (s_api->net_wifi_ctrl(&preq) == S5_NET_OK) s_wifi_fb_perf = want_hs;
+                }
+                if (rc == S5_NET_OK) {
+                    s_wifi_starting     = 1u;
+                    s_wifi_want_ch      = want_ch;
+                    s_wifi_start_ms     = now_ms;
+                    s_wifi_min_ready_ms = need_settle ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
+                } else {
                     s_wifi_starting = 0u;
                     s_wifi_want_ch  = 0u;
-                } else {
-                    int rc = S5_NET_OK;
-                    if (!s_wifi_fb_ap_owned || s_wifi_fb_ch != want_ch) {
-                        geo_wifi_ensure_fb_creds();
-                        S5NetWifiCtrlReq req;
-                        memset(&req, 0, sizeof(req));
-                        req.mode    = S5_NET_WIFI_MODE_AP;
-                        req.channel = want_ch;
-                        req.flags   = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
-                        req.ipv4_be = 0u;
-                        for (uint32_t i = 0u; s_wifi_fb_ssid[i] && i < 31u; ++i) req.ssid[i] = s_wifi_fb_ssid[i];
-                        for (uint32_t i = 0u; s_wifi_fb_psk[i]  && i < 63u; ++i) req.psk[i]  = s_wifi_fb_psk[i];
-                        rc = s_api->net_wifi_ctrl(&req);
-                        if (rc == S5_NET_OK) {
-                            s_wifi_fb_ap_owned = 1u;
-                            s_wifi_fb_ch       = want_ch;
-                            s_wifi_fb_perf     = want_hs;
-                        }
-                    } else if (want_hs != s_wifi_fb_perf) {
-                        S5NetWifiCtrlReq preq;
-                        memset(&preq, 0, sizeof(preq));
-                        preq.mode  = S5_NET_WIFI_MODE_PERF;
-                        preq.flags = want_hs ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
-                        if (s_api->net_wifi_ctrl(&preq) == S5_NET_OK) s_wifi_fb_perf = want_hs;
-                    }
-                    if (rc == S5_NET_OK) {
-                        s_wifi_starting     = 1u;
-                        s_wifi_want_ch      = want_ch;
-                        s_wifi_start_ms     = now_ms;
-                        s_wifi_min_ready_ms = (was_wifi_up && prev_ap_ch != 0u && prev_ap_ch != want_ch)
-                                            ? (now_ms + GEO_WIFI_SWITCH_SETTLE_MS) : now_ms;
-                    } else {
-                        s_wifi_starting = 0u;
-                        s_wifi_want_ch  = 0u;
-                        s_wifi_err_code = (rc == S5_NET_ERR_BUSY) ? GEO_WIFI_ERR_BUSY : GEO_WIFI_ERR_FAILED;
-                    }
+                    s_wifi_err_code = (rc == S5_NET_ERR_BUSY) ? GEO_WIFI_ERR_BUSY : GEO_WIFI_ERR_FAILED;
                 }
             } else {
                 s_wifi_starting = 0u;
@@ -993,10 +984,8 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
             uint8_t ap_active = has_gi ? ((gi.flags & S5_GAL_WIFI_F_AP_ACTIVE) ? 1u : 0u)
                                        : s_wifi_fb_ap_owned;
             uint8_t cur_ch    = has_gi ? gi.channel : s_wifi_fb_ch;
-            /* Ready if external STA is up OR our AP is active on the requested channel */
-            if (!ap_active && !geo_is_ap_iface(&ns)) {
-                ready = 1;
-            } else if (ap_active && (s_wifi_want_ch == 0u || cur_ch == s_wifi_want_ch)) {
+            /* Ready once ap0 itself is up on the requested channel (never stale wlan0!) */
+            if (ap_active && geo_is_ap_iface(&ns) && (s_wifi_want_ch == 0u || cur_ch == s_wifi_want_ch)) {
                 ready = 1;
             }
         }
