@@ -526,7 +526,8 @@ static void probe_wifi_status(volatile uint8_t *shm, int force_push) {
         (void)sys_close(s);
     }
 
-    int changed = (hdr->wifi_up != (uint32_t)found_up) || (hdr->ipv4_be != found_ip);
+    int changed = (hdr->wifi_up != (uint32_t)found_up) || (hdr->ipv4_be != found_ip) ||
+                  !k_streq(hdr->if_name, found_if);
     hdr->wifi_up = found_up;
     hdr->ipv4_be = found_ip;
     k_strncpy(hdr->if_name, found_if, sizeof(hdr->if_name));
@@ -3383,13 +3384,19 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     s_teardown_hdr = hdr;
     s5netd_bump_teardown_ticks();
     c3sh_kill_and_reset(0, 0, 0);
+    int had_active_conn = 0;
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        if (s_conns[i].active) { had_active_conn = 1; break; }
+    }
+    close_all_sockets();
+    if (had_active_conn)
+        sys_sleep_ms(15u);
     wifi_ctrl_teardown();
     hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
     hdr->ap_band = 0u; hdr->ap_channel = 0u; hdr->ap_bw_mhz = 0u; hdr->ap_sec = 0u;
     hdr->ap_state = 0u; hdr->ap_err = 0;
     wifi_sta_publish_shm(hdr);
     bt_close_dev(shm, 0);
-    close_all_sockets();
     c3sh_kill_and_reset(0, 0, 0);
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         s_conns[i].phys_done_cnt        = 0u;

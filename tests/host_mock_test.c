@@ -6494,6 +6494,31 @@ static void bb_inject_att_write(uint16_t handle, uint16_t attr_hnd, const uint8_
     s5_ble_bus_test_inject_hci(pkt, 12u + (uint32_t)plen);
 }
 
+static void bb_inject_bt_status(S5NetShmHdr *hdr, const S5BtStatus *st) {
+    uint8_t *rx = s_mock_net_shm + S5_NET_RX_RING_OFF;
+    uint32_t cap = hdr->rx_cap;
+    S5NetFrameHdr fh;
+    fh.type   = S5_NET_MSG_BT_STATUS;
+    fh.len    = (uint16_t)sizeof(*st);
+    fh.handle = 0;
+    uint32_t pos = hdr->rx_head;
+    for (uint32_t i = 0u; i < sizeof(fh); ++i) {
+        rx[pos] = ((const uint8_t *)&fh)[i];
+        pos = (pos + 1u) % cap;
+    }
+    for (uint32_t i = 0u; i < sizeof(*st); ++i) {
+        rx[pos] = ((const uint8_t *)st)[i];
+        pos = (pos + 1u) % cap;
+    }
+    uint32_t pad = ((uint32_t)sizeof(*st) + 3u) & ~3u;
+    for (uint32_t i = (uint32_t)sizeof(*st); i < pad; ++i) {
+        rx[pos] = 0u;
+        pos = (pos + 1u) % cap;
+    }
+    hdr->rx_head = pos;
+    (void)s5_net_poll();
+}
+
 static void test_bt_lease_and_ble_bus(void) {
     s5_cpu3_host_reset();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -6628,6 +6653,92 @@ static void test_bt_lease_and_ble_bus(void) {
     s5_ble_bus_test_tick(5500u);
     bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
     assert(wifi_cnt >= 1u);
+    /* Complete fallback 2.4G AP startup after 3.5s settle before testing external wlan0 switch */
+    s5_ble_bus_test_tick(9500u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 1u && att[4] == 2u /* AP_READY */ && att[6] == 2u /* 2.4G */);
+
+    /* 3B. Unsolicited WIFI_CTRL change notify (STA_READY -> OFF) and silent when unchanged */
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x2D01A8C0u;
+    memcpy(hdr->if_name, "wlan0", 6u);
+    att_len = 0u;
+    s5_ble_bus_test_tick(10000u);
+    s5_ble_bus_test_tick(10500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 19u && att[3] == 1u && att[4] == 3u /* STA_READY */);
+
+    att_len = 0u;
+    s5_ble_bus_test_tick(11000u);
+    s5_ble_bus_test_tick(11500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len == 0u);
+
+    hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
+    att_len = 0u;
+    s5_ble_bus_test_tick(12000u);
+    s5_ble_bus_test_tick(12500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 19u && att[3] == 1u && att[4] == 0u /* OFF */);
+
+    /* 3B-2. Fallback AP 5G -> 2.4G band switch survives transient wifi_up=0 during wifi_starting */
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    s5_ble_bus_test_tick(13000u);
+    const uint8_t nat_2g[4] = { 1u, 0x02u, 0x00u, 5u }; /* START_AP_2G */
+    bb_inject_att_write(0x0040u, 0x0019u, nat_2g, 4u);
+    wifi_cnt = 0u;
+    s5_ble_bus_test_tick(13500u); /* sends MODE_AP(ch=6), old ap0 still up */
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(wifi_cnt >= 1u);
+    hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
+    s5_ble_bus_test_tick(14000u);
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    att_len = 0u;
+    s5_ble_bus_test_tick(17500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 1u && att[4] == 2u /* AP_READY */ && att[6] == 2u /* 2.4G */);
+
+    /* 3B-3. Reconnect with prior odd wifi_poll_div must NOT emit unsolicited notify on first refresh tick */
+    const uint8_t hci_disc_1[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
+    s5_ble_bus_test_inject_hci(hci_disc_1, 7u);
+    const uint8_t hci_conn_2[22] = {
+        0x04u, 0x3Eu, 0x13u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x01u,
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x18u, 0x00u, 0x00u, 0x00u, 0x90u, 0x01u, 0x00u
+    };
+    s5_ble_bus_test_inject_hci(hci_conn_2, 22u);
+    att_len = 0u;
+    s5_ble_bus_test_tick(18000u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len == 0u);
+
+    /* 3C. /dev/stpbt loss while connected resets GATT link & fires DISCONNECTED; repeated ready=0 echoes back off to 10s */
+    S5BtStatus st_drop;
+    memset(&st_drop, 0, sizeof(st_drop));
+    st_drop.ready    = 0u;
+    st_drop.last_err = S5_BT_ERR_OPEN_STPBT;
+    bb_inject_bt_status(hdr, &st_drop);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.connected == 0u && li.bus_active == 1u);
+    assert(s_bb_last_link_ev == S5_BLE_EV_DISCONNECTED);
+
+    st_drop.last_err = S5_BT_ERR_BUSY;
+    bb_inject_bt_status(hdr, &st_drop);
+    uint32_t rt = 18500u;
+    for (int i = 0; i < 6; ++i) {
+        rt += 3500u;
+        s5_ble_bus_test_tick(rt);
+        bb_inject_bt_status(hdr, &st_drop);
+    }
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    bt_cnt = 0u;
+    s5_ble_bus_test_tick(rt + 3500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(bt_cnt == 0u);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 1u);
+    s5_ble_bus_test_tick(rt + 10500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(bt_cnt >= 1u);
 
     s5_ble_bus_release_owner(1);
     assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 1u && li.active_ep_count == 1u);
