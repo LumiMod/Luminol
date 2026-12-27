@@ -105,6 +105,7 @@ void     s5_ble_bus_init(void);
 void     s5_ble_bus_shutdown(void);
 void     s5_ble_bus_shutdown_poweroff(void);
 void     s5_ble_bus_release_owner(int32_t owner_slot);
+int      s5_ble_bus_is_owner_busy(int32_t owner_slot);
 
 int      s5_ble_bus_register_ep(uint8_t ep_id, const S5BleEpOps *ops, void *ctx);
 int      s5_ble_bus_unregister_ep(uint8_t ep_id);

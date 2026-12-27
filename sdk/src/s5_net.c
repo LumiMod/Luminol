@@ -2030,6 +2030,11 @@ int s5_bt_lease_acquire(uint8_t mode, const char *tag) {
         s5_mutex_unlock(&s_net.ctrl_lock);
         return S5_NET_ERR_BUSY;
     }
+    /* Never steal BT from an active legacy non-lease owner */
+    if (s_net.bt_refcnt > s_net.bt_owner_refs[bt_owner_idx(owner)]) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_BUSY;
+    }
     s_net.bt_lease_mode  = mode;
     s_net.bt_lease_owner = (int8_t)owner;
     uint32_t i = 0u;

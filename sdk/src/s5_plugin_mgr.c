@@ -953,8 +953,9 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
             if (s5_service_try_release_owner((int32_t)slot) != S5_OK)
                 return S5_ERR_BUSY;
 
-            /* 1. Detach Sched/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
+            /* 1. Detach Sched/BLE-Bus/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
             (void)s5_sched_release_owner((int32_t)slot);
+            s5_ble_bus_release_owner((int32_t)slot);
             s5_net_release_owner((int32_t)slot);
             s5_key_release_owner((int32_t)slot);
             s5_photo_release_owner((int32_t)slot);
@@ -985,13 +986,15 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
                 s5_yield_ms(40u);
         }
 
-        /* 3A. Final quiescence barrier: never reclaim/zero/reuse code if a UI/translation or sched callback is still live! */
+        /* 3A. Final quiescence barrier: never reclaim/zero/reuse code if a UI/translation, sched, or BLE-Bus callback is still live! */
         for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) && wait_ms < 500u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
+              s5_sched_is_busy() || s5_ble_bus_is_owner_busy((int32_t)slot)) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
-        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) {
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
+            s5_sched_is_busy() || s5_ble_bus_is_owner_busy((int32_t)slot)) {
             /* Keep m->active=1 and arena intact (QUIESCING) so late callbacks NEVER execute
              * zeroed or overwritten memory. Caller receives S5_ERR_BUSY and may retry later. */
             rec->status = S5_PLG_QUIESCING;

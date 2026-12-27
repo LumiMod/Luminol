@@ -790,7 +790,15 @@ static void on_wifi_scan_res(void *ctx, const S5NetWifiScanResult *res) {
         w->scan_labels[i][0] = '\0';
     wifi_sync_scan_ui_items_ctx(w);
 
-    if (do_auto) {
+    if (res->status == 1u) {
+        /* CPU3 s5netd refused scan because a SoftAP (ap0) is currently active */
+        s5_mutex_lock(&s_wifi_lock);
+        if (!w->sta_want) w->wifi_en = 0u;
+        w->deferred_release = 1u;
+        s5_mutex_unlock(&s_wifi_lock);
+        if (!do_auto || s5_ui_is_open())
+            s5_ui_toast("CORE.net.busy", 1800u);
+    } else if (do_auto) {
         uint8_t best_band = 0u;
         int pidx = wifi_pick_best_saved_from_scan_ctx(w, &best_band);
         if (pidx >= 0) {

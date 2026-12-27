@@ -7,13 +7,13 @@
  * `/dev/stpbt`, advertising slots, or ATT handles.
  *
  * Concurrency & Lock Hierarchy (strictly acyclic):
- *   s_bus_ctrl_lock (outermost: start/stop/release_owner/shutdown)
- *     -> s_bus_lock (inner leaf: S5BleBusCtx fields, GATT server, queues)
+ *   s_bus_ctrl_lock (outermost: start/stop/retry/release_owner/shutdown)
+ *     -> s_bus_tx_lock (serializes outbox FIFO flush & ADV_RAW outside s_bus_lock)
+ *     -> s_bus_lock (inner: S5BleBusCtx fields, GATT server, queues; may call
+ *                    acyclic leaf helpers s5_service_query / s5_sched_post_deferred)
  *   - ZERO plugin callbacks invoked while holding s_bus_ctrl_lock or s_bus_lock.
- *   - ZERO s5_bt_* / s5_net_* / galios / KV calls invoked while holding s_bus_lock
- *     (all HCI TX & ADV requests are queued to a heap-resident outbox and flushed
- *     strictly outside s_bus_lock via bus_flush_outbox()).
- *   - Core .bss footprint <= 40 B (`S5BleBusCtx` allocated lazily on `s5_heap`).
+ *   - ZERO s5_bt_* / s5_net_* / galios / KV calls invoked while holding s_bus_lock.
+ *   - Core .bss footprint <= 48 B (`S5BleBusCtx` allocated lazily on `s5_heap`).
  *   - `s5_ble_bus_shutdown_poweroff()` is strictly pure-RAM (0 ms, 0 locks/IO).
  * ============================================================================ */
 
@@ -94,7 +94,7 @@
 
 #define BUS_RX_Q_CAP               8u
 #define BUS_LINK_Q_CAP             4u
-#define BUS_TX_Q_CAP               8u
+#define BUS_TX_Q_CAP               24u /* Covers 185B ATT PDU @ 27B LE ACL MTU + concurrent RSP/notify */
 
 /* Luminol Primary Service UUID: 7C4E0001-5A3B-4D9E-9F1A-6C8D2B4E0001 (LE wire order) */
 static const uint8_t k_bus_svc_le[16] = {
@@ -205,9 +205,10 @@ typedef struct {
     char          dev_name[20];
 } S5BleBusCtx;
 
-/* Minimal Core .bss (<= 40 B) */
+/* Minimal Core .bss (<= 48 B) */
 static S5BleBusCtx        *s_bus               = 0;
 static S5TaskMutex         s_bus_lock          = S5_TASK_MUTEX_INIT;
+static S5TaskMutex         s_bus_tx_lock       = S5_TASK_MUTEX_INIT;
 static S5TaskMutex         s_bus_ctrl_lock     = S5_TASK_MUTEX_INIT;
 static volatile uint32_t   s_bus_users         = 0u;
 static volatile uint32_t   s_bus_shutting_down = 0u;
@@ -307,8 +308,10 @@ static int bus_hci_tx_queued(void *io_ctx, const uint8_t *pkt, uint32_t len) {
     return 0;
 }
 
-/* Flush queued HCI TX packets & deferred ADV_RAW strictly OUTSIDE s_bus_lock. */
+/* Flush queued HCI TX packets & deferred ADV_RAW strictly OUTSIDE s_bus_lock.
+ * Serialized by s_bus_tx_lock so L2CAP ACL fragments and ADV updates stay strictly FIFO. */
 static __attribute__((noinline)) void bus_flush_outbox(S5BleBusCtx *b) {
+    s5_mutex_lock(&s_bus_tx_lock);
     BUS_CORE_BT_ENTER(sv);
     for (;;) {
         S5BleTxItem item;
@@ -360,6 +363,7 @@ static __attribute__((noinline)) void bus_flush_outbox(S5BleBusCtx *b) {
         }
     }
     BUS_CORE_BT_LEAVE(sv);
+    s5_mutex_unlock(&s_bus_tx_lock);
 }
 
 static void bus_request_adv_locked(S5BleBusCtx *b, int slow_mode) {
@@ -426,9 +430,9 @@ static void bus_calc_caps_locked(const S5BleBusCtx *b, uint32_t *out_reg, uint32
     if (out_cnt) *out_cnt = cnt;
 }
 
-static void bus_send_mux_locked(S5BleBusCtx *b, uint8_t ep_id, uint8_t seq, uint8_t flags,
-                                const uint8_t *data, uint16_t len) {
-    if (!b->gatt.connected) return;
+static int bus_send_mux_locked(S5BleBusCtx *b, uint8_t ep_id, uint8_t seq, uint8_t flags,
+                               const uint8_t *data, uint16_t len) {
+    if (!b->gatt.connected) return S5_NET_ERR_DISABLED;
     if (len > S5_BLE_BUS_MAX_PAYLOAD) len = S5_BLE_BUS_MAX_PAYLOAD;
     uint8_t pkt[6u + S5_BLE_BUS_MAX_PAYLOAD];
     pkt[0] = S5_BLE_MUX_M0;
@@ -438,7 +442,7 @@ static void bus_send_mux_locked(S5BleBusCtx *b, uint8_t ep_id, uint8_t seq, uint
     pkt[4] = seq;
     pkt[5] = flags;
     if (len > 0u && data) s5_gatt_memcpy(pkt + 6u, data, len);
-    (void)s5_gatt_notify(&b->gatt, BUS_CH_STATUS, pkt, 6u + (uint32_t)len);
+    return s5_gatt_notify(&b->gatt, BUS_CH_STATUS, pkt, 6u + (uint32_t)len);
 }
 
 static void bus_put_le32(uint8_t *dst, uint32_t v) {
@@ -897,6 +901,7 @@ static void bus_wifi_deferred_job(void *ctx) {
     bus_release_ctx();
 }
 
+
 static void bus_schedule_wifi_job_locked(S5BleBusCtx *b) {
     if (b->wifi_job_pend) return;
     b->wifi_job_pend = 1u;
@@ -961,10 +966,13 @@ static void bus_gatt_on_write(void *user_ctx, uint16_t char_id, const uint8_t *d
             uint32_t plen = len - 6u;
             if (ep == S5_BLE_EP_SYS) {
                 bus_handle_sys_frame_locked(b, seq, pay, plen);
-            } else if (bus_ep_find_locked(b, ep) >= 0) {
-                bus_queue_rx_locked(b, ep, seq, fl, pay, plen);
             } else {
-                bus_send_mux_locked(b, ep, seq, S5_BLE_F_ERR_NO_EP, 0, 0u);
+                int idx = bus_ep_find_locked(b, ep);
+                if (idx >= 0 && b->eps[idx].ops.on_rx) {
+                    bus_queue_rx_locked(b, ep, seq, fl, pay, plen);
+                } else {
+                    (void)bus_send_mux_locked(b, ep, seq, S5_BLE_F_ERR_NO_EP, 0, 0u);
+                }
             }
             return;
         }
@@ -1024,7 +1032,7 @@ static __attribute__((noinline)) void bus_refresh_status_cache(S5BleBusCtx *b) {
         uint8_t tmp[8];
         int n = rd_cb(rd_ctx, S5_BLE_EP_CAM_STATUS, tmp, 8u);
         s5_mutex_lock(&s_bus_lock);
-        if (n == 8) {
+        if (n == 8 && b->eps[slot].used) {
             s5_gatt_memcpy(b->cam_status_cache, tmp, 8u);
             b->cam_status_valid = 1u;
         }
@@ -1037,12 +1045,13 @@ static __attribute__((noinline)) void bus_refresh_status_cache(S5BleBusCtx *b) {
 static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b) {
     for (;;) {
         S5BleRxItem rx;
-        int slot = -1;
+        int has_rx = 0, slot = -1;
         void (*rx_cb)(void *, uint8_t, uint8_t, uint8_t, const uint8_t *, uint16_t) = 0;
         void *rx_ctx = 0;
 
         s5_mutex_lock(&s_bus_lock);
         if (b->rx_tail != b->rx_head) {
+            has_rx = 1;
             rx = b->rx_q[b->rx_tail];
             b->rx_tail = (uint8_t)((b->rx_tail + 1u) % BUS_RX_Q_CAP);
             int idx = bus_ep_find_locked(b, rx.ep_id);
@@ -1054,7 +1063,8 @@ static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b) {
             }
         }
         s5_mutex_unlock(&s_bus_lock);
-        if (slot < 0) break;
+        if (!has_rx) break;
+        if (slot < 0) continue;
         rx_cb(rx_ctx, rx.ep_id, rx.seq, rx.flags, rx.data, rx.len);
         s5_mutex_lock(&s_bus_lock);
         b->eps[slot].inflight--;
@@ -1121,6 +1131,7 @@ static void bus_bt_ev_cb(void *ctx, uint32_t ev_type, const void *data, uint32_t
     bus_drain_events(b);
     bus_release_ctx();
 }
+
 
 /* MUST be called while holding s_bus_ctrl_lock.
  * Does NOT call bus_drain_events() — caller drains strictly AFTER unlocking s_bus_ctrl_lock! */
@@ -1245,20 +1256,44 @@ static void bus_timer_step(S5BleBusCtx *b, uint32_t now_ms) {
         }
     }
     if (need_bt_retry) {
+        s5_mutex_lock(&s_bus_ctrl_lock);
         s5_mutex_lock(&s_bus_lock);
-        b->bt_retry_ms = now_ms;
-        b->bt_retries++;
-        s5_mutex_unlock(&s_bus_lock);
-
-        BUS_CORE_BT_ENTER(sv);
-        if (s5_bt_set_enabled(0, 0u) == S5_NET_OK) {
-            if (s5_bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT) != S5_NET_OK)
-                retry_failed = 1;
+        int still_ok = (b->bus_active && b->bt_held && !b->gatt.connected) ? 1 : 0;
+        if (still_ok) {
+            b->bt_retry_ms = now_ms;
+            b->bt_retries++;
         }
-        BUS_CORE_BT_LEAVE(sv);
+        s5_mutex_unlock(&s_bus_lock);
+        if (still_ok) {
+            BUS_CORE_BT_ENTER(sv);
+            if (s5_bt_set_enabled(0, 0u) == S5_NET_OK) {
+                s5_mutex_lock(&s_bus_lock);
+                b->bt_held = 0u;
+                s5_mutex_unlock(&s_bus_lock);
+                if (s5_bt_set_enabled(1, S5_BT_FLAG_FORCE_WMT) == S5_NET_OK) {
+                    s5_mutex_lock(&s_bus_lock);
+                    b->bt_held = 1u;
+                    s5_mutex_unlock(&s_bus_lock);
+                } else {
+                    retry_failed = 1;
+                }
+            }
+            BUS_CORE_BT_LEAVE(sv);
+        }
+        if (retry_failed) {
+            s5_mutex_lock(&s_bus_lock);
+            for (uint32_t i = 0u; i < S5_BLE_BUS_MAX_EPS; ++i) b->eps[i].active = 0u;
+            s5_mutex_unlock(&s_bus_lock);
+            bus_stop_hardware_ctrl_locked(b, 1);
+        }
+        s5_mutex_unlock(&s_bus_ctrl_lock);
+        if (retry_failed) {
+            bus_drain_events(b);
+            return;
+        }
     }
 
-    if (fused || retry_failed) {
+    if (fused) {
         s5_mutex_lock(&s_bus_ctrl_lock);
         s5_mutex_lock(&s_bus_lock);
         for (uint32_t i = 0u; i < S5_BLE_BUS_MAX_EPS; ++i) b->eps[i].active = 0u;
@@ -1281,6 +1316,7 @@ static void bus_timer_cb(void *ctx, uint32_t tick_ms) {
     bus_timer_step(b, tick_ms ? tick_ms : s5_sys_tick_ms());
     bus_release_ctx();
 }
+
 
 static int bus_start_hardware(S5BleBusCtx *b) {
     int acquired_lease = 0, acquired_net = 0, acquired_bt = 0;
@@ -1346,6 +1382,7 @@ fail:
 void s5_ble_bus_init(void) {
     s_bus = 0;
     s5_mutex_init(&s_bus_lock);
+    s5_mutex_init(&s_bus_tx_lock);
     s5_mutex_init(&s_bus_ctrl_lock);
     __atomic_store_n(&s_bus_users, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_bus_shutting_down, 0u, __ATOMIC_RELEASE);
@@ -1356,23 +1393,22 @@ void s5_ble_bus_shutdown(void) {
     s5_mutex_lock(&s_bus_ctrl_lock);
     s5_mutex_lock(&s_bus_lock);
     S5BleBusCtx *b = s_bus;
+    s_bus = 0; /* Detach immediately so no new caller can observe b */
     s5_mutex_unlock(&s_bus_lock);
-    if (b) {
+    if (b)
         bus_stop_hardware_ctrl_locked(b, 0);
+    s5_mutex_unlock(&s_bus_ctrl_lock); /* Unlock BEFORE waiting for s_bus_users to prevent deadlock! */
+
+    if (b) {
         uint32_t w = 0u;
         while (__atomic_load_n(&s_bus_users, __ATOMIC_ACQUIRE) > 0u && w < 500u) {
             s5_yield_ms(2u);
             w += 2u;
         }
         /* NEVER free b if an in-flight user is still referencing it! */
-        if (__atomic_load_n(&s_bus_users, __ATOMIC_ACQUIRE) == 0u) {
-            s5_mutex_lock(&s_bus_lock);
-            if (s_bus == b) s_bus = 0;
-            s5_mutex_unlock(&s_bus_lock);
+        if (__atomic_load_n(&s_bus_users, __ATOMIC_ACQUIRE) == 0u)
             s5_heap_free(b);
-        }
     }
-    s5_mutex_unlock(&s_bus_ctrl_lock);
     /* Keep s_bus_shutting_down = 1 until next s5_ble_bus_init() */
 }
 
@@ -1429,6 +1465,23 @@ void s5_ble_bus_release_owner(int32_t owner_slot) {
         s5_yield_ms(2u);
     }
     bus_release_ctx();
+}
+
+int s5_ble_bus_is_owner_busy(int32_t owner_slot) {
+    if (owner_slot < 0) return 0;
+    S5BleBusCtx *b = bus_acquire_ctx(0);
+    if (!b) return 0;
+    int busy = 0;
+    s5_mutex_lock(&s_bus_lock);
+    for (uint32_t i = 0u; i < S5_BLE_BUS_MAX_EPS; ++i) {
+        if ((int32_t)b->eps[i].owner_slot == owner_slot && b->eps[i].inflight > 0u) {
+            busy = 1;
+            break;
+        }
+    }
+    s5_mutex_unlock(&s_bus_lock);
+    bus_release_ctx();
+    return busy;
 }
 
 int s5_ble_bus_register_ep(uint8_t ep_id, const S5BleEpOps *ops, void *ctx) {
@@ -1570,8 +1623,7 @@ int s5_ble_bus_send(uint8_t ep_id, uint8_t seq, uint8_t flags,
             if ((flags & S5_BLE_SEND_RAW) != 0u && ep_id == S5_BLE_EP_CAM_STATUS) {
                 rc = s5_gatt_notify(&b->gatt, BUS_CH_STATUS, data, (uint32_t)len);
             } else {
-                bus_send_mux_locked(b, ep_id, seq, flags, data, len);
-                rc = S5_NET_OK;
+                rc = (bus_send_mux_locked(b, ep_id, seq, flags, data, len) == 0) ? S5_NET_OK : S5_NET_ERR_FULL;
             }
         }
     }
@@ -1621,9 +1673,14 @@ int s5_ble_bus_get_link_info(S5BleLinkInfo *out) {
     out->active_ep_count = bus_active_ep_count_locked(b);
     out->conn_count      = b->gatt.conn_count;
     s5_gatt_memcpy(out->dev_name, b->dev_name, (uint32_t)sizeof(out->dev_name) - 1u);
-    if (lmode != S5_BT_LEASE_NONE && !b->lease_held) {
-        out->lease_busy = 1u;
-        s5_gatt_memcpy(out->lease_tag, ltag, 15u);
+    if (lmode == S5_BT_LEASE_EXCLUSIVE || (lmode == S5_BT_LEASE_SHARED && !b->lease_held)) {
+        int is_self_blebus = (lmode == S5_BT_LEASE_SHARED &&
+                              ltag[0] == 'b' && ltag[1] == 'l' && ltag[2] == 'e' &&
+                              ltag[3] == 'b' && ltag[4] == 'u' && ltag[5] == 's' && ltag[6] == '\0');
+        if (!is_self_blebus) {
+            out->lease_busy = 1u;
+            s5_gatt_memcpy(out->lease_tag, ltag, 15u);
+        }
     }
     s5_mutex_unlock(&s_bus_lock);
     bus_release_ctx();
@@ -1665,6 +1722,7 @@ void s5_ble_bus_test_tick(uint32_t now_ms) {
     bus_timer_step(b, now_ms);
     bus_release_ctx();
 }
+
 
 void s5_ble_bus_test_inject_hci(const uint8_t *pkt, uint32_t len) {
     bus_bt_ev_cb(0, S5_BT_EV_HCI_RX, pkt, len);
