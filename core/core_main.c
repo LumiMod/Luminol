@@ -230,33 +230,49 @@ static const S5NetSvc g_svc_net = {
 };
 
 static const S5BtSvc g_svc_bt = {
-    .version       = 1u,
-    .struct_size   = (uint32_t)sizeof(S5BtSvc),
-    .set_enabled   = s5_bt_set_enabled,
-    .get_status    = s5_bt_get_status,
-    .register_cb   = s5_bt_register_cb,
-    .unregister_cb = s5_bt_unregister_cb,
-    .hci_send      = s5_bt_hci_send,
-    .scan_start    = s5_bt_scan_start,
-    .scan_stop     = s5_bt_scan_stop,
-    .adv_start     = s5_bt_adv_start,
-    .adv_stop      = s5_bt_adv_stop,
-    .adv_raw       = s5_bt_adv_raw,
+    .version         = 2u,
+    .struct_size     = (uint32_t)sizeof(S5BtSvc),
+    .set_enabled     = s5_bt_set_enabled,
+    .get_status      = s5_bt_get_status,
+    .register_cb     = s5_bt_register_cb,
+    .unregister_cb   = s5_bt_unregister_cb,
+    .hci_send        = s5_bt_hci_send,
+    .scan_start      = s5_bt_scan_start,
+    .scan_stop       = s5_bt_scan_stop,
+    .adv_start       = s5_bt_adv_start,
+    .adv_stop        = s5_bt_adv_stop,
+    .adv_raw         = s5_bt_adv_raw,
+    .lease_acquire   = s5_bt_lease_acquire,
+    .lease_release   = s5_bt_lease_release,
+    .lease_get_owner = s5_bt_lease_get_owner,
+};
+
+static const S5BleBusSvc g_svc_blebus = {
+    .version       = S5_BLE_BUS_SVC_VER,
+    .struct_size   = (uint32_t)sizeof(S5BleBusSvc),
+    .register_ep   = s5_ble_bus_register_ep,
+    .unregister_ep = s5_ble_bus_unregister_ep,
+    .set_active    = s5_ble_bus_set_active,
+    .send          = s5_ble_bus_send,
+    .get_link_info = s5_ble_bus_get_link_info,
+    .set_low_power = s5_ble_bus_set_low_power,
+    .get_caps      = s5_ble_bus_get_caps,
 };
 
 static void core_register_services(void) {
     s5_service_init();
-    (void)s5_service_register(S5_SVC_SYS,   g_svc_sys.version, &g_svc_sys);
-    (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
-    (void)s5_service_register(S5_SVC_HOOK,  g_svc_hook.version, &g_svc_hook);
-    (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
-    (void)s5_service_register(S5_SVC_FS,    g_svc_fs.version, &g_svc_fs);
-    (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);
-    (void)s5_service_register(S5_SVC_UI,    g_svc_ui.version, &g_svc_ui);
-    (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
-    (void)s5_service_register(S5_SVC_PHOTO, 1u, &g_svc_photo);
-    (void)s5_service_register(S5_SVC_NET,   g_svc_net.version, &g_svc_net);
-    (void)s5_service_register(S5_SVC_BT,    1u, &g_svc_bt);
+    (void)s5_service_register(S5_SVC_SYS,    g_svc_sys.version, &g_svc_sys);
+    (void)s5_service_register(S5_SVC_SCHED,  1u, &g_svc_sched);
+    (void)s5_service_register(S5_SVC_HOOK,   g_svc_hook.version, &g_svc_hook);
+    (void)s5_service_register(S5_SVC_HEAP,   1u, &g_svc_heap);
+    (void)s5_service_register(S5_SVC_FS,     g_svc_fs.version, &g_svc_fs);
+    (void)s5_service_register(S5_SVC_KV,     1u, &g_svc_kv);
+    (void)s5_service_register(S5_SVC_UI,     g_svc_ui.version, &g_svc_ui);
+    (void)s5_service_register(S5_SVC_KEY,    1u, &g_svc_key);
+    (void)s5_service_register(S5_SVC_PHOTO,  1u, &g_svc_photo);
+    (void)s5_service_register(S5_SVC_NET,    g_svc_net.version, &g_svc_net);
+    (void)s5_service_register(S5_SVC_BT,     g_svc_bt.version, &g_svc_bt);
+    (void)s5_service_register(S5_SVC_BLEBUS, g_svc_blebus.version, &g_svc_blebus);
 }
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -282,6 +298,7 @@ static void core_pre_power_off_flush(void) {
     if (g_kv_state.initialized && g_kv_state.dirty)
         (void)s5_kv_flush();
     s5_net_prepare_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
 }
 
@@ -311,6 +328,7 @@ static void core_hook_power_off(void) {
         s5_ui_shutdown_poweroff();
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
+        s5_ble_bus_shutdown_poweroff();
         s5_net_shutdown_poweroff();
         s5_cpu3_shutdown_poweroff();
         s5_key_shutdown();
@@ -362,6 +380,7 @@ int core_shutdown(void) {
     s5_ui_shutdown();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
     s5_cpu3_shutdown();
     s5_key_shutdown();
@@ -392,6 +411,7 @@ static void core_cold_reboot(void) {
     s5_ui_shutdown();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
     s5_cpu3_shutdown();
     s5_cpu3_clear_marker();
@@ -555,6 +575,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_key_init();
     s5_net_init();
     s5_sched_init();
+    s5_ble_bus_init();
     s5_cpu3_init(env);
     core_register_services();
     s5_plugin_mgr_init();

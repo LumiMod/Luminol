@@ -21,8 +21,12 @@
 
 #include <stdint.h>
 
+#ifndef S5_GATT_MAX_CHARS
 #define S5_GATT_MAX_CHARS          48u  /* LUMIX Lab: 44 characteristics */
+#endif
+#ifndef S5_GATT_MAX_ATTRS
 #define S5_GATT_MAX_ATTRS          160u /* 7 + 1 + 44 x (2..3) */
+#endif
 #define S5_GATT_MAX_PDU            200u
 #define S5_GATT_SERVER_MTU         185u
 #define S5_GATT_DEFAULT_ACL_MTU    27u

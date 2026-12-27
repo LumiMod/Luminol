@@ -268,6 +268,7 @@ static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
     (void)s5_service_release_owner(slot);
     s5_service_release_consumer(slot);
     (void)s5_sched_release_owner(slot);
+    s5_ble_bus_release_owner(slot);
     s5_net_release_owner(slot);
     s5_key_release_owner(slot);
     s5_photo_release_owner(slot);

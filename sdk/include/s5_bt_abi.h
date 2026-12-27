@@ -31,6 +31,12 @@
 #define S5_BT_FLAG_NONE           0x00u /* Open /dev/stpbt (+ modprobe mtk_stp_bt if needed) */
 #define S5_BT_FLAG_FORCE_WMT      0x01u /* Also run /etc/init.d/netdevstart if WMT not up */
 
+/* Peripheral advertising/HCI lease modes (S5_SVC_BT v2 arbitration) */
+#define S5_BT_LEASE_NONE          0u    /* No active lease */
+#define S5_BT_LEASE_SHARED        1u    /* Shared Luminol BLE Bus (multi-plugin router) */
+#define S5_BT_LEASE_EXCLUSIVE     2u    /* Exclusive non-Luminol peripheral (e.g. lumixlab) */
+#define S5_BT_LEASE_TAG_MAX       16u
+
 /* s5_bt_scan_start() mode */
 #define S5_BT_SCAN_MODE_BLE       0u    /* BLE passive/active LE advertising scan */
 #define S5_BT_SCAN_MODE_CLASSIC   1u    /* BR/EDR Classic Bluetooth Inquiry (EIR) */
@@ -129,5 +135,12 @@ int s5_bt_adv_raw(uint8_t connectable, uint16_t interval_ms,
                   const uint8_t *adv_data, uint8_t adv_len,
                   const uint8_t *scan_rsp, uint8_t scan_rsp_len);
 int s5_bt_adv_stop(void);
+/* S5_SVC_BT v2: Peripheral lease arbitration (PC-first caller ownership) */
+int s5_bt_lease_acquire(uint8_t mode, const char *tag);
+int s5_bt_lease_release(void);
+int s5_bt_lease_get_owner(uint8_t *out_mode, char *out_tag, uint32_t tag_cap);
+#ifdef S5_HOST_TEST
+void s5_bt_test_set_caller_owner(int32_t owner);
+#endif
 
 #endif /* S5_BT_ABI_H */

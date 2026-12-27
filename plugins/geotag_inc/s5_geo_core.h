@@ -158,7 +158,8 @@ typedef struct {
     /* Lock-protected snapshot of BLE link state for lock-free UI/HUD readers */
     uint8_t           link_connected;
     uint8_t           link_cp_state;
-    uint8_t           pad2;
+    uint8_t           link_lease_busy;
+    int8_t            link_bt_err;
     uint16_t          link_interval;
     uint16_t          link_latency;
 } GeoCoreState;

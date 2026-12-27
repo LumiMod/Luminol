@@ -14,6 +14,8 @@
 #include "s5_ssh_core.h"
 #include "s5_devlink.h"
 #include "s5_sched_abi.h"
+#include "s5_ble_bus_abi.h"
+#include "common/s5_galios_svc.h"
 #include "common/s5_ble_gatt.h"
 #include "../plugins/geotag_inc/s5_geo_core.h"
 #include "common/s5_photo_cdu.h"
@@ -6362,6 +6364,285 @@ static void test_budp_api_and_perf_mode(void) {
     s5_net_shutdown();
 }
 
+/* ============================================================================
+ * Test: S5_SVC_BT v2 Lease Arbitration & Core S5_SVC_BLEBUS Multi-Plugin Router
+ * ============================================================================ */
+
+static uint32_t s_bb_gps_cnt = 0u, s_bb_time_cnt = 0u, s_bb_custom_cnt = 0u, s_bb_link_cnt = 0u;
+static uint8_t  s_bb_custom_ep = 0u, s_bb_custom_seq = 0u, s_bb_custom_pay[16];
+static uint16_t s_bb_custom_len = 0u;
+static uint32_t s_bb_last_link_ev = 0u;
+
+static void bb_gps_rx(void *ctx, uint8_t ep, uint8_t seq, uint8_t fl, const uint8_t *d, uint16_t n) {
+    (void)ctx; (void)ep; (void)seq; (void)fl; (void)d;
+    if (n == 16u) s_bb_gps_cnt++;
+}
+static void bb_time_rx(void *ctx, uint8_t ep, uint8_t seq, uint8_t fl, const uint8_t *d, uint16_t n) {
+    (void)ctx; (void)ep; (void)seq; (void)fl; (void)d;
+    if (n == 10u) s_bb_time_cnt++;
+}
+static int bb_status_rd(void *ctx, uint8_t ep, uint8_t *out, uint32_t cap) {
+    (void)ctx; (void)ep;
+    if (cap < 8u) return 0;
+    memset(out, 0, 8u);
+    out[0] = 0x01u; out[1] = 0xA5u;
+    return 8;
+}
+static void bb_custom_rx(void *ctx, uint8_t ep, uint8_t seq, uint8_t fl, const uint8_t *d, uint16_t n) {
+    (void)ctx; (void)fl;
+    s_bb_custom_cnt++;
+    s_bb_custom_ep  = ep;
+    s_bb_custom_seq = seq;
+    s_bb_custom_len = (n > sizeof(s_bb_custom_pay)) ? (uint16_t)sizeof(s_bb_custom_pay) : n;
+    if (s_bb_custom_len > 0u) memcpy(s_bb_custom_pay, d, s_bb_custom_len);
+}
+static void bb_link_cb(void *ctx, uint32_t ev, uint32_t arg) {
+    (void)ctx; (void)arg;
+    s_bb_link_cnt++;
+    s_bb_last_link_ev = ev;
+}
+
+static uint8_t  s_bb_gal_started = 0u, s_bb_gal_ap_up = 0u, s_bb_gal_ch = 0u;
+static uint32_t s_bb_gal_ip = 0u;
+static int bb_mock_gal_start(uint8_t band, uint8_t hs) {
+    (void)hs;
+    s_bb_gal_started = 1u;
+    s_bb_gal_ch = (band == 2u) ? 6u : 36u;
+    return 0;
+}
+static int bb_mock_gal_stop(uint8_t stop_svc) {
+    if (stop_svc) s_bb_gal_started = 0u;
+    s_bb_gal_ap_up = 0u; s_bb_gal_ch = 0u;
+    return 0;
+}
+static int bb_mock_gal_info(S5GaliosWifiInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->struct_size = (uint32_t)sizeof(*out);
+    if (s_bb_gal_started) { out->flags |= S5_GAL_WIFI_F_RUNNING; out->tcp_port = 5588u; }
+    if (s_bb_gal_ch != 0u) {
+        out->flags |= S5_GAL_WIFI_F_AP_ACTIVE;
+        out->channel = s_bb_gal_ch;
+        out->band = (s_bb_gal_ch == 6u) ? 2u : 5u;
+        strcpy(out->ssid, "Luminol-S5-TEST");
+        strcpy(out->psk,  "ABCDEFGH23");
+    }
+    if (s_bb_gal_ap_up && s_bb_gal_ip != 0u) {
+        out->flags |= S5_GAL_WIFI_F_WIFI_UP;
+        out->ipv4_be = s_bb_gal_ip;
+    }
+    return 0;
+}
+
+static void bb_drain_tx_ring(S5NetShmHdr *hdr, uint8_t *last_att, uint32_t *last_att_len,
+                             uint32_t *out_wifi_ctrl_cnt, uint32_t *out_bt_ctrl_cnt) {
+    uint8_t *tx = s_mock_net_shm + S5_NET_TX_RING_OFF;
+    uint32_t cap = hdr->tx_cap;
+    while (hdr->tx_tail != hdr->tx_head) {
+        S5NetFrameHdr fh;
+        uint32_t pos = hdr->tx_tail;
+        for (uint32_t i = 0u; i < sizeof(fh); ++i)
+            ((uint8_t *)&fh)[i] = tx[(pos + i) % cap];
+        pos = (pos + (uint32_t)sizeof(fh)) % cap;
+        uint8_t buf[300];
+        uint32_t cl = (fh.len < sizeof(buf)) ? fh.len : (uint32_t)sizeof(buf);
+        for (uint32_t i = 0u; i < cl; ++i) buf[i] = tx[(pos + i) % cap];
+        uint32_t adv = (fh.len + 3u) & ~3u;
+        hdr->tx_tail = (pos + adv) % cap;
+        if (fh.type == S5_NET_MSG_WIFI_CTRL && out_wifi_ctrl_cnt) (*out_wifi_ctrl_cnt)++;
+        if (fh.type == S5_NET_MSG_BT_CTRL && out_bt_ctrl_cnt) (*out_bt_ctrl_cnt)++;
+        if (fh.type == S5_NET_MSG_BT_HCI_TX && cl >= 12u && buf[0] == 0x02u && buf[9] == 0x1Bu) {
+            uint32_t plen = cl - 9u;
+            if (last_att && last_att_len) {
+                memcpy(last_att, buf + 9u, plen);
+                *last_att_len = plen;
+            }
+        }
+    }
+}
+
+static void bb_inject_mtu_req(uint16_t handle, uint16_t mtu) {
+    uint8_t pkt[12] = {
+        0x02u,
+        (uint8_t)(handle & 0xFFu),
+        (uint8_t)(((handle >> 8) & 0x0Fu) | 0x20u),
+        0x07u, 0x00u,
+        0x03u, 0x00u,
+        0x04u, 0x00u,
+        S5_ATT_OP_MTU_REQ,
+        (uint8_t)(mtu & 0xFFu),
+        (uint8_t)((mtu >> 8) & 0xFFu),
+    };
+    s5_ble_bus_test_inject_hci(pkt, (uint32_t)sizeof(pkt));
+}
+
+static void bb_inject_att_write(uint16_t handle, uint16_t attr_hnd, const uint8_t *pay, uint16_t plen) {
+    uint8_t pkt[260];
+    uint16_t att_len = (uint16_t)(3u + plen);
+    uint16_t acl_len = (uint16_t)(4u + att_len);
+    pkt[0] = 0x02u;
+    pkt[1] = (uint8_t)(handle & 0xFFu);
+    pkt[2] = (uint8_t)(((handle >> 8) & 0x0Fu) | 0x20u);
+    pkt[3] = (uint8_t)(acl_len & 0xFFu);
+    pkt[4] = (uint8_t)((acl_len >> 8) & 0xFFu);
+    pkt[5] = (uint8_t)(att_len & 0xFFu);
+    pkt[6] = (uint8_t)((att_len >> 8) & 0xFFu);
+    pkt[7] = 0x04u; pkt[8] = 0x00u;
+    pkt[9] = S5_ATT_OP_WRITE_CMD;
+    pkt[10] = (uint8_t)(attr_hnd & 0xFFu);
+    pkt[11] = (uint8_t)((attr_hnd >> 8) & 0xFFu);
+    if (plen > 0u) memcpy(pkt + 12u, pay, plen);
+    s5_ble_bus_test_inject_hci(pkt, 12u + (uint32_t)plen);
+}
+
+static void test_bt_lease_and_ble_bus(void) {
+    s5_cpu3_host_reset();
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_heap_init();
+    s5_sched_init();
+    s5_service_init();
+    s5_net_init();
+    s5_ble_bus_init();
+    int nrc = s5_net_set_enabled(1);
+    assert(nrc == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    hdr->linux_ready = 1u;
+
+    uint8_t lmode = 0u; char ltag[16];
+    s5_bt_test_set_caller_owner(5);
+    assert(s5_bt_lease_acquire(S5_BT_LEASE_EXCLUSIVE, "lumixlab") == S5_NET_OK);
+    assert(s5_bt_set_enabled(1, S5_BT_FLAG_NONE) == S5_NET_OK);
+    assert(s5_bt_lease_get_owner(&lmode, ltag, sizeof(ltag)) == S5_NET_OK);
+    assert(lmode == S5_BT_LEASE_EXCLUSIVE && strcmp(ltag, "lumixlab") == 0);
+
+    s5_bt_test_set_caller_owner(1);
+    assert(s5_bt_lease_acquire(S5_BT_LEASE_SHARED, "other") == S5_NET_ERR_BUSY);
+    assert(s5_bt_lease_release() == S5_NET_ERR_BUSY);
+    assert(s5_bt_set_enabled(1, S5_BT_FLAG_NONE) == S5_NET_ERR_BUSY);
+    assert(s5_bt_set_enabled(0, 0u) == S5_NET_ERR_BUSY);
+    const uint8_t dummy_adv[3] = { 0x02u, 0x01u, 0x06u };
+    const uint8_t dummy_hci[4] = { 0x01u, 0x03u, 0x0Cu, 0x00u };
+    assert(s5_bt_adv_start("BAD", 0, 0u, 200u) == S5_NET_ERR_BUSY);
+    assert(s5_bt_adv_raw(1u, 100u, dummy_adv, 3u, 0, 0u) == S5_NET_ERR_BUSY);
+    assert(s5_bt_adv_stop() == S5_NET_ERR_BUSY);
+    assert(s5_bt_hci_send(dummy_hci, 4u) == S5_NET_ERR_BUSY);
+
+    S5BleEpOps gal_ops = { 0, 0, bb_link_cb };
+    s5_ble_bus_test_set_caller_owner(2);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_GALLERY, &gal_ops, 0) == S5_NET_OK);
+    assert(s5_ble_bus_set_active(S5_BLE_EP_GALLERY, 1) == S5_NET_ERR_BUSY);
+    S5BleLinkInfo li;
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.lease_busy == 1u &&
+           strcmp(li.lease_tag, "lumixlab") == 0);
+
+    s5_net_release_owner(5);
+    assert(s5_bt_lease_get_owner(&lmode, ltag, sizeof(ltag)) == S5_NET_OK && lmode == S5_BT_LEASE_NONE);
+    s5_bt_test_set_caller_owner(-1);
+
+    s_bb_gps_cnt = s_bb_time_cnt = s_bb_custom_cnt = s_bb_link_cnt = 0u;
+    S5BleEpOps gps_ops  = { bb_gps_rx, 0, bb_link_cb };
+    S5BleEpOps time_ops = { bb_time_rx, 0, 0 };
+    S5BleEpOps st_ops   = { 0, bb_status_rd, 0 };
+    S5BleEpOps cust_ops = { bb_custom_rx, 0, 0 };
+
+    s5_ble_bus_test_set_caller_owner(1);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_SYS, &gps_ops, 0) == S5_NET_ERR_INVAL);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_WIFI, &gps_ops, 0) == S5_NET_ERR_INVAL);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_GPS, &gps_ops, 0) == S5_NET_OK);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_TIME, &time_ops, 0) == S5_NET_OK);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_CAM_STATUS, &st_ops, 0) == S5_NET_OK);
+    assert(s5_ble_bus_set_active(S5_BLE_EP_GPS, 1) == S5_NET_OK);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 1u && li.active_ep_count == 1u);
+
+    s5_ble_bus_test_set_caller_owner(2);
+    assert(s5_ble_bus_register_ep(S5_BLE_EP_GPS, &gal_ops, 0) == S5_NET_ERR_BUSY);
+    assert(s5_ble_bus_send(S5_BLE_EP_GPS, 0u, S5_BLE_SEND_MUX, (const uint8_t *)"X", 1u) == S5_NET_ERR_BUSY);
+    assert(s5_ble_bus_set_active(S5_BLE_EP_GALLERY, 1) == S5_NET_OK);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.active_ep_count == 2u);
+
+    s5_ble_bus_test_set_caller_owner(3);
+    assert(s5_ble_bus_register_ep(0x20u, &cust_ops, 0) == S5_NET_OK);
+
+    const uint8_t conn_evt[] = {
+        0x04u, 0x3Eu, 19u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x00u,
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x28u, 0x00u, 0x00u, 0x00u, 0x90u, 0x01u, 0x00u
+    };
+    s5_ble_bus_test_inject_hci(conn_evt, (uint32_t)sizeof(conn_evt));
+    assert(s_bb_link_cnt >= 2u && s_bb_last_link_ev == S5_BLE_EV_CONNECTED);
+    bb_inject_mtu_req(0x0040u, 185u);
+
+    uint8_t gps16[16]; memset(gps16, 0x11, 16u);
+    uint8_t time10[10]; memset(time10, 0x22, 10u);
+    bb_inject_att_write(0x0040u, 0x0012u, gps16, 16u);
+    bb_inject_att_write(0x0040u, 0x0014u, time10, 10u);
+    assert(s_bb_gps_cnt == 1u && s_bb_time_cnt == 1u);
+
+    uint8_t att[200]; uint32_t att_len = 0u, wifi_cnt = 0u, bt_cnt = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+
+    const uint8_t sys_caps[7] = { 'L', 'B', 1u, S5_BLE_EP_SYS, 7u, 0u, S5_BLE_SYS_OP_GET_CAPS };
+    bb_inject_att_write(0x0040u, 0x0014u, sys_caps, 7u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 'L' && att[4] == 'B' && att[6] == S5_BLE_EP_SYS && att[7] == 7u);
+
+    const uint8_t cust_frm[9] = { 'L', 'B', 1u, 0x20u, 9u, 0u, 'H', 'I', '!' };
+    bb_inject_att_write(0x0040u, 0x0014u, cust_frm, 9u);
+    assert(s_bb_custom_cnt == 1u && s_bb_custom_ep == 0x20u && s_bb_custom_seq == 9u &&
+           s_bb_custom_len == 3u && memcmp(s_bb_custom_pay, "HI!", 3u) == 0);
+
+    const uint8_t unk_frm[6] = { 'L', 'B', 1u, 0x21u, 10u, 0u };
+    bb_inject_att_write(0x0040u, 0x0014u, unk_frm, 6u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 9u && att[3] == 'L' && att[4] == 'B' && att[6] == 0x21u && att[8] == S5_BLE_F_ERR_NO_EP);
+
+    static const S5GaliosSvc mock_gal = {
+        .version = S5_GALIOS_SVC_VER, .struct_size = (uint32_t)sizeof(S5GaliosSvc),
+        .remote_start = bb_mock_gal_start, .remote_stop = bb_mock_gal_stop, .get_wifi_info = bb_mock_gal_info,
+    };
+    s_bb_gal_started = 0u; s_bb_gal_ap_up = 0u; s_bb_gal_ch = 0u; s_bb_gal_ip = 0u;
+    assert(s5_service_register(S5_SVC_GALIOS, S5_GALIOS_SVC_VER, &mock_gal) == S5_OK);
+
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x2D01A8C0u;
+    const uint8_t wf_start[6] = { 'W', 'F', 1u, 0x01u, 0x01u, 3u };
+    bb_inject_att_write(0x0040u, 0x0014u, wf_start, 6u);
+    s5_ble_bus_test_tick(1000u);
+    assert(s_bb_gal_started == 1u && s_bb_gal_ch == 36u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 'W' && att[4] == 'F' && att[6] == 1u);
+
+    s_bb_gal_ap_up = 1u; s_bb_gal_ip = 0x0136A8C0u;
+    hdr->ipv4_be = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    s5_ble_bus_test_tick(5000u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 'W' && att[4] == 'F' && att[6] == 2u && att[8] == 5u);
+
+    assert(s5_service_unregister(S5_SVC_GALIOS) == S5_OK);
+    const uint8_t nat_start[4] = { 1u, 0x02u, 0x00u, 4u };
+    bb_inject_att_write(0x0040u, 0x0019u, nat_start, 4u);
+    wifi_cnt = 0u;
+    s5_ble_bus_test_tick(5500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(wifi_cnt >= 1u);
+
+    s5_ble_bus_release_owner(1);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 1u && li.active_ep_count == 1u);
+    s5_ble_bus_release_owner(2);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 0u && li.active_ep_count == 0u);
+    assert(s5_bt_lease_get_owner(&lmode, ltag, sizeof(ltag)) == S5_NET_OK && lmode == S5_BT_LEASE_NONE);
+
+    s5_ble_bus_shutdown();
+    assert(s5_net_set_enabled(0) == S5_NET_OK);
+    s5_net_shutdown();
+    s5_ble_bus_test_set_caller_owner(-1);
+    s5_bt_test_set_caller_owner(-1);
+    printf("[PASS] S5_SVC_BT v2 Lease Arbitration + Core S5_SVC_BLEBUS Router & EP_WIFI\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -6383,6 +6664,7 @@ int main(void) {
     test_dir_list();
     test_key_service();
     test_ble_gatt_generic();
+    test_bt_lease_and_ble_bus();
     test_geotag_core_and_l2cap();
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();
