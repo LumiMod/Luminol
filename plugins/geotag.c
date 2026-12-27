@@ -29,8 +29,13 @@
 #define GEO_CH_STATUS             3u
 #define GEO_CH_WIFI_CTRL          4u
 
-/* BLE Remote Wi-Fi Control Protocol (7C4E0005, v1) */
+/* BLE Remote Wi-Fi Control Protocol (7C4E0005, v1)
+ * Also accepts zero-cache 6B tunneled commands ['W','F', proto, op, flags, seq] on
+ * GEO_CH_TIME_SYNC (7C4E0003) and replies ['W','F', <status>] on GEO_CH_STATUS (7C4E0004)
+ * so iOS CoreBluetooth GATT caching can NEVER hide Wi-Fi control on previously-paired phones. */
 #define GEO_WIFI_PROTO_VER          1u
+#define GEO_WIFI_TUNNEL_M0          0x57u /* 'W' */
+#define GEO_WIFI_TUNNEL_M1          0x46u /* 'F' */
 #define GEO_WIFI_CMD_QUERY          0x00u
 #define GEO_WIFI_CMD_START_AP_5G    0x01u
 #define GEO_WIFI_CMD_START_AP_2G    0x02u
@@ -212,6 +217,7 @@ static uint8_t  s_wifi_cmd_op      = 0u;
 static uint8_t  s_wifi_cmd_flags   = 0u;
 static uint8_t  s_wifi_cmd_seq     = 0u;
 static uint8_t  s_wifi_last_seq    = 0u;
+static uint8_t  s_wifi_use_tunnel  = 0u; /* 1 when client sent 'WF' tunnel over 7C4E0003 -> notify via 7C4E0004 */
 static uint8_t  s_wifi_err_code    = 0u;
 static uint8_t  s_wifi_starting    = 0u;
 static uint8_t  s_wifi_want_ch     = 0u;
@@ -790,16 +796,25 @@ static uint32_t geo_wifi_build_pkt_ui(uint8_t out_buf[80], const S5GaliosSvc *ga
     return 16u + slen + plen;
 }
 
-/* Publish WIFI_CTRL status snapshot & notify peer.
- * NOTE (P2-6): AP_READY payload is ~41B (max 78B). BLE clients should negotiate ATT MTU >= 83B
- * (iOS negotiates 185B automatically) or issue a GATT Read/Read-Blob when payload < 16+slen+plen. */
-static void geo_wifi_publish_and_notify(const uint8_t pkt[80], uint32_t len, int do_notify) {
+/* Publish WIFI_CTRL status snapshot & notify peer (native 7C4E0005 or 'WF' tunnel on 7C4E0004).
+ * NOTE (P2-6): AP_READY payload is ~41B (max 78B, tunneled 80B). BLE clients should negotiate
+ * ATT MTU >= 85B (iOS negotiates 185B automatically) or issue a GATT Read when truncated. */
+static __attribute__((noinline)) void geo_wifi_publish_and_notify(const uint8_t pkt[80],
+                                                                  uint32_t len, int do_notify) {
     geo_ctrl_lock();
     if (len > sizeof(s_wifi_pkt_buf)) len = (uint32_t)sizeof(s_wifi_pkt_buf);
     memcpy(s_wifi_pkt_buf, pkt, len);
     s_wifi_pkt_len = len;
     if (do_notify && s_gatt.connected) {
-        (void)s5_gatt_notify(&s_gatt, GEO_CH_WIFI_CTRL, s_wifi_pkt_buf, s_wifi_pkt_len);
+        if (s_wifi_use_tunnel) {
+            uint8_t tun[82];
+            tun[0] = GEO_WIFI_TUNNEL_M0;
+            tun[1] = GEO_WIFI_TUNNEL_M1;
+            memcpy(tun + 2u, s_wifi_pkt_buf, s_wifi_pkt_len);
+            (void)s5_gatt_notify(&s_gatt, GEO_CH_STATUS, tun, 2u + s_wifi_pkt_len);
+        } else {
+            (void)s5_gatt_notify(&s_gatt, GEO_CH_WIFI_CTRL, s_wifi_pkt_buf, s_wifi_pkt_len);
+        }
     }
     geo_ctrl_unlock();
 }
@@ -809,6 +824,7 @@ static void geo_wifi_clear_state_locked(void) {
     s_wifi_starting     = 0u;
     s_wifi_want_ch      = 0u;
     s_wifi_snap_dirty   = 0u;
+    s_wifi_use_tunnel   = 0u;
     s_wifi_err_code     = GEO_WIFI_ERR_NONE;
     s_wifi_min_ready_ms = 0u;
     s_wifi_pkt_len      = 0u;
@@ -822,8 +838,12 @@ static __attribute__((noinline)) void geo_wifi_process_ui(uint32_t now_ms, int h
     const S5GaliosSvc *gal = geo_query_galios_svc();
 
     if (has_cmd) {
-        s_wifi_last_seq = seq;
-        s_wifi_err_code = GEO_WIFI_ERR_NONE;
+        /* Silent tunnel poll (QUERY with seq=0) refreshes status without clobbering in-flight seq/err */
+        int silent_poll = (op == GEO_WIFI_CMD_QUERY && seq == 0u) ? 1 : 0;
+        if (!silent_poll) {
+            s_wifi_last_seq = seq;
+            s_wifi_err_code = GEO_WIFI_ERR_NONE;
+        }
         uint8_t want_hs = (cmd_flags & GEO_WIFI_CF_HIGH_SPEED) ? 1u : 0u;
         geo_log_kv2("wifi_cmd", "op", (int32_t)op, "seq", (int32_t)seq);
 
@@ -1034,6 +1054,18 @@ static void geo_gatt_on_write(void *user_ctx, uint16_t char_id, const uint8_t *d
             geo_log_kv2("rx_gps_drop", "rc", rc, "len", (int32_t)len);
         }
     } else if (char_id == GEO_CH_TIME_SYNC) {
+        /* Zero-cache tunnel: 6-byte ['W','F', proto=1, op, flags, seq] bypasses iOS GATT cache
+         * (normal time sync packets are strictly 10 bytes -> zero collision). */
+        if (data && len == 6u &&
+            data[0] == GEO_WIFI_TUNNEL_M0 && data[1] == GEO_WIFI_TUNNEL_M1 &&
+            data[2] == GEO_WIFI_PROTO_VER) {
+            s_wifi_use_tunnel = 1u;
+            s_wifi_cmd_op     = data[3];
+            s_wifi_cmd_flags  = data[4];
+            s_wifi_cmd_seq    = data[5];
+            s_wifi_cmd_pend   = 1u;
+            return;
+        }
         int rc = geo_stage_time10(&s_geo, data, len);
         if (rc == 0) {
             geo_log_time_rx();
@@ -1042,10 +1074,11 @@ static void geo_gatt_on_write(void *user_ctx, uint16_t char_id, const uint8_t *d
         }
     } else if (char_id == GEO_CH_WIFI_CTRL) {
         if (data && len >= 4u && data[0] == GEO_WIFI_PROTO_VER) {
-            s_wifi_cmd_op    = data[1];
-            s_wifi_cmd_flags = data[2];
-            s_wifi_cmd_seq   = data[3];
-            s_wifi_cmd_pend  = 1u;
+            s_wifi_use_tunnel = 0u;
+            s_wifi_cmd_op     = data[1];
+            s_wifi_cmd_flags  = data[2];
+            s_wifi_cmd_seq    = data[3];
+            s_wifi_cmd_pend   = 1u;
         }
     }
 }
@@ -1055,11 +1088,13 @@ static void geo_gatt_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
     if (ev == S5_GATT_EV_CONNECTED) {
         s_conn_ms         = geo_now_ms();
         s_cp_armed        = 1u; /* Request low-power L2CAP params after 2s discovery window */
+        s_wifi_use_tunnel = 0u;
         s_wifi_snap_dirty = 1u; /* Refresh WIFI_CTRL snapshot promptly on next timer tick */
         geo_log_conn_params("BLE_conn", s_gatt.conn_interval, s_gatt.conn_latency,
                             s_gatt.conn_timeout, (int32_t)s_gatt.conn_count);
     } else if (ev == S5_GATT_EV_DISCONNECTED) {
-        s_cp_armed = 0u;
+        s_cp_armed        = 0u;
+        s_wifi_use_tunnel = 0u;
         geo_log_kv2("BLE_disc", "rsn", (int32_t)arg, "rx_att", (int32_t)s_gatt.rx_att_pkts);
         if (s_bt_active && !s_deinited)
             geo_start_adv(0); /* Fast 120ms adv for 30s so phone can reconnect promptly */
