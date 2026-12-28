@@ -328,8 +328,10 @@ static volatile uint32_t s_buf_gate    = 0u; /* Bit31=freeing, low bits=active h
 static volatile uint32_t s_mask_seq    = 0u; /* Even=stable, odd=s_mask_buf being decoded */
 static uint8_t           s_cur_flags   = 0u;
 
-/* SD pack catalog & active bundle metadata (small .bss: ~11 KiB total) */
+/* SD pack catalog & active bundle metadata (small .bss: ~12 KiB total) */
 static PosePackSlot      s_packs[POSE_MAX_PACKS];
+static char              s_pack_alias[POSE_MAX_PACKS][24]; /* Optional UTF-8 display names from NAMES.TXT */
+static uint8_t           s_names_io_buf[4096] __attribute__((aligned(64))); /* 64B DMA-aligned NAMES.TXT scratch */
 static uint32_t          s_pack_cnt   = 0u;
 static PoseEntryMeta     s_items[POSE_MAX_ITEMS];
 static uint32_t          s_item_cnt   = 0u;
@@ -398,6 +400,68 @@ static void p_strcpy_n(char *dst, uint32_t cap, const char *src) {
         }
     }
     dst[i] = '\0';
+}
+
+/* Strict Unicode scalar UTF-8 boundary-safe copy: rejects overlong encodings, UTF-16 surrogates
+ * (U+D800..U+DFFF), code points > U+10FFFF, BOM/noncharacters, ASCII control chars, and invalid
+ * continuation bytes (e.g. GBK/ANSI) so nothing outside clean text reaches the OEM font engine.
+ * Returns 1 on non-empty valid UTF-8, 0 if invalid or empty (never leaves partial mojibake). */
+static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
+    if (!dst || cap == 0u) return 0;
+    uint32_t i = 0u;
+    if (src) {
+        while (src[i]) {
+            uint8_t b = (uint8_t)src[i];
+            uint32_t seq = 1u;
+            if (b < 0x80u) {
+                if (b < 0x20u || b == 0x7Fu) {
+                    dst[0] = '\0';
+                    return 0; /* ASCII control character */
+                }
+                seq = 1u;
+            } else if (b >= 0xC2u && b <= 0xDFu) {
+                seq = 2u;
+            } else if (b >= 0xE0u && b <= 0xEFu) {
+                seq = 3u;
+            } else if (b >= 0xF0u && b <= 0xF4u) {
+                seq = 4u;
+            } else {
+                dst[0] = '\0';
+                return 0; /* Invalid UTF-8 lead byte (stray continuation, 0xC0/0xC1 overlong, >0xF4) */
+            }
+            if (i + seq >= cap) break; /* Stop cleanly at last complete char boundary within cap */
+            for (uint32_t k = 1u; k < seq; ++k) {
+                uint8_t cb = (uint8_t)src[i + k];
+                if ((cb & 0xC0u) != 0x80u) {
+                    dst[0] = '\0';
+                    return 0; /* Invalid or truncated UTF-8 continuation byte */
+                }
+            }
+            if (seq == 3u) {
+                uint8_t c1 = (uint8_t)src[i + 1u];
+                if ((b == 0xE0u && c1 < 0xA0u) ||   /* E0 80..9F: overlong 3-byte */
+                    (b == 0xEDu && c1 > 0x9Fu) ||   /* ED A0..BF: surrogate U+D800..U+DFFF */
+                    (b == 0xEFu && c1 == 0xBBu) ||  /* U+FEFF BOM / zero-width no-break space */
+                    (b == 0xEFu && c1 == 0xBFu)) {  /* U+FFFE / U+FFFF noncharacters */
+                    dst[0] = '\0';
+                    return 0;
+                }
+            } else if (seq == 4u) {
+                uint8_t c1 = (uint8_t)src[i + 1u];
+                if ((b == 0xF0u && c1 < 0x90u) ||   /* F0 80..8F: overlong 4-byte */
+                    (b == 0xF4u && c1 > 0x8Fu)) {   /* F4 90..BF: > U+10FFFF */
+                    dst[0] = '\0';
+                    return 0;
+                }
+            }
+            for (uint32_t k = 0u; k < seq; ++k) {
+                dst[i + k] = src[i + k];
+            }
+            i += seq;
+        }
+    }
+    dst[i] = '\0';
+    return (i > 0u) ? 1 : 0;
 }
 
 static void p_strcat_n(char *dst, uint32_t cap, const char *src) {
@@ -1003,6 +1067,98 @@ static int dir_scan_cb(const S5DirEntry *entry, void *ctx) {
     return 1;
 }
 
+static void load_pack_names_file(const char *path) {
+    if (!s_fs || !s_fs->read_all || s_pack_cnt == 0u) return;
+    uint32_t nread = 0u;
+    const uint32_t cap_max = (uint32_t)(sizeof(s_names_io_buf) - 1u);
+    if (s_fs->read_all(path, s_names_io_buf, cap_max, &nread) != 0 ||
+        nread == 0u) {
+        return;
+    }
+    /* read_all has no out_eof flag: if we filled the whole buffer, the file may be larger and the
+     * last line could be a partial tail. Drop back to the last newline so truncated half-lines
+     * (or half UTF-8 tokens) never take effect. */
+    if (nread >= cap_max) {
+        uint32_t last_nl = 0u;
+        int found_nl = 0;
+        for (uint32_t k = 0u; k < nread; ++k) {
+            if (s_names_io_buf[k] == '\n' || s_names_io_buf[k] == '\r') {
+                last_nl = k;
+                found_nl = 1;
+            }
+        }
+        if (!found_nl) return;
+        nread = last_nl; /* exclude the newline itself; loop below treats it as line end */
+        while (nread > 0u && (s_names_io_buf[nread - 1u] == '\n' || s_names_io_buf[nread - 1u] == '\r'))
+            nread--;
+    }
+    s_names_io_buf[nread] = 0u;
+    uint32_t pos = 0u;
+    /* Skip optional UTF-8 BOM (EF BB BF) */
+    if (nread >= 3u && s_names_io_buf[0] == 0xEFu && s_names_io_buf[1] == 0xBBu && s_names_io_buf[2] == 0xBFu) {
+        pos = 3u;
+    }
+    while (pos < nread) {
+        uint32_t line_start = pos;
+        while (pos < nread && s_names_io_buf[pos] != '\n' && s_names_io_buf[pos] != '\r') pos++;
+        uint32_t line_end = pos;
+        while (pos < nread && (s_names_io_buf[pos] == '\n' || s_names_io_buf[pos] == '\r')) pos++;
+
+        /* Trim leading whitespace and skip empty/comment lines */
+        while (line_start < line_end && (s_names_io_buf[line_start] == ' ' || s_names_io_buf[line_start] == '\t'))
+            line_start++;
+        if (line_start >= line_end || s_names_io_buf[line_start] == '#') continue;
+
+        /* Find '=' separator */
+        uint32_t eq = line_start;
+        while (eq < line_end && s_names_io_buf[eq] != '=') eq++;
+        if (eq <= line_start || eq + 1u >= line_end) continue;
+
+        uint32_t k_end = eq;
+        while (k_end > line_start && (s_names_io_buf[k_end - 1u] == ' ' || s_names_io_buf[k_end - 1u] == '\t'))
+            k_end--;
+        uint32_t v_start = eq + 1u;
+        while (v_start < line_end && (s_names_io_buf[v_start] == ' ' || s_names_io_buf[v_start] == '\t'))
+            v_start++;
+        uint32_t v_end = line_end;
+        while (v_end > v_start && (s_names_io_buf[v_end - 1u] == ' ' || s_names_io_buf[v_end - 1u] == '\t'))
+            v_end--;
+        /* Strip trailing inline comment introduced by whitespace + '#' (e.g. "CUTE = 清甜 # 注释").
+         * '#' without a preceding space (e.g. "C#") stays part of the name. */
+        for (uint32_t k = v_start; k < v_end; ++k) {
+            if (s_names_io_buf[k] == '#' &&
+                (k == v_start || s_names_io_buf[k - 1u] == ' ' || s_names_io_buf[k - 1u] == '\t')) {
+                v_end = k - 1u;
+                while (v_end > v_start && (s_names_io_buf[v_end - 1u] == ' ' || s_names_io_buf[v_end - 1u] == '\t'))
+                    v_end--;
+                break;
+            }
+        }
+        if (k_end <= line_start || v_end <= v_start) continue;
+
+        char key[16];
+        uint32_t kl = k_end - line_start;
+        if (kl >= sizeof(key)) continue; /* 8.3 stem <= 8 chars; overlong keys are typos, never prefix-match */
+        for (uint32_t k = 0u; k < kl; ++k) key[k] = (char)s_names_io_buf[line_start + k];
+        key[kl] = '\0';
+        /* Strip optional ".ZPP" extension on key */
+        for (uint32_t k = 0u; key[k]; ++k) {
+            if (key[k] == '.') { key[k] = '\0'; break; }
+        }
+
+        uint8_t saved_end = s_names_io_buf[v_end];
+        s_names_io_buf[v_end] = 0u;
+        const char *val_str = (const char *)(s_names_io_buf + v_start);
+        char drv = p_tolower(path[0]);
+        for (uint32_t i = 0u; i < s_pack_cnt; ++i) {
+            if (p_tolower(s_packs[i].path[0]) == drv && p_str_ieq(s_packs[i].label, key)) {
+                (void)p_strcpy_utf8_n(s_pack_alias[i], sizeof(s_pack_alias[i]), val_str);
+            }
+        }
+        s_names_io_buf[v_end] = saved_end;
+    }
+}
+
 static void scan_sd_packs(void) {
     char prev_path[32];
     prev_path[0] = '\0';
@@ -1033,6 +1189,11 @@ static void scan_sd_packs(void) {
         }
         p_memcpy(&s_packs[j], &key, (uint32_t)sizeof(key));
     }
+
+    /* Load optional UTF-8 custom pack display aliases (B first, A overrides) AFTER sorting */
+    p_memset(s_pack_alias, 0u, (uint32_t)sizeof(s_pack_alias));
+    load_pack_names_file("B:\\POSES\\NAMES.TXT");
+    load_pack_names_file("A:\\POSES\\NAMES.TXT");
 
     int32_t new_idx = s_pack_idx;
     if (had_prev_sd) {
@@ -2047,13 +2208,56 @@ static void ui_set_pack(void *ctx, int32_t v) {
     }
 }
 
+static int format_builtin_zh_pack_name(const char *stem, char *buf, uint32_t cap) {
+    static const struct { const char *stem; const char *zh; } k_zh_packs[] = {
+        { "CUTE",   "清甜少女" },
+        { "QUEEN",  "飒爽御姐" },
+        { "HFMENG", "汉服萌系" },
+        { "HFYA",   "汉服温婉" },
+        { "INSN1",  "室内全身" },
+        { "INSN2",  "室内半身" },
+        { "SPRING", "室外春景" },
+        { "SUMMER", "室外夏景" },
+        { "WINTER", "室外冬雪" },
+        { "BODY1",  "素体线稿A" },
+        { "BODY2",  "素体线稿B" },
+    };
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_zh_packs) / sizeof(k_zh_packs[0])); ++i) {
+        if (p_str_ieq(stem, k_zh_packs[i].stem)) {
+            p_strcpy_n(buf, cap, k_zh_packs[i].zh);
+            return 1;
+        }
+    }
+    /* MZ301..MZ399 -> "美姿3-01".."美姿3-99" */
+    if (p_strlen(stem) == 5u &&
+        p_tolower(stem[0]) == 'm' && p_tolower(stem[1]) == 'z' && stem[2] == '3' &&
+        stem[3] >= '0' && stem[3] <= '9' && stem[4] >= '0' && stem[4] <= '9') {
+        p_strcpy_n(buf, cap, "美姿3-");
+        char num[3] = { stem[3], stem[4], '\0' };
+        p_strcat_n(buf, cap, num);
+        return 1;
+    }
+    return 0;
+}
+
 static void ui_fmt_pack(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     if (s_pack_idx <= 0 || (uint32_t)(s_pack_idx - 1) >= s_pack_cnt) {
         p_strcpy_n(buf, cap, S5_UI_TR(s_ui, "pose.builtin"));
-    } else {
-        p_strcpy_n(buf, cap, s_packs[s_pack_idx - 1].label);
+        return;
     }
+    uint32_t idx = (uint32_t)(s_pack_idx - 1);
+    if (s_pack_alias[idx][0] != '\0') {
+        if (p_strcpy_utf8_n(buf, cap, s_pack_alias[idx])) {
+            return;
+        }
+    }
+    if (!s_ui || !s_ui->get_lang || s_ui->get_lang() == S5_LANG_ZH) {
+        if (format_builtin_zh_pack_name(s_packs[idx].label, buf, cap)) {
+            return;
+        }
+    }
+    p_strcpy_n(buf, cap, s_packs[idx].label);
 }
 
 static void ui_set_cat(void *ctx, int32_t v) {

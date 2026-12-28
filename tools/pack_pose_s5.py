@@ -685,6 +685,53 @@ def write_bundle(entries: list[tuple[str, int, int, int, bytes]], out_path: path
     print(f"[OK] Wrote {out_path} ({count} poses, {len(full):,} B)")
 
 
+NAMES_TEMPLATE_TEXT = """# pose.s5p 包显示名自定义表 — NAMES.TXT
+# 放置位置：SD 卡 A:\\POSES\\NAMES.TXT 或 B:\\POSES\\NAMES.TXT
+#   严格按盘符隔离：A 盘的 NAMES.TXT 只改 A:\\POSES\\ 下的包，不影响 B 盘同名包。
+# 格式：每行一条「8.3文件名 = 显示名」，例如：
+#     CUTE = 清甜少女
+#     MZ301.ZPP = 主卷精选
+# 规则说明：
+#   1. 左侧键名：包文件主名（FAT32 8.3 英文大写最稳，大小写均可，.ZPP 后缀可写可不写）。
+#   2. 右侧显示名：最多 23 字节的 UTF-8 文本（约 7 个汉字；超长在完整汉字边界自动截断）。
+#   3. 编码必须保存为「UTF-8」！Windows 记事本「另存为」编码下拉框请选 UTF-8，不要选 ANSI(GBK)。
+#      非 UTF-8 / 乱码 / 控制字符 / 非法代理项字节会被自动拒绝，安全回退默认中文名。
+#   4. 以 # 开头的行为注释；值后面用「空格 + #」也可写行尾注释（会被自动去掉）。
+#      例：MZ301 = 主卷精选 # 这是我的备注
+#   5. 修改保存后，重启插件或重新开关一次插件触发重扫即可生效（重启相机必生效）。
+#   6. 文件总大小建议控制在 4 KB 以内（超出 4095 B 的部分按完整行截断，残缺尾行自动忽略）。
+#
+# 内置默认中文名（未在下方取消注释时自动使用，无需重复配置）：
+#   CUTE -> 清甜少女    QUEEN -> 飒爽御姐    HFMENG -> 汉服萌系    HFYA -> 汉服温婉
+#   INSN1 -> 室内全身   INSN2 -> 室内半身    SPRING -> 室外春景    SUMMER -> 室外夏景
+#   WINTER -> 室外冬雪  BODY1 -> 素体线稿A   BODY2 -> 素体线稿B    MZ301..MZ399 -> 美姿3-01..美姿3-99
+#   其它文件名默认显示英文文件名本身；如需自定义，去掉下面行首的「# 」改成你想要的名字即可：
+#
+# CUTE = 清甜少女
+# QUEEN = 飒爽御姐
+# HFMENG = 汉服萌系
+# HFYA = 汉服温婉
+# INSN1 = 室内全身
+# INSN2 = 室内半身
+# SPRING = 室外春景
+# SUMMER = 室外夏景
+# WINTER = 室外冬雪
+# BODY1 = 素体线稿A
+# BODY2 = 素体线稿B
+# MZ301 = 美姿3-01
+"""
+
+
+def write_names_template(out_dir: pathlib.Path, overwrite: bool = False) -> pathlib.Path:
+    """Write NAMES.TXT alias template into a POSES directory without clobbering user edits."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / "NAMES.TXT"
+    if dst.exists() and not overwrite:
+        return dst
+    dst.write_bytes(NAMES_TEMPLATE_TEXT.encode("utf-8").replace(b"\n", b"\r\n"))
+    return dst
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     out_p = pathlib.Path(args.output)
     validate_83_filename(out_p)
@@ -707,6 +754,8 @@ def cmd_pack(args: argparse.Namespace) -> int:
         rle = rle_encode_2bit(pix)
         entries.append((ename, infer_cat(rel), flg, infer_angle(fp.stem), rle))
     write_bundle(entries, out_p)
+    tpl = write_names_template(out_p.parent)
+    print(f"[OK] NAMES.TXT alias template at {tpl} (existing file kept if present)")
     return 0
 
 
@@ -719,6 +768,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_bytes(blob)
     print(f"[OK] Verified {len(items)} poses and exported FAT32 8.3 pack -> {out_p} ({len(blob):,} B)")
+    tpl = write_names_template(out_p.parent)
+    print(f"[OK] NAMES.TXT alias template at {tpl} (existing file kept if present)")
     return 0
 
 
@@ -770,6 +821,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ver.add_argument("bundle")
     p_ver.add_argument("--dump-dir", default="")
     p_ver.set_defaults(func=cmd_verify)
+
+    p_names = sub.add_parser("names-template", help="在 POSES 目录生成中文包名映射 NAMES.TXT 模板")
+    p_names.add_argument("output_dir")
+    p_names.add_argument("--force", action="store_true", help="覆盖已存在的 NAMES.TXT")
+    p_names.set_defaults(
+        func=lambda a: (print(f"[OK] {write_names_template(pathlib.Path(a.output_dir), a.force)}") or 0)
+    )
 
     ns = ap.parse_args(argv)
     try:

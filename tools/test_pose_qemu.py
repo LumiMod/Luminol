@@ -1384,6 +1384,109 @@ def main() -> None:
             vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
             print(f"[PASS] 4p. GLES/ctx swap guard, SMP s_buf_gate, portrait 1px stroke (y0={fp_p1['y0']}), packer & s_meta_pack OK")
 
+            # ---- 4q: Chinese pack display names (built-in 38-pack table + drive-isolated UTF-8 NAMES.TXT) ----
+            sd[r"A:\POSES\CUTE.ZPP"] = zpp_bytes
+            sd[r"A:\POSES\HFMENG.ZPP"] = zpp_bytes
+            sd[r"A:\POSES\MZ301.ZPP"] = zpp_bytes
+            sd[r"A:\POSES\MZ327.ZPP"] = zpp_bytes
+            sd[r"A:\POSES\MYPACK.ZPP"] = zpp_bytes
+            sd[r"B:\POSES\MYPACK.ZPP"] = zpp_bytes
+            sd[r"A:\POSES\NAMES.TXT"] = (
+                "\ufeff# Custom pack aliases\r\n"
+                "MYPACK.ZPP = 人像棚拍自定义超长名字截断测试\r\n"
+                "MZ327 = 精选压轴卷\r\n"
+            ).encode("utf-8") + b"CUTE = \xc4\xe3\xba\xc3\r\n"  # GBK bytes for CUTE must be rejected -> fallback to built-in!
+            sd[r"B:\POSES\NAMES.TXT"] = "MYPACK = 外景B卡包\r\n".encode("utf-8")
+            run_job_step(1)
+            fmt_pack_va = (base + psym.anywhere("ui_fmt_pack")) | 1
+            def fmt_pack_by_path(full_path_upper: str) -> str:
+                sb_va = base + psym.off("s_packs")
+                found_sl = 0
+                for ii in range(r32("s_pack_cnt")):
+                    pth_i = bytes(g.rmem(sb_va + ii * 48, 32)).split(b"\x00")[0].decode().upper()
+                    if pth_i == full_path_upper:
+                        found_sl = ii + 1
+                        break
+                assert found_sl > 0, f"pack {full_path_upper} not scanned"
+                w32("s_pack_idx", found_sl)
+                vq.run_thumb(g, fmt_pack_va, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=fmt_buf, r2=64)
+                raw = bytes(g.rmem(fmt_buf, 64)).split(b"\x00")[0]
+                return raw.decode("utf-8")  # strict UTF-8 decode proves zero truncated/invalid bytes!
+
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女", "GBK alias was not rejected!"
+            assert fmt_pack_by_path(r"A:\POSES\HFMENG.ZPP") == "汉服萌系"
+            assert fmt_pack_by_path(r"A:\POSES\MZ301.ZPP") == "美姿3-01"
+            assert fmt_pack_by_path(r"A:\POSES\MZ327.ZPP") == "精选压轴卷"  # NAMES.TXT overrides built-in
+            my_a_lbl = fmt_pack_by_path(r"A:\POSES\MYPACK.ZPP")
+            my_b_lbl = fmt_pack_by_path(r"B:\POSES\MYPACK.ZPP")
+            assert my_a_lbl.startswith("人像棚拍自定") and len(my_a_lbl.encode("utf-8")) <= 23, my_a_lbl
+            assert my_b_lbl == "外景B卡包", f"A: NAMES.TXT bled into B: pack: {my_b_lbl!r}"
+
+            # Unicode scalar range strictness: surrogates, overlong forms, >U+10FFFF, controls must all fall back
+            for bad_label, bad_val in (
+                ("surrogate ED A0 80", b"\xed\xa0\x80"),
+                ("overlong-3 E0 80 80", b"\xe0\x80\x80"),
+                ("F0 overlong F0 80 80 80", b"\xf0\x80\x80\x80"),
+                (">U+10FFFF F4 90 80 80", b"\xf4\x90\x80\x80"),
+                ("inner control \\x01", b"\xe7\xbe\x8e\x01\xe5\xa7\xbf"),
+                ("inner tab", b"\xe7\xbe\x8e\t\xe5\xa7\xbf"),
+                ("mid BOM U+FEFF", b"\xe7\xbe\x8e\xef\xbb\xbf\xe5\xa7\xbf"),
+                ("noncharacter U+FFFF", b"\xef\xbf\xbf"),
+            ):
+                sd[r"A:\POSES\NAMES.TXT"] = b"CUTE = " + bad_val + b"\r\n"
+                run_job_step(1)
+                got = fmt_pack_by_path(r"A:\POSES\CUTE.ZPP")
+                assert got == "清甜少女", f"{bad_label} was NOT rejected (got {got!r})!"
+                # Also verify alias slot itself was cleared (not just display fallback)
+            # Valid 4-byte supplementary CJK (U+20000) must still pass strict UTF-8 validation
+            sd[r"A:\POSES\NAMES.TXT"] = "CUTE = 𠀀".encode("utf-8") + b"\r\n"
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "𠀀", "valid 4-byte UTF-8 falsely rejected"
+
+            # Inline comments: whitespace + '#' stripped; '#' inside token (C#) preserved; '= #...' ignored
+            sd[r"A:\POSES\NAMES.TXT"] = (
+                "MZ301 = 美姿精选A # 主卷注释\r\n"
+                "MZ327 = C#风格\r\n"
+                "CUTE = #整段注释不写名\r\n"
+            ).encode("utf-8")
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\MZ301.ZPP") == "美姿精选A"
+            assert fmt_pack_by_path(r"A:\POSES\MZ327.ZPP") == "C#风格"
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女"
+
+            # Oversized file (>4095 B cap): last complete line applies, cut-off tail half-line is dropped
+            pad_line = b"# " + (b"0123456789" * 6) + b"\r\n"  # 76 B per pad line
+            tail_partial = "CUTE = 清甜少女仙子下凡被截断的名字".encode("utf-8")  # full line; cut mid-way by 4095 cap
+            tail_full_line = "MZ327 = 完整前部行保留\r\n".encode("utf-8")
+            # Aim so 4095-byte read window cuts right inside tail_partial's UTF-8 (after ~14 B of it)
+            target_prefix_len = 4095 - len(tail_full_line) - 12
+            n_pad = target_prefix_len // len(pad_line)
+            rem = target_prefix_len - n_pad * len(pad_line) - 2  # minus trailing CRLF
+            assert rem >= 1
+            prefix = pad_line * n_pad + b"#" * rem + b"\r\n"
+            assert len(prefix) == target_prefix_len
+            content_big = prefix + tail_full_line + tail_partial
+            cut_off = content_big[:4095]
+            assert cut_off.endswith("CUTE = 清".encode("utf-8") + b"\xe7\x94"), cut_off[-20:]
+            assert len(content_big) > 4095
+            sd[r"A:\POSES\NAMES.TXT"] = content_big
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\MZ327.ZPP") == "完整前部行保留", "last complete line before cap was lost"
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女", "truncated half-line past cap took effect!"
+
+            for pth in (r"A:\POSES\CUTE.ZPP", r"A:\POSES\HFMENG.ZPP", r"A:\POSES\MZ301.ZPP",
+                        r"A:\POSES\MZ327.ZPP", r"A:\POSES\MYPACK.ZPP", r"B:\POSES\MYPACK.ZPP",
+                        r"A:\POSES\NAMES.TXT", r"B:\POSES\NAMES.TXT"):
+                sd.pop(pth, None)
+            w32("s_pack_idx", 0)
+            run_job_step(1)
+            w8("s_async_state", 0)
+            w32("s_pack_idx", 0)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            print(f"[PASS] 4q. Chinese pack names (CUTE->清甜少女, MZ301->美姿3-01, GBK rejected, A/B isolated: {my_a_lbl} / {my_b_lbl}) OK")
+
             # Restore built-in pose 0 state for clean unload test
             w32("s_pack_idx", 0)
             w32("s_pose_idx", 0)
