@@ -10,6 +10,7 @@
  *     and Camera -> PC (ZC TX) throughput + RTT right on the camera LCD.
  */
 #include "s5_wifi_ui.h"
+#include "s5_auth.h"
 #include "s5_ssh_core.h"
 #include "s5_ui_abi.h"
 #include "s5_kv_abi.h"
@@ -1120,7 +1121,8 @@ int s5_wifi_ui_set_bench_enabled(int enable) {
         if (already) { wctx_release(); return 0; }
         int rc = wifi_ensure_net_held_ctx(w, 1);
         if (rc != S5_NET_OK) { wctx_release(); return rc; }
-        int lid = s5_net_tcp_listen(S5_WIFI_BENCH_PORT, bench_on_accept, bench_on_event, 0);
+        int lid = s5_net_tcp_listen_ex(S5_WIFI_BENCH_PORT, S5_NET_LISTEN_F_NO_AUTH,
+                                       bench_on_accept, bench_on_event, 0);
         if (lid < 0) {
             wifi_release_net_if_unused_ctx(w);
             wctx_release();
@@ -1729,6 +1731,37 @@ static void wifi_sync_saved_ui_items_ctx(S5WifiUiCtx *w) {
     }
 }
 
+static void ui_fmt_auth_key(void *ctx, char *out, uint32_t cap) {
+    (void)ctx;
+    if (!out || cap == 0u) return;
+    if (cap < S5_AUTH_KEY_LEN + 1u) {
+        out[0] = '\0';
+        return;
+    }
+    s5_auth_get_key(out);
+}
+
+static void wifi_reset_auth_dlg_cb(void *ctx, int32_t btn) {
+    (void)ctx;
+    if (btn != 1) return;
+    int rc = s5_auth_rotate_epoch(0);
+    s5_ui_toast((rc == S5_AUTH_OK) ? "CORE.net.auth_rst_ok" : "CORE.list.save_fail", 3000u);
+    w_invalidate_if_open();
+}
+
+static void ui_action_reset_auth_key(void *ctx) {
+    (void)ctx;
+    S5UiDialogSpec dlg;
+    w_zero(&dlg, (uint32_t)sizeof(dlg));
+    dlg.title       = "CORE.net.auth_rst";
+    dlg.message     = "CORE.net.auth_rst";
+    dlg.btn_left    = "CORE.cancel";
+    dlg.btn_right   = "CORE.ok";
+    dlg.default_btn = 0u;
+    dlg.on_result   = wifi_reset_auth_dlg_cb;
+    (void)s5_ui_show_dialog(&dlg);
+}
+
 void s5_wifi_ui_init(void) {
     __atomic_store_n(&s_wifi_shutting_down, 0u, __ATOMIC_RELEASE);
     /* Zero-heap-when-unused: only allocate S5WifiUiCtx on boot if saved Wi-Fi KV entries exist */
@@ -1758,7 +1791,7 @@ void s5_wifi_ui_register_ui(void) {
     S5UiHandle l1_net = s5_ui_add_l1_tab("CORE.net.tab", S5_UI_FOURCC_SYS_NET);
     if (l1_net < 0) return;
 
-    /* L2 Tab 1: Wi-Fi Connection & Scan (only 6 static items; scanned AP rows added dynamically!) */
+    /* L2 Tab 1: Wi-Fi Connection & Scan (static items; scanned AP rows added dynamically!) */
     S5UiHandle l2_wifi = s5_ui_add_l2_tab(l1_net, "CORE.net.wifi_tab");
     s_l2_wifi_pg = l2_wifi;
     if (l2_wifi >= 0) {
@@ -1837,11 +1870,28 @@ void s5_wifi_ui_register_ui(void) {
         }
     }
 
+    /* L2 Tab 3: Security (Hardware Pairing Key & Epoch Rotation) */
+    S5UiHandle l2_sec = s5_ui_add_l2_tab(l1_net, "CORE.net.sec_tab");
+    if (l2_sec >= 0) {
+        S5UiItemSpec it;
+        w_zero(&it, (uint32_t)sizeof(it));
+        it.plugin_fourcc = S5_WIFI_FOURCC;
+        it.item_id = 9u; it.kind = S5_UI_INFO; it.flags = S5_UI_FLAG_LIVE;
+        it.label = "CORE.net.auth_key"; it.refresh_ms = 1000u; it.format_val = ui_fmt_auth_key;
+        (void)s5_ui_register_item(l2_sec, &it);
+
+        w_zero(&it, (uint32_t)sizeof(it));
+        it.plugin_fourcc = S5_WIFI_FOURCC;
+        it.item_id = 10u; it.kind = S5_UI_ACTION;
+        it.label = "CORE.net.auth_rst"; it.on_action = ui_action_reset_auth_key;
+        (void)s5_ui_register_item(l2_sec, &it);
+    }
+
     /* Note: Built-in Throughput Benchmark server (:2224) is retained in the backend
      * and controlled via SSH (`bench on|off|status` / `wifi_bench.py --ssh-auto`),
      * intentionally hidden from the user-facing camera menu. */
 
-    /* L2 Tab 3: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
+    /* L2 Tab 4: Wireless Debug SSH (S5Wire v2.0, default OFF -> strict 0 overhead) */
     s5_ssh_core_register_ui(l1_net);
 }
 

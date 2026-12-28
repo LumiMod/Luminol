@@ -10,6 +10,7 @@
  *   - Zero ICC writes, zero SHM touches, zero sockets while disabled.
  */
 #include "s5_net_abi.h"
+#include "s5_auth.h"
 #include "s5_bt_abi.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
@@ -21,7 +22,7 @@
 
 typedef struct {
     uint8_t          used;
-    uint8_t          pad;
+    uint8_t          auth_req;
     uint16_t         port;
     s5_net_accept_cb on_accept;
     s5_net_event_cb  on_event;
@@ -32,13 +33,29 @@ typedef struct {
     uint8_t         used;
     uint8_t         rx_phys_active;
     uint8_t         phys_tx_inflight;
-    uint8_t         pad;
+    uint8_t         auth_state; /* 0 = bypass/normal, 1 = awaiting LATH proof, 2 = authed */
     s5_net_event_cb on_event;
     void           *ctx;
     uint32_t        rx_phys_va;
     uint32_t        rx_phys_len;
     uint32_t        rx_phys_token;
 } S5NetConn;
+
+#define S5_NET_LATH_CHAL_LEN    24u
+#define S5_NET_LATH_PROOF_LEN   56u
+#define S5_NET_LATH_ACK_LEN     8u
+#define S5_NET_LATH_TIMEOUT_MS  5000u
+
+typedef struct {
+    uint32_t peer_ip;
+    uint16_t peer_port;
+    int8_t   lid;
+    uint8_t  rx_len;
+    uint32_t start_ms;
+    uint32_t auth_epoch;
+    uint8_t  nonce[S5_AUTH_NONCE_LEN];
+    uint8_t  rx[S5_NET_LATH_PROOF_LEN];
+} S5NetAuthSlot;
 
 typedef struct {
     uint8_t       used;
@@ -100,8 +117,9 @@ typedef struct {
     int32_t           zc_rx_cur_slot;
     uint8_t           zc_rx_cur_retained;
     uint8_t           zc_rx_pad[3];
-    S5NetListener listeners[S5_NET_MAX_LISTENERS];
-    S5NetConn     conns[S5_NET_MAX_CONNS];
+    S5NetListener  listeners[S5_NET_MAX_LISTENERS];
+    S5NetConn      conns[S5_NET_MAX_CONNS];
+    S5NetAuthSlot *auth_slots; /* Lazily allocated only when an auth_req listener is created */
     S5NetUdp      udps[S5_NET_MAX_UDP];
     S5NetBudp     budps[S5_NET_MAX_BUDP];
     S5BtListener  bt_listeners[S5_BT_MAX_LISTENERS];
@@ -652,14 +670,16 @@ static int net_set_enabled_locked(int enable) {
         s5_mutex_lock(&s_net.tx_lock);
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
             s_net.listeners[i].used      = 0u;
+            s_net.listeners[i].auth_req  = 0u;
             s_net.listeners[i].on_accept = 0;
             s_net.listeners[i].on_event  = 0;
             s_net.listeners[i].ctx       = 0;
         }
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-            s_net.conns[i].used     = 0u;
-            s_net.conns[i].on_event = 0;
-            s_net.conns[i].ctx      = 0;
+            s_net.conns[i].used       = 0u;
+            s_net.conns[i].auth_state = 0u;
+            s_net.conns[i].on_event   = 0;
+            s_net.conns[i].ctx        = 0;
             net_conn_reset_dma_fields(&s_net.conns[i]);
         }
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
@@ -814,16 +834,20 @@ static int net_set_enabled_locked(int enable) {
         s5_mutex_lock(&s_net.tx_lock);
         for (uint32_t i = 0u; i < S5_NET_MAX_LISTENERS; ++i) {
             s_net.listeners[i].used      = 0u;
+            s_net.listeners[i].auth_req  = 0u;
             s_net.listeners[i].on_accept = 0;
             s_net.listeners[i].on_event  = 0;
             s_net.listeners[i].ctx       = 0;
         }
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
             s_net.conns[i].used = 0u;
+            s_net.conns[i].auth_state = 0u;
             s_net.conns[i].on_event = 0;
             s_net.conns[i].ctx = 0;
             net_conn_reset_dma_fields(&s_net.conns[i]);
         }
+        S5NetAuthSlot *as_free = s_net.auth_slots;
+        s_net.auth_slots = 0;
         for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
             s_net.udps[i].used             = 0u;
             s_net.udps[i].phys_tx_inflight = 0u;
@@ -842,6 +866,7 @@ static int net_set_enabled_locked(int enable) {
         s_net.c3_exec_cb  = 0;
         s_net.c3_exec_ctx = 0;
         s5_mutex_unlock(&s_net.tx_lock);
+        if (as_free) s5_heap_free(as_free);
         net_zc_rx_mask_clear_all();
         s_net.last_linux_ready = 0u;
         s_net.bt_refcnt = 0u;
@@ -962,10 +987,12 @@ void s5_net_shutdown_poweroff(void) {
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         s_net.conns[i].used        = 0u;
+        s_net.conns[i].auth_state  = 0u;
         s_net.conns[i].on_event    = 0;
         s_net.conns[i].ctx         = 0;
         net_conn_reset_dma_fields(&s_net.conns[i]);
     }
+    s_net.auth_slots = 0;
     for (uint32_t i = 0u; i < S5_NET_MAX_UDP; ++i) {
         s_net.udps[i].used             = 0u;
         s_net.udps[i].phys_tx_inflight = 0u;
@@ -1065,10 +1092,91 @@ void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx) {
     s5_mutex_unlock(&s_net.tx_lock);
 }
 
-int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx) {
+int s5_net_get_entropy(uint8_t out32[32]) {
+    if (!out32) return S5_NET_ERR_INVAL;
+    volatile uint8_t *shm = net_shm_base();
+    if (!shm) {
+        s5_auth_zero(out32, 32u);
+        return S5_NET_ERR_DISABLED;
+    }
+    S5NetShmHdr *hdr = (S5NetShmHdr *)(void *)shm;
+    for (uint32_t tries = 0u; tries < 3u; ++tries) {
+        net_dmb();
+        uint32_t s1 = hdr->entropy_seq;
+        if (hdr->magic != S5_NET_SHM_MAGIC || s1 == 0u) {
+            s5_auth_zero(out32, 32u);
+            return S5_NET_ERR_DISABLED;
+        }
+        net_dmb();
+        for (uint32_t i = 0u; i < 32u; ++i) out32[i] = hdr->entropy[i];
+        net_dmb();
+        if (hdr->entropy_seq == s1)
+            return S5_NET_OK;
+    }
+    s5_auth_zero(out32, 32u);
+    return S5_NET_ERR_DISABLED;
+}
+
+static int net_is_auth_exempt_name(const char *name) {
+    static const char k_exempt[] = "lumixlab.s5p";
+    if (!name) return 0;
+    for (uint32_t i = 0u; ; ++i) {
+        char a = name[i];
+        char b = k_exempt[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (a != b) return 0;
+        if (b == '\0') return 1;
+    }
+}
+
+static int net_auth_ensure_slots(void) {
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.auth_slots) {
+        s5_mutex_unlock(&s_net.tx_lock);
+        return 0;
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+    S5NetAuthSlot *p = (S5NetAuthSlot *)s5_heap_alloc((uint32_t)(S5_NET_INBOUND_MAX * sizeof(S5NetAuthSlot)), 4u);
+    if (!p) return -1;
+    for (uint32_t i = 0u; i < (uint32_t)(S5_NET_INBOUND_MAX * sizeof(S5NetAuthSlot)); ++i)
+        ((uint8_t *)p)[i] = 0u;
+    int free_p = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.auth_slots) free_p = 1;
+    else s_net.auth_slots = p;
+    s5_mutex_unlock(&s_net.tx_lock);
+    if (free_p) s5_heap_free(p);
+    return 0;
+}
+
+static int net_tcp_listen_impl(uint16_t port, uint32_t flags,
+                               s5_net_accept_cb on_accept, s5_net_event_cb on_event,
+                               void *ctx, uintptr_t ret_pc) {
     volatile uint8_t *shm = net_shm_base();
     if (!s_net.enabled || !shm) return S5_NET_ERR_DISABLED;
     if (port == 0u || !on_event) return S5_NET_ERR_INVAL;
+
+    int32_t owner = bt_resolve_caller_owner(ret_pc);
+#ifndef S5_HOST_TEST
+    if (owner < 0)
+        owner = s5_plugin_find_owner_by_pc((uintptr_t)on_event & ~(uintptr_t)1u);
+    if (owner < 0 && on_accept)
+        owner = s5_plugin_find_owner_by_pc((uintptr_t)on_accept & ~(uintptr_t)1u);
+#endif
+    uint8_t auth_req = 1u;
+    if (!(flags & S5_NET_LISTEN_F_REQUIRE_AUTH)) {
+        if (owner < 0 && (flags & S5_NET_LISTEN_F_NO_AUTH)) {
+            auth_req = 0u;
+        } else if (owner >= 0 && (uint32_t)owner < S5_PLUGIN_MAX_COUNT &&
+                   net_is_auth_exempt_name(g_plugin_ledger.records[owner].name)) {
+            auth_req = 0u;
+        }
+    }
+    if (auth_req) {
+        if (net_auth_ensure_slots() != 0)
+            return S5_NET_ERR_FULL;
+        s5_auth_prewarm();
+    }
 
     int32_t slot = -1;
     int need_kick = 0;
@@ -1083,6 +1191,7 @@ int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb
     }
     if (slot >= 0) {
         s_net.listeners[slot].used      = 1u;
+        s_net.listeners[slot].auth_req  = auth_req;
         s_net.listeners[slot].port      = port;
         s_net.listeners[slot].on_accept = on_accept;
         s_net.listeners[slot].on_event  = on_event;
@@ -1095,6 +1204,7 @@ int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb
                                  &req, (uint16_t)sizeof(req), 0, 0u, &need_kick);
         if (rc != S5_NET_OK) {
             s_net.listeners[slot].used      = 0u;
+            s_net.listeners[slot].auth_req  = 0u;
             s_net.listeners[slot].on_accept = 0;
             s_net.listeners[slot].on_event  = 0;
             s_net.listeners[slot].ctx       = 0;
@@ -1106,6 +1216,193 @@ int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb
     if (need_kick)
         net_icc_kick(S5_NET_ICC_KICK);
     return slot;
+}
+
+int s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx) {
+    return net_tcp_listen_impl(port, 0u, on_accept, on_event, ctx,
+                               (uintptr_t)__builtin_return_address(0));
+}
+
+int s5_net_tcp_listen_ex(uint16_t port, uint32_t flags,
+                         s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx) {
+    return net_tcp_listen_impl(port, flags, on_accept, on_event, ctx,
+                               (uintptr_t)__builtin_return_address(0));
+}
+
+static inline void net_cb_publish_locked(const void *cb);
+static inline void net_cb_clear(void);
+
+static int net_auth_send_ack(int32_t cid, uint8_t type, uint32_t retry_sec) {
+    uint8_t ack[S5_NET_LATH_ACK_LEN];
+    ack[0] = 'L'; ack[1] = 'A'; ack[2] = 'T'; ack[3] = 'H';
+    ack[4] = 1u;
+    ack[5] = type;
+    ack[6] = (uint8_t)(retry_sec & 0xFFu);
+    ack[7] = (uint8_t)((retry_sec >> 8) & 0xFFu);
+    return net_tx_push(S5_NET_MSG_SEND_DATA, cid, ack, S5_NET_LATH_ACK_LEN);
+}
+
+static void net_auth_drop_conn(int32_t cid, uint8_t send_type, uint32_t retry_sec) {
+    if (send_type != 0u)
+        (void)net_auth_send_ack(cid, send_type, retry_sec);
+    s5_mutex_lock(&s_net.tx_lock);
+    if (cid >= 0 && (uint32_t)cid < S5_NET_INBOUND_MAX && s_net.conns[cid].auth_state == 1u) {
+        s_net.conns[cid].used       = 0u;
+        s_net.conns[cid].auth_state = 0u;
+        s_net.conns[cid].on_event   = 0;
+        s_net.conns[cid].ctx        = 0;
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+    (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
+}
+
+static int net_auth_maybe_revoke_conn(int32_t cid) {
+    if (cid < 0 || (uint32_t)cid >= S5_NET_INBOUND_MAX) return 0;
+    uint32_t cur_ep = s5_auth_get_epoch();
+    s5_net_event_cb cb = 0;
+    void *ctx = 0;
+    int revoked = 0;
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.enabled && s_net.auth_slots &&
+        s_net.conns[cid].used && s_net.conns[cid].auth_state == 2u &&
+        s_net.auth_slots[cid].auth_epoch != cur_ep) {
+        cb  = s_net.conns[cid].on_event;
+        ctx = s_net.conns[cid].ctx;
+        net_cb_publish_locked((const void *)cb);
+        s_net.conns[cid].used       = 0u;
+        s_net.conns[cid].auth_state = 0u;
+        revoked = 1;
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+    if (revoked) {
+        (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
+        if (cb) { cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
+    }
+    return revoked;
+}
+
+static void net_auth_handle_rx(int32_t cid, const uint8_t *data, uint32_t len) {
+    if (cid < 0 || (uint32_t)cid >= S5_NET_INBOUND_MAX || !data || len == 0u) return;
+
+    uint32_t need = 0u, consumed = 0u, snap_start = 0u;
+    int8_t   snap_lid = -1;
+    int      bad = 0, ready = 0;
+    uint8_t  snonce[S5_AUTH_NONCE_LEN];
+    uint8_t  cnonce[S5_AUTH_NONCE_LEN];
+    uint8_t  proof[S5_AUTH_PROOF_LEN];
+
+    s5_mutex_lock(&s_net.tx_lock);
+    if (!s_net.conns[cid].used || s_net.conns[cid].auth_state != 1u || !s_net.auth_slots) {
+        s5_mutex_unlock(&s_net.tx_lock);
+        return;
+    }
+    S5NetAuthSlot *as = &s_net.auth_slots[cid];
+    if (as->rx_len >= S5_NET_LATH_PROOF_LEN) {
+        bad = 1;
+    } else {
+        need = (uint32_t)S5_NET_LATH_PROOF_LEN - (uint32_t)as->rx_len;
+        consumed = (len < need) ? len : need;
+        for (uint32_t i = 0u; i < consumed; ++i)
+            as->rx[as->rx_len + i] = data[i];
+        as->rx_len = (uint8_t)(as->rx_len + consumed);
+        if (as->rx_len >= 4u &&
+            (as->rx[0] != 'L' || as->rx[1] != 'A' || as->rx[2] != 'T' || as->rx[3] != 'H')) {
+            bad = 1;
+        } else if (as->rx_len >= S5_NET_LATH_PROOF_LEN) {
+            if (as->rx[4] != 1u || as->rx[5] != 0x02u) {
+                bad = 1;
+            } else {
+                ready      = 1;
+                snap_lid   = as->lid;
+                snap_start = as->start_ms;
+                for (uint32_t i = 0u; i < S5_AUTH_NONCE_LEN; ++i) {
+                    snonce[i] = as->nonce[i];
+                    cnonce[i] = as->rx[8u + i];
+                }
+                for (uint32_t i = 0u; i < S5_AUTH_PROOF_LEN; ++i)
+                    proof[i] = as->rx[24u + i];
+            }
+        }
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+
+    if (bad) {
+        net_auth_drop_conn(cid, 0x03u, 0u);
+        return;
+    }
+    if (!ready) return;
+
+    uint32_t retry_sec = 0u;
+    uint32_t ep_snap = s5_auth_get_epoch();
+    int rc = s5_auth_verify(S5_AUTH_XPORT_TCP, snonce, cnonce, proof, &retry_sec);
+    s5_auth_zero(proof, S5_AUTH_PROOF_LEN);
+
+    if (rc != S5_AUTH_OK) {
+        net_auth_drop_conn(cid, (rc == S5_AUTH_ERR_LOCKED) ? 0x04u : 0x03u, retry_sec);
+        return;
+    }
+
+    s5_net_accept_cb acc_cb = 0;
+    s5_net_event_cb  ev_cb  = 0;
+    void            *ev_ctx = 0;
+    uint32_t         peer_ip = 0u;
+    uint16_t         peer_port = 0u;
+    int              promoted = 0;
+
+    s5_mutex_lock(&s_net.tx_lock);
+    if (s_net.conns[cid].used && s_net.conns[cid].auth_state == 1u &&
+        s_net.auth_slots && s_net.auth_slots[cid].lid == snap_lid &&
+        s_net.auth_slots[cid].start_ms == snap_start &&
+        snap_lid >= 0 && (uint32_t)snap_lid < S5_NET_MAX_LISTENERS &&
+        s_net.listeners[snap_lid].used &&
+        s_net.listeners[snap_lid].on_event == s_net.conns[cid].on_event &&
+        s_net.listeners[snap_lid].ctx == s_net.conns[cid].ctx &&
+        s5_auth_get_epoch() == ep_snap) {
+        s_net.conns[cid].auth_state     = 2u;
+        s_net.auth_slots[cid].auth_epoch = ep_snap;
+        acc_cb    = s_net.listeners[snap_lid].on_accept;
+        ev_cb     = s_net.conns[cid].on_event;
+        ev_ctx    = s_net.conns[cid].ctx;
+        peer_ip   = s_net.auth_slots[cid].peer_ip;
+        peer_port = s_net.auth_slots[cid].peer_port;
+        net_cb_publish_locked((const void *)(acc_cb ? (const void *)acc_cb : (const void *)ev_cb));
+        promoted = 1;
+    } else if (s_net.conns[cid].used && s_net.conns[cid].auth_state == 1u &&
+               s_net.auth_slots && s_net.auth_slots[cid].lid == snap_lid &&
+               s_net.auth_slots[cid].start_ms == snap_start) {
+        s_net.conns[cid].used       = 0u;
+        s_net.conns[cid].auth_state = 0u;
+        s_net.conns[cid].on_event   = 0;
+        s_net.conns[cid].ctx        = 0;
+    }
+    s5_mutex_unlock(&s_net.tx_lock);
+
+    if (!promoted) {
+        (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
+        return;
+    }
+    if (net_auth_send_ack(cid, 0x00u, 0u) != S5_NET_OK) {
+        s5_mutex_lock(&s_net.tx_lock);
+        if (s_net.conns[cid].used && s_net.conns[cid].auth_state == 2u) {
+            s_net.conns[cid].used       = 0u;
+            s_net.conns[cid].auth_state = 0u;
+            s_net.conns[cid].on_event   = 0;
+            s_net.conns[cid].ctx        = 0;
+        }
+        s5_mutex_unlock(&s_net.tx_lock);
+        net_cb_clear();
+        (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
+        return;
+    }
+    if (acc_cb) acc_cb(ev_ctx, (int32_t)snap_lid, cid, peer_ip, peer_port);
+    if (len > consumed && ev_cb) {
+        s5_mutex_lock(&s_net.tx_lock);
+        int still_open = (s_net.conns[cid].used && s_net.conns[cid].auth_state == 2u) ? 1 : 0;
+        s5_mutex_unlock(&s_net.tx_lock);
+        if (still_open)
+            ev_cb(ev_ctx, cid, S5_NET_EV_DATA, data + consumed, len - consumed);
+    }
+    net_cb_clear();
 }
 
 int s5_net_tcp_unlisten(int32_t listener_id) {
@@ -1121,16 +1418,25 @@ int s5_net_tcp_unlisten(int32_t listener_id) {
         s5_net_event_cb ev_cb = s_net.listeners[listener_id].on_event;
         void *ev_ctx = s_net.listeners[listener_id].ctx;
         s_net.listeners[listener_id].used      = 0u;
+        s_net.listeners[listener_id].auth_req  = 0u;
         s_net.listeners[listener_id].on_accept = 0;
         s_net.listeners[listener_id].on_event  = 0;
         s_net.listeners[listener_id].ctx       = 0;
-        /* Clear callbacks on already-closed inbound slots owned by this listener ONLY if no
-         * Plan-B SEND_PHYS / RECV_PHYS DMA completion is still pending delivery to that owner! */
+        /* Close any pending unaccepted LATH connections and clear callbacks on closed slots
+         * (keeping DMA completion callbacks intact). */
         for (uint32_t i = 0u; i < S5_NET_INBOUND_MAX; ++i) {
-            if (!s_net.conns[i].used &&
-                s_net.conns[i].phys_tx_inflight == 0u &&
-                !s_net.conns[i].rx_phys_active &&
-                s_net.conns[i].on_event == ev_cb && s_net.conns[i].ctx == ev_ctx) {
+            if (s_net.conns[i].used && s_net.conns[i].auth_state == 1u &&
+                s_net.auth_slots && s_net.auth_slots[i].lid == (int8_t)listener_id) {
+                s_net.conns[i].used       = 0u;
+                s_net.conns[i].auth_state = 0u;
+                s_net.conns[i].on_event   = 0;
+                s_net.conns[i].ctx        = 0;
+                (void)net_tx_push2_locked(shm, S5_NET_MSG_CLOSE_CONN, (int32_t)i,
+                                          0, 0u, 0, 0u, &need_kick);
+            } else if (!s_net.conns[i].used &&
+                       s_net.conns[i].phys_tx_inflight == 0u &&
+                       !s_net.conns[i].rx_phys_active &&
+                       s_net.conns[i].on_event == ev_cb && s_net.conns[i].ctx == ev_ctx) {
                 s_net.conns[i].on_event = 0;
                 s_net.conns[i].ctx      = 0;
             }
@@ -1216,7 +1522,7 @@ int s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len) {
         s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_DISABLED;
     }
-    if (!s_net.conns[conn_id].used) {
+    if (!s_net.conns[conn_id].used || s_net.conns[conn_id].auth_state == 1u) {
         s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_NOT_FOUND;
     }
@@ -1260,8 +1566,9 @@ int s5_net_tcp_close(int32_t conn_id) {
     s5_mutex_lock(&s_net.tx_lock);
     if (!s_net.enabled) {
         rc = S5_NET_ERR_DISABLED;
-    } else if (s_net.conns[conn_id].used) {
-        s_net.conns[conn_id].used = 0u;
+    } else if (s_net.conns[conn_id].used && s_net.conns[conn_id].auth_state != 1u) {
+        s_net.conns[conn_id].used       = 0u;
+        s_net.conns[conn_id].auth_state = 0u;
         rc = net_tx_push2_locked(shm, S5_NET_MSG_CLOSE_CONN, conn_id,
                                  0, 0u, 0, 0u, &need_kick);
     }
@@ -1470,7 +1777,7 @@ int s5_net_send_phys(int32_t handle, const S5NetSendPhysDesc *desc) {
         return S5_NET_ERR_DISABLED;
     }
     if (desc->proto == S5_NET_ZC_PROTO_TCP) {
-        if (!s_net.conns[handle].used) {
+        if (!s_net.conns[handle].used || s_net.conns[handle].auth_state == 1u) {
             s5_mutex_unlock(&s_net.tx_lock);
             return S5_NET_ERR_NOT_FOUND;
         }
@@ -1528,7 +1835,7 @@ int s5_net_recv_phys(int32_t conn_id, const S5NetRecvPhysDesc *desc) {
         s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_DISABLED;
     }
-    if (!s_net.conns[conn_id].used) {
+    if (!s_net.conns[conn_id].used || s_net.conns[conn_id].auth_state == 1u) {
         s5_mutex_unlock(&s_net.tx_lock);
         return S5_NET_ERR_NOT_FOUND;
     }
@@ -1866,7 +2173,8 @@ static int net_zc_tx_submit(int32_t slot_id, uint8_t proto, int32_t handle,
 
 int s5_net_zc_tx_send_tcp(int32_t slot_id, int32_t conn_id, uint32_t len) {
     if (!s_net.enabled) return S5_NET_ERR_DISABLED;
-    if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS || !s_net.conns[conn_id].used)
+    if (conn_id < 0 || (uint32_t)conn_id >= S5_NET_MAX_CONNS ||
+        !s_net.conns[conn_id].used || s_net.conns[conn_id].auth_state == 1u)
         return S5_NET_ERR_NOT_FOUND;
     return net_zc_tx_submit(slot_id, S5_NET_ZC_PROTO_TCP, conn_id, 0u, 0u, len);
 }
@@ -1901,9 +2209,8 @@ int s5_net_zc_rx_retain(const void *buf) {
     uintptr_t base = (uintptr_t)net_zc_rx_ptr(0u);
     if (p < base) return S5_NET_ERR_INVAL;
     uintptr_t diff = p - base;
-    if ((diff & (S5_NET_ZC_SLOT_SIZE - 1u)) != 0u) return S5_NET_ERR_INVAL;
+    if (diff >= (uintptr_t)S5_NET_ZC_RX_SLOTS * S5_NET_ZC_SLOT_SIZE) return S5_NET_ERR_INVAL;
     uint32_t sid = (uint32_t)(diff / S5_NET_ZC_SLOT_SIZE);
-    if (sid >= S5_NET_ZC_RX_SLOTS) return S5_NET_ERR_INVAL;
     if ((int32_t)sid != s_net.zc_rx_cur_slot) return S5_NET_ERR_INVAL;
     volatile uint8_t *shm = net_shm_base();
     if (!shm) return S5_NET_ERR_IO;
@@ -2168,6 +2475,7 @@ void s5_net_release_owner(int32_t owner_slot) {
             (net_cb_owned_by((const void *)s_net.listeners[i].on_event, owner_slot) ||
              net_cb_owned_by((const void *)s_net.listeners[i].on_accept, owner_slot))) {
             s_net.listeners[i].used      = 0u;
+            s_net.listeners[i].auth_req  = 0u;
             s_net.listeners[i].on_accept = 0;
             s_net.listeners[i].on_event  = 0;
             s_net.listeners[i].ctx       = 0;
@@ -2189,9 +2497,10 @@ void s5_net_release_owner(int32_t owner_slot) {
                 (void)net_tx_push2_locked(shm, S5_NET_MSG_CLOSE_CONN, (int32_t)i,
                                           0, 0u, 0, 0u, &need_kick);
             }
-            s_net.conns[i].used     = 0u;
-            s_net.conns[i].on_event = 0;
-            s_net.conns[i].ctx      = 0;
+            s_net.conns[i].used       = 0u;
+            s_net.conns[i].auth_state = 0u;
+            s_net.conns[i].on_event   = 0;
+            s_net.conns[i].ctx        = 0;
             if (!s_net.enabled) {
                 net_conn_reset_dma_fields(&s_net.conns[i]);
             } else if (s_net.conns[i].rx_phys_active || s_net.conns[i].phys_tx_inflight > 0u) {
@@ -2555,21 +2864,25 @@ static void net_detach_slots_locked(S5NetDetachedCbs *out, int8_t bt_err, int cl
             out->list_cb[i]  = s_net.listeners[i].on_event;
             out->list_ctx[i] = s_net.listeners[i].ctx;
             s_net.listeners[i].used      = 0u;
+            s_net.listeners[i].auth_req  = 0u;
             s_net.listeners[i].on_accept = 0;
             s_net.listeners[i].on_event  = 0;
             s_net.listeners[i].ctx       = 0;
         }
     }
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
-        if (s_net.conns[i].used) {
+        if (s_net.conns[i].used && s_net.conns[i].auth_state != 1u) {
             out->conn_cb[i]  = s_net.conns[i].on_event;
             out->conn_ctx[i] = s_net.conns[i].ctx;
         }
-        s_net.conns[i].used     = 0u;
-        s_net.conns[i].on_event = 0;
-        s_net.conns[i].ctx      = 0;
+        s_net.conns[i].used       = 0u;
+        s_net.conns[i].auth_state = 0u;
+        s_net.conns[i].on_event   = 0;
+        s_net.conns[i].ctx        = 0;
         net_conn_reset_dma_fields(&s_net.conns[i]);
     }
+    S5NetAuthSlot *as_free = s_net.auth_slots;
+    s_net.auth_slots = 0;
     for (uint32_t i = 0u; i < S5_NET_MAX_BUDP; ++i) {
         if (s_net.budps[i].used) {
             out->budp_cb[i]  = s_net.budps[i].on_event;
@@ -2604,6 +2917,7 @@ static void net_detach_slots_locked(S5NetDetachedCbs *out, int8_t bt_err, int cl
         }
     }
     s5_mutex_unlock(&s_net.tx_lock);
+    if (as_free) s5_heap_free(as_free);
 }
 
 static void net_fire_detached_cbs(const S5NetDetachedCbs *det) {
@@ -2673,12 +2987,14 @@ static s5_net_event_cb net_take_conn_cb(int32_t cid, int close_slot, void **out_
     s5_net_event_cb cb = 0;
     void *ctx = 0;
     s5_mutex_lock(&s_net.tx_lock);
-    if (s_net.conns[cid].used) {
+    if (s_net.conns[cid].used && s_net.conns[cid].auth_state != 1u) {
         cb  = s_net.conns[cid].on_event;
         ctx = s_net.conns[cid].ctx;
         net_cb_publish_locked((const void *)cb);
-        if (close_slot)
-            s_net.conns[cid].used = 0u;
+        if (close_slot) {
+            s_net.conns[cid].used       = 0u;
+            s_net.conns[cid].auth_state = 0u;
+        }
     }
     s5_mutex_unlock(&s_net.tx_lock);
     *out_ctx = ctx;
@@ -2975,13 +3291,14 @@ int s5_net_poll(void) {
                 s5_mutex_lock(&s_net.tx_lock);
                 if (s_net.listeners[lid].used) {
                     list_active = 1;
-                    if (s_net.conns[cid].used && s_net.conns[cid].on_event) {
+                    if (s_net.conns[cid].used && s_net.conns[cid].auth_state != 1u && s_net.conns[cid].on_event) {
                         prev_cb  = s_net.conns[cid].on_event;
                         prev_ctx = s_net.conns[cid].ctx;
                         net_cb_publish_locked((const void *)prev_cb);
-                        s_net.conns[cid].used = 0u;
-                        net_conn_reset_dma_fields(&s_net.conns[cid]);
                     }
+                    s_net.conns[cid].used       = 0u;
+                    s_net.conns[cid].auth_state = 0u;
+                    net_conn_reset_dma_fields(&s_net.conns[cid]);
                 }
                 s5_mutex_unlock(&s_net.tx_lock);
                 if (prev_cb) { prev_cb(prev_ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
@@ -2989,21 +3306,66 @@ int s5_net_poll(void) {
                 if (list_active) {
                     s5_net_accept_cb acc_cb = 0;
                     void *acc_ctx = 0;
-                    int still_listening = 0;
+                    int still_listening = 0, need_auth = 0;
+                    uint8_t chal[S5_NET_LATH_CHAL_LEN];
+                    uint8_t gen_nonce[S5_AUTH_NONCE_LEN];
+                    s5_mutex_lock(&s_net.tx_lock);
+                    int list_auth = (s_net.listeners[lid].used && s_net.listeners[lid].auth_req) ? 1 : 0;
+                    s5_mutex_unlock(&s_net.tx_lock);
+                    if (list_auth)
+                        s5_auth_gen_nonce(gen_nonce);
+
                     s5_mutex_lock(&s_net.tx_lock);
                     if (s_net.listeners[lid].used) {
-                        s_net.conns[cid].used     = 1u;
-                        s_net.conns[cid].on_event = s_net.listeners[lid].on_event;
-                        s_net.conns[cid].ctx      = s_net.listeners[lid].ctx;
-                        net_conn_reset_dma_fields(&s_net.conns[cid]);
-                        acc_cb  = s_net.listeners[lid].on_accept;
-                        acc_ctx = s_net.listeners[lid].ctx;
-                        net_cb_publish_locked((const void *)acc_cb);
-                        still_listening = 1;
+                        if (s_net.listeners[lid].auth_req) {
+                            if (s_net.auth_slots && list_auth) {
+                                s_net.conns[cid].used       = 1u;
+                                s_net.conns[cid].auth_state = 1u;
+                                s_net.conns[cid].on_event   = s_net.listeners[lid].on_event;
+                                s_net.conns[cid].ctx        = s_net.listeners[lid].ctx;
+                                net_conn_reset_dma_fields(&s_net.conns[cid]);
+                                S5NetAuthSlot *as = &s_net.auth_slots[cid];
+                                as->peer_ip    = ev.peer_ipv4_be;
+                                as->peer_port  = ev.peer_port;
+                                as->lid        = (int8_t)lid;
+                                as->rx_len     = 0u;
+                                as->start_ms   = s5_sys_tick_ms();
+                                as->auth_epoch = s5_auth_get_epoch();
+                                for (uint32_t i = 0u; i < S5_AUTH_NONCE_LEN; ++i)
+                                    as->nonce[i] = gen_nonce[i];
+                                chal[0] = 'L'; chal[1] = 'A'; chal[2] = 'T'; chal[3] = 'H';
+                                chal[4] = 1u; chal[5] = 0x01u; chal[6] = 0u; chal[7] = 0u;
+                                for (uint32_t i = 0u; i < S5_AUTH_NONCE_LEN; ++i)
+                                    chal[8u + i] = gen_nonce[i];
+                                need_auth = 1;
+                                still_listening = 1;
+                            } else {
+                                /* Fail closed if auth_slots unavailable or listener flipped to auth_req */
+                                s_net.conns[cid].used       = 0u;
+                                s_net.conns[cid].auth_state = 0u;
+                                still_listening = 0;
+                            }
+                        } else {
+                            s_net.conns[cid].used       = 1u;
+                            s_net.conns[cid].auth_state = 0u;
+                            s_net.conns[cid].on_event   = s_net.listeners[lid].on_event;
+                            s_net.conns[cid].ctx        = s_net.listeners[lid].ctx;
+                            net_conn_reset_dma_fields(&s_net.conns[cid]);
+                            acc_cb  = s_net.listeners[lid].on_accept;
+                            acc_ctx = s_net.listeners[lid].ctx;
+                            net_cb_publish_locked((const void *)acc_cb);
+                            still_listening = 1;
+                        }
                     }
                     s5_mutex_unlock(&s_net.tx_lock);
                     if (still_listening) {
-                        if (acc_cb) { acc_cb(acc_ctx, lid, cid, ev.peer_ipv4_be, ev.peer_port); net_cb_clear(); }
+                        if (need_auth) {
+                            if (net_tx_push(S5_NET_MSG_SEND_DATA, cid, chal, S5_NET_LATH_CHAL_LEN) != S5_NET_OK)
+                                net_auth_drop_conn(cid, 0u, 0u);
+                        } else if (acc_cb) {
+                            acc_cb(acc_ctx, lid, cid, ev.peer_ipv4_be, ev.peer_port);
+                            net_cb_clear();
+                        }
                     } else {
                         (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, cid, 0, 0u);
                     }
@@ -3030,17 +3392,39 @@ int s5_net_poll(void) {
         } else if (fh.type == S5_NET_MSG_RECV_DATA) {
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                void *ctx = 0;
-                s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
-                if (cb) { cb(ctx, cid, S5_NET_EV_DATA, rx_tmp, fh.len); net_cb_clear(); }
+                int in_auth = 0;
+                s5_mutex_lock(&s_net.tx_lock);
+                in_auth = (s_net.conns[cid].used && s_net.conns[cid].auth_state == 1u) ? 1 : 0;
+                s5_mutex_unlock(&s_net.tx_lock);
+                if (in_auth) {
+                    net_auth_handle_rx(cid, rx_tmp, fh.len);
+                } else if (!net_auth_maybe_revoke_conn(cid)) {
+                    void *ctx = 0;
+                    s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
+                    if (cb) { cb(ctx, cid, S5_NET_EV_DATA, rx_tmp, fh.len); net_cb_clear(); }
+                }
             }
         } else if (fh.type == S5_NET_MSG_CONN_CLOSED) {
             int32_t cid = fh.handle;
             if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                void *ctx = 0;
-                /* Keep rx_phys_* & phys_tx_inflight intact so trailing DMA DONE still invalidates cache */
-                s5_net_event_cb cb = net_take_conn_cb(cid, 1, &ctx);
-                if (cb) { cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
+                int in_auth = 0;
+                s5_mutex_lock(&s_net.tx_lock);
+                if (s_net.conns[cid].auth_state == 1u) {
+                    in_auth = 1;
+                    s_net.conns[cid].used       = 0u;
+                    s_net.conns[cid].auth_state = 0u;
+                    s_net.conns[cid].on_event   = 0;
+                    s_net.conns[cid].ctx        = 0;
+                } else {
+                    s_net.conns[cid].auth_state = 0u;
+                }
+                s5_mutex_unlock(&s_net.tx_lock);
+                if (!in_auth) {
+                    void *ctx = 0;
+                    /* Keep rx_phys_* & phys_tx_inflight intact so trailing DMA DONE still invalidates cache */
+                    s5_net_event_cb cb = net_take_conn_cb(cid, 1, &ctx);
+                    if (cb) { cb(ctx, cid, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
+                }
             }
         } else if (fh.type == S5_NET_MSG_UDP_ACK) {
             int32_t uid = fh.handle;
@@ -3189,9 +3573,17 @@ int s5_net_poll(void) {
                     if (desc.proto == S5_NET_ZC_PROTO_TCP) {
                         int32_t cid = fh.handle;
                         if (cid >= 0 && (uint32_t)cid < S5_NET_MAX_CONNS) {
-                            void *ctx = 0;
-                            s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
-                            if (cb) { cb(ctx, cid, S5_NET_EV_DATA, buf, desc.len); net_cb_clear(); }
+                            int in_auth = 0;
+                            s5_mutex_lock(&s_net.tx_lock);
+                            in_auth = (s_net.conns[cid].used && s_net.conns[cid].auth_state == 1u) ? 1 : 0;
+                            s5_mutex_unlock(&s_net.tx_lock);
+                            if (in_auth) {
+                                net_auth_handle_rx(cid, buf, desc.len);
+                            } else if (!net_auth_maybe_revoke_conn(cid)) {
+                                void *ctx = 0;
+                                s5_net_event_cb cb = net_take_conn_cb(cid, 0, &ctx);
+                                if (cb) { cb(ctx, cid, S5_NET_EV_DATA, buf, desc.len); net_cb_clear(); }
+                            }
                         }
                     } else if (desc.proto == S5_NET_ZC_PROTO_UDP) {
                         int32_t uid = fh.handle;
@@ -3359,6 +3751,39 @@ int s5_net_poll(void) {
     /* Deliver periodic tick ONLY to currently active TCP/UDP sockets (0 overhead when idle;
      * drives KCP ikcp_update() timers on UDP sockets automatically!) */
     if (s_net.enabled) {
+        uint32_t now_ms = s5_sys_tick_ms();
+        uint32_t cur_ep = s5_auth_get_epoch();
+        for (uint32_t i = 0u; i < S5_NET_INBOUND_MAX; ++i) {
+            int timed_out = 0, revoked = 0;
+            s5_net_event_cb rcb = 0;
+            void *rctx = 0;
+            s5_mutex_lock(&s_net.tx_lock);
+            if (s_net.enabled && s_net.auth_slots && s_net.conns[i].used) {
+                if (s_net.conns[i].auth_state == 1u &&
+                    (int32_t)(now_ms - s_net.auth_slots[i].start_ms) >= (int32_t)S5_NET_LATH_TIMEOUT_MS) {
+                    s_net.conns[i].used       = 0u;
+                    s_net.conns[i].auth_state = 0u;
+                    s_net.conns[i].on_event   = 0;
+                    s_net.conns[i].ctx        = 0;
+                    timed_out = 1;
+                } else if (s_net.conns[i].auth_state == 2u &&
+                           s_net.auth_slots[i].auth_epoch != cur_ep) {
+                    rcb  = s_net.conns[i].on_event;
+                    rctx = s_net.conns[i].ctx;
+                    net_cb_publish_locked((const void *)rcb);
+                    s_net.conns[i].used       = 0u;
+                    s_net.conns[i].auth_state = 0u;
+                    revoked = 1;
+                }
+            }
+            s5_mutex_unlock(&s_net.tx_lock);
+            if (timed_out)
+                (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, (int32_t)i, 0, 0u);
+            else if (revoked) {
+                (void)net_tx_push(S5_NET_MSG_CLOSE_CONN, (int32_t)i, 0, 0u);
+                if (rcb) { rcb(rctx, (int32_t)i, S5_NET_EV_CLOSED, 0, 0u); net_cb_clear(); }
+            }
+        }
         for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
             void *ctx = 0;
             s5_net_event_cb cb = net_take_conn_cb((int32_t)i, 0, &ctx);

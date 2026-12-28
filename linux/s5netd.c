@@ -1612,9 +1612,17 @@ static void handle_budp_xfer(volatile uint8_t *shm, int mem_fd, int32_t bid,
             return;
         }
     }
-    /* Do NOT blindly discard queued UDP packets here: back-to-back pipelined chunks
-     * may already have packets for x->token in the socket buffer, while stale packets
-     * from earlier tokens are already filtered strictly by xid == b->token. */
+    if (!is_rx) {
+        /* Drain stale pre-TX packets (e.g. delayed SACKs / speculative cancel-SACKs)
+         * before starting TX: peer cannot have valid SACKs for x->token before packet 0 is sent! */
+        for (int dr = 0; dr < 8; ++dr) {
+            for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+                udp_mmsg_set1(k, s_budp_sack_rx[k], sizeof(s_budp_sack_rx[k]),
+                              &s_udp_mpeer[k], sizeof(s_udp_mpeer[k]));
+            int32_t nr = sys_recvmmsg(b->fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
+            if (nr < (int32_t)S5_UDP_MMSG_BATCH) break;
+        }
+    }
     uint32_t now = sys_mono_ms();
     uint32_t tmo = x->timeout_ms ? x->timeout_ms : 10000u;
     if (tmo < 500u) tmo = 500u;

@@ -6,8 +6,10 @@
 #define S5_HOST_TEST 1
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "s5_sdk.h"
+#include "s5_auth.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_wifi_ui.h"
@@ -316,7 +318,61 @@ void     s5_fw_key_dispatch(uint32_t *ev) { (void)ev; }
 int      s5_fw_phys_key_gate(void) { return 0; }
 int      s5_fw_lv_style_gate(uint32_t s) { return s == 0x0Bu; }
 int32_t  s5_fw_rtos_dly_tsk(uint32_t ms) { (void)ms; return 0; }
-void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { (void)d; (void)l; memset(o, 0, 32); }
+static void host_sha256(const void *data, uint32_t len, uint8_t out32[32]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint32_t total = (uint32_t)((len + 9u + 63u) & ~63u);
+    uint8_t *msg = (uint8_t *)calloc(1u, total);
+    if (!msg) return;
+    if (len > 0u && data) memcpy(msg, data, len);
+    msg[len] = 0x80u;
+    uint64_t bits = (uint64_t)len * 8u;
+    for (int i = 0; i < 8; ++i) msg[total - 1u - (uint32_t)i] = (uint8_t)(bits >> (i * 8));
+    for (uint32_t off = 0u; off < total; off += 64u) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t *p = msg + off + (uint32_t)i * 4u;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t x = w[i - 15], y = w[i - 2];
+            uint32_t s0 = ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3);
+            uint32_t s1 = ((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    free(msg);
+    for (int i = 0; i < 8; ++i) {
+        out32[i*4+0] = (uint8_t)(h[i] >> 24);
+        out32[i*4+1] = (uint8_t)(h[i] >> 16);
+        out32[i*4+2] = (uint8_t)(h[i] >> 8);
+        out32[i*4+3] = (uint8_t)(h[i]);
+    }
+}
+void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { host_sha256(d, l, o); }
 void     s5_fw_hw_reboot(void) {}
 static uint32_t v_icc_kicks = 0u;
 static uint32_t v_icc_last_op = 0u;
@@ -1087,7 +1143,7 @@ static void test_net_and_stream_fs(void) {
     assert(v_icc_kicks == 1u && v_icc_last_op == S5_NET_ICC_ENABLE && v_c3_kicks == 0u);
     assert(hdr->magic == S5_NET_SHM_MAGIC && hdr->rtos_enabled == 1u);
     /* Queuing a frame before linux_ready == 1 must not kick ICC; transitioning 0->1 kicks once! */
-    int lid = s5_net_tcp_listen(2222u, net_test_accept, net_test_event, 0);
+    int lid = s5_net_tcp_listen_ex(2222u, S5_NET_LISTEN_F_NO_AUTH, net_test_accept, net_test_event, 0);
     assert(lid == 0 && hdr->tx_frames == 1u && v_icc_kicks == 1u);
     hdr->linux_ready = 1u;
     hdr->wifi_up = 1u;
@@ -6429,7 +6485,8 @@ static void bb_drain_tx_ring(S5NetShmHdr *hdr, uint8_t *last_att, uint32_t *last
         hdr->tx_tail = (pos + adv) % cap;
         if (fh.type == S5_NET_MSG_WIFI_CTRL && out_wifi_ctrl_cnt) (*out_wifi_ctrl_cnt)++;
         if (fh.type == S5_NET_MSG_BT_CTRL && out_bt_ctrl_cnt) (*out_bt_ctrl_cnt)++;
-        if (fh.type == S5_NET_MSG_BT_HCI_TX && cl >= 12u && buf[0] == 0x02u && buf[9] == 0x1Bu) {
+        if (fh.type == S5_NET_MSG_BT_HCI_TX && cl >= 12u && buf[0] == 0x02u &&
+            (buf[9] == 0x1Bu || buf[9] == S5_ATT_OP_READ_RSP)) {
             uint32_t plen = cl - 9u;
             if (last_att && last_att_len) {
                 memcpy(last_att, buf + 9u, plen);
@@ -6471,6 +6528,21 @@ static void bb_inject_att_write(uint16_t handle, uint16_t attr_hnd, const uint8_
     pkt[11] = (uint8_t)((attr_hnd >> 8) & 0xFFu);
     if (plen > 0u) memcpy(pkt + 12u, pay, plen);
     s5_ble_bus_test_inject_hci(pkt, 12u + (uint32_t)plen);
+}
+
+static void bb_inject_att_read(uint16_t handle, uint16_t attr_hnd) {
+    uint8_t pkt[12] = {
+        0x02u,
+        (uint8_t)(handle & 0xFFu),
+        (uint8_t)(((handle >> 8) & 0x0Fu) | 0x20u),
+        0x07u, 0x00u,
+        0x03u, 0x00u,
+        0x04u, 0x00u,
+        S5_ATT_OP_READ_REQ,
+        (uint8_t)(attr_hnd & 0xFFu),
+        (uint8_t)((attr_hnd >> 8) & 0xFFu),
+    };
+    s5_ble_bus_test_inject_hci(pkt, (uint32_t)sizeof(pkt));
 }
 
 static void bb_inject_bt_status(S5NetShmHdr *hdr, const S5BtStatus *st) {
@@ -6584,21 +6656,56 @@ static void test_bt_lease_and_ble_bus(void) {
     assert(s5_ble_bus_set_active(S5_BLE_EP_GALLERY, 1) == S5_NET_OK);
     assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.active_ep_count == 2u);
 
+    s5_auth_test_reset();
     const uint8_t conn_evt[] = {
         0x04u, 0x3Eu, 19u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x00u,
         0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x28u, 0x00u, 0x00u, 0x00u, 0x90u, 0x01u, 0x00u
     };
     s5_ble_bus_test_inject_hci(conn_evt, (uint32_t)sizeof(conn_evt));
-    assert(s_bb_link_cnt >= 2u && s_bb_last_link_ev == S5_BLE_EV_CONNECTED);
     bb_inject_mtu_req(0x0040u, 185u);
 
+    uint8_t att[200]; uint32_t att_len = 0u, wifi_cnt = 0u, bt_cnt = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(s_bb_link_cnt == 0u);
     uint8_t gps16[16]; memset(gps16, 0x11, 16u);
     uint8_t time10[10]; memset(time10, 0x22, 10u);
     bb_inject_att_write(0x0040u, 0x0012u, gps16, 16u);
     bb_inject_att_write(0x0040u, 0x0014u, time10, 10u);
+    assert(s_bb_gps_cnt == 0u && s_bb_time_cnt == 0u);
+
+    att_len = 0u;
+    bb_inject_att_read(0x0040u, 0x001Cu);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[0] == S5_ATT_OP_READ_RSP && att[1] == 1u && att[2] == 0u);
+    uint8_t snonce[16];
+    memcpy(snonce, att + 5u, 16u);
+
+    char key[7];
+    s5_auth_get_key(key);
+    uint8_t kauth[32];
+    s5_auth_test_derive_kauth(key, kauth);
+    uint8_t cnonce[16];
+    for (uint32_t i = 0u; i < 16u; ++i) cnonce[i] = (uint8_t)(0x50u + i);
+    uint8_t msg40[40];
+    memcpy(msg40, "LATHV1\0", 7u);
+    msg40[7] = S5_AUTH_XPORT_BLE;
+    memcpy(msg40 + 8u, snonce, 16u);
+    memcpy(msg40 + 24u, cnonce, 16u);
+    uint8_t proof[32];
+    assert(s5_auth_hmac_sha256(kauth, msg40, 40u, proof) == S5_AUTH_OK);
+    uint8_t auth_pkt[50];
+    auth_pkt[0] = 1u; auth_pkt[1] = 1u;
+    memcpy(auth_pkt + 2u, cnonce, 16u);
+    memcpy(auth_pkt + 18u, proof, 32u);
+    bb_inject_att_write(0x0040u, 0x001Cu, auth_pkt, 50u);
+    s5_ble_bus_test_tick(500u);
+    assert(s_bb_link_cnt >= 2u && s_bb_last_link_ev == S5_BLE_EV_CONNECTED);
+
+    bb_inject_att_write(0x0040u, 0x0012u, gps16, 16u);
+    bb_inject_att_write(0x0040u, 0x0014u, time10, 10u);
     assert(s_bb_gps_cnt == 1u && s_bb_time_cnt == 1u);
 
-    uint8_t att[200]; uint32_t att_len = 0u, wifi_cnt = 0u, bt_cnt = 0u;
+    att_len = 0u;
     bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
 
     static const S5GaliosSvc mock_gal = {
@@ -6705,6 +6812,163 @@ static void test_bt_lease_and_ble_bus(void) {
     printf("[PASS] S5_SVC_BT Exclusive Lease + Core S5_SVC_BLEBUS Router & EP_WIFI\n");
 }
 
+static uint32_t s_auth_tcp_acc = 0u;
+static uint32_t s_auth_tcp_rx_len = 0u;
+static uint8_t  s_auth_tcp_rx[64];
+
+static void auth_tcp_accept(void *ctx, int32_t lid, int32_t cid, uint32_t ip, uint16_t port) {
+    (void)ctx; (void)lid; (void)cid; (void)ip; (void)port;
+    s_auth_tcp_acc++;
+}
+
+static void auth_tcp_event(void *ctx, int32_t cid, uint32_t ev, const uint8_t *data, uint32_t len) {
+    (void)ctx; (void)cid;
+    if (ev == S5_NET_EV_DATA && data && len <= sizeof(s_auth_tcp_rx)) {
+        memcpy(s_auth_tcp_rx, data, len);
+        s_auth_tcp_rx_len = len;
+    }
+}
+
+static void test_s5_auth_and_gates(void) {
+    static const uint8_t exp_kauth[32] = {
+        0xd6,0x54,0xca,0xc4,0x9b,0x2e,0x80,0x02,0x4a,0xc3,0x5c,0x23,0x19,0xfb,0x64,0x5e,
+        0x65,0x7b,0xa3,0xfb,0xa4,0x6b,0xa5,0x93,0x09,0xc4,0x15,0xf0,0x5f,0x3b,0x03,0x43
+    };
+    static const uint8_t exp_proof[32] = {
+        0xcc,0x12,0xec,0x3f,0xd3,0x52,0xed,0x12,0x36,0xbc,0x12,0xf7,0x30,0x00,0x69,0x46,
+        0xf1,0x3b,0xf1,0x2e,0x8e,0xff,0xa0,0x06,0x67,0x02,0x26,0xa8,0x99,0x58,0x1e,0x09
+    };
+    uint8_t k[32], proof[32], sn[16], cn[16], msg[40];
+    s5_auth_test_derive_kauth("7K9P2M", k);
+    assert(memcmp(k, exp_kauth, 32u) == 0);
+    for (uint32_t i = 0u; i < 16u; ++i) { sn[i] = (uint8_t)(0x10u + i); cn[i] = (uint8_t)(0x20u + i); }
+    memcpy(msg, "LATHV1\0", 7u);
+    msg[7] = S5_AUTH_XPORT_TCP;
+    memcpy(msg + 8u, sn, 16u);
+    memcpy(msg + 24u, cn, 16u);
+    assert(s5_auth_hmac_sha256(k, msg, 40u, proof) == S5_AUTH_OK);
+    assert(memcmp(proof, exp_proof, 32u) == 0);
+
+    s5_auth_test_reset();
+    s5_auth_test_set_now_ms(1000u);
+    char k0[7], k1[7];
+    s5_auth_get_key(k0);
+    assert(strlen(k0) == 6u);
+    uint32_t retry = 0u;
+    assert(s5_auth_verify_plain_key(k0, 6u, &retry) == S5_AUTH_OK);
+    char low[8];
+    for (int i = 0; i < 3; ++i) low[i] = (k0[i] >= 'A' && k0[i] <= 'Z') ? (char)(k0[i] + 32) : k0[i];
+    low[3] = '-';
+    for (int i = 3; i < 6; ++i) low[i + 1] = k0[i];
+    low[7] = '\0';
+    assert(s5_auth_verify_plain_key(low, 7u, &retry) == S5_AUTH_OK);
+
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_DENIED);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_DENIED);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 2u);
+    assert(s5_auth_verify_plain_key(k0, 6u, &retry) == S5_AUTH_ERR_LOCKED);
+    s5_auth_test_set_now_ms(4000u);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 2u);
+    s5_auth_test_set_now_ms(7000u);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 15u);
+    s5_auth_test_set_now_ms(23000u);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 15u);
+    s5_auth_test_set_now_ms(39000u);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 15u);
+    s5_auth_test_set_now_ms(55000u);
+    assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 300u);
+
+    assert(s5_auth_rotate_epoch(k1) != S5_AUTH_ERR_INVAL);
+    assert(strcmp(k0, k1) != 0);
+    assert(s5_auth_verify_plain_key(k1, 6u, &retry) == S5_AUTH_OK);
+    assert(s5_auth_verify_secret("mysecret", 8u, "mysecret", &retry) == S5_AUTH_OK);
+    assert(s5_auth_verify_secret("wrong!", 6u, "mysecret", &retry) == S5_AUTH_ERR_DENIED);
+    assert(s5_auth_verify_secret("wrong!", 6u, "mysecret", &retry) == S5_AUTH_ERR_DENIED);
+    assert(s5_auth_verify_secret("wrong!", 6u, "mysecret", &retry) == S5_AUTH_ERR_LOCKED && retry == 2u);
+
+    s5_auth_test_reset();
+    s5_auth_test_set_now_ms(1000u);
+    memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
+    s5_net_host_set_shm(s_mock_net_shm);
+    s5_net_init();
+    assert(s5_net_set_enabled(1) == S5_NET_OK);
+    S5NetShmHdr *hdr = (S5NetShmHdr *)s_mock_net_shm;
+    hdr->linux_ready = 1u;
+    hdr->entropy_seq = 1u;
+    for (uint32_t i = 0u; i < 32u; ++i) hdr->entropy[i] = (uint8_t)(0x77u + i);
+
+    memset(&g_plugin_ledger, 0, sizeof(g_plugin_ledger));
+    strcpy(g_plugin_ledger.records[0].name, "galios.s5p");
+    strcpy(g_plugin_ledger.records[1].name, "lumixlab.s5p");
+
+    s5_bt_test_set_caller_owner(0);
+    int lid_gal = s5_net_tcp_listen(5588u, auth_tcp_accept, auth_tcp_event, 0);
+    assert(lid_gal >= 0);
+    s5_bt_test_set_caller_owner(1);
+    int lid_lab = s5_net_tcp_listen(80u, auth_tcp_accept, auth_tcp_event, 0);
+    assert(lid_lab >= 0);
+    s5_bt_test_set_caller_owner(-1);
+
+    hdr->tx_tail = hdr->tx_head;
+
+    s_auth_tcp_acc = 0u; s_auth_tcp_rx_len = 0u;
+    uint8_t *rx = s_mock_net_shm + S5_NET_RX_RING_OFF;
+    uint8_t *tx = s_mock_net_shm + S5_NET_TX_RING_OFF;
+    uint32_t pos = hdr->rx_head;
+    S5NetFrameHdr fh = { S5_NET_MSG_ACCEPT_EV, (uint16_t)sizeof(S5NetAcceptEv), 0 };
+    S5NetAcceptEv aev = { (int32_t)lid_gal, 0x0236A8C0u, 12345u, 0u };
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += (uint32_t)sizeof(fh);
+    memcpy(rx + pos, &aev, sizeof(aev)); pos += (uint32_t)((sizeof(aev) + 3u) & ~3u);
+    hdr->rx_head = pos;
+    assert(s5_net_poll() == 1);
+    assert(s_auth_tcp_acc == 0u);
+    assert(s5_net_tcp_send(0, "HI", 2u) == S5_NET_ERR_NOT_FOUND);
+    assert(s5_net_tcp_close(0) == S5_NET_ERR_NOT_FOUND);
+
+    S5NetFrameHdr tfh;
+    memcpy(&tfh, tx + hdr->tx_tail, sizeof(tfh));
+    assert(tfh.type == S5_NET_MSG_SEND_DATA && tfh.len == 24u);
+    uint8_t chal[24];
+    memcpy(chal, tx + hdr->tx_tail + sizeof(tfh), 24u);
+    assert(memcmp(chal, "LATH", 4u) == 0 && chal[4] == 1u && chal[5] == 0x01u);
+    hdr->tx_tail = (hdr->tx_tail + sizeof(tfh) + 24u) % hdr->tx_cap;
+
+    char gkey[7];
+    s5_auth_get_key(gkey);
+    s5_auth_test_derive_kauth(gkey, k);
+    memcpy(msg, "LATHV1\0", 7u);
+    msg[7] = S5_AUTH_XPORT_TCP;
+    memcpy(msg + 8u, chal + 8u, 16u);
+    memcpy(msg + 24u, cn, 16u);
+    assert(s5_auth_hmac_sha256(k, msg, 40u, proof) == S5_AUTH_OK);
+    uint8_t rx_pkt[60];
+    memcpy(rx_pkt, "LATH", 4u); rx_pkt[4] = 1u; rx_pkt[5] = 0x02u; rx_pkt[6] = 0u; rx_pkt[7] = 0u;
+    memcpy(rx_pkt + 8u, cn, 16u);
+    memcpy(rx_pkt + 24u, proof, 32u);
+    memcpy(rx_pkt + 56u, "PING", 4u);
+    fh.type = S5_NET_MSG_RECV_DATA; fh.len = 60u; fh.handle = 0;
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += (uint32_t)sizeof(fh);
+    memcpy(rx + pos, rx_pkt, 60u); pos += 60u;
+    hdr->rx_head = pos;
+    assert(s5_net_poll() == 1);
+    assert(s_auth_tcp_acc == 1u);
+    assert(s_auth_tcp_rx_len == 4u && memcmp(s_auth_tcp_rx, "PING", 4u) == 0);
+    memcpy(&tfh, tx + hdr->tx_tail, sizeof(tfh));
+    assert(tfh.type == S5_NET_MSG_SEND_DATA && tfh.len == 8u);
+    assert(memcmp(tx + hdr->tx_tail + sizeof(tfh), "LATH\x01\x00\x00\x00", 8u) == 0);
+    hdr->tx_tail = (hdr->tx_tail + sizeof(tfh) + 8u) % hdr->tx_cap;
+
+    aev.listener_id = (int32_t)lid_lab;
+    fh.type = S5_NET_MSG_ACCEPT_EV; fh.len = (uint16_t)sizeof(aev); fh.handle = 1;
+    memcpy(rx + pos, &fh, sizeof(fh)); pos += (uint32_t)sizeof(fh);
+    memcpy(rx + pos, &aev, sizeof(aev)); pos += (uint32_t)((sizeof(aev) + 3u) & ~3u);
+    hdr->rx_head = pos;
+    assert(s5_net_poll() == 1);
+    assert(s_auth_tcp_acc == 2u);
+    assert(hdr->tx_tail == hdr->tx_head);
+    s5_net_shutdown();
+}
+
 int main(void) {
     test_hook_engine();
     test_ui_framework();
@@ -6727,6 +6991,7 @@ int main(void) {
     test_key_service();
     test_ble_gatt_generic();
     test_bt_lease_and_ble_bus();
+    test_s5_auth_and_gates();
     test_geotag_core_and_l2cap();
     test_ble_gatt_lumix_lab();
     test_lab_tls_resumption();

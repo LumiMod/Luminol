@@ -15,6 +15,7 @@
  *   - 7C4E0003 (TIME_SYNC_WR) : raw write -> S5_BLE_EP_TIME
  *   - 7C4E0004 (CAM_STATUS)   : read/notify -> S5_BLE_EP_CAM_STATUS
  *   - 7C4E0005 (WIFI_CTRL)    : read/write/notify -> built-in EP_WIFI
+ *   - 7C4E0006 (AUTH)         : read/write/notify -> Core Stage-1 pairing key gate
  *
  * Non-Luminol BLE plugins (e.g. lumixlab) acquire the exclusive BT lease on
  * S5_SVC_BT; BLE Bus acquires the same lease ("blebus") and returns

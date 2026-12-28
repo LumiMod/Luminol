@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include "s5_sched_abi.h"
 #include "s5_cpu3.h"
+#include "s5_auth.h"
 #include "s5_wifi_ui.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
@@ -572,6 +573,8 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     uint32_t t_sub0 = s5_sys_tick_ms();
     s5_photo_init();
     s5_key_init();
+    s5_auth_init();
+    s5_auth_load_kv();
     s5_net_init();
     s5_sched_init();
     s5_ble_bus_init();
