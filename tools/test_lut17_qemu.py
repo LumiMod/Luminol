@@ -311,6 +311,30 @@ def eval_legacy_beef9_rmse(orig_y: bytes, orig_c: bytes, s5l_bytes: bytes, rgb_f
     return eval_ground_truth_rmse(orig_y, orig_c, bytes(out_y), bytes(out_c), rgb_fn, 1.0)
 
 
+def read_kv_mod(virtual_sd: dict[str, bytes], mod: str) -> dict[str, bytes]:
+    """Raw values of one mod from the newest valid S5_UD_A/B.BIN on the virtual card."""
+    best_gen, best = -1, {}
+    for path in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN"):
+        raw = virtual_sd.get(path, b"")
+        if len(raw) < 36 or zlib.crc32(raw[:-4]) != struct.unpack_from("<I", raw, len(raw) - 4)[0]:
+            continue
+        _, _, _, gen, mod_cnt, _, _, _ = struct.unpack_from("<IHHIHHI12s", raw, 0)
+        off, values = 32, {}
+        for _ in range(mod_cnt):
+            nlen, _, rec_cnt, _ = struct.unpack_from("<BBHI", raw, off)
+            name = raw[off + 8:off + 8 + nlen].decode("ascii")
+            off += 8 + nlen
+            for _ in range(rec_cnt):
+                klen, _, vlen = struct.unpack_from("<BBH", raw, off)
+                key = raw[off + 4:off + 4 + klen].decode("ascii")
+                if name == mod:
+                    values[key] = raw[off + 4 + klen:off + 4 + klen + vlen]
+                off += 4 + klen + vlen
+        if gen > best_gen:
+            best_gen, best = gen, values
+    return best
+
+
 def main() -> None:
     ap = vq.add_common_qemu_args(argparse.ArgumentParser(description="Real Cortex-A7 QEMU E2E test for lut17.s5p"))
     args = ap.parse_args()
@@ -1861,6 +1885,16 @@ def main() -> None:
             ex_after = read_exif_sw_hud()
             assert "Cinema TealOrange" in ex_after and "(80%)" in ex_after, f"Unexpected EXIF after HUD pick: {ex_after!r}"
 
+            # Quick Picker persistence: nothing is written while the picker stays open.
+            def sched_tick(now_ms: int) -> None:
+                g.wmem(0x08AB6394, struct.pack("<I", now_ms))
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+
+            pct80 = struct.pack("<i", 80)
+            for t in (10000, 10100, 10200):
+                sched_tick(t)
+            assert read_kv_mod(sd, "lut17").get("_ui.3") != pct80, "Settings were saved while the picker was open!"
+
             # 14D. Half-Shutter S1 (b0=0x00000100) MUST collapse picker to 1-line badge AND pass through (rv == 0)!
             orig_before = c["orig_phys"]
             assert phys_tick(b0=0x00000100) == 0, "Half-Shutter S1 was blocked instead of passing through!"
@@ -1874,6 +1908,14 @@ def main() -> None:
             badge_diff = np.abs(canvas.fb[520:565, 20:320, :3] - bg_ref[520:565, 20:320, :3]).max()
             assert badge_diff > 0.05, "Collapsed 1-line LUT badge was not rendered!"
             canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_badge.png")
+
+            # Closing the picker must write LUT, strength and enable without opening the menu.
+            for t in (10300, 10400):
+                sched_tick(t)
+            saved = read_kv_mod(sd, "lut17")
+            assert saved.get("active_lut", b"").rstrip(b"\0").upper() == b"A:002.S5L", f"LUT not saved on close: {saved!r}"
+            assert saved.get("_ui.3") == pct80, f"Strength not saved on close: {saved!r}"
+            assert saved.get("_ui.1") == struct.pack("<i", 1), f"Enable not saved on close: {saved!r}"
 
             # Verify shooting with Cinema TealOrange @ 80% selected from HUD actually bakes pixels accurately!
             g.wmem(Y_ADDR, orig_y)
