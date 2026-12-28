@@ -1014,13 +1014,13 @@ def main() -> None:
                 b"_ui.10": r32("s_color"), b"_ui.11": r32("s_alpha"), b"_ui.12": r32("s_outline"),
                 b"_ui.13": r32("s_mirror"), b"_ui.14": r32("s_rot_mode"), b"_ui.15": r32("s_frame_mode"),
                 b"_ui.20": r32("s_show_badge"), b"_ui.4": r32("s_pose_idx"), b"_ui.3": r32("s_cat_filter"),
-                b"_ui.1": r32("s_enabled"),
+                b"_ui.2": r32("s_pack_idx"), b"_ui.1": r32("s_enabled"),
             }
             for kk, vv in expected4n.items():
                 assert saved4n.get(kk) == vv, f"Power-off KV flush missed {kk}: got {saved4n.get(kk)} want {vv} (menu still open={ui()['visible']})"
             assert ui()["visible"], "menu should still be open during power-off KV flush test"
             vq.run_thumb(g, csym.off("s5_ui_close"), SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0)  # close without overwriting
-            print(f"[PASS] 4n. Direct power-off flush saved all 10 PERSIST keys from RAM KV without closing menu: {expected4n}")
+            print(f"[PASS] 4n. Direct power-off flush saved all 11 PERSIST keys from RAM KV without closing menu: {expected4n}")
 
             # ---- 4o: A+B dual-slot scan merge, path sort, rescan keeps same selected file, vanish fallback ----
             for pth, blob in (
@@ -1091,6 +1091,298 @@ def main() -> None:
             vq.run_thumb(g, cfg_save, SP, {RET_TRAP}, h, lr=RET_TRAP)
             vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
             print("[PASS] 4o. A+B scan merge, sorted slots, rescan path-preservation, vanish/OOB KV sync OK")
+
+            # ---- 4p: Deep audit regressions (GLES/ctx swap guard, SMP s_buf_gate, portrait 1px, packer, s_meta_pack) ----
+            # (1) Packer regressions: .ZPP-only 8.3, soft-alpha (<128) PNG, bordered white card, dup-suffix group isolation
+            try:
+                pp_tool.validate_83_filename(Path("BADEXT.BIN"))
+                raise AssertionError("validate_83_filename accepted non-.ZPP extension!")
+            except ValueError:
+                pass
+            soft_rgba = np.zeros((480, 640, 4), dtype=np.uint8)
+            soft_rgba[200:212, 120:520] = [255, 255, 255, 80]  # max alpha=80 (<128)
+            soft_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(soft_rgba, mode="RGBA"), portrait="off")
+            soft_m = np.frombuffer(soft_pix, dtype=np.uint8).reshape(480, 640)
+            assert soft_m[206, 320] == 2 and soft_m[20, 20] == 0, f"Soft-alpha PNG dropped: line={soft_m[206,320]} bg={soft_m[20,20]}"
+
+            # P1-1: soft-alpha (120) black lines + 1 stray alpha=128 white pixel must NOT wipe out the lines!
+            stray_rgba = np.zeros((480, 640, 4), dtype=np.uint8)
+            for row_y in range(60, 420, 45):
+                stray_rgba[row_y:row_y + 10, 80:560] = [0, 0, 0, 120]
+            stray_rgba[0, 0] = [255, 255, 255, 128]  # single stray bright opaque pixel
+            stray_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(stray_rgba, mode="RGBA"), portrait="off")
+            stray_nz = int((np.frombuffer(stray_pix, dtype=np.uint8) == 2).sum())
+            assert stray_nz > 25000, f"P1-1 regression: 1 stray alpha=128 px wiped out soft-alpha lines (val2={stray_nz})"
+
+            # P1-2: uniform translucent fog (alpha=45/60/80/120/180) with 0%, 1%, 15%, or 25% transparent
+            #       margins must NEVER become a solid block; while fog + opaque strokes / translucent card
+            #       with dark RGB lines still extract the lines cleanly!
+            for fog_a in (45, 60, 80, 120, 180):
+                for trans_frac in (0.0, 0.01, 0.15, 0.25):
+                    fog = np.full((480, 640, 4), [200, 200, 200, fog_a], dtype=np.uint8)
+                    cut_h = int(round(480 * trans_frac))
+                    if cut_h > 0:
+                        fog[480 - cut_h :, :] = [0, 0, 0, 0]
+                    fog_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(fog, mode="RGBA"), portrait="off")
+                    fog_nz = int((np.frombuffer(fog_pix, dtype=np.uint8) != 0).sum())
+                    assert fog_nz == 0, f"P1-2 regression: fog alpha={fog_a} margin={trans_frac:.0%} painted {fog_nz} px!"
+
+            # P1-2b: smooth alpha gradients (linear ramp, span >=20) and noisy alpha veils with 0%/15%
+            #        strip margins have p95 near their own top alpha and no p95+30 stroke layer ->
+            #        must also extract as 0 pixels instead of stretching the ramp into solid blocks.
+            xs_640 = np.linspace(0, 255, 640, dtype=np.float32)[None, :]
+            ys_480 = np.linspace(0, 255, 480, dtype=np.float32)[:, None]
+            for ga0, ga1 in ((50, 80), (40, 90), (80, 120), (100, 180)):
+                for grad_arr in (
+                    np.broadcast_to((ga0 + (ga1 - ga0) * xs_640 / 255.0).astype(np.uint8), (480, 640)),
+                    np.broadcast_to((ga0 + (ga1 - ga0) * ys_480 / 255.0).astype(np.uint8), (480, 640)),
+                ):
+                    for trans_frac in (0.0, 0.15):
+                        g_img = np.zeros((480, 640, 4), dtype=np.uint8)
+                        g_img[:, :, 3] = grad_arr
+                        cut_h = int(round(480 * trans_frac))
+                        if cut_h > 0:
+                            g_img[480 - cut_h :, :] = 0
+                        g_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(g_img, mode="RGBA"), portrait="off")
+                        g_nz = int((np.frombuffer(g_pix, dtype=np.uint8) != 0).sum())
+                        assert g_nz == 0, f"P1-2b gradient alpha {ga0}->{ga1} margin={trans_frac:.0%} painted {g_nz} px!"
+
+            yy_g, xx_g = np.indices((480, 640))
+            for base_a, jit_a in ((80, 12), (60, 15), (120, 20)):
+                noise_a = np.clip(base_a + ((xx_g * 73 + yy_g * 151) % (2 * jit_a + 1)) - jit_a, 20, 255).astype(np.uint8)
+                for trans_frac in (0.0, 0.15):
+                    n_img = np.zeros((480, 640, 4), dtype=np.uint8)
+                    n_img[:, :, 3] = noise_a
+                    cut_h = int(round(480 * trans_frac))
+                    if cut_h > 0:
+                        n_img[480 - cut_h :, :] = 0
+                    n_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(n_img, mode="RGBA"), portrait="off")
+                    n_nz = int((np.frombuffer(n_pix, dtype=np.uint8) != 0).sum())
+                    assert n_nz == 0, f"P1-2b noise fog a={base_a}+-{jit_a} margin={trans_frac:.0%} painted {n_nz} px!"
+
+            # Fog (alpha=60, 20% transparent margin) WITH opaque black lines (alpha=255) on top -> keep lines, drop fog
+            fog_lines = np.full((480, 640, 4), [200, 200, 200, 60], dtype=np.uint8)
+            fog_lines[384:, :] = [0, 0, 0, 0]
+            fog_lines[180:192, 100:540] = [0, 0, 0, 255]
+            fl_m = np.frombuffer(
+                pp_tool.image_to_mask_2bit(Image.fromarray(fog_lines, mode="RGBA"), portrait="off")[0],
+                dtype=np.uint8,
+            ).reshape(480, 640)
+            assert fl_m[186, 320] == 2 and fl_m[80, 320] == 0 and fl_m[440, 320] == 0, (
+                f"Fog+opaque-line failed: line={fl_m[186,320]} fog={fl_m[80,320]} trans={fl_m[440,320]}"
+            )
+
+            # Translucent card (alpha=100, 20% transparent margin) WITH dark RGB lines (same alpha=100) -> keep lines, drop card
+            tcard = np.full((480, 640, 4), [240, 240, 240, 100], dtype=np.uint8)
+            tcard[384:, :] = [0, 0, 0, 0]
+            tcard[180:190, 100:540] = [10, 10, 10, 100]
+            tc_m = np.frombuffer(
+                pp_tool.image_to_mask_2bit(Image.fromarray(tcard, mode="RGBA"), portrait="off")[0],
+                dtype=np.uint8,
+            ).reshape(480, 640)
+            assert tc_m[185, 320] == 2 and tc_m[80, 320] == 0 and tc_m[440, 320] == 0, (
+                f"Translucent card failed: line={tc_m[185,320]} card={tc_m[80,320]} trans={tc_m[440,320]}"
+            )
+
+            # Card with tiny (<2%) transparent rounded corner must STILL keep corner=0 and dark line=2
+            tiny_c = np.full((480, 640, 4), 255, dtype=np.uint8)
+            tiny_c[:50, :50] = [0, 0, 0, 0]  # ~0.8% transparent corner
+            tiny_c[240:248, 120:520] = [0, 0, 0, 255]
+            tiny_m = np.frombuffer(
+                pp_tool.image_to_mask_2bit(Image.fromarray(tiny_c, mode="RGBA"), portrait="off")[0],
+                dtype=np.uint8,
+            ).reshape(480, 640)
+            assert tiny_m[10, 10] == 0 and tiny_m[244, 320] == 2, f"Tiny-corner white card regressed: {tiny_m[10,10]} {tiny_m[244,320]}"
+
+            framed = np.full((480, 640), 255, dtype=np.uint8)
+            framed[:20, :] = 0; framed[-20:, :] = 0; framed[:, :20] = 0; framed[:, -20:] = 0  # dark border on all 4 corners
+            framed[238:244, 150:490] = 0  # interior black line
+            framed_pix, _ = pp_tool.image_to_mask_2bit(Image.fromarray(framed, mode="L"), portrait="off")
+            framed_m = np.frombuffer(framed_pix, dtype=np.uint8).reshape(480, 640)
+            assert framed_m[240, 320] == 2 and framed_m[120, 320] == 0, f"Bordered white card inverted: line={framed_m[240,320]} body={framed_m[120,320]}"
+
+            iso = pp_tool.build_pack_entry_names(
+                ["pose_front", "pose_front", "pose_2_front", "pose_2_side"],
+                [".", ".", ".", "."],
+            )
+            assert iso[2] == "pose_2_front" and iso[3] == "pose_2_side", f"Unrelated group pose_2 broken: {iso}"
+            assert iso[1] != "pose_2_front" and iso[1].endswith("_front"), f"Duplicate twin hijacked pose_2: {iso}"
+
+            # (2) P1-3: Enabled live-context switch A -> B -> eglDestroyContext(B) -> return to A!
+            #     Destroying active B MUST NOT wipe A's retired handle from s_retire[] via global epoch:
+            #     when returning to still-alive A, A's old handle MUST be destroyed via vgDestroyImage (0 leak)!
+            live_view_on()
+            w32("s_pack_idx", test01_now)
+            w32("s_pose_idx", 0)
+            w32("s_cat_filter", 0)
+            w32("s_enabled", 1)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            orig_ctx = canvas.egl_ctx
+            orig_api = canvas.egl_api
+            ctx_b = orig_ctx + 0x100
+            render()  # Context A creates handle img_a1
+            img_a1 = r32("s_vg_img", signed=False)
+            assert len(canvas.images) == 1 and r32("s_retire_cnt", signed=False) == 0
+            canvas.egl_ctx = ctx_b
+            render()  # Context B retires img_a1 into s_retire & creates active img_b1
+            img_b1 = r32("s_vg_img", signed=False)
+            assert len(canvas.images) == 2 and r32("s_retire_cnt", signed=False) == 1
+            # Destroy ACTIVE Context B (bumps s_egl_epoch, must NOT bump s_dpy_epoch!)
+            vq.run_thumb(g, 0x064C33EE, SP, {RET_TRAP}, h, r0=1, r1=ctx_b, lr=RET_TRAP)
+            canvas.images.pop(img_b1, None)  # driver drops destroyed B's handles
+            assert r32("s_vg_img", signed=False) == 0 and r32("s_retire_cnt", signed=False) == 1, (
+                f"eglDestroyContext(B) prematurely wiped still-alive A's retired handle! ret={r32('s_retire_cnt')}"
+            )
+            # Return to still-alive Context A and render -> img_a1 MUST be destroyed via vgDestroyImage!
+            canvas.egl_ctx = orig_ctx
+            render()
+            img_a2 = r32("s_vg_img", signed=False)
+            assert img_a1 not in canvas.images and img_a2 in canvas.images and len(canvas.images) == 1 and r32("s_retire_cnt", signed=False) == 0, (
+                f"P1-3b regression: img_a1={img_a1} leaked after eglDestroyContext(B) -> return to A! images={list(canvas.images.keys())}"
+            )
+            # Also verify A -> B -> A ping-pong keeps handle count bounded at 2, then destroy retired B
+            canvas.egl_ctx = ctx_b
+            render()  # retires img_a2, creates img_b2
+            img_b2 = r32("s_vg_img", signed=False)
+            assert len(canvas.images) == 2 and r32("s_retire_cnt", signed=False) == 1
+            canvas.egl_ctx = orig_ctx
+            render()  # destroys img_a2, retires img_b2, creates img_a3 -> bounded at 2!
+            assert img_a2 not in canvas.images and len(canvas.images) == 2 and r32("s_retire_cnt", signed=False) == 1, (
+                f"P1-3 regression: VGImage leaked across A->B->A switch: live={len(canvas.images)} ret={r32('s_retire_cnt')}"
+            )
+            # Destroy retired Context B -> s_retire_cnt becomes 0 while active A handle remains untouched!
+            vq.run_thumb(g, 0x064C33EE, SP, {RET_TRAP}, h, r0=1, r1=ctx_b, lr=RET_TRAP)
+            canvas.images.pop(img_b2, None)
+            assert r32("s_retire_cnt", signed=False) == 0 and r32("s_vg_img", signed=False) != 0 and len(canvas.images) == 1, (
+                "Destroying retired Context B either missed retired B handle or broke active Context A handle!"
+            )
+
+            # (2b) P2-4 + GLES/cross-ctx swap guard + static-screen fw_commit_ui() nudge:
+            #      Leave Live View to Playback first so Core genuinely hides HUD (s_hud_vis_cur == 0),
+            #      then disable via ui_set_enable(0) and verify fw_commit_ui (0x0683291C) STILL fires!
+            assert r32("s_bundle_buf", signed=False) != 0 and r32("s_mask_buf", signed=False) != 0
+            g.wmem(VA_SCREEN_ID, struct.pack("<H", 0x3001))
+            g.wmem(VA_LV_DISP_MODE, b"\x02")
+            pump(ms=150, rounds=2)  # timer hides HUD in Core (s_hud_vis_cur -> 0) while s_vg_img stays alive
+            assert r8("s_hud_vis_cur") == 0 and r32("s_vg_img", signed=False) != 0
+            orig_commit_h = h[0x0683291C]
+            commit_hits = [0]
+            def _count_commit(gdb_inst):
+                commit_hits[0] += 1
+                return orig_commit_h(gdb_inst)
+            h[0x0683291C] = _count_commit
+            try:
+                ui_set_en_va = base + psym.anywhere("ui_set_enable")
+                vq.run_thumb(g, ui_set_en_va | 1, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=0)
+            finally:
+                h[0x0683291C] = orig_commit_h
+            assert r32("s_enabled") == 0 and commit_hits[0] >= 1, (
+                f"Static-screen disable failed to nudge fw_commit_ui(): enabled={r32('s_enabled')} commits={commit_hits[0]}"
+            )
+            # Under GLES swap: s_vg_img & s_rgba_buf MUST stay alive, while s_bundle_buf & s_mask_buf ARE freed!
+            canvas.egl_api = 0x30A0  # EGL_OPENGL_ES_API
+            render()
+            pump(ms=150, rounds=2)
+            assert r32("s_vg_img", signed=False) != 0 and len(canvas.images) == 1 and r32("s_rgba_buf", signed=False) != 0, (
+                "pose_hook_egl_swap retired VGImage under OpenGL ES API!"
+            )
+            assert r32("s_bundle_buf", signed=False) == 0 and r32("s_mask_buf", signed=False) == 0, (
+                "P2-4 regression: CPU buffers (bundle/mask) were held hostage by GLES VGImage!"
+            )
+            # Different OpenVG context must also keep s_vg_img & s_rgba_buf alive
+            canvas.egl_api = orig_api
+            canvas.egl_ctx = ctx_b
+            render()
+            pump(ms=150, rounds=2)
+            assert r32("s_vg_img", signed=False) != 0 and len(canvas.images) == 1 and r32("s_rgba_buf", signed=False) != 0, (
+                "pose_hook_egl_swap retired VGImage on unrelated EGL context!"
+            )
+            # (2c) Hold s_buf_gate=1 while restoring owning ctx -> VGImage destroyed, s_rgba_buf waits for gate!
+            w32("s_buf_gate", 1)
+            canvas.egl_ctx = orig_ctx
+            render()
+            pump(ms=150, rounds=2)
+            assert r32("s_vg_img", signed=False) == 0 and len(canvas.images) == 0, "Owning ctx swap failed to destroy VGImage"
+            assert r32("s_rgba_buf", signed=False) != 0, (
+                "free_idle_heap_if_safe freed s_rgba_buf while s_buf_gate was held (SMP UAF)!"
+            )
+            w32("s_buf_gate", 0)
+            pump(ms=150, rounds=2)
+            assert r32("s_rgba_buf", signed=False) == 0 and r32("s_mask_buf", signed=False) == 0, (
+                "free_idle_heap_if_safe did not free after s_buf_gate released"
+            )
+            # (2d) P2-5: Torn-mask guard (odd s_mask_seq must skip baking/uploading torn frame!)
+            live_view_on()
+            w32("s_pack_idx", 0)
+            w32("s_pose_idx", 0)
+            w32("s_show_badge", 0)
+            w32("s_enabled", 1)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            pump(ms=2500, rounds=4)  # expire any prior toast
+            w32("s_mask_seq", r32("s_mask_seq", signed=False) | 1)  # simulate mid-decode writer
+            canvas.fb[:, :, :3] = 0.0
+            render()
+            assert r32("s_vg_img", signed=False) == 0 and rgb_footprint(canvas)["count"] == 0, (
+                "P2-5 regression: rendered/uploaded a VGImage while s_mask_seq was odd (mid-write)!"
+            )
+            w32("s_mask_seq", (r32("s_mask_seq", signed=False) + 1) & ~1)  # writer done -> even
+            render()
+            assert r32("s_vg_img", signed=False) != 0 and rgb_footprint(canvas)["count"] > 1500, (
+                "Failed to recover and draw after s_mask_seq returned to even"
+            )
+            w32("s_show_badge", 1)
+
+            # (3) Portrait 1px stroke at dropped 0.75x coordinate (y=3 -> sx=3) preserved by box coverage
+            p1px_dir = tdp / "poses_p1px"
+            p1px_dir.mkdir()
+            p1px = np.zeros((640, 480), dtype=np.uint8)
+            p1px[3, 80:400] = 255    # 1px horizontal line at y=3 (previously dropped on sx=3!)
+            p1px[320, 80:400] = 255  # plus mid line
+            Image.fromarray(p1px, mode="L").save(p1px_dir / "thin.png")
+            p1px_zpp = tdp / "P1PX.ZPP"
+            subprocess.run([sys.executable, str(DEVKIT_ROOT / "tools" / "pack_pose_s5.py"),
+                            "pack", str(p1px_dir), "-o", str(p1px_zpp), "--portrait", "on"], check=True)
+            sd[r"A:\POSES\P1PX.ZPP"] = p1px_zpp.read_bytes()
+            w32("s_pack_idx", 0)
+            run_job_step(1)
+            p1_slot = pack_slot_1based("P1PX")
+            assert p1_slot > 0
+            # (4) UI metadata sync: switching s_pack_idx without running state 2 must NOT leak "bi_full_front"
+            w32("s_pack_idx", p1_slot)
+            fmt_buf = spec_buf + 0x200
+            vq.run_thumb(g, (base + psym.anywhere("ui_fmt_item")) | 1, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=fmt_buf, r2=64)
+            fmt_pending = bytes(g.rmem(fmt_buf, 64)).split(b"\x00")[0].decode("utf-8", errors="replace")
+            assert fmt_pending == "...", f"ui_fmt_item leaked stale built-in label before state 2: {fmt_pending!r}"
+
+            w32("s_enabled", 1)
+            w32("s_rot_mode", 0)  # POSE_ROT_AUTO -> rot=3 for PORTRAIT_SRC
+            w32("s_show_badge", 0)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            pump(ms=2500, rounds=4)
+            canvas.fb[:, :, :3] = 0.0
+            render()
+            fp_p1 = rgb_footprint(canvas)
+            assert fp_p1["count"] > 100 and fp_p1["y0"] < 40, (
+                f"Portrait 1px top stroke at y=3 was dropped by 0.75x rotation: {fp_p1}"
+            )
+            sd.pop(r"A:\POSES\P1PX.ZPP", None)
+            w32("s_show_badge", 1)
+            w32("s_pack_idx", 0)
+            run_job_step(1)
+            w8("s_async_state", 0)
+            w32("s_pack_idx", 0)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            vq.run_thumb(g, cfg_save, SP, {RET_TRAP}, h, lr=RET_TRAP)
+            vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
+            print(f"[PASS] 4p. GLES/ctx swap guard, SMP s_buf_gate, portrait 1px stroke (y0={fp_p1['y0']}), packer & s_meta_pack OK")
 
             # Restore built-in pose 0 state for clean unload test
             w32("s_pack_idx", 0)

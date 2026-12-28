@@ -62,8 +62,8 @@ def validate_83_filename(path: pathlib.Path) -> None:
     ext = path.suffix.lstrip(".")
     if not (1 <= len(stem) <= 8 and re.fullmatch(r"[A-Za-z0-9_-]+", stem)):
         raise ValueError(f"FAT32 8.3 校验失败: 文件名主干 '{stem}' 必须为 1..8 位 ASCII 字母/数字/_/-")
-    if not (1 <= len(ext) <= 3 and re.fullmatch(r"[A-Za-z0-9]+", ext)):
-        raise ValueError(f"FAT32 8.3 校验失败: 扩展名 '.{ext}' 必须为 1..3 位 ASCII (推荐 .ZPP)")
+    if ext.upper() != "ZPP":
+        raise ValueError(f"FAT32 8.3 校验失败: 扩展名 '.{ext}' 必须为 .ZPP (相机端仅扫描 *.ZPP)")
 
 
 def utf8_prefix(text: str, max_bytes: int) -> str:
@@ -131,7 +131,12 @@ def build_pack_entry_names(
         groups[key]["members"].append((idx, suf))
 
     names: list[str] = [""] * len(stems)
-    used_groups: dict[str, tuple[str, str]] = {}  # truncated prefix.lower() -> group key
+    # Pre-reserve all distinct group bases so duplicate-suffix tags (e.g. pose_front twin -> pose_2_front)
+    # can never hijack an existing unrelated group's prefix (e.g. pose_2_front + pose_2_side).
+    group_base_owner: dict[str, tuple[str, str]] = {
+        utf8_prefix(groups[k]["base"], 31).rstrip("_- ").lower(): k for k in order
+    }
+    used_groups: dict[str, object] = {}  # truncated prefix.lower() -> group key or (group key, dup_k)
     for key in order:
         g = groups[key]
         base: str = g["base"]
@@ -144,7 +149,7 @@ def build_pack_entry_names(
         for _idx, suf in members:
             suf_totals[suf] = suf_totals.get(suf, 0) + 1
         max_dup = max(suf_totals.values())
-        tag_room = len(f"_{max_dup}".encode("utf-8")) if max_dup > 1 else 0
+        tag_room = len(f"_{max_dup + len(order)}".encode("utf-8")) if max_dup > 1 else 0
         budget = max(1, 31 - max_suf_bytes - tag_room)
         prefix = utf8_prefix(base, min(budget, 31)).rstrip("_- ") or utf8_prefix(base, 3) or "p"
         # Avoid two different groups collapsing onto the same truncated prefix
@@ -160,13 +165,40 @@ def build_pack_entry_names(
         for idx, suf in members:
             k = suf_seen.get(suf, 0) + 1
             suf_seen[suf] = k
+            dup_owner = (key, k)
             if suf:
-                tag = f"_{k}" if k > 1 else ""
-                cand = prefix + tag + suf
+                if k == 1:
+                    cand = prefix + suf
+                else:
+                    tag_n = k
+                    while True:
+                        tag = f"_{tag_n}"
+                        p_trunc = utf8_prefix(prefix, max(1, 31 - len(suf.encode("utf-8")) - len(tag))).rstrip("_- ") or "p"
+                        dup_base = f"{p_trunc}{tag}"
+                        dl = dup_base.lower()
+                        existing = used_groups.get(dl)
+                        base_owner = group_base_owner.get(dl)
+                        if (existing is None or existing == dup_owner) and (base_owner is None or base_owner == key):
+                            used_groups[dl] = dup_owner
+                            cand = dup_base + suf
+                            break
+                        tag_n += 1
             else:
                 cand = utf8_prefix(prefix, 31)
                 if k > 1:
-                    cand = utf8_prefix(cand, 31 - len(f"_{k}")) + f"_{k}"
+                    tag_n = k
+                    while True:
+                        tag = f"_{tag_n}"
+                        p_trunc = utf8_prefix(cand, max(1, 31 - len(tag))).rstrip("_- ") or "p"
+                        dup_cand = f"{p_trunc}{tag}"
+                        dl = dup_cand.lower()
+                        existing = used_groups.get(dl)
+                        base_owner = group_base_owner.get(dl)
+                        if (existing is None or existing == dup_owner) and (base_owner is None or base_owner == key):
+                            used_groups[dl] = dup_owner
+                            cand = dup_cand
+                            break
+                        tag_n += 1
                 else:
                     # Prevent 31-byte truncation of a single-angle file from accidentally ending
                     # with an angle token (e.g. "..._low" / "..._top") that the camera would parse.
@@ -345,19 +377,36 @@ def _masked_median_lum(lum_im: Image.Image, mask: Image.Image) -> int | None:
     return 255
 
 
-def _bg_contrast_fg(gray: Image.Image) -> tuple[Image.Image | None, int]:
-    """Extract line contrast relative to corner background gray `bg`.
+def _bg_contrast_fg(gray: Image.Image, bg_hint: int | None = None) -> tuple[Image.Image | None, int]:
+    """Extract line contrast relative to background gray `bg`.
 
-    Polarity is chosen by counting strong contrast pixels in each direction rather than a
-    hard bg>=128 rule (avoids mid-gray traps), and returns None when the area has no contrast.
+    If `bg_hint` is supplied (from verified solid-card interior median), use it directly so
+    decorative dark frames at the 8x8 corners never invert a white card. Otherwise estimate
+    from corners and cross-check against whole-image median so phone screenshot letterbox bars
+    at the edges cannot invert the interior card.
     """
-    corners = []
-    for x in (0, max(0, gray.width - 8)):
-        for y in (0, max(0, gray.height - 8)):
-            corners.extend(gray.crop((x, y, min(gray.width, x + 8), min(gray.height, y + 8))).tobytes())
-    corners.sort()
-    bg = corners[len(corners) // 2] if corners else 255
     h = gray.histogram()
+    total_px = max(1, gray.width * gray.height)
+    if bg_hint is not None:
+        bg = int(bg_hint)
+    else:
+        corners = []
+        for x in (0, max(0, gray.width - 8)):
+            for y in (0, max(0, gray.height - 8)):
+                corners.extend(gray.crop((x, y, min(gray.width, x + 8), min(gray.height, y + 8))).tobytes())
+        corners.sort()
+        bg = corners[len(corners) // 2] if corners else 255
+        # Guard against dark letterbox bars or decorative borders sitting on all 4 corners:
+        # if >50% of the canvas sits far away from corner `bg`, the true card bg is the image median.
+        near_corner = sum(h[max(0, bg - 25) : min(256, bg + 26)])
+        if near_corner < total_px * 0.45:
+            acc = 0
+            half = total_px // 2
+            for v, cnt in enumerate(h):
+                acc += cnt
+                if acc > half:
+                    bg = v
+                    break
     dark_cnt = sum(h[: max(0, bg - 20)])
     light_cnt = sum(h[bg + 21 :])
     if dark_cnt == 0 and light_cnt == 0:
@@ -370,15 +419,29 @@ def _bg_contrast_fg(gray: Image.Image) -> tuple[Image.Image | None, int]:
     return fg, bg
 
 
+def _hist_percentile(hist: list[int], lo: int, pct: float) -> int:
+    """Exact percentile in [0.0, 1.0] over histogram bins [lo..255]."""
+    total = sum(hist[lo:])
+    if total == 0:
+        return lo
+    target = min(total - 1, max(0, int(total * pct)))
+    acc = 0
+    for v in range(lo, 256):
+        acc += hist[v]
+        if acc > target:
+            return v
+    return 255
+
+
 def _extract_foreground_l(img: Image.Image) -> Image.Image:
     """Unified pure-PIL foreground intensity extraction (identical with or without numpy).
 
-    - Transparent-bg line art (sparse opaque strokes, no large solid card interior):
-      alpha * tone(lum) using the median luminance of solid-core pixels (alpha >= 128) to
-      distinguish dark lines from light/white lines at ANY transparency ratio (no 20% cliff).
+    - Transparent-bg line art (sparse opaque or soft semi-transparent strokes, no large uniform
+      solid card interior): alpha * tone(lum) with percentile-based soft-alpha scaling (immune
+      to stray opaque pixels) and flat-alpha haze guard (never turns uniform fog into solid fill).
     - Cards with solid backgrounds (white/dark/gray cards with transparent rounded corners or
-      large transparent margins): composite transparent pixels onto the card's own interior
-      background color so transparent corners never invert, then extract dark or bright lines.
+      transparent margins): composite transparent pixels onto the card's own interior median
+      background luminance so transparent corners and corner borders never invert.
     """
     has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
     if not has_alpha:
@@ -389,41 +452,117 @@ def _extract_foreground_l(img: Image.Image) -> Image.Image:
     rgba = img.convert("RGBA")
     alpha = rgba.getchannel("A")
     lum_im = rgba.convert("L")
-    core_mask = alpha.point(lambda a: 255 if a >= 128 else 0)
+    ahist = alpha.histogram()
     total_px = max(1, rgba.width * rgba.height)
-    opaque_cnt = sum(alpha.histogram()[128:])
-    if opaque_cnt == 0:
+    opaque_cnt = sum(ahist[128:])
+    vis_cnt = sum(ahist[40:])
+    if vis_cnt == 0:
         return Image.new("L", rgba.size, 0)
 
+    p05_a = _hist_percentile(ahist, 0, 0.05)
+    med_a = _hist_percentile(ahist, 0, 0.50)
+    p95_vis_a = _hist_percentile(ahist, 40, 0.95)
+    bg_trans_cnt = sum(ahist[:20])
+
+    # Flat uniform alpha across the whole canvas with zero transparent pixels (e.g. uniform
+    # alpha=45/80/180 fog sheet): alpha carries zero shape information -> extract RGB contrast
+    # only, returning empty if the image is a blank uniform sheet (never fills the screen!).
+    if bg_trans_cnt == 0 and (p95_vis_a - p05_a) < 20:
+        cand, _bg = _bg_contrast_fg(lum_im)
+        return cand if cand is not None else Image.new("L", rgba.size, 0)
+
+    # Detect substantial solid non-transparent regions (>=20% of canvas via 23x23 neighborhood
+    # density). Distinguishes uniform semi-transparent fog/veil sheets (regardless of 0%, 1%,
+    # 15%, or 25% transparent margins!) from sparse thin line-art strokes (where solid_vis_px ~ 0).
+    vis20_mask = alpha.point(lambda a: 255 if a >= 20 else 0)
+    solid_vis = vis20_mask.filter(ImageFilter.BoxBlur(11)).point(lambda v: 255 if v >= 242 else 0)
+    solid_vis_px = solid_vis.histogram()[255]
+    fog_alpha_floor = 0
+    stroke_peak_a = p95_vis_a
+    if solid_vis_px >= total_px * 0.20:
+        sa_hist = alpha.histogram(mask=solid_vis)
+        p05_sa = _hist_percentile(sa_hist, 0, 0.05)
+        p95_sa = _hist_percentile(sa_hist, 0, 0.95)
+        above_thr = min(255, p95_sa + 30)
+        above_px = sum(ahist[above_thr:])
+        if p95_sa < 200 and ((p95_sa - p05_sa) < 20 or above_px < total_px * 0.002):
+            # Large uniform/semi-uniform translucent sheet detected (fog, smooth alpha gradient or
+            # noise veil; 0..60% transparent margin). On smooth gradients/veils p95_sa sits near the
+            # top of the sheet's own alpha ramp, so NO pixel population exists at p95_sa+30 -> never
+            # stretch that ramp into solid blocks. Only subtract the alpha floor when a genuinely
+            # separate high-alpha stroke layer (>=0.2% of canvas at alpha>=p95_sa+30) sits on top;
+            # otherwise extract RGB contrast only (uniform fog/gradient -> empty 0).
+            if above_px >= total_px * 0.002:
+                fog_alpha_floor = p95_sa
+                stroke_peak_a = _hist_percentile(ahist, above_thr, 0.90)
+            else:
+                card_bg = _masked_median_lum(lum_im, solid_vis)
+                if card_bg is None:
+                    return Image.new("L", rgba.size, 0)
+                comp_bg = Image.new("RGBA", rgba.size, (card_bg, card_bg, card_bg, 255))
+                gray = Image.alpha_composite(comp_bg, rgba).convert("L")
+                cand, _bg = _bg_contrast_fg(gray, bg_hint=card_bg)
+                if cand is not None:
+                    # Compensate for alpha-composite attenuation (p95_sa/255) on translucent cards
+                    sa = max(40, p95_sa)
+                    cand = cand.point(lambda v, s=sa: min(255, (v * 255) // s))
+                    if sum(cand.histogram()[58:]) >= total_px * 0.002:
+                        return cand
+                return Image.new("L", rgba.size, 0)
+
+    # Use percentile-derived visibility threshold so 1 stray alpha>=128 noise pixel never
+    # hijacks median luminance or breaks soft-alpha line art (e.g. alpha=80..120 strokes).
+    vis_thr = (fog_alpha_floor + 30) if fog_alpha_floor >= 20 else max(40, p95_vis_a // 2)
+    vis_mask = alpha.point(lambda a, t=vis_thr: 255 if a >= t else 0)
+    core_mask = alpha.point(lambda a: 255 if a >= 128 else 0)
+
     def alpha_fg() -> Image.Image:
-        med = _masked_median_lum(lum_im, core_mask)
+        med = _masked_median_lum(lum_im, vis_mask)
         if med is None:
             return Image.new("L", rgba.size, 0)
         if med < 140:
             tone = lum_im.point(lambda v: max(89, 255 - v))
         else:
             tone = lum_im.point(lambda v: max(89, v))
-        return ImageChops.multiply(alpha, tone)
+        eff_alpha = alpha
+        floor_a = fog_alpha_floor if fog_alpha_floor >= 20 else (
+            p05_a if (p05_a >= 20 and solid_vis_px < total_px * 0.20) else 0
+        )
+        if floor_a >= 20 and (stroke_peak_a - floor_a) >= 20:
+            # Subtract uniform translucent haze floor when opaque/stronger strokes sit atop a fog veil
+            span = max(1, stroke_peak_a - floor_a)
+            eff_alpha = alpha.point(lambda a, fl=floor_a, sp=span: 0 if a <= fl else min(255, ((a - fl) * 255) // sp))
+        elif p95_vis_a < 180 and solid_vis_px < total_px * 0.20 and (bg_trans_cnt >= total_px * 0.20 or (p95_vis_a - med_a) >= 30):
+            # Sparse soft semi-transparent line-art only (solid sheets were already handled above;
+            # immune to stray alpha>=128 pixels via p95_vis_a).
+            scale_den = max(40, p95_vis_a)
+            eff_alpha = alpha.point(lambda a, sd=scale_den: min(255, (a * 255) // sd))
+        return ImageChops.multiply(eff_alpha, tone)
 
     # Pixels whose 23x23 neighborhood is >=95% opaque belong to a solid card surface,
     # never to thin line-art strokes (even 20px-wide strokes fall below this density).
-    local_den = core_mask.filter(ImageFilter.BoxBlur(11))
-    solid_core = local_den.point(lambda v: 255 if v >= 242 else 0)
-    solid_px = solid_core.histogram()[255]
-
     fg = None
-    if solid_px >= total_px * 0.04:
-        card_bg = _masked_median_lum(lum_im, solid_core)
-        if card_bg is not None:
-            comp_bg = Image.new("RGBA", rgba.size, (card_bg, card_bg, card_bg, 255))
-            gray = Image.alpha_composite(comp_bg, rgba).convert("L")
-            cand, _bg = _bg_contrast_fg(gray)
-            if cand is not None:
-                strong_px = sum(cand.histogram()[58:])
-                # Fallback guard: if card extraction found almost nothing (e.g. very thick
-                # strokes misclassified as solid surface), fall back to alpha*luminance.
-                if strong_px >= total_px * 0.002:
-                    fg = cand
+    if opaque_cnt > 0:
+        local_den = core_mask.filter(ImageFilter.BoxBlur(11))
+        solid_core = local_den.point(lambda v: 255 if v >= 242 else 0)
+        solid_px = solid_core.histogram()[255]
+        # Require a genuinely substantial uniform card body (>=20% of canvas) so transparent-bg
+        # illustrations with small filled hair/clothes regions never get misclassified as a card.
+        if solid_px >= total_px * 0.20:
+            card_bg = _masked_median_lum(lum_im, solid_core)
+            if card_bg is not None:
+                shist = lum_im.histogram(mask=solid_core)
+                uniform_px = sum(shist[max(0, card_bg - 30) : min(256, card_bg + 31)])
+                if uniform_px >= solid_px * 0.60:
+                    comp_bg = Image.new("RGBA", rgba.size, (card_bg, card_bg, card_bg, 255))
+                    gray = Image.alpha_composite(comp_bg, rgba).convert("L")
+                    cand, _bg = _bg_contrast_fg(gray, bg_hint=card_bg)
+                    if cand is not None:
+                        strong_px = sum(cand.histogram()[58:])
+                        # Fallback guard: if card extraction found almost nothing (e.g. very thick
+                        # strokes misclassified as solid surface), fall back to alpha*luminance.
+                        if strong_px >= total_px * 0.002:
+                            fg = cand
     if fg is None:
         fg = alpha_fg()
     return fg

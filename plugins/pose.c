@@ -39,6 +39,7 @@
 
 /* Verified DC-S5 V2.90 03_program OpenVG / EGL Thumb-2 entrypoints (registry/s5_v29.json) */
 #define VA_EGL_TERMINATE            0x064C111Cu
+#define VA_EGL_QUERY_API            0x064C2386u
 #define VA_EGL_DESTROY_CONTEXT      0x064C33EEu
 #define VA_EGL_SWAP_BUFFERS         0x064C3CDAu
 #define VA_EGL_GET_CUR_CTX          0x064C38F6u
@@ -57,6 +58,7 @@
 /* OpenVG 1.1 / EGL 1.4 constants */
 #define EGL_HEIGHT                  0x3056u
 #define EGL_DRAW                    0x3059u
+#define EGL_OPENVG_API              0x30A1u
 #define VG_MATRIX_MODE              0x1100u
 #define VG_MATRIX_PATH_U2S          0x1400u
 #define VG_MATRIX_IMAGE_U2S         0x1401u
@@ -320,7 +322,10 @@ static volatile uint8_t  s_job_queued  = 0u; /* At most 1 post_deferred job in f
 static volatile uint8_t  s_want_rescan = 0u;
 static volatile uint8_t  s_want_free_idle = 0u; /* Release heap & VGImage cleanly when user disables */
 static volatile uint32_t s_egl_epoch   = 0u; /* Incremented on eglTerminate / eglDestroyContext */
-static volatile uint32_t s_in_flight   = 0u; /* Active render/job/hook counter for unload safety */
+static volatile uint32_t s_dpy_epoch   = 0u; /* Incremented ONLY on eglTerminate (whole display) */
+static volatile uint32_t s_in_flight   = 0u; /* Active render/job/hook/timer/key counter for unload safety */
+static volatile uint32_t s_buf_gate    = 0u; /* Bit31=freeing, low bits=active heap-buffer users */
+static volatile uint32_t s_mask_seq    = 0u; /* Even=stable, odd=s_mask_buf being decoded */
 static uint8_t           s_cur_flags   = 0u;
 
 /* SD pack catalog & active bundle metadata (small .bss: ~11 KiB total) */
@@ -331,6 +336,7 @@ static uint32_t          s_item_cnt   = 0u;
 static uint16_t          s_filt_idx[POSE_MAX_ITEMS];
 static uint32_t          s_filt_cnt   = 0u;
 static int32_t           s_loaded_pack = -1;
+static int32_t           s_meta_pack   = 0;  /* Pack index whose metadata resides in s_items[] */
 
 /* Large buffers (>= 16 KiB) strictly allocated on Core 16 MiB managed DRAM heap */
 static uint8_t          *s_bundle_buf  = 0; /* Cached .ZPP bytes (<= 512 KiB) */
@@ -339,10 +345,39 @@ static uint8_t          *s_mask_buf    = 0; /* Decoded 640x480 2-bit mask (76,80
 static uint32_t         *s_rgba_buf    = 0; /* 128B-aligned VG_sRGBA_8888_PRE (1,228,800 B) */
 
 /* OpenVG image handle bound strictly to (s_vg_dpy, s_vg_ctx, s_vg_epoch) */
-static uint32_t          s_vg_img      = 0u;
-static uint32_t          s_vg_dpy      = 0u;
-static uint32_t          s_vg_ctx      = 0u;
-static uint32_t          s_vg_epoch    = 0u;
+static volatile uint32_t s_vg_img      = 0u;
+static volatile uint32_t s_vg_dpy      = 0u;
+static volatile uint32_t s_vg_ctx      = 0u;
+static volatile uint32_t s_vg_epoch    = 0u;
+
+/* Deferred retirement queue for VGImages left behind on another still-alive OpenVG context:
+ * prevents handle leaks across live context switches while obeying single-context VG ownership. */
+#define POSE_MAX_RETIRE         4u
+typedef struct {
+    uint32_t img;
+    uint32_t dpy;
+    uint32_t ctx;
+    uint32_t epoch;
+} PoseRetireSlot;
+static PoseRetireSlot    s_retire[POSE_MAX_RETIRE];
+static volatile uint32_t s_retire_cnt  = 0u;
+
+#define POSE_GATE_FREEING       0x80000000u
+
+static int pose_buf_try_acquire(void) {
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&s_buf_gate, __ATOMIC_ACQUIRE);
+        if (cur & POSE_GATE_FREEING) return 0;
+        if (__atomic_compare_exchange_n(&s_buf_gate, &cur, cur + 1u, 1,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 1;
+        }
+    }
+}
+
+static void pose_buf_release(void) {
+    (void)__atomic_sub_fetch(&s_buf_gate, 1u, __ATOMIC_RELEASE);
+}
 
 /* ========================= Minimal Static Helpers (0 external symbols) ========================= */
 
@@ -468,6 +503,11 @@ static uint32_t p_f32_bits(float v) {
 }
 
 /* ========================= Verified 03_program OpenVG/EGL Wrappers ========================= */
+
+static uint32_t fw_egl_query_api(void) {
+    uint32_t (*fn)(void) = (uint32_t (*)(void))(uintptr_t)(VA_EGL_QUERY_API | 1u);
+    return fn();
+}
 
 static uint32_t fw_egl_get_cur_ctx(void) {
     uint32_t (*fn)(void) = (uint32_t (*)(void))(uintptr_t)(VA_EGL_GET_CUR_CTX | 1u);
@@ -723,26 +763,26 @@ static int zppos_rle_decode(const uint8_t *src, uint32_t src_len, uint8_t *dst75
         uint32_t arg = (uint32_t)(tag & 0x3Fu);
         if (op == 0u) {
             uint32_t run = arg + 1u;
-            if (out + run > POSE_MASK_BYTES) return -1;
+            if (run > (POSE_MASK_BYTES - out)) return -1;
             p_memset(dst75k + out, 0u, run);
             out += run;
         } else if (op == 1u) {
             if (pos >= src_len) return -1;
             uint32_t lo = (uint32_t)src[pos++];
             uint32_t run = ((arg << 8) | lo) + 1u;
-            if (out + run > POSE_MASK_BYTES) return -1;
+            if (run > (POSE_MASK_BYTES - out)) return -1;
             p_memset(dst75k + out, 0u, run);
             out += run;
         } else if (op == 2u) {
             if (pos >= src_len) return -1;
             uint8_t val = src[pos++];
             uint32_t run = arg + 2u;
-            if (out + run > POSE_MASK_BYTES) return -1;
+            if (run > (POSE_MASK_BYTES - out)) return -1;
             p_memset(dst75k + out, val, run);
             out += run;
         } else {
             uint32_t run = arg + 1u;
-            if (pos + run > src_len || out + run > POSE_MASK_BYTES) return -1;
+            if (run > (src_len - pos) || run > (POSE_MASK_BYTES - out)) return -1;
             for (uint32_t i = 0u; i < run; ++i) dst75k[out + i] = src[pos + i];
             pos += run;
             out += run;
@@ -829,6 +869,7 @@ static void load_builtin_catalog(void) {
     }
     assign_item_groups();
     s_loaded_pack = 0;
+    s_meta_pack   = 0;
     rebuild_filtered_list();
 }
 
@@ -927,6 +968,7 @@ static int load_sd_pack(int32_t pack_idx) {
     }
     assign_item_groups();
     s_loaded_pack = pack_idx;
+    s_meta_pack   = pack_idx;
     rebuild_filtered_list();
     return 0;
 }
@@ -1006,6 +1048,9 @@ static void scan_sd_packs(void) {
         new_idx = 0;
     }
     s_pack_idx = new_idx;
+    if (had_prev_sd && new_idx > 0 && s_meta_pack == prev_pack_idx) {
+        s_meta_pack = new_idx;
+    }
     if (s_boot_ready && new_idx != prev_pack_idx) {
         kv_persist_ui_item(2u, new_idx);
         if (had_prev_sd && new_idx == 0) mark_ui_dirty(); /* Selected pack vanished -> Built-in */
@@ -1016,9 +1061,12 @@ static void scan_sd_packs(void) {
 /* ========================= Mask Decode & OpenVG RGBA8888_PRE Baking ========================= */
 
 static uint32_t get_active_item_index(void) {
-    if (s_filt_cnt == 0u) return 0u;
-    if (s_pose_idx < 0 || (uint32_t)s_pose_idx >= s_filt_cnt) return 0u;
-    return (uint32_t)s_filt_idx[s_pose_idx];
+    uint32_t cnt = __atomic_load_n(&s_filt_cnt, __ATOMIC_ACQUIRE);
+    int32_t  idx = __atomic_load_n(&s_pose_idx, __ATOMIC_ACQUIRE);
+    if (cnt > POSE_MAX_ITEMS) cnt = POSE_MAX_ITEMS;
+    if (cnt == 0u || idx < 0 || (uint32_t)idx >= cnt) return 0u;
+    uint32_t item_i = (uint32_t)s_filt_idx[idx];
+    return (item_i < POSE_MAX_ITEMS) ? item_i : 0u;
 }
 
 static int ensure_active_mask_decoded(void) {
@@ -1032,22 +1080,27 @@ static int ensure_active_mask_decoded(void) {
     }
     uint32_t item_i = get_active_item_index();
     if (s_loaded_pack == 0) {
+        (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_ACQ_REL);
         generate_builtin_pose(item_i % POSE_BUILTIN_COUNT, s_mask_buf);
         s_cur_flags = 0u;
-        s_mask_ready = 1u;
-        s_img_dirty = 1u;
+        (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_mask_ready, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
         return 0;
     }
     if (!s_bundle_buf || item_i >= s_item_cnt) {
         revert_to_builtin_on_error(-2);
+        (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_ACQ_REL);
         generate_builtin_pose(get_active_item_index() % POSE_BUILTIN_COUNT, s_mask_buf);
         s_cur_flags = 0u;
-        s_mask_ready = 1u;
-        s_img_dirty = 1u;
+        (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_mask_ready, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
         return -2;
     }
     const PoseEntryMeta *it = &s_items[item_i];
     int err = 0;
+    (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_ACQ_REL);
     if (it->data_offset > s_bundle_len || it->data_len > (s_bundle_len - it->data_offset)) {
         err = -3;
     } else {
@@ -1063,13 +1116,15 @@ static int ensure_active_mask_decoded(void) {
         revert_to_builtin_on_error(err);
         generate_builtin_pose(get_active_item_index() % POSE_BUILTIN_COUNT, s_mask_buf);
         s_cur_flags = 0u;
-        s_mask_ready = 1u;
-        s_img_dirty = 1u;
+        (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_mask_ready, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
         return err;
     }
     s_cur_flags = it->flags;
-    s_mask_ready = 1u;
-    s_img_dirty = 1u;
+    (void)__atomic_add_fetch(&s_mask_seq, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_mask_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -1148,20 +1203,39 @@ static void bake_rgba_buffer(void) {
             }
         }
     } else {
-        /* 90 deg CW (rot=1) or 270 deg CCW (rot=3): aspect-preserving fit inside 640x480 */
+        /* 90 deg CW (rot=1) or 270 deg CCW (rot=3): aspect-preserving fit inside 640x480.
+         * Priority-preserving box coverage (2=main > 3=fine > 1=outline > 0) over the 0.75x
+         * source cell prevents 1px portrait strokes from breaking on dropped rows/columns. */
+        static const uint8_t k_prio[4] = { 0u, 1u, 3u, 2u };
         p_memset(s_rgba_buf, 0u, POSE_RGBA_BYTES);
         /* Rotated 480x640 scaled by 3/4 -> 360x480 centered at x = 140..499 */
         for (uint32_t dy = 0u; dy < POSE_H; ++dy) {
             uint32_t *drow = s_rgba_buf + (POSE_H - 1u - dy) * POSE_W;
-            uint32_t sx_base = (dy * POSE_W) / POSE_H; /* 0..639 */
+            uint32_t sx0 = (dy * POSE_W) / POSE_H;
+            uint32_t sx1 = ((dy + 1u) * POSE_W) / POSE_H;
+            if (sx1 <= sx0) sx1 = sx0 + 1u;
+            if (sx1 > POSE_W) sx1 = POSE_W;
             for (uint32_t dx = 0u; dx < 360u; ++dx) {
-                uint32_t sy_base = (dx * POSE_H) / 360u; /* 0..479 */
-                uint32_t sx = (rot == 1u) ? sx_base : (POSE_W - 1u - sx_base);
-                uint32_t sy = (rot == 1u) ? (POSE_H - 1u - sy_base) : sy_base;
-                if (mir) sy = POSE_H - 1u - sy;
-                uint32_t idx = sy * POSE_W + sx;
-                uint8_t v = (uint8_t)((s_mask_buf[idx >> 2] >> ((idx & 3u) * 2u)) & 3u);
-                drow[140u + dx] = lut[v];
+                uint32_t sy0 = (dx * POSE_H) / 360u;
+                uint32_t sy1 = ((dx + 1u) * POSE_H) / 360u;
+                if (sy1 <= sy0) sy1 = sy0 + 1u;
+                if (sy1 > POSE_H) sy1 = POSE_H;
+                uint8_t best_v = 0u;
+                uint8_t best_p = 0u;
+                for (uint32_t sxb = sx0; sxb < sx1; ++sxb) {
+                    uint32_t sx = (rot == 1u) ? sxb : (POSE_W - 1u - sxb);
+                    for (uint32_t syb = sy0; syb < sy1; ++syb) {
+                        uint32_t sy = (rot == 1u) ? (POSE_H - 1u - syb) : syb;
+                        if (mir) sy = POSE_H - 1u - sy;
+                        uint32_t idx = sy * POSE_W + sx;
+                        uint8_t v = (uint8_t)((s_mask_buf[idx >> 2] >> ((idx & 3u) * 2u)) & 3u);
+                        if (k_prio[v] > best_p) {
+                            best_p = k_prio[v];
+                            best_v = v;
+                        }
+                    }
+                }
+                drow[140u + dx] = lut[best_v];
             }
         }
     }
@@ -1171,18 +1245,112 @@ static void bake_rgba_buffer(void) {
     }
 }
 
-static void release_gpu_and_heap(int allow_vg_destroy) {
-    if (s_vg_img != 0u) {
-        if (allow_vg_destroy &&
-            fw_egl_get_cur_dpy() == s_vg_dpy &&
-            fw_egl_get_cur_ctx() == s_vg_ctx) {
-            fw_vg_finish();
-            fw_vg_destroy_image(s_vg_img);
+static int retire_vg_handle(uint32_t img, uint32_t dpy, uint32_t ctx, uint32_t dpy_epoch) {
+    if (img == 0u) return 1;
+    uint32_t cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
+    if (dpy_epoch != cur_dpy_ep) return 1; /* Display already terminated; no vgDestroyImage needed */
+    int free_i = -1;
+    for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+        if (s_retire[i].img == img && s_retire[i].ctx == ctx && s_retire[i].epoch == dpy_epoch) {
+            return 1;
         }
-        s_vg_img   = 0u;
+        if (s_retire[i].img == 0u || s_retire[i].epoch != cur_dpy_ep) {
+            if (s_retire[i].img != 0u) {
+                s_retire[i].img = 0u;
+                s_retire[i].dpy = 0u;
+                s_retire[i].ctx = 0u;
+                s_retire[i].epoch = 0u;
+                if (s_retire_cnt > 0u) (void)__atomic_sub_fetch(&s_retire_cnt, 1u, __ATOMIC_RELEASE);
+            }
+            if (free_i < 0) free_i = (int)i;
+        }
+    }
+    if (free_i < 0) return 0;
+    s_retire[free_i].dpy   = dpy;
+    s_retire[free_i].ctx   = ctx;
+    s_retire[free_i].epoch = dpy_epoch;
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_retire[free_i].img   = img;
+    (void)__atomic_add_fetch(&s_retire_cnt, 1u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static void drain_retired_vg_handles(int allow_vg_destroy, uint32_t cur_dpy, uint32_t cur_ctx, uint32_t cur_dpy_ep) {
+    if (__atomic_load_n(&s_retire_cnt, __ATOMIC_ACQUIRE) == 0u) return;
+    int did_finish = 0;
+    uint32_t remain = 0u;
+    for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+        uint32_t img = s_retire[i].img;
+        if (img == 0u) continue;
+        if (s_retire[i].epoch != cur_dpy_ep) {
+            s_retire[i].img = 0u; s_retire[i].dpy = 0u; s_retire[i].ctx = 0u; s_retire[i].epoch = 0u;
+        } else if (allow_vg_destroy && cur_dpy != 0u && cur_ctx != 0u &&
+                   s_retire[i].dpy == cur_dpy && s_retire[i].ctx == cur_ctx) {
+            if (!did_finish) {
+                fw_vg_finish();
+                did_finish = 1;
+            }
+            fw_vg_destroy_image(img);
+            s_retire[i].img = 0u; s_retire[i].dpy = 0u; s_retire[i].ctx = 0u; s_retire[i].epoch = 0u;
+        } else {
+            remain++;
+        }
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+    __atomic_store_n(&s_retire_cnt, remain, __ATOMIC_RELEASE);
+}
+
+static int has_live_retired_vg_handles(uint32_t cur_dpy_ep) {
+    if (__atomic_load_n(&s_retire_cnt, __ATOMIC_ACQUIRE) == 0u) return 0;
+    for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+        if (s_retire[i].img != 0u && s_retire[i].epoch == cur_dpy_ep) return 1;
+    }
+    return 0;
+}
+
+static void invalidate_retired_for_ctx(uint32_t dpy, uint32_t ctx, int all_in_dpy) {
+    if (__atomic_load_n(&s_retire_cnt, __ATOMIC_ACQUIRE) == 0u) return;
+    uint32_t remain = 0u;
+    for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+        if (s_retire[i].img == 0u) continue;
+        int match = all_in_dpy
+                  ? (dpy == 0u || s_retire[i].dpy == 0u || s_retire[i].dpy == dpy)
+                  : (ctx == 0u || s_retire[i].ctx == 0u || s_retire[i].ctx == ctx);
+        if (match) {
+            s_retire[i].img = 0u; s_retire[i].dpy = 0u; s_retire[i].ctx = 0u; s_retire[i].epoch = 0u;
+        } else {
+            remain++;
+        }
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+    __atomic_store_n(&s_retire_cnt, remain, __ATOMIC_RELEASE);
+}
+
+static void release_gpu_and_heap(int allow_vg_destroy) {
+    uint32_t cur_epoch  = __atomic_load_n(&s_egl_epoch, __ATOMIC_ACQUIRE);
+    uint32_t cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
+    int vg_api_ok = (allow_vg_destroy && fw_egl_query_api() == EGL_OPENVG_API) ? 1 : 0;
+    uint32_t cur_dpy = vg_api_ok ? fw_egl_get_cur_dpy() : 0u;
+    uint32_t cur_ctx = vg_api_ok ? fw_egl_get_cur_ctx() : 0u;
+    drain_retired_vg_handles(vg_api_ok, cur_dpy, cur_ctx, cur_dpy_ep);
+    for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+        s_retire[i].img = 0u; s_retire[i].dpy = 0u; s_retire[i].ctx = 0u; s_retire[i].epoch = 0u;
+    }
+    __atomic_store_n(&s_retire_cnt, 0u, __ATOMIC_RELEASE);
+
+    uint32_t img = __atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE);
+    if (img != 0u) {
+        if (vg_api_ok && s_vg_epoch == cur_epoch &&
+            cur_dpy != 0u && cur_ctx != 0u &&
+            cur_dpy == s_vg_dpy && cur_ctx == s_vg_ctx) {
+            fw_vg_finish();
+            fw_vg_destroy_image(img);
+        }
         s_vg_dpy   = 0u;
         s_vg_ctx   = 0u;
         s_vg_epoch = 0u;
+        __asm__ volatile("dmb sy" ::: "memory");
+        __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
     }
     if (s_heap && s_heap->free) {
         if (s_rgba_buf)   { s_heap->free(s_rgba_buf);   s_rgba_buf   = 0; }
@@ -1202,12 +1370,17 @@ static void release_gpu_and_heap(int allow_vg_destroy) {
 static uint32_t pose_hook_egl_terminate(uint32_t dpy) {
     (void)__sync_add_and_fetch(&s_in_flight, 1u);
     if (!s_deinited) {
-        s_egl_epoch++;
-        s_vg_img   = 0u;
-        s_vg_dpy   = 0u;
-        s_vg_ctx   = 0u;
-        s_vg_epoch = 0u;
-        s_img_dirty = 1u;
+        (void)__atomic_add_fetch(&s_dpy_epoch, 1u, __ATOMIC_ACQ_REL);
+        invalidate_retired_for_ctx(dpy, 0u, 1);
+        if (s_vg_dpy == 0u || dpy == 0u || dpy == s_vg_dpy) {
+            (void)__atomic_add_fetch(&s_egl_epoch, 1u, __ATOMIC_ACQ_REL);
+            s_vg_dpy    = 0u;
+            s_vg_ctx    = 0u;
+            s_vg_epoch  = 0u;
+            s_img_dirty = 1u;
+            __asm__ volatile("dmb sy" ::: "memory");
+            __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
+        }
     }
     egl_term_fn next = s_next_egl_term;
     (void)__sync_sub_and_fetch(&s_in_flight, 1u);
@@ -1217,13 +1390,17 @@ static uint32_t pose_hook_egl_terminate(uint32_t dpy) {
 static uint32_t pose_hook_egl_destroy_ctx(uint32_t dpy, uint32_t ctx) {
     (void)__sync_add_and_fetch(&s_in_flight, 1u);
     if (!s_deinited) {
-        if (s_vg_img != 0u && (ctx == s_vg_ctx || s_vg_ctx == 0u || ctx == 0u)) {
-            s_egl_epoch++;
-            s_vg_img   = 0u;
-            s_vg_dpy   = 0u;
-            s_vg_ctx   = 0u;
-            s_vg_epoch = 0u;
+        /* Only invalidate retired handles belonging to THIS destroyed ctx; do NOT bump s_dpy_epoch
+         * so retired handles on other still-alive contexts remain destroyable when returning to them. */
+        invalidate_retired_for_ctx(dpy, ctx, 0);
+        if (ctx == s_vg_ctx || s_vg_ctx == 0u || ctx == 0u) {
+            (void)__atomic_add_fetch(&s_egl_epoch, 1u, __ATOMIC_ACQ_REL);
+            s_vg_dpy    = 0u;
+            s_vg_ctx    = 0u;
+            s_vg_epoch  = 0u;
             s_img_dirty = 1u;
+            __asm__ volatile("dmb sy" ::: "memory");
+            __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
         }
     }
     egl_dctx_fn next = s_next_egl_dctx;
@@ -1234,25 +1411,46 @@ static uint32_t pose_hook_egl_destroy_ctx(uint32_t dpy, uint32_t ctx) {
 /* Chained eglSwapBuffers tail hook: runs on EVERY swap even when Luminol menu is open or the
  * user switched to Playback (where Core never calls passive HUD on_render callbacks).
  * Core's ui_hook_egl_swap is the head node and runs first; our HUD was already hidden via
- * sync_hud_visibility() on disable, so 0 HUD pixels were drawn. Destroy s_vg_img on its own
- * OpenVG context, draw nothing, touch no VG matrix/paint state, and NEVER call set_hud_visible()
- * (which commits UI) from inside a swap hook. Timer then frees DRAM heap within <=100 ms. */
+ * sync_hud_visibility() on disable, so 0 HUD pixels were drawn. Destroy s_vg_img (and any
+ * deferred-retirement handles) ONLY on their exact owning OpenVG context + EGL_OPENVG_API,
+ * or retire them if their epoch already ended; never drop handles on GLES/alien contexts. */
 static uint32_t pose_hook_egl_swap(uint32_t dpy, uint32_t surf) {
     (void)__sync_add_and_fetch(&s_in_flight, 1u);
-    if (!s_deinited && !s_enabled && s_vg_img != 0u) {
-        uint32_t cur_dpy = fw_egl_get_cur_dpy();
-        uint32_t cur_ctx = fw_egl_get_cur_ctx();
-        if (s_vg_img != 0u && cur_dpy != 0u && cur_ctx != 0u &&
-            cur_dpy == s_vg_dpy && cur_ctx == s_vg_ctx && s_vg_epoch == s_egl_epoch) {
-            fw_vg_finish();
-            fw_vg_destroy_image(s_vg_img);
+    if (!s_deinited) {
+        uint32_t cur_ret = __atomic_load_n(&s_retire_cnt, __ATOMIC_ACQUIRE);
+        uint32_t img     = __atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE);
+        int need_disable_teardown = (!__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE) && img != 0u) ? 1 : 0;
+        if (cur_ret != 0u || need_disable_teardown) {
+            uint32_t cur_epoch  = __atomic_load_n(&s_egl_epoch, __ATOMIC_ACQUIRE);
+            uint32_t cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
+            int vg_api_ok = (fw_egl_query_api() == EGL_OPENVG_API) ? 1 : 0;
+            uint32_t cur_dpy = vg_api_ok ? fw_egl_get_cur_dpy() : 0u;
+            uint32_t cur_ctx = vg_api_ok ? fw_egl_get_cur_ctx() : 0u;
+            if (cur_ret != 0u) {
+                drain_retired_vg_handles(vg_api_ok, cur_dpy, cur_ctx, cur_dpy_ep);
+            }
+            if (need_disable_teardown) {
+                int retire = 0;
+                if (s_vg_epoch != cur_epoch) {
+                    /* Context already torn down via eglTerminate / eglDestroyContext: retire without VG call */
+                    retire = 1;
+                } else if (vg_api_ok && cur_dpy != 0u && cur_ctx != 0u &&
+                           cur_dpy == s_vg_dpy && cur_ctx == s_vg_ctx) {
+                    fw_vg_finish();
+                    fw_vg_destroy_image(img);
+                    retire = 1;
+                }
+                if (retire) {
+                    /* Clear metadata + full barrier BEFORE retiring s_vg_img so timer frees s_rgba_buf safely */
+                    s_vg_dpy    = 0u;
+                    s_vg_ctx    = 0u;
+                    s_vg_epoch  = 0u;
+                    s_img_dirty = 1u;
+                    __asm__ volatile("dmb sy" ::: "memory");
+                    __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
+                }
+            }
         }
-        /* Clear s_vg_img LAST so timer sees pointers cleared only after handle retired */
-        s_vg_dpy    = 0u;
-        s_vg_ctx    = 0u;
-        s_vg_epoch  = 0u;
-        s_img_dirty = 1u;
-        s_vg_img    = 0u;
     }
     egl_swap_fn next = s_next_egl_swap;
     (void)__sync_sub_and_fetch(&s_in_flight, 1u);
@@ -1297,24 +1495,41 @@ static const char *angle_tr_key(uint8_t ang) {
 static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
     if (s_deinited || !s_ui) return;
 
-    uint32_t cur_dpy   = fw_egl_get_cur_dpy();
-    uint32_t cur_ctx   = fw_egl_get_cur_ctx();
-    uint32_t cur_epoch = s_egl_epoch;
+    uint32_t cur_dpy    = fw_egl_get_cur_dpy();
+    uint32_t cur_ctx    = fw_egl_get_cur_ctx();
+    uint32_t cur_epoch  = __atomic_load_n(&s_egl_epoch, __ATOMIC_ACQUIRE);
+    uint32_t cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
 
-    /* Context or EGL epoch changed after sleep/mode switch -> discard stale VGImage handle */
-    if (s_vg_img != 0u && (s_vg_dpy != cur_dpy || s_vg_ctx != cur_ctx || s_vg_epoch != cur_epoch)) {
-        s_vg_img   = 0u;
-        s_vg_dpy   = 0u;
-        s_vg_ctx   = 0u;
-        s_vg_epoch = 0u;
-        s_img_dirty = 1u;
-    }
+    /* First reclaim any deferred-retirement VGImages owned by this OpenVG context (or dead display) */
+    drain_retired_vg_handles(1, cur_dpy, cur_ctx, cur_dpy_ep);
 
     /* Disabled state is already hidden by sync_hud_visibility() (so Core does not even call us);
-     * VGImage teardown runs in pose_hook_egl_swap. Never call set_hud_visible() inside on_render. */
-    if (!s_enabled) return;
+     * VGImage teardown runs in pose_hook_egl_swap. Never call set_hud_visible() inside on_render,
+     * and never retire active s_vg_img into s_retire[] when disabled (swap hook handles it). */
+    if (!__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) return;
 
-    if (!s_mask_ready) return;
+    /* Context or EGL epoch changed -> either discard dead epoch handle or defer-retire live handle
+     * from the previous OpenVG context so it is destroyed on return (never leaked) and drain DMP
+     * GPU pipeline with vgFinish() before s_rgba_buf can be re-baked (Iron Rule #12). */
+    uint32_t cur_vg = __atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE);
+    if (cur_vg != 0u && (s_vg_dpy != cur_dpy || s_vg_ctx != cur_ctx || s_vg_epoch != cur_epoch)) {
+        if (s_vg_epoch == cur_epoch) {
+            if (!retire_vg_handle(cur_vg, s_vg_dpy, s_vg_ctx, cur_dpy_ep)) {
+                /* Retire table saturated by >4 simultaneous live contexts: avoid leaking or clobbering */
+                return;
+            }
+            fw_vg_finish();
+        }
+        s_vg_dpy    = 0u;
+        s_vg_ctx    = 0u;
+        s_vg_epoch  = 0u;
+        s_img_dirty = 1u;
+        __asm__ volatile("dmb sy" ::: "memory");
+        __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
+        cur_vg = 0u;
+    }
+
+    if (!__atomic_load_n(&s_mask_ready, __ATOMIC_ACQUIRE)) return;
     /* Guard degenerate viewport dimensions (ai-code-review.md Module C) */
     if (vp_w < 64 || vp_h < 64) return;
     if (s_key && s_key->is_live_shooting_view && !s_key->is_live_shooting_view())
@@ -1322,29 +1537,62 @@ static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
     if (cur_dpy == 0u || cur_ctx == 0u) return;
     uint32_t cur_surf = fw_egl_get_cur_surf(EGL_DRAW);
 
+    /* Non-blocking SMP buffer gate: guarantees free_idle_heap_if_safe() cannot free s_rgba_buf
+     * or s_mask_buf while we bake or upload a VGImage on this core. */
+    if (!pose_buf_try_acquire()) return;
+    if (!__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&s_mask_ready, __ATOMIC_ACQUIRE)) {
+        pose_buf_release();
+        return;
+    }
+
     if (!s_rgba_buf && s_heap && s_heap->alloc) {
         /* 128B alignment strictly required by DMP vgCreateImageStandardDataDMP (Pitfall #6) */
         s_rgba_buf = (uint32_t *)s_heap->alloc(POSE_RGBA_BYTES, 128u);
-        s_img_dirty = 1u;
+        __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     }
 
-    if (s_rgba_buf && (s_img_dirty || s_vg_img == 0u)) {
-        if (s_vg_img != 0u) {
-            fw_vg_finish();
-            fw_vg_destroy_image(s_vg_img);
-            s_vg_img = 0u;
+    cur_vg = __atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE);
+    if (s_rgba_buf && (__atomic_load_n(&s_img_dirty, __ATOMIC_ACQUIRE) || cur_vg == 0u)) {
+        uint32_t seq1 = __atomic_load_n(&s_mask_seq, __ATOMIC_ACQUIRE);
+        if ((seq1 & 1u) == 0u && s_mask_buf) {
+            if (cur_vg != 0u) {
+                fw_vg_finish();
+                fw_vg_destroy_image(cur_vg);
+                s_vg_dpy   = 0u;
+                s_vg_ctx   = 0u;
+                s_vg_epoch = 0u;
+                __asm__ volatile("dmb sy" ::: "memory");
+                __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
+                cur_vg = 0u;
+            }
+            /* Clear dirty BEFORE baking so any concurrent style/mirror/mask change during bake
+             * sets s_img_dirty=1 again and is never lost. */
+            __atomic_store_n(&s_img_dirty, 0u, __ATOMIC_RELEASE);
+            __asm__ volatile("dmb sy" ::: "memory");
+            bake_rgba_buffer();
+            uint32_t seq2 = __atomic_load_n(&s_mask_seq, __ATOMIC_ACQUIRE);
+            if (seq2 != seq1) {
+                /* Mask changed concurrently mid-bake: skip uploading torn s_rgba_buf so we never
+                 * flash a half-old/half-new ghost frame; retry cleanly on the very next swap. */
+                __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
+            } else {
+                uint32_t new_vg = fw_vg_create_std_img(VG_FMT_SRGBA_8888_PRE,
+                                                       (int32_t)POSE_W, (int32_t)POSE_H,
+                                                       POSE_RGBA_BYTES, s_rgba_buf,
+                                                       VG_IMAGE_QUAL_BETTER);
+                if (new_vg != 0u) {
+                    s_vg_dpy   = cur_dpy;
+                    s_vg_ctx   = cur_ctx;
+                    s_vg_epoch = cur_epoch;
+                    __asm__ volatile("dmb sy" ::: "memory");
+                    __atomic_store_n(&s_vg_img, new_vg, __ATOMIC_RELEASE);
+                    cur_vg = new_vg;
+                } else {
+                    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
+                }
+            }
         }
-        bake_rgba_buffer();
-        s_vg_img = fw_vg_create_std_img(VG_FMT_SRGBA_8888_PRE,
-                                        (int32_t)POSE_W, (int32_t)POSE_H,
-                                        POSE_RGBA_BYTES, s_rgba_buf,
-                                        VG_IMAGE_QUAL_BETTER);
-        if (s_vg_img != 0u) {
-            s_vg_dpy   = cur_dpy;
-            s_vg_ctx   = cur_ctx;
-            s_vg_epoch = cur_epoch;
-        }
-        s_img_dirty = 0u;
     }
 
     int32_t surf_h = (vp_h == 640) ? 768 : vp_h;
@@ -1356,7 +1604,7 @@ static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
         }
     }
 
-    if (s_vg_img != 0u) {
+    if (cur_vg != 0u) {
         int32_t box_x = 0, box_y = 0, box_w = vp_w, box_h = vp_h;
         if (s_frame_mode == (int32_t)POSE_FRAME_16_9) {
             box_h = (vp_w * 9) / 16;
@@ -1380,16 +1628,18 @@ static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
         fw_vg_load_identity();
         fw_vg_translate((float)dst_x, (float)dst_y_vg);
         fw_vg_scale((float)dst_w / (float)POSE_W, (float)dst_h / (float)POSE_H);
-        fw_vg_draw_subimg(s_vg_img, 0, 0, (int32_t)POSE_W, (int32_t)POSE_H);
+        fw_vg_draw_subimg(cur_vg, 0, 0, (int32_t)POSE_W, (int32_t)POSE_H);
+        fw_vg_load_identity(); /* Leave VG_MATRIX_IMAGE_U2S clean for any sibling HUD */
         fw_vg_seti(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
         fw_vg_load_identity();
         /* Defense-in-depth (core-engineering.md §3.3.1 #6): consume & self-heal VG_BAD_HANDLE_ERROR */
         if (fw_vg_get_error() == VG_BAD_HANDLE_ERROR) {
-            s_vg_img   = 0u;
-            s_vg_dpy   = 0u;
-            s_vg_ctx   = 0u;
-            s_vg_epoch = 0u;
+            s_vg_dpy    = 0u;
+            s_vg_ctx    = 0u;
+            s_vg_epoch  = 0u;
             s_img_dirty = 1u;
+            __asm__ volatile("dmb sy" ::: "memory");
+            __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
         }
     }
 
@@ -1397,10 +1647,14 @@ static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
     if (s_show_badge && s_ui->gfx_fill_rrect && s_ui->gfx_draw_text) {
         char pill[48];
         pill[0] = '\0';
+        uint32_t fcnt = __atomic_load_n(&s_filt_cnt, __ATOMIC_ACQUIRE);
+        if (fcnt == 0u || fcnt > POSE_MAX_ITEMS) fcnt = 1u;
+        int32_t pidx = __atomic_load_n(&s_pose_idx, __ATOMIC_ACQUIRE);
+        if (pidx < 0 || (uint32_t)pidx >= fcnt) pidx = 0;
         p_strcat_n(pill, sizeof(pill), "POSE ");
-        p_append_u32(pill, sizeof(pill), (uint32_t)(s_pose_idx + 1));
+        p_append_u32(pill, sizeof(pill), (uint32_t)(pidx + 1));
         p_strcat_n(pill, sizeof(pill), "/");
-        p_append_u32(pill, sizeof(pill), (s_filt_cnt > 0u) ? s_filt_cnt : 1u);
+        p_append_u32(pill, sizeof(pill), fcnt);
         uint32_t item_i = get_active_item_index();
         if (item_i < s_item_cnt && s_items[item_i].angle != POSE_ANG_NONE) {
             p_strcat_n(pill, sizeof(pill), " ");
@@ -1415,6 +1669,7 @@ static void pose_hud_render_inner(int32_t vp_w, int32_t vp_h) {
         s_ui->gfx_fill_rrect(px, py, pw, 30, 6, 0x00000099u);
         s_ui->gfx_draw_text(px + 10, py + 3, 1u, S5_UI_COL_AMBER, pill);
     }
+    pose_buf_release();
 }
 
 static void pose_hud_render(void *ctx, int32_t vp_w, int32_t vp_h) {
@@ -1439,41 +1694,74 @@ static void sync_hud_visibility(void) {
 }
 
 static void free_idle_heap_if_safe(void) {
-    /* Whenever disabled and VGImage is gone, large buffers are NEVER needed. Keeping this
-     * unconditional on s_want_free_idle closes the race where a delayed state-2 job or boot-time
-     * load reallocates s_bundle_buf after an earlier idle free. */
-    if (s_enabled || s_vg_img != 0u) return;
-    s_want_free_idle = 0u;
-    if (s_heap && s_heap->free) {
-        if (s_rgba_buf)   { s_heap->free(s_rgba_buf);   s_rgba_buf   = 0; }
-        if (s_mask_buf)   { s_heap->free(s_mask_buf);   s_mask_buf   = 0; }
-        if (s_bundle_buf) { s_heap->free(s_bundle_buf); s_bundle_buf = 0; }
+    /* Whenever disabled:
+     *   - Pure-CPU buffers (s_bundle_buf 512 KiB + s_mask_buf 75 KiB) are NEVER read by DMP GPU
+     *     and can be freed IMMEDIATELY even if a GLES/other-ctx swap is still holding s_vg_img.
+     *   - Zero-copy GPU backing buffer (s_rgba_buf 1.17 MiB) is freed ONLY once s_vg_img == 0
+     *     and no live retired VGImage handles remain in the current EGL epoch.
+     * Single CAS (0 -> POSE_GATE_FREEING) guarantees zero UAF vs in-flight render or SD/RLE jobs. */
+    if (__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        return;
     }
-    s_bundle_len = 0u;
-    s_mask_ready = 0u;
-    s_img_dirty  = 1u;
-    /* Mark SD bundle as needing reload on next enable, WITHOUT calling load_builtin_catalog()
-     * (which would clobber the user's active SD pose_idx, cat_filter, and menu item labels). */
-    if (s_loaded_pack > 0) {
-        s_loaded_pack = -1;
+    uint32_t cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
+    int gpu_busy = (__atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE) != 0u ||
+                    has_live_retired_vg_handles(cur_dpy_ep)) ? 1 : 0;
+    int have_cpu_bufs = (s_mask_buf != 0 || s_bundle_buf != 0) ? 1 : 0;
+    int have_gpu_buf  = (!gpu_busy && s_rgba_buf != 0) ? 1 : 0;
+    if (!have_cpu_bufs && !have_gpu_buf) {
+        if (!gpu_busy) s_want_free_idle = 0u;
+        return;
     }
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&s_buf_gate, &expected, POSE_GATE_FREEING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (!__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        cur_dpy_ep = __atomic_load_n(&s_dpy_epoch, __ATOMIC_ACQUIRE);
+        gpu_busy = (__atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE) != 0u ||
+                    has_live_retired_vg_handles(cur_dpy_ep)) ? 1 : 0;
+        if (s_heap && s_heap->free) {
+            if (s_mask_buf)   { s_heap->free(s_mask_buf);   s_mask_buf   = 0; }
+            if (s_bundle_buf) { s_heap->free(s_bundle_buf); s_bundle_buf = 0; }
+            if (!gpu_busy && s_rgba_buf) {
+                s_heap->free(s_rgba_buf);
+                s_rgba_buf = 0;
+            }
+        }
+        s_bundle_len = 0u;
+        __atomic_store_n(&s_mask_ready, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
+        /* Mark SD bundle as needing reload on next enable, WITHOUT calling load_builtin_catalog()
+         * (which would clobber the user's active SD pose_idx, cat_filter, and menu item labels). */
+        if (s_loaded_pack > 0) {
+            s_loaded_pack = -1;
+        }
+        if (!gpu_busy) {
+            s_want_free_idle = 0u;
+        }
+    }
+    __atomic_store_n(&s_buf_gate, 0u, __ATOMIC_RELEASE);
 }
 
 static void pose_async_step_job(void *ctx);
 
 static void schedule_async_step(uint8_t step, uint32_t delay_ms) {
     if (s_deinited || step == 0u || !s_sched || !s_sched->post_deferred) return;
-    /* Pipeline is strictly 1(scan) -> 2(load) -> 3(decode): promote monotonically so a
-     * later decode request (3) never overwrites a pending scan (1) or pack load (2). */
-    uint8_t cur = s_async_state;
-    if (cur == 0u || step < cur) {
-        s_async_state = step;
+    /* Pipeline is strictly 1(scan) -> 2(load) -> 3(decode): promote atomically/monotonically
+     * so a concurrent decode request (3) never overwrites a pending scan (1) or pack load (2). */
+    for (;;) {
+        uint8_t cur = __atomic_load_n(&s_async_state, __ATOMIC_ACQUIRE);
+        if (cur != 0u && step >= cur) break;
+        if (__atomic_compare_exchange_n(&s_async_state, &cur, step, 1,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
     }
     /* Coalesce onto at most 1 queued job slot so rapid dial spins never exhaust S5_SCHED_MAX_JOBS */
-    if (!s_job_queued) {
-        s_job_queued = 1u;
+    if (__atomic_exchange_n(&s_job_queued, 1u, __ATOMIC_ACQ_REL) == 0u) {
         if (s_sched->post_deferred(delay_ms, S5_SCHED_PRIO_LOW, pose_async_step_job, 0) != 0) {
-            s_job_queued = 0u;
+            __atomic_store_n(&s_job_queued, 0u, __ATOMIC_RELEASE);
         }
     }
 }
@@ -1481,22 +1769,25 @@ static void schedule_async_step(uint8_t step, uint32_t delay_ms) {
 static void pose_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
     (void)now_ms;
-    if (s_deinited) return;
-    free_idle_heap_if_safe();
-    /* Self-heal if Core deferred queue was transiently full when a step was requested */
-    if (s_async_state != 0u && !s_job_queued && s_sched && s_sched->post_deferred) {
-        s_job_queued = 1u;
-        if (s_sched->post_deferred(0u, S5_SCHED_PRIO_LOW, pose_async_step_job, 0) != 0) {
-            s_job_queued = 0u;
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (!s_deinited) {
+        free_idle_heap_if_safe();
+        /* Self-heal if Core deferred queue was transiently full when a step was requested */
+        if (__atomic_load_n(&s_async_state, __ATOMIC_ACQUIRE) != 0u &&
+            s_sched && s_sched->post_deferred &&
+            __atomic_exchange_n(&s_job_queued, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            if (s_sched->post_deferred(0u, S5_SCHED_PRIO_LOW, pose_async_step_job, 0) != 0) {
+                __atomic_store_n(&s_job_queued, 0u, __ATOMIC_RELEASE);
+            }
         }
+        sync_hud_visibility();
     }
-    sync_hud_visibility();
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
 }
 
 /* Chunked deferred state machine: keeps each s5_sched tick well under the 4 ms budget */
 static void pose_async_step_inner(void) {
-    uint8_t st = s_async_state;
-    s_async_state = 0u;
+    uint8_t st = __atomic_exchange_n(&s_async_state, 0u, __ATOMIC_ACQ_REL);
     if (st == 1u) {
         scan_sd_packs();
         if (s_want_rescan) {
@@ -1508,12 +1799,11 @@ static void pose_async_step_inner(void) {
         schedule_async_step(2u, 10u);
     } else if (st == 2u) {
         (void)load_sd_pack(s_pack_idx);
-        if (s_enabled) {
+        if (__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
             schedule_async_step(3u, 10u);
         } else {
             /* Disabled: keep s_items metadata (so menu labels show pose names) but release
-             * the 512 KiB bundle bytes + mask/RGBA immediately (or via timer if VGImage alive).
-             * s_loaded_pack is set to -1 for SD so next enable reloads bundle bytes. */
+             * the 512 KiB bundle bytes immediately; mask/RGBA freed after releasing s_buf_gate. */
             s_want_free_idle = 1u;
             if (s_bundle_buf && s_heap && s_heap->free) {
                 s_heap->free(s_bundle_buf);
@@ -1521,12 +1811,11 @@ static void pose_async_step_inner(void) {
             }
             s_bundle_len = 0u;
             if (s_loaded_pack > 0) s_loaded_pack = -1;
-            free_idle_heap_if_safe();
             sync_hud_visibility();
             if (s_ui && s_ui->is_open && s_ui->is_open()) s_ui->invalidate();
         }
     } else if (st == 3u) {
-        if (s_enabled) (void)ensure_active_mask_decoded();
+        if (__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) (void)ensure_active_mask_decoded();
         sync_hud_visibility();
         if (s_ui && s_ui->is_open && s_ui->is_open()) s_ui->invalidate();
     }
@@ -1535,9 +1824,15 @@ static void pose_async_step_inner(void) {
 static void pose_async_step_job(void *ctx) {
     (void)ctx;
     (void)__sync_add_and_fetch(&s_in_flight, 1u);
-    s_job_queued = 0u;
+    __atomic_store_n(&s_job_queued, 0u, __ATOMIC_RELEASE);
     if (!s_deinited) {
-        pose_async_step_inner();
+        if (pose_buf_try_acquire()) {
+            pose_async_step_inner();
+            pose_buf_release();
+            if (!__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+                free_idle_heap_if_safe();
+            }
+        }
     }
     (void)__sync_sub_and_fetch(&s_in_flight, 1u);
 }
@@ -1548,10 +1843,14 @@ static void show_pose_toast(void) {
     if (!s_ui || !s_ui->toast) return;
     char msg[48];
     msg[0] = '\0';
+    uint32_t fcnt = __atomic_load_n(&s_filt_cnt, __ATOMIC_ACQUIRE);
+    if (fcnt == 0u || fcnt > POSE_MAX_ITEMS) fcnt = 1u;
+    int32_t pidx = __atomic_load_n(&s_pose_idx, __ATOMIC_ACQUIRE);
+    if (pidx < 0 || (uint32_t)pidx >= fcnt) pidx = 0;
     p_strcat_n(msg, sizeof(msg), "POSE ");
-    p_append_u32(msg, sizeof(msg), (uint32_t)(s_pose_idx + 1));
+    p_append_u32(msg, sizeof(msg), (uint32_t)(pidx + 1));
     p_strcat_n(msg, sizeof(msg), "/");
-    p_append_u32(msg, sizeof(msg), (s_filt_cnt > 0u) ? s_filt_cnt : 1u);
+    p_append_u32(msg, sizeof(msg), fcnt);
     uint32_t item_i = get_active_item_index();
     if (item_i < s_item_cnt && s_items[item_i].angle != POSE_ANG_NONE) {
         p_strcat_n(msg, sizeof(msg), " ");
@@ -1620,9 +1919,15 @@ static int cycle_angle_in_group(int with_toast) {
 
 static int on_key_toggle(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    s_enabled = s_enabled ? 0 : 1;
-    kv_persist_ui_item(1u, s_enabled);
-    if (s_enabled) {
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (s_deinited) {
+        (void)__sync_sub_and_fetch(&s_in_flight, 1u);
+        return S5_KEY_PASS;
+    }
+    int32_t nv = __atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE) ? 0 : 1;
+    __atomic_store_n(&s_enabled, nv, __ATOMIC_RELEASE);
+    kv_persist_ui_item(1u, nv);
+    if (nv) {
         s_want_free_idle = 0u;
         request_async_decode();
         if (s_ui && s_ui->toast) s_ui->toast("pose.t_on", 1000u);
@@ -1632,39 +1937,60 @@ static int on_key_toggle(void *ctx, const S5KeyEvent *ev) {
         if (s_ui && s_ui->toast) s_ui->toast("pose.t_off", 1000u);
     }
     sync_hud_visibility();
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
     return S5_KEY_CONSUME;
 }
 
 static int on_key_next(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    if (!s_enabled) return S5_KEY_PASS;
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (s_deinited || !__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        (void)__sync_sub_and_fetch(&s_in_flight, 1u);
+        return S5_KEY_PASS;
+    }
     step_pose(1, 1);
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
     return S5_KEY_CONSUME;
 }
 
 static int on_key_prev(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    if (!s_enabled) return S5_KEY_PASS;
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (s_deinited || !__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        (void)__sync_sub_and_fetch(&s_in_flight, 1u);
+        return S5_KEY_PASS;
+    }
     step_pose(-1, 1);
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
     return S5_KEY_CONSUME;
 }
 
 static int on_key_angle(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    if (!s_enabled) return S5_KEY_PASS;
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (s_deinited || !__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        (void)__sync_sub_and_fetch(&s_in_flight, 1u);
+        return S5_KEY_PASS;
+    }
     (void)cycle_angle_in_group(1);
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
     return S5_KEY_CONSUME;
 }
 
 static int on_key_mirror(void *ctx, const S5KeyEvent *ev) {
     (void)ctx; (void)ev;
-    if (!s_enabled) return S5_KEY_PASS;
+    (void)__sync_add_and_fetch(&s_in_flight, 1u);
+    if (s_deinited || !__atomic_load_n(&s_enabled, __ATOMIC_ACQUIRE)) {
+        (void)__sync_sub_and_fetch(&s_in_flight, 1u);
+        return S5_KEY_PASS;
+    }
     s_mirror = s_mirror ? 0 : 1;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     kv_persist_ui_item(13u, s_mirror);
     if (s_ui && s_ui->toast) {
         s_ui->toast(s_mirror ? "pose.t_mir_on" : "pose.t_mir_off", 1000u);
     }
+    (void)__sync_sub_and_fetch(&s_in_flight, 1u);
     return S5_KEY_CONSUME;
 }
 
@@ -1674,16 +2000,24 @@ static int32_t ui_get_i32(void *ctx) { return *(int32_t *)ctx; }
 
 static void ui_set_enable(void *ctx, int32_t v) {
     (void)ctx;
-    s_enabled = v ? 1 : 0;
+    int32_t nv = v ? 1 : 0;
+    __atomic_store_n(&s_enabled, nv, __ATOMIC_RELEASE);
     if (!s_boot_ready) return;
-    kv_persist_ui_item(1u, s_enabled);
-    if (s_enabled) {
+    kv_persist_ui_item(1u, nv);
+    if (nv) {
         s_want_free_idle = 0u;
         schedule_async_step((s_loaded_pack != s_pack_idx) ? 2u : 3u, 0u);
         sync_hud_visibility();
     } else {
+        uint8_t was_vis = s_hud_vis_cur;
         s_want_free_idle = 1u;
         sync_hud_visibility();
+        /* If HUD was already hidden (e.g. static Playback/Menu screen), nudge 1 EGL swap so
+         * pose_hook_egl_swap destroys s_vg_img promptly instead of waiting on a 0 fps screen. */
+        if (!was_vis && __atomic_load_n(&s_vg_img, __ATOMIC_ACQUIRE) != 0u &&
+            s_ui && s_ui->fw_commit_ui) {
+            s_ui->fw_commit_ui();
+        }
         free_idle_heap_if_safe();
     }
 }
@@ -1772,19 +2106,38 @@ static void ui_set_item(void *ctx, int32_t v) {
 static void ui_fmt_item(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     buf[0] = '\0';
-    p_append_u32(buf, cap, (uint32_t)(s_pose_idx + 1));
-    p_strcat_n(buf, cap, "/");
-    p_append_u32(buf, cap, (s_filt_cnt > 0u) ? s_filt_cnt : 1u);
-    uint32_t item_i = get_active_item_index();
-    if (s_pack_idx == 0) {
-        /* Show translated built-in labels whenever Built-in is the selected source, even if
-         * async state 1 (scan) just set s_loaded_pack=-1 and state 2 has not run yet. */
+    int32_t p_idx = s_pack_idx;
+    if (p_idx == 0) {
+        uint32_t cnt = (s_meta_pack == 0 && s_filt_cnt > 0u && s_filt_cnt <= POSE_BUILTIN_COUNT)
+                     ? s_filt_cnt : POSE_BUILTIN_COUNT;
+        int32_t idx = __atomic_load_n(&s_pose_idx, __ATOMIC_ACQUIRE);
+        if (idx < 0 || (uint32_t)idx >= cnt) idx = 0;
+        uint32_t item_i = (s_meta_pack == 0) ? get_active_item_index() : (uint32_t)idx;
+        p_append_u32(buf, cap, (uint32_t)(idx + 1));
+        p_strcat_n(buf, cap, "/");
+        p_append_u32(buf, cap, cnt);
         static const char *const k_bi_tr[POSE_BUILTIN_COUNT] = {
             "pose.bi_0", "pose.bi_1", "pose.bi_2", "pose.bi_3"
         };
         p_strcat_n(buf, cap, " ");
         p_strcat_n(buf, cap, S5_UI_TR(s_ui, k_bi_tr[item_i % POSE_BUILTIN_COUNT]));
-    } else if (item_i < s_item_cnt) {
+        return;
+    }
+    if (s_meta_pack != p_idx) {
+        /* Async state 2 has not populated metadata for the newly selected SD pack yet:
+         * avoid flashing stale built-in slugs (e.g. "bi_full_front") or mismatched totals. */
+        p_strcpy_n(buf, cap, "...");
+        return;
+    }
+    uint32_t fcnt = __atomic_load_n(&s_filt_cnt, __ATOMIC_ACQUIRE);
+    if (fcnt == 0u || fcnt > POSE_MAX_ITEMS) fcnt = 1u;
+    int32_t idx = __atomic_load_n(&s_pose_idx, __ATOMIC_ACQUIRE);
+    if (idx < 0 || (uint32_t)idx >= fcnt) idx = 0;
+    p_append_u32(buf, cap, (uint32_t)(idx + 1));
+    p_strcat_n(buf, cap, "/");
+    p_append_u32(buf, cap, fcnt);
+    uint32_t item_i = get_active_item_index();
+    if (item_i < s_item_cnt) {
         p_strcat_n(buf, cap, " ");
         p_strcat_n(buf, cap, s_items[item_i].name);
     }
@@ -1793,6 +2146,10 @@ static void ui_fmt_item(void *ctx, char *buf, uint32_t cap) {
 static void ui_fmt_info(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     buf[0] = '\0';
+    if (s_meta_pack != s_pack_idx) {
+        p_strcpy_n(buf, cap, "-");
+        return;
+    }
     uint32_t item_i = get_active_item_index();
     if (item_i < s_item_cnt) {
         p_strcat_n(buf, cap, S5_UI_TR(s_ui, angle_tr_key(s_items[item_i].angle)));
@@ -1838,35 +2195,35 @@ static void ui_act_rescan(void *ctx) {
 static void ui_set_col(void *ctx, int32_t v) {
     (void)ctx;
     s_color = (v >= 0 && v < 4) ? v : (int32_t)POSE_COL_AMBER;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     if (s_boot_ready) kv_persist_ui_item(10u, s_color);
 }
 
 static void ui_set_alp(void *ctx, int32_t v) {
     (void)ctx;
     s_alpha = (v >= 0 && v < 4) ? v : (int32_t)POSE_ALP_60;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     if (s_boot_ready) kv_persist_ui_item(11u, s_alpha);
 }
 
 static void ui_set_out(void *ctx, int32_t v) {
     (void)ctx;
     s_outline = v ? 1 : 0;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     if (s_boot_ready) kv_persist_ui_item(12u, s_outline);
 }
 
 static void ui_set_mir(void *ctx, int32_t v) {
     (void)ctx;
     s_mirror = v ? 1 : 0;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     if (s_boot_ready) kv_persist_ui_item(13u, s_mirror);
 }
 
 static void ui_set_rot(void *ctx, int32_t v) {
     (void)ctx;
     s_rot_mode = (v >= 0 && v < 5) ? v : (int32_t)POSE_ROT_AUTO;
-    s_img_dirty = 1u;
+    __atomic_store_n(&s_img_dirty, 1u, __ATOMIC_RELEASE);
     if (s_boot_ready) kv_persist_ui_item(14u, s_rot_mode);
 }
 
@@ -2138,6 +2495,10 @@ static void pose_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
         s_hk_egl_term = S5_HOOK_INVALID_ID;
         s_hk_egl_dctx = S5_HOOK_INVALID_ID;
         s_hk_egl_swap = S5_HOOK_INVALID_ID;
+        for (uint32_t i = 0u; i < POSE_MAX_RETIRE; ++i) {
+            s_retire[i].img = 0u; s_retire[i].dpy = 0u; s_retire[i].ctx = 0u; s_retire[i].epoch = 0u;
+        }
+        s_retire_cnt  = 0u;
         s_vg_img      = 0u;
         s_vg_dpy      = 0u;
         s_vg_ctx      = 0u;
@@ -2163,10 +2524,14 @@ static void pose_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     }
     s_timer_h = S5_SCHED_INVALID_HANDLE;
     s_hud_h   = S5_UI_INVALID_HANDLE;
-    for (uint32_t w = 0u; __atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) != 0u && w < 200u; ++w) {
+    for (uint32_t w = 0u;
+         (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) != 0u ||
+          __atomic_load_n(&s_buf_gate, __ATOMIC_ACQUIRE) != 0u) && w < 200u;
+         ++w) {
         if (s_sys && s_sys->yield_ms) s_sys->yield_ms(1u);
     }
-    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) == 0u) {
+    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&s_buf_gate, __ATOMIC_ACQUIRE) == 0u) {
         release_gpu_and_heap(1);
     }
 }
