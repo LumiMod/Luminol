@@ -86,6 +86,13 @@ typedef struct {
     int      (*heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
 } S5HookSvc;
 
+/* Keep sizeof(S5HookSvc) fixed for clients compiled against the v2 prefix. */
+typedef struct {
+    S5HookSvc base;
+    /* v3: nonblocking transaction for reboot-only, exclusive calls. */
+    int      (*bind_resident)(const S5ResidentHook *binding);
+} S5HookSvcV3;
+
 /* --- 4. Managed Dynamic DRAM Heap --- */
 typedef struct {
     uint32_t version;

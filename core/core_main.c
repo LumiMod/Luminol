@@ -75,14 +75,19 @@ static const S5SchedSvc g_svc_sched = {
     .get_stats         = s5_sched_get_stats,
 };
 
-static const S5HookSvc g_svc_hook = {
-    .version           = 2u,
-    .struct_size       = (uint32_t)sizeof(S5HookSvc),
-    .hook_bl           = s5_hook_bl,
-    .hook_inline       = s5_hook_inline,
-    .hook_remove       = s5_hook_remove,
-    .hook_active_count = s5_hook_active_count,
-    .heal_stale_bl     = s5_hook_heal_stale_bl,
+_Static_assert(offsetof(S5HookSvcV3, bind_resident) == sizeof(S5HookSvc),
+               "hook v3 must extend the frozen v2 prefix");
+static const S5HookSvcV3 g_svc_hook = {
+    .base = {
+        .version           = 3u,
+        .struct_size       = (uint32_t)sizeof(S5HookSvcV3),
+        .hook_bl           = s5_hook_bl,
+        .hook_inline       = s5_hook_inline,
+        .hook_remove       = s5_hook_remove,
+        .hook_active_count = s5_hook_active_count,
+        .heal_stale_bl     = s5_hook_heal_stale_bl,
+    },
+    .bind_resident     = s5_hook_bind_resident,
 };
 
 static const S5HeapSvc g_svc_heap = {
@@ -248,7 +253,7 @@ static void core_register_services(void) {
     s5_service_init();
     (void)s5_service_register(S5_SVC_SYS,   g_svc_sys.version, &g_svc_sys);
     (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
-    (void)s5_service_register(S5_SVC_HOOK,  g_svc_hook.version, &g_svc_hook);
+    (void)s5_service_register(S5_SVC_HOOK,  g_svc_hook.base.version, &g_svc_hook);
     (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
     (void)s5_service_register(S5_SVC_FS,    g_svc_fs.version, &g_svc_fs);
     (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);

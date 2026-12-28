@@ -34,6 +34,8 @@
 #define S5_HOOK_ERR_FULL               (-6) /* Site/node table or trampoline pool exhausted */
 #define S5_HOOK_ERR_CONFLICT           (-7) /* Partial byte overlap or BL vs Inline kind mismatch */
 
+#define S5_HOOK_ERR_BUSY               (-8) /* bind_resident try-lock; retry only from a later tick */
+
 typedef int32_t S5HookId;
 
 typedef enum {
@@ -43,6 +45,22 @@ typedef enum {
 } s5_hook_kind_t;
 
 void s5_hook_init(void);
+
+/* Exclusive, naturally aligned sites only. id and word must be persistent.
+ * Set id to S5_HOOK_INVALID_ID and word to 0. The API publishes word last.
+ * Keep all three output locations in the owner's static storage.
+ * The service validates the caller, site,
+ * expected stock word and continuation again on every delayed rebind. */
+typedef struct {
+    uint32_t target, stock;
+    s5_hook_kind_t kind;
+    void *replacement;
+    void **next_slot;
+    S5HookId *id;
+    uint32_t *word;
+} S5ResidentHook;
+void s5_hook_pin_owner(int32_t slot);
+int s5_hook_bind_resident(const S5ResidentHook *binding);
 
 /* Install (or append to chain of) a 32-bit Thumb-2 BL callsite hook.
  *   - next_fn_slot : address of caller's persistent function-pointer variable
