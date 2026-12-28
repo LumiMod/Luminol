@@ -1432,12 +1432,26 @@ def main() -> None:
                 ("inner tab", b"\xe7\xbe\x8e\t\xe5\xa7\xbf"),
                 ("mid BOM U+FEFF", b"\xe7\xbe\x8e\xef\xbb\xbf\xe5\xa7\xbf"),
                 ("noncharacter U+FFFF", b"\xef\xbf\xbf"),
+                ("C1 NEL U+0085", b"\xe6\xb8\x85\xc2\x85\xe7\x94\x9c"),
+                ("C1 CSI U+009B", b"\xc2\x9b31m"),
+                ("U+2028 line sep", b"\xe6\xb8\x85\xe2\x80\xa8\xe7\x94\x9c"),
+                ("U+2029 para sep", b"\xe6\xb8\x85\xe2\x80\xa9\xe7\x94\x9c"),
+                ("U+202E bidi RLO", b"\xe2\x80\xaeabc"),
+                ("U+2066 bidi LRI", b"\xe2\x81\xa6abc"),
             ):
                 sd[r"A:\POSES\NAMES.TXT"] = b"CUTE = " + bad_val + b"\r\n"
                 run_job_step(1)
                 got = fmt_pack_by_path(r"A:\POSES\CUTE.ZPP")
                 assert got == "清甜少女", f"{bad_label} was NOT rejected (got {got!r})!"
                 # Also verify alias slot itself was cleared (not just display fallback)
+            # Embedded NUL bytes: neither key injection ("CUTE\0X") nor NUL-hidden tail junk may take effect
+            sd[r"A:\POSES\NAMES.TXT"] = b"CUTE\x00INJECT = \xe6\x9c\x89\xe5\xae\xb3\r\n"
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女", "NUL-in-key injection matched CUTE!"
+            sd[r"A:\POSES\NAMES.TXT"] = b"CUTE = \xe6\xb8\x85\xe7\x94\x9c\x00\xc4\xe3\xba\xc3\r\n"
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女", "NUL-hidden GBK tail bypassed validation!"
+
             # Valid 4-byte supplementary CJK (U+20000) must still pass strict UTF-8 validation
             sd[r"A:\POSES\NAMES.TXT"] = "CUTE = 𠀀".encode("utf-8") + b"\r\n"
             run_job_step(1)

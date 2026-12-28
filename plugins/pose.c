@@ -437,12 +437,28 @@ static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
                     return 0; /* Invalid or truncated UTF-8 continuation byte */
                 }
             }
-            if (seq == 3u) {
+            if (seq == 2u) {
                 uint8_t c1 = (uint8_t)src[i + 1u];
+                if (b == 0xC2u && c1 < 0xA0u) {     /* U+0080..U+009F C1 control codes (NEL, CSI, etc.) */
+                    dst[0] = '\0';
+                    return 0;
+                }
+            } else if (seq == 3u) {
+                uint8_t c1 = (uint8_t)src[i + 1u];
+                uint8_t c2 = (uint8_t)src[i + 2u];
                 if ((b == 0xE0u && c1 < 0xA0u) ||   /* E0 80..9F: overlong 3-byte */
                     (b == 0xEDu && c1 > 0x9Fu) ||   /* ED A0..BF: surrogate U+D800..U+DFFF */
                     (b == 0xEFu && c1 == 0xBBu) ||  /* U+FEFF BOM / zero-width no-break space */
                     (b == 0xEFu && c1 == 0xBFu)) {  /* U+FFFE / U+FFFF noncharacters */
+                    dst[0] = '\0';
+                    return 0;
+                }
+                if (b == 0xE2u && c1 == 0x80u &&
+                    ((c2 >= 0xA8u && c2 <= 0xAEu))) { /* U+2028/U+2029 line/paragraph separators + U+202A..E bidi controls */
+                    dst[0] = '\0';
+                    return 0;
+                }
+                if (b == 0xE2u && c1 == 0x81u && c2 >= 0xA6u && c2 <= 0xA9u) { /* U+2066..U+2069 isolate bidi controls */
                     dst[0] = '\0';
                     return 0;
                 }
@@ -1108,6 +1124,16 @@ static void load_pack_names_file(const char *path) {
         while (line_start < line_end && (s_names_io_buf[line_start] == ' ' || s_names_io_buf[line_start] == '\t'))
             line_start++;
         if (line_start >= line_end || s_names_io_buf[line_start] == '#') continue;
+        /* Reject lines with embedded NUL bytes: otherwise key "CUTE\0X" truncates to "CUTE" under C-string
+         * compare (key injection), and value "清甜\0<GBK junk>" hides invalid bytes behind '\0'. */
+        int line_has_nul = 0;
+        for (uint32_t k = line_start; k < line_end; ++k) {
+            if (s_names_io_buf[k] == 0u) {
+                line_has_nul = 1;
+                break;
+            }
+        }
+        if (line_has_nul) continue;
 
         /* Find '=' separator */
         uint32_t eq = line_start;
