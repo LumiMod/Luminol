@@ -216,9 +216,14 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 2B: Signed Distance Offset via Live View AF-ON + Rear/Front Dial
             # ------------------------------------------------------------------
-            # Seed Live View screen state (0x08A9288C = 0x1001, 0x08AA0CA7 = 0)
-            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
-            g.wmem(0x08AA0CA7, b"\x00")
+            # Match the complete live-view state used by the key dispatcher's scope check.
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))  # live-view screen
+            g.wmem(0x08AA1110, struct.pack("<I", 1))       # recording mode
+            g.wmem(0x08AA1120, struct.pack("<I", 0))       # not busy
+            g.wmem(0x08A928B4, struct.pack("<I", 1))       # live view active
+            g.wmem(0x08AA0F96, b"\x01")                    # display enabled
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))       # no display suppression
+            g.wmem(0x08AA0CA7, b"\x01")                    # record display
 
             def dial_chord(b0_held: int, b1_trig: int, f_delta: int = 0, r_delta: int = 0) -> int:
                 pkt = bytearray(0x58)
@@ -230,6 +235,11 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 return rv
 
+            # A suppressed display is not live view. The same chord must
+            # pass through without changing the offset until display returns.
+            g.wmem(0x08AA0FF8, struct.pack("<I", 1))
+            assert dial_chord(0x400, 0x02, f_delta=1) == 0
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))
             # Hold AF-ON (0x400) + Front Dial Right (+1 click => +10) & Rear Dial Right (+2 clicks => +2) => offset = +12
             rv_d1 = dial_chord(0x00000400, 0x00000002, f_delta=1, r_delta=0)
             assert rv_d1 == 1, f"AF-ON+FrontDial should be consumed, got {rv_d1}"

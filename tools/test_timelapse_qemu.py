@@ -46,7 +46,7 @@ STILL_ISO_SETTING = 0x08CC4B6A
 KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_SET, KEY_DELETE = 0x01, 0x02, 0x08, 0x10, 0x80
 
 
-def saved_settings(sd):
+def saved_settings(sd, module=b"timelaps"):
     slots = [sd[path] for path in (r"A:\S5_UD_A.BIN", r"A:\S5_UD_B.BIN") if path in sd]
     raw = max(slots, key=lambda slot: struct.unpack_from("<I", slot, 8)[0])
     modules = struct.unpack_from("<H", raw, 12)[0]
@@ -56,7 +56,7 @@ def saved_settings(sd):
         offset += 8
         name = raw[offset:offset + name_len]
         offset += name_len
-        if name != b"timelaps":
+        if name != module:
             offset += section_size
             continue
         settings = {}
@@ -68,8 +68,9 @@ def saved_settings(sd):
             assert kind == 1 and value_len == 4
             settings[key] = struct.unpack_from("<i", raw, offset)[0]
             offset += value_len
+        assert len(settings) == records, (module, settings, records)
         return settings
-    raise AssertionError("Time-lapse settings were not saved")
+    raise AssertionError(f"Missing settings for {module!r}")
 
 
 def main():
@@ -246,8 +247,12 @@ def main():
             assert [sd.get(path) for path in slots] == before_return
             key(KEY_DELETE)                       # backing out of the list saves and closes
             ui = read_ui()
-            assert not ui["visible"] and ui["cfg_saved_records"] == 7, ui
+            assert not ui["visible"], ui
+            # The UI reports all persisted items, including Core's language and debug log.
             saved = saved_settings(sd)
+            core = saved_settings(sd, b"__core__")
+            assert core == {b"_ui.61441": 0, b"_ui.61445": 0}, core
+            assert ui["cfg_saved_records"] == len(saved) + len(core), ui
             assert saved == {b"_ui.1": 1, b"_ui.2": 1, b"_ui.3": 6, b"_ui.4": -36,
                              b"_ui.5": 6, b"_ui.6": 3, b"_ui.7": 2}, saved
             print("[PASS] Left/right edit all six values. Delete keeps edits and saves when leaving the list")
