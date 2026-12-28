@@ -17,6 +17,7 @@ Suites:
     - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
     - custom   : tools/test_custom_suite_qemu.py (6 5-plugin custom suite + CAS/cinhud/wfm tests)
     - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
+    - pose     : tools/test_pose_qemu.py         (portrait pose line-art HUD, ZPP packs & lifecycle tests)
     - vpnroff  : tools/test_vpatch_nroff_qemu.py (10 merged v_patch NR/sharpening boot-time, rec-lock, LV/panel, POWER_OFF & replay tests)
     - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
@@ -79,6 +80,7 @@ SUITE_META = (
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
     ("cnlang", "L2", " ~1s", "4 pure-RAM zero-EEPROM 27-language unlock + native Setup priority + PB1 restore tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
+    ("pose",   "L2", "~30s", "Portrait pose line-art HUD (pose.s5p) UI/shortcuts/SD ZPP packs/KV/reload/unload tests"),
     ("devlink","L2", " ~4s", "10 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/DRAM heap/09_postboot5 tests"),
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
     ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
@@ -92,7 +94,7 @@ TIER_MAP = {
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
-        "devlink", "allplg", "netssh", "lumixlab",
+        "devlink", "allplg", "netssh", "lumixlab", "pose",
     ),
     "l3": ("pvc03v", "deploy"),
 
@@ -217,6 +219,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_cnlang_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
+    if suite == "pose":
+        return [sys.executable, str(TOOLS_DIR / "test_pose_qemu.py"), *common]
     if suite == "vpnroff":
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_nroff_qemu.py"), *common]
     if suite == "devlink":

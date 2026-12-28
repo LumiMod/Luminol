@@ -187,6 +187,20 @@ ISO 和快门以 1/3 EV 为一档。当前快门类型和原厂自动 ISO 设置
 - **菜单状态与右上角定位箭头（可选）**：菜单名称为 **「GPS同步」**，内置实时蓝牙状态、当前坐标、**上次同步时间** 与统计计数；支持开关 **「右上角定位箭头」**（纯事件驱动 `refresh_ms = 0` 零轮询开销：实心已连 / 空心等待；≤5 分钟绿、5–30 分钟琥珀黄、>30 分钟或蓝牙冲突红、已连待首帧青蓝、开机等待灰白）。
 - **启用方式**：在 `A:\MODS\LIST.TXT` 中启用 `geotag.s5p`，确保**相机原厂蓝牙保持关闭**，进入 **Luminol → GPS同步** 打开开关，再打开 [Luminol-iOS](https://github.com/LumiMod/Luminol-iOS) 点击 `Pair` 选中 `Luminol-S5-XXXX` 即可（无需在 iOS 系统蓝牙设置中配对）。
 
+### 20. 人像姿势线稿引导 — `pose.s5p`（可选，`[不稳定测试版]`）
+
+在实时取景画面上叠加半透明人像姿势线稿参考（OpenVG `HUD`），借鉴 [ZVE10-Plugin](https://github.com/nolan2628/ZVE10-Plugin) 的姿势线稿引导与 `ZPPOS01`（`.zppose` / `.ZPP`）二进制格式。目前**仅完成 QEMU 仿真验证，尚未做真机实拍验证**，因此默认在 `LIST.TXT` 中以注释关闭，启用前请知悉。
+
+- **免卡内置与 SD 包**：不插姿势包时内置 4 个程序化线稿（全身正面、半身斜侧、坐姿斜侧、特写正面）；把 `.ZPP` 包（FAT32 8.3 英文文件名，如 `CUTE.ZPP`）放入 SD 卡 `A:\POSES\` 或 `B:\POSES\` 即可扫描加载（A、B 双盘合计最多 16 个包，按路径排序；单包 ≤ 512 KiB、≤ 128 条）。
+- **多视角与分类**：条目名以 `_front` / `_side` / `_back` / `_34` / `_left` 等角度后缀结尾时归为同一姿势的不同视角（支持「切换角度」循环切换），无角度后缀的条目独立成组（显示「单视角」，用上一条/下一条翻页）；支持按全身/半身/坐姿/特写/双人/自定义分类过滤。
+- **显示参数与快捷键**：支持开关、透明度、线稿颜色、描边、水平镜像、旋转（`AUTO` 自动按竖拍标志摆正，也可手动 0/90/180/270°）、画幅适配（`3:2` 全屏安全区 / `16:9` 居中避让 / `4:3` 原比例）与角标状态栏开关；提供 5 个可绑定机身按键的实时取景快捷键（开关 / 下一个 / 上一个 / 切视角 / 镜像），所有持久化设置直接关机也会保留。
+- **姿势包制作工具**：使用 `tools/pack_pose_s5.py` 校验转换或自行打包：
+  - 转换 ZVP-Share 下载的 `.zppose`：`python3 tools/pack_pose_s5.py convert portrait.zppose -o PORTRAIT.ZPP`（超过 128 条或 512 KiB 的大包需先拆小）。
+  - 把本地 PNG/JPG/WebP 线稿目录打包：`python3 tools/pack_pose_s5.py pack ./my_poses -o MYPOSE01.ZPP`（支持 RGBA 透明线稿与带底色卡片的前景提取）。
+  - 校验并导出预览：`python3 tools/pack_pose_s5.py verify MYPOSE01.ZPP --dump-dir ./preview`。
+- **内存与卸载**：关闭插件开关、离开实时取景或关闭面板后即隐藏 HUD，并在 VGImage 释放后回收 RGBA/mask/包缓存堆；热卸载与关机路径无阻塞 SD 写盘。
+- **回归验证**：`python3 tools/run_qemu_suite.py --only pose,allplg`（或 `python3 tools/test_pose_qemu.py --firmware ... --mod-bin ... --mods-dir ... --mod-manifest ...`）。
+
 ## 四、常见问题速查
 
 | 现象 | 排查与解决 |

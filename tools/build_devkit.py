@@ -488,7 +488,7 @@ def main() -> None:
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "pose", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -801,6 +801,7 @@ def main() -> None:
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
+            "# pose.s5p  # Portrait pose line-art HUD (beta; ZPP packs in A:\\POSES\\)\n"
             "# Video NR/sharpening (0%) is a built-in v_patch.s5p menu switch; restart to apply.\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
@@ -986,7 +987,7 @@ def main() -> None:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "pose", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
