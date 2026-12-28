@@ -340,8 +340,60 @@ static const S5PluginDesc g_desc_noop = {
     .on_register = mod_noop_reg, .on_config_ready = 0, .on_deinit = 0,
 };
 
+static unsigned pin_registered, pin_stopped;
+static int pin_fail;
+static void pin_handler(void) {}
+static void pin_orig(void) {}
+static void *pin_next;
+static S5HookId pin_id;
+static uint32_t pin_word;
+static const S5ResidentHook pin_binding = {
+    0x0734cbd8u, 0x41f0e92du, S5_HOOK_KIND_INLINE, (void *)pin_handler,
+    &pin_next, &pin_id, &pin_word
+};
+static int pin_register(const S5PluginCtx *ctx) {
+    assert(ctx->abi_minor >= S5_PLG_REBOOT_ONLY_MIN_MINOR);
+    ++pin_registered;
+    pin_next = (void *)pin_orig;
+    pin_id = S5_HOOK_INVALID_ID;
+    pin_word = 0;
+    assert(s5_hook_bind_resident(&pin_binding) == S5_HOOK_OK);
+    S5HookId first = pin_id;
+    assert(pin_word && pin_next == (void *)pin_orig);
+    assert(s5_hook_bind_resident(&pin_binding) == S5_HOOK_OK);
+    assert(pin_id == first && s5_hook_active_count() == 1u);
+    assert(s5_hook_remove(pin_id) == S5_HOOK_ERR_CONFLICT);
+    void *next = (void *)pin_orig;
+    S5HookId id;
+    assert(s5_hook_inline(0x0734cc00u, (void *)pin_handler, &id, &next) == S5_HOOK_ERR_CONFLICT);
+    S5ResidentHook bad = pin_binding;
+    bad.stock ^= 1;
+    assert(s5_hook_bind_resident(&bad) == S5_HOOK_ERR_CONFLICT);
+    bad = pin_binding;
+    bad.target += 2;
+    assert(s5_hook_bind_resident(&bad) == S5_HOOK_ERR_INVAL);
+    bad = pin_binding;
+    bad.next_slot = &next;
+    assert(s5_hook_bind_resident(&bad) == S5_HOOK_ERR_CONFLICT);
+    pin_next = (void *)pin_handler;
+    assert(s5_hook_bind_resident(&pin_binding) == S5_HOOK_ERR_CONFLICT);
+    pin_next = (void *)pin_orig;
+    return pin_fail;
+}
+static void pin_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
+    (void)ctx;
+    assert(reason == S5_DEINIT_POWER_OFF);
+    ++pin_stopped;
+}
+static const S5PluginDesc g_desc_pin = {
+    .magic = S5_PLUGIN_DESC_MAGIC, .abi_major = S5_PLUGIN_ABI_MAJOR,
+    .name = "pin", .flags = S5_PLG_FLAG_REBOOT_ONLY,
+    .on_register = pin_register, .on_deinit = pin_deinit,
+};
+
 static const S5PluginDesc *host_plugin_resolver(const char *name, uint32_t load_base) {
     (void)load_base;
+    if (strcasecmp(name, "pin.s5p") == 0) return &g_desc_pin;
     if (strcasecmp(name, "mod_a.s5p") == 0) return &g_desc_a;
     if (strcasecmp(name, "mod_z.s5p") == 0) return &g_desc_z;
     if (strcasecmp(name, "mod_d.s5p") == 0) return &g_desc_d;
@@ -407,7 +459,89 @@ static uint32_t build_s5p_buf(uint8_t *buf, uint32_t flags, uint32_t reloc_off, 
     return (uint32_t)sizeof(S5PluginHeader) + body_len;
 }
 
+static void test_reboot_only(void) {
+    uint8_t buf[sizeof(S5PluginHeader) + 36u];
+    uint32_t len = build_s5p_buf(buf, 0u, 0u, 0);
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        int cold = scenario & 1u, fail = !!(scenario & 2u);
+        pin_fail = -fail;
+        vsd_reset();
+        pin_registered = pin_stopped = 0;
+        boot_core_subsystems();
+        if (cold) {
+            put_valid_s5p("A:\\MODS\\pin.s5p");
+            vsd_put("A:\\MODS\\LIST.TXT", "pin.s5p\n", 8u);
+            assert(s5_plugin_mgr_load_list() == 1 - fail);
+        } else {
+            int expected = fail ? (int)S5_PLG_ERR_INIT : S5_OK;
+            assert(s5_plugin_hot_load("pin.s5p", buf, len, NULL, NULL, NULL) == expected);
+        }
+        assert(pin_registered == 1u);
+        assert(g_plugin_ledger.loaded_count == (uint32_t)!fail);
+        const S5PluginRecord *rec = &g_plugin_ledger.records[0];
+        assert(rec->load_base && rec->status == (fail ? S5_PLG_ERR_INIT : S5_PLG_OK));
+        assert(s5_plugin_find_owner_by_pc(rec->load_base) == 0);
+        assert(s5_hook_active_count() == (uint32_t)!fail);
+        assert(s5_plugin_mgr_load_list() == S5_ERR_BUSY);
+        assert(s5_hook_bind_resident(&pin_binding) == S5_HOOK_ERR_CONFLICT);
+        uint32_t avail = s5_plugin_arena_free_bytes();
+        if (!fail) {
+            void *other = (void *)pin_orig;
+            S5HookId id;
+            assert(s5_hook_inline(pin_binding.target, (void *)pin_orig, &id, &other) ==
+                   S5_HOOK_ERR_CONFLICT);
+        } else {
+            /* Even after partial rollback a PC may still be in entry B.
+             * One of the 128 low-domain trampoline slots must stay reserved. */
+            static void *links[128];
+            static S5HookId ids[128];
+            for (unsigned j = 0; j < 128; ++j) {
+                links[j] = (void *)pin_orig;
+                int rc = s5_hook_inline(0x07350000u + j * 16u, (void *)pin_handler, &ids[j], &links[j]);
+                assert(j == 127 ? rc == S5_HOOK_ERR_FULL : rc == S5_HOOK_OK);
+            }
+            for (unsigned j = 0; j < 127; ++j) assert(s5_hook_remove(ids[j]) == S5_HOOK_OK);
+            s5_hook_set_loading_owner(0);
+            assert(s5_hook_bind_resident(&pin_binding) == S5_HOOK_ERR_CONFLICT);
+            s5_hook_set_loading_owner(-1);
+        }
+        /* The restriction is per instance. Ordinary plugins can still be replaced. */
+        for (int i = 0; i < 2; ++i)
+            assert(s5_plugin_hot_load("free.s5p", buf, len, NULL, NULL, NULL) == S5_OK);
+        assert(s5_plugin_unload("free.s5p") == S5_OK);
+        assert(s5_plugin_arena_free_bytes() == avail);
+        static S5PluginLedger before;
+        memcpy(&before, &g_plugin_ledger, sizeof(before));
+        for (int i = 0; i < 2; ++i) {
+            assert(s5_plugin_unload("PIN.S5P") == S5_ERR_BUSY);
+            assert(s5_plugin_hot_load("pin.s5p", buf, len, NULL, NULL, NULL) == S5_ERR_BUSY);
+            assert(memcmp(&before, &g_plugin_ledger, sizeof(before)) == 0);
+            assert(pin_stopped == 0 && pin_registered == 1u);
+            assert(s5_plugin_arena_free_bytes() == avail);
+        }
+        if (!fail) {
+            assert(s5_plugin_catalog_set_enabled("pin.s5p", 0) >= 0);
+            assert(s5_plugin_catalog_needs_reboot());
+        }
+        assert(s5_plugin_unload("pin.s5p") == S5_ERR_BUSY);
+        s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
+        s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
+        assert(pin_stopped == (unsigned)!fail);
+        assert(s5_plugin_hot_load("pin.s5p", buf, len, NULL, NULL, NULL) == S5_ERR_BUSY);
+        s5_hook_remove_all_poweroff();
+        assert(!s5_hook_active_count() && pin_next == (void *)pin_orig);
+        assert(s5_plugin_arena_free_bytes() == avail);
+        assert(s5_plugin_unload("pin.s5p") == S5_ERR_BUSY);
+        s5_hook_remove_all();
+        s5_ui_shutdown();
+        s5_kv_shutdown();
+        s5_heap_shutdown();
+    }
+    puts("[PASS] Reboot-only lifecycle: cold, hot, rollback, busy, ordinary sibling and shutdown");
+}
+
 int main(void) {
+    test_reboot_only();
     vsd_reset();
 
     /* Prepare virtual SD with valid .s5p binaries + an invalid LFN & non-.s5p file */

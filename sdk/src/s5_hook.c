@@ -36,6 +36,7 @@ typedef struct {
     int16_t  head_node;       /* first node in chain (-1 if empty) */
     int16_t  tail_node;       /* last node in chain (-1 if empty) */
     uint8_t  orig_bytes[8];
+    uint32_t resident_word;   /* exclusive direct branch; 0 = ordinary chain */
 } S5HookSite;
 
 typedef struct {
@@ -54,6 +55,9 @@ static uint8_t    s_low_pool_used[POOL_MAX_SLOTS];
 static uint8_t    s_high_pool_used[POOL_MAX_SLOTS];
 static uint32_t   s_low_pool_cursor  = 0u;
 static uint32_t   s_high_pool_cursor = 0u;
+_Static_assert(S5_PLUGIN_MAX_COUNT <= 32u, "resident owner mask");
+static uint32_t   s_pinned, s_retired;
+static uint32_t   s_hook_stopping;
 static int32_t    s_hook_loading_owner = -1;
 static S5TaskMutex   s_hook_lock      = S5_TASK_MUTEX_INIT;
 static S5IrqSpinlock s_patch_irq_lock = S5_IRQ_SPINLOCK_INIT;
@@ -79,7 +83,7 @@ static void hook_lock_release(void) {
 
 static void write_next_slot(void **slot, void *val) {
     if (!slot) return;
-    *(void *volatile *)slot = val;
+    __atomic_store_n(slot, val, __ATOMIC_RELEASE);
     mem_barrier();
 }
 
@@ -87,6 +91,7 @@ void s5_hook_init(void) {
     s5_mutex_init(&s_hook_lock);
     s5_irq_lock_init(&s_patch_irq_lock);
     s_hook_loading_owner = -1;
+    s_pinned = s_retired = s_hook_stopping = 0u;
     s_low_pool_cursor    = 0u;
     s_high_pool_cursor   = 0u;
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i) {
@@ -102,6 +107,16 @@ void s5_hook_init(void) {
         s_low_pool_used[i]  = 0u;
         s_high_pool_used[i] = 0u;
     }
+}
+
+static uint32_t owner_bit(int32_t slot) {
+    return (uint32_t)slot < S5_PLUGIN_MAX_COUNT ? (1u << (uint32_t)slot) : 0u;
+}
+
+void s5_hook_pin_owner(int32_t slot) {
+    hook_lock_acquire();
+    s_pinned |= owner_bit(slot);
+    hook_lock_release();
 }
 
 void s5_hook_set_loading_owner(int32_t owner_slot) {
@@ -360,10 +375,42 @@ static void hook_sync_patched_va(uint32_t va, uint32_t len) {
 }
 #endif
 
+static uint32_t original_word(const S5HookSite *s) {
+    uint32_t word;
+    __builtin_memcpy(&word, s->orig_bytes, sizeof(word));
+    return word;
+}
+
+/* Only publish over this exact stock instruction and only restore our own
+ * branch. The PB1 loader is external to the hook lock. Never rewrite an
+ * unknown instruction, even during rollback or power-off. */
+static int resident_exchange(uint32_t target, uint32_t from, uint32_t to) {
+#ifndef S5_HOST_TEST
+    hook_prepare_write_va(target, 4u);
+    if (!__atomic_compare_exchange_n((uint32_t *)(uintptr_t)target, &from, to,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return S5_HOOK_ERR_CONFLICT;
+    hook_sync_patched_va(target, 4u);
+#else
+    (void)target; (void)from; (void)to;
+#endif
+    return S5_HOOK_OK;
+}
+
+static int resident_publish(S5HookSite *s) {
+    uint32_t target = s->target_addr, orig = original_word(s), word = s->resident_word;
+    if (__atomic_load_n(&s_hook_stopping, __ATOMIC_ACQUIRE)) return S5_HOOK_ERR_CONFLICT;
+    int rc = resident_exchange(target, orig, word);
+    if (rc == S5_HOOK_OK && __atomic_load_n(&s_hook_stopping, __ATOMIC_ACQUIRE))
+        (void)resident_exchange(target, word, orig);
+    return rc;
+}
+
 /* Redirect site S's entry patch (or far-jump relay) to `head_fn`.
  * Always uses the trampoline's Entry A (slot+0) relay for far targets (> +-16 MiB)
  * or direct 4-byte BL/B.W when within +-16 MiB. */
 static int site_retarget_head(S5HookSite *s, void *head_fn) {
+    if (s->resident_word) return resident_publish(s);
 #ifdef S5_HOST_TEST
     (void)s; (void)head_fn;
     return S5_HOOK_OK;
@@ -410,6 +457,7 @@ static int site_retarget_head(S5HookSite *s, void *head_fn) {
 static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     S5HookSite *s = &s_sites[site_idx];
 
+    if (s->resident_word) return S5_HOOK_ERR_CONFLICT;
     /* Guard against duplicate replacement or shared next_fn_slot on the same site:
      * prevents self-referential next_fn_slot infinite recursion under concurrent callers. */
     uint32_t steps = 0u;
@@ -468,7 +516,8 @@ static int append_node_to_site(int site_idx, void *replacement, S5HookId *out_id
  * Public API: s5_hook_bl() & s5_hook_inline() (Chained in LIST.TXT order!)
  * ============================================================================ */
 
-static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot,
+                           uint32_t stock, uint32_t linked) {
     if (!replacement || !out_id || !next_fn_slot || (callsite_addr & 1u))
         return S5_HOOK_ERR_INVAL;
     if (s5_addr_is_protected(callsite_addr, 4u))
@@ -490,7 +539,9 @@ static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId 
         return S5_HOOK_ERR_FULL;
 
     S5HookSite *s = &s_sites[sidx];
+    s->resident_word = linked;
 #ifdef S5_HOST_TEST
+    __builtin_memcpy(s->orig_bytes, &stock, sizeof(stock));
     uint16_t hw1 = 0u, hw2 = 0u;
     if (encode_thumb_branch24(callsite_addr, 0x07100101u, 0xD000u, &hw1, &hw2) != S5_HOOK_OK)
         return S5_HOOK_ERR_RANGE;
@@ -506,6 +557,8 @@ static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId 
 #else
     volatile uint16_t *p = (volatile uint16_t *)(uintptr_t)callsite_addr;
     uint16_t orig1 = p[0], orig2 = p[1];
+    if (linked && ((uint32_t)orig1 | ((uint32_t)orig2 << 16)) != stock)
+        return S5_HOOK_ERR_CONFLICT;
     if (!is_thumb_bl(orig1, orig2))
         return S5_HOOK_ERR_NOT_BL;
     uint32_t decoded = decode_thumb_bl(callsite_addr, orig1, orig2);
@@ -555,7 +608,8 @@ static int hook_bl_unlocked(uint32_t callsite_addr, void *replacement, S5HookId 
 
 int s5_hook_bl(uint32_t callsite_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     hook_lock_acquire();
-    int rc = hook_bl_unlocked(callsite_addr, replacement, out_id, next_fn_slot);
+    int rc = (s_pinned & owner_bit(hook_resolve_owner(replacement))) ? S5_HOOK_ERR_CONFLICT :
+             hook_bl_unlocked(callsite_addr, replacement, out_id, next_fn_slot, 0u, 0u);
     hook_lock_release();
     return rc;
 }
@@ -599,7 +653,8 @@ int s5_hook_heal_stale_bl(uint32_t callsite_addr, uint32_t stock_word) {
 #endif
 }
 
-static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
+static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot,
+                           uint32_t stock, uint32_t linked) {
     uint32_t target = func_addr & ~1u;
     if (!replacement || !out_id || !next_fn_slot || target == 0u)
         return S5_HOOK_ERR_INVAL;
@@ -622,7 +677,9 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
         return S5_HOOK_ERR_FULL;
 
     S5HookSite *s = &s_sites[sidx];
+    s->resident_word = linked;
 #ifdef S5_HOST_TEST
+    __builtin_memcpy(s->orig_bytes, &stock, sizeof(stock));
     uint8_t dom = 0u;
     int16_t tidx = -1;
     uint32_t tva = 0u;
@@ -659,6 +716,9 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
             copied_bytes += 2u;
         }
     }
+    if (linked && (copied_bytes != 4u ||
+                   ((uint32_t)copied_hw[0] | ((uint32_t)copied_hw[1] << 16)) != stock))
+        return S5_HOOK_ERR_CONFLICT;
     if (copied_bytes > 6u)
         return S5_HOOK_ERR_UNSAFE_PROLOGUE;
 
@@ -722,7 +782,90 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S5HookId 
 
 int s5_hook_inline(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot) {
     hook_lock_acquire();
-    int rc = hook_inline_unlocked(func_addr, replacement, out_id, next_fn_slot);
+    int rc = (s_pinned & owner_bit(hook_resolve_owner(replacement))) ? S5_HOOK_ERR_CONFLICT :
+             hook_inline_unlocked(func_addr, replacement, out_id, next_fn_slot, 0u, 0u);
+    hook_lock_release();
+    return rc;
+}
+
+static int bind_resident_locked(const S5ResidentHook *b, int32_t owner) {
+    if (!(s_pinned & owner_bit(owner)) || (__atomic_load_n(&s_retired, __ATOMIC_ACQUIRE) & owner_bit(owner)) ||
+        __atomic_load_n(&s_hook_stopping, __ATOMIC_ACQUIRE))
+        return S5_HOOK_ERR_CONFLICT;
+    int site = find_site_exact(b->target);
+    S5HookId id = *b->id;
+    if (id != S5_HOOK_INVALID_ID) {
+        if (site < 0 || (uint32_t)id >= S5_HOOK_MAX_NODES) return S5_HOOK_ERR_CONFLICT;
+        S5HookSite *s = &s_sites[site];
+        S5HookNode *n = &s_nodes[id];
+        if (!n->in_use || n->site_idx != site || n->owner_slot != owner ||
+            n->replacement != b->replacement || n->next_fn_slot != b->next_slot ||
+            s->kind != b->kind || s->head_node != id || s->tail_node != id ||
+            !s->resident_word || s->resident_word != *b->word ||
+            original_word(s) != b->stock ||
+            (uintptr_t)__atomic_load_n(b->next_slot, __ATOMIC_ACQUIRE) != s->orig_callable)
+            return S5_HOOK_ERR_CONFLICT;
+#ifndef S5_HOST_TEST
+        if (__atomic_load_n((uint32_t *)(uintptr_t)b->target, __ATOMIC_ACQUIRE) == s->resident_word)
+            return S5_HOOK_OK;
+#endif
+        return resident_publish(s);
+    }
+    if (site >= 0 || *b->word) return S5_HOOK_ERR_CONFLICT;
+    /* A resident owner may not alias a continuation from another site. */
+    for (uint32_t i = 0; i < S5_HOOK_MAX_NODES; ++i)
+        if (s_nodes[i].in_use && s_nodes[i].next_fn_slot == b->next_slot)
+            return S5_HOOK_ERR_CONFLICT;
+#ifdef S5_HOST_TEST
+    uint32_t dest = 0x07100101u;
+#else
+    uint32_t dest = (uint32_t)(uintptr_t)b->replacement;
+    if (!(dest & 1u)) return S5_HOOK_ERR_INVAL;
+#endif
+    uint16_t h1, h2;
+    int bl = b->kind == S5_HOOK_KIND_BL;
+    int rc = encode_thumb_branch24(b->target, dest, bl ? 0xd000u : 0x9000u, &h1, &h2);
+    if (rc != S5_HOOK_OK) return rc;
+    uint32_t linked = ((uint32_t)h2 << 16) | h1;
+    if (linked == b->stock) return S5_HOOK_ERR_CONFLICT;
+    void *prior = __atomic_load_n(b->next_slot, __ATOMIC_ACQUIRE);
+    rc = bl ? hook_bl_unlocked(b->target, b->replacement, b->id, b->next_slot, b->stock, linked)
+            : hook_inline_unlocked(b->target, b->replacement, b->id, b->next_slot, b->stock, linked);
+    if (rc == S5_HOOK_OK) __atomic_store_n(b->word, linked, __ATOMIC_RELEASE);
+    else write_next_slot(b->next_slot, prior);
+    return rc;
+}
+
+#ifndef S5_HOST_TEST
+/* Continuations and IDs must survive a return from the registration call.
+ * The pinned slot keeps the same base and extent until reset. */
+static int resident_output(const S5PluginRecord *r, const void *p) {
+    uint32_t addr = (uint32_t)(uintptr_t)p;
+    uint32_t bytes = r->payload_size + r->bss_size;
+    return !(addr & 3u) && addr >= r->load_base && bytes >= 4u &&
+           addr - r->load_base <= bytes - 4u;
+}
+#endif
+
+int s5_hook_bind_resident(const S5ResidentHook *b) {
+    if (!b || !b->target || (b->target & 3u) || !b->stock || !b->replacement ||
+        !b->next_slot || !b->id || !b->word ||
+        (b->kind != S5_HOOK_KIND_BL && b->kind != S5_HOOK_KIND_INLINE))
+        return S5_HOOK_ERR_INVAL;
+    if ((void *)b->word == (void *)b->id || (void *)b->next_slot == (void *)b->word ||
+        (void *)b->next_slot == (void *)b->id)
+        return S5_HOOK_ERR_INVAL;
+    int32_t owner = hook_resolve_owner(b->replacement);
+    if (!owner_bit(owner)) return S5_HOOK_ERR_CONFLICT;
+#ifndef S5_HOST_TEST
+    if (owner != s5_plugin_find_owner_by_pc((uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u))
+        return S5_HOOK_ERR_CONFLICT;
+    const S5PluginRecord *r = &s5_plugin_get_ledger()->records[owner];
+    if (!resident_output(r, b->next_slot) || !resident_output(r, b->id) ||
+        !resident_output(r, b->word)) return S5_HOOK_ERR_INVAL;
+#endif
+    if (!s5_mutex_trylock_bounded(&s_hook_lock, 0u)) return S5_HOOK_ERR_BUSY;
+    int rc = bind_resident_locked(b, owner);
     hook_lock_release();
     return rc;
 }
@@ -733,6 +876,7 @@ static int hook_remove_unlocked(S5HookId id) {
 
     S5HookNode *n = &s_nodes[id];
     S5HookSite *s = &s_sites[n->site_idx];
+    if (s->resident_word) return S5_HOOK_ERR_CONFLICT;
     int16_t prev = n->prev_node;
     int16_t next = n->next_node;
     void *after_target = (next >= 0) ? s_nodes[next].replacement : (void *)(uintptr_t)s->orig_callable;
@@ -788,7 +932,7 @@ static int hook_remove_unlocked(S5HookId id) {
     return S5_HOOK_OK;
 }
 
-/* Atomically restore a site's original stock bytes, free its trampoline, and clear
+/* Atomically restore a site's stock bytes, retain resident trampolines and clear
  * all attached nodes without ever calling site_retarget_head() on torn-down handlers. */
 static void restore_site_stock_unlocked(S5HookSite *s) {
     if (!s || !s->in_use) return;
@@ -797,14 +941,14 @@ static void restore_site_stock_unlocked(S5HookSite *s) {
         return;
     }
 #ifndef S5_HOST_TEST
-    hook_prepare_write_va(s->target_addr, s->patch_len);
-    if (s->patch_len == 4u && (s->target_addr & 3u) == 0u) {
-        uint32_t orig_w = (uint32_t)s->orig_bytes[0]
-                        | ((uint32_t)s->orig_bytes[1] << 8)
-                        | ((uint32_t)s->orig_bytes[2] << 16)
-                        | ((uint32_t)s->orig_bytes[3] << 24);
-        *(volatile uint32_t *)(uintptr_t)s->target_addr = orig_w;
+    if (s->resident_word) {
+        (void)resident_exchange(s->target_addr, s->resident_word, original_word(s));
+    } else if (s->patch_len == 4u && (s->target_addr & 3u) == 0u) {
+        hook_prepare_write_va(s->target_addr, 4u);
+        *(volatile uint32_t *)(uintptr_t)s->target_addr = original_word(s);
+        hook_sync_patched_va(s->target_addr, 4u);
     } else {
+        hook_prepare_write_va(s->target_addr, s->patch_len);
         uint32_t irq_flags = s5_irq_lock_acquire(&s_patch_irq_lock);
         volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)s->target_addr;
         uint32_t hw_n = (uint32_t)s->patch_len / 2u;
@@ -812,8 +956,8 @@ static void restore_site_stock_unlocked(S5HookSite *s) {
             dst[i] = (uint16_t)s->orig_bytes[i * 2u] | ((uint16_t)s->orig_bytes[i * 2u + 1u] << 8);
         __asm__ volatile("dsb sy\n\tisb" ::: "memory");
         s5_irq_lock_release(&s_patch_irq_lock, irq_flags);
+        hook_sync_patched_va(s->target_addr, s->patch_len);
     }
-    hook_sync_patched_va(s->target_addr, s->patch_len);
 #endif
     uint32_t steps = 0u;
     for (int16_t cur = s->head_node; cur >= 0 && steps < S5_HOOK_MAX_NODES; ++steps) {
@@ -823,13 +967,15 @@ static void restore_site_stock_unlocked(S5HookSite *s) {
         s_nodes[cur].prev_node = -1;
         cur = nxt;
     }
-    free_tramp_slot(s->pool_domain, s->tramp_idx);
+    /* A CPU may still have a PC or LR in the inline trampoline. */
+    if (!s->resident_word) free_tramp_slot(s->pool_domain, s->tramp_idx);
     s->head_node = -1;
     s->tail_node = -1;
     s->in_use    = 0u;
 }
 
 static void remove_all_sites_unlocked(void) {
+    __atomic_fetch_or(&s_retired, s_pinned, __ATOMIC_RELEASE);
     for (uint32_t i = 0u; i < S5_HOOK_MAX_SITES; ++i)
         if (s_sites[i].in_use) restore_site_stock_unlocked(&s_sites[i]);
     for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i)
@@ -850,6 +996,7 @@ void s5_hook_remove_all(void) {
 }
 
 void s5_hook_remove_all_poweroff(void) {
+    __atomic_store_n(&s_hook_stopping, 1u, __ATOMIC_RELEASE);
     int got_lock = s5_mutex_trylock_bounded(&s_hook_lock, 1024u);
     /* Direct site-level stock restore: never calls site_retarget_head() on already-deinited
      * plugin handlers and guarantees 0x0644F9BE (dram_sleep) is restored even if pools are full. */
@@ -862,9 +1009,14 @@ uint32_t s5_hook_remove_owner(int32_t owner_slot) {
     if (owner_slot < 0) return 0u;
     hook_lock_acquire();
     uint32_t removed = 0u;
+    __atomic_fetch_or(&s_retired, s_pinned & owner_bit(owner_slot), __ATOMIC_RELEASE);
     for (uint32_t i = 0u; i < S5_HOOK_MAX_NODES; ++i) {
         if (s_nodes[i].in_use && s_nodes[i].owner_slot == (int8_t)owner_slot) {
-            if (hook_remove_unlocked((S5HookId)i) == S5_HOOK_OK)
+            S5HookSite *s = &s_sites[s_nodes[i].site_idx];
+            if (s->resident_word) {
+                restore_site_stock_unlocked(s);
+                ++removed;
+            } else if (hook_remove_unlocked((S5HookId)i) == S5_HOOK_OK)
                 removed++;
         }
     }

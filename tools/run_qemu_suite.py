@@ -20,6 +20,7 @@ Suites:
     - vpnroff  : tools/test_vpatch_nroff_qemu.py (10 merged v_patch NR/sharpening boot-time, rec-lock, LV/panel, POWER_OFF & replay tests)
     - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
+    - lc3curve : tools/test_lc3curve_qemu.py (opt-in EI 800 curve and stock passthrough)
     - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
     - lumixlab : tools/test_lumixlab_qemu.py     (7 LUMIX Lab Route B USB-C + Route C TLS 1.2 Wi-Fi AP tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
@@ -81,6 +82,7 @@ SUITE_META = (
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
     ("devlink","L2", " ~4s", "10 USB-C PTP DevLink hot-reload/unload/MEM_READ/FILE_IO/DRAM heap/09_postboot5 tests"),
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
+    ("lc3curve", "L2", " ~8s", "DC-S5 V2.90 EI 800 curve, guards and stock gamma restoration"),
     ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("lumixlab","L2"," ~6s", "7 LUMIX Lab v3.1.0 compat (BLE GATT pairing, USB-C PTP LUT/Gallery/Style, TLS 1.2 HTTPS :443, 0B leak)"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
@@ -92,7 +94,7 @@ TIER_MAP = {
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
-        "devlink", "allplg", "netssh", "lumixlab",
+        "devlink", "allplg", "lc3curve", "netssh", "lumixlab",
     ),
     "l3": ("pvc03v", "deploy"),
 
@@ -223,6 +225,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_devlink_qemu.py"), *common]
     if suite == "allplg":
         return [sys.executable, str(TOOLS_DIR / "test_all_plugins_qemu.py"), *common]
+    if suite == "lc3curve":
+        return [sys.executable, str(TOOLS_DIR / "test_lc3curve_qemu.py"), *common]
     if suite == "netssh":
         return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "lumixlab":

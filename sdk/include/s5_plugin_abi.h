@@ -23,7 +23,7 @@
 #define S5_PLUGIN_HDR_MAGIC        0x33503553u  /* "S5P3" */
 #define S5_PLUGIN_DESC_MAGIC       0x33443553u  /* "S5D3" */
 #define S5_PLUGIN_ABI_MAJOR        3u
-#define S5_PLUGIN_ABI_MINOR        0u
+#define S5_PLUGIN_ABI_MINOR        1u
 
 #define S5_PLUGIN_ARENA_ADDR       S5_MM_PLG_ARENA0_BASE    /* Arena 0 primary: 392 KB RWX (0x07205000..0x07266FFF) */
 #define S5_PLUGIN_ARENA_SIZE       S5_MM_PLG_ARENA0_SIZE
@@ -105,7 +105,7 @@ typedef enum {
 
 typedef struct S5PluginCtx {
     uint32_t    abi_major;      /* S5_PLUGIN_ABI_MAJOR (3) */
-    uint32_t    abi_minor;      /* S5_PLUGIN_ABI_MINOR (0) */
+    uint32_t    abi_minor;      /* Core's supported minor revision */
     int32_t     plugin_slot;    /* 0..S5_PLUGIN_MAX_COUNT-1 */
     const char *plugin_name;    /* LIST.TXT filename */
     const void *(*query_service)(uint32_t fourcc, uint32_t min_ver);
@@ -114,6 +114,14 @@ typedef struct S5PluginCtx {
 } S5PluginCtx;
 
 #define S5_PLG_FLAG_NONE          0u
+#define S5_PLG_REBOOT_ONLY_MIN_MINOR 1u
+/* Opt in when a callback cannot be drained safely during live replacement.
+ * Check abi_minor and HookSvc v3 before registering anything. Ownership is
+ * latched BEFORE on_register. On failure the ledger reports INIT and this
+ * slot stays reserved until a new boot. Do not allocate long-lived resources
+ * in this mode; use bind_resident for every firmware callback.
+ * This is a descriptor flag, not an S5PluginHeader flag. */
+#define S5_PLG_FLAG_REBOOT_ONLY   (1u << 1)
 #define S5_PLG_FLAG_ALLOW_NEON    (1u << 0) /* Legacy/informational: VFPv4-D32 + NEONv2 (softfp) is enabled by default for all plugins */
 
 typedef struct S5PluginDesc {

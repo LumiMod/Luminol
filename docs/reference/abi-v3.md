@@ -55,6 +55,16 @@ Offset  Size  Field          说明
 
 入口签名：`const S5PluginDesc *s5_plugin_entry(void);`（放 `.text.s5_plugin_entry` 段，返回 `"S5D3"` 描述符，包含 `on_register(ctx)` / `on_config_ready(ctx)` / `on_deinit(ctx, reason)`；`on_register` 返回 `0` 成功，非 0 记为 `S5_PLG_ERR_INIT` 并自动回滚全部已注册资源）。
 
+### 2.3 可选的仅重启更新模式（运行时 ABI 3.1）
+
+固件回调可能已经跳入插件，但还没运行入口计数指令。回调在退出计数后也可能尚未返回。无法从外部证明这些执行流已经退出的插件，可以在 `S5PluginDesc.flags` 中声明 `S5_PLG_FLAG_REBOOT_ONLY`。`S5P3` 文件头、描述符布局和主版本不变，文件头的 flags 仍为 0。未声明标志的插件沿用原来的热卸载流程。
+
+1. 入口只返回静态描述符。注册前先检查 `ctx->abi_minor >= S5_PLG_REBOOT_ONLY_MIN_MINOR`，再查询 `S5_SVC_HOOK` 版本 3，核对版本、结构长度和 `bind_resident` 指针。旧底座上直接拒绝注册。原有的 S5HookSvc 长度保持不变，S5HookSvcV3 以它作为首成员，只有请求第 3 版的调用方才能依赖扩展字段。
+2. Core 在调用 `on_register` 前锁定插件槽。开关和录制状态均不影响这项保护。在线卸载与同名替换在释放任一资源前返回 `S5_ERR_BUSY`。清单仍能修改，正常关机再开机后生效。
+3. 每个回调通过 `S5HookSvcV3.bind_resident` 登记，限 4 字节对齐、可直接跳转的独占 BL 或安全的四字节序言。调用者与替换函数必须归属同一插件。每处独立保留静态的续调指针、ID 和分支字，初值分别为 NULL、`S5_HOOK_INVALID_ID` 和 0。只允许原厂指令精确匹配时首次发布，使用单字比较交换。独占点拒绝尾插及按编号移除。
+4. 延迟加载分区必须由调用方核验 LOAD、布局、实际指令和拍摄状态。仅在调度线程重用同一组参数恢复。Core 复核所属插件、编号、续调地址、替换函数和原指令。已生效的分支直接返回成功，恢复原厂值的入口可以重新挂接，其他值保留。锁忙时留到下一轮，不等待，不在固件回调中重试。
+5. 注册失败时回滚已登记的入口和服务，账本报告 `S5_PLG_ERR_INIT`。代码、静态区、已发布的跳板和该槽的分配保留到重启，失败实例不调用 `on_deinit`。这会占用资源，应使用静态小对象，避免私建线程、大块分配和向其他模块导出长寿命指针。正常关机仍执行已成功加载插件的纯内存清理，在站点仍为本次分支时恢复原指令。此模式不提供在线排空或通用热重载能力。
+
 ---
 
 ## 3. 11 域 Service Registry 与插件侧 `S5CoreApi`（`sdk/include/s5_service_abi.h` / `s5_plugin_abi.h`）
@@ -90,7 +100,8 @@ Offset  Size  Field          说明
 | `S5_HOOK_ERR_RANGE` | `-4` | 超出 `±16 MiB` 跳转范围且无可用域内跳板池 |
 | `S5_HOOK_ERR_UNSAFE_PROLOGUE` | `-5` | 函数序言含 PC 相对寻址 / 分支 / `IT` 块，不可安全内联重定位 |
 | `S5_HOOK_ERR_FULL` | `-6` | 站点表（128）/ 节点表（256）/ 跳板池（128）已满 |
-| `S5_HOOK_ERR_CONFLICT` | `-7` | 字节区间部分重叠或 `BL` 与 `INLINE` 类型冲突 |
+| `S5_HOOK_ERR_CONFLICT` | `-7` | 部分重叠、类型冲突、所有权或独占入口指纹不符 |
+| `S5_HOOK_ERR_BUSY` | `-8` | 独占入口登记暂时未取得锁 |
 
 ### 4.2 插件账本状态码（`g_plugin_ledger`，Magic `"SPLG"`）
 

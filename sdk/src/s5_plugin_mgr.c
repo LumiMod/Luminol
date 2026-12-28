@@ -35,7 +35,8 @@ typedef struct {
     uint32_t            alloc_size; /* 128B-aligned reserved capacity for zero-leak hot-reload reuse */
     uint8_t             seg_idx;
     uint8_t             active;
-    uint8_t             pad[2];
+    uint8_t             reboot_only; /* latched at registration under s_plg_lock */
+    uint8_t             pad;
     const S5PluginDesc *desc;
     S5PluginCtx         ctx;
 } S5PluginSlotMeta;
@@ -275,6 +276,29 @@ static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
     uint32_t removed_hooks = s5_hook_remove_owner(slot);
     if (out_removed_hooks)
         *out_removed_hooks = removed_hooks;
+}
+
+/* The manager must pin the code BEFORE the first handler becomes visible.
+ * Never infer quiescence from a counter inside dynamically loaded code. */
+static void plg_latch_lifetime(uint32_t slot, const S5PluginDesc *desc) {
+    if (desc->flags & S5_PLG_FLAG_REBOOT_ONLY) {
+        s_slot_meta[slot].reboot_only = 1u;
+        s5_hook_pin_owner((int32_t)slot);
+        s5_dmb_sy();
+    }
+}
+
+/* Stop publishing pointers, including partial hook registration, but retain
+ * the failed slot, code, data and any published trampolines until boot.
+ * Neither hot replacement nor an explicit unload may recycle this name. */
+static int plg_quarantine_failed(uint32_t slot, S5PluginRecord *rec) {
+    S5PluginSlotMeta *m = &s_slot_meta[slot];
+    if (!m->reboot_only) return 0;
+    m->desc = 0;
+    s5_dmb_sy();
+    plg_release_all_owners((int32_t)slot, 0);
+    rec->status = S5_PLG_ERR_INIT;
+    return 1;
 }
 
 static int plg_validate_desc(const S5PluginDesc *desc, uint32_t load_base, uint32_t payload_size) {
@@ -678,6 +702,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     s_slot_meta[slot_idx].alloc_size = alloc_size;
     s_slot_meta[slot_idx].seg_idx    = seg_idx;
     s_slot_meta[slot_idx].desc       = 0;
+    s_slot_meta[slot_idx].reboot_only = 0u;
     s5_dmb_sy();
     s_slot_meta[slot_idx].active     = 1u;
     s5_dmb_sy();
@@ -687,6 +712,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
     int rc = -1;
     uint32_t ms_init = 0u;
     if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
+        plg_latch_lifetime(slot_idx, desc);
         s_slot_meta[slot_idx].desc = desc;
         plg_set_all_owners((int32_t)slot_idx, name);
         uint32_t t_init0 = s5_sys_tick_ms();
@@ -708,6 +734,7 @@ static int plg_load_one(uint8_t drive_idx, uint8_t slot_idx, const char *name,
         s5_log_str(pl);
     });
     if (rc != 0) {
+        if (plg_quarantine_failed(slot_idx, rec)) return -1;
         uint32_t removed_hooks = 0u;
         plg_release_all_owners((int32_t)slot_idx, &removed_hooks);
         if (removed_hooks > 0u)
@@ -786,6 +813,13 @@ static void plg_parse_list_line_locked(const char *line, uint32_t line_len) {
 int s5_plugin_mgr_load_list(void) {
     s5_mutex_lock(&s_plg_lock);
 
+    /* This path resets all arenas and is a boot operation, never an update. */
+    for (uint32_t i = 0; i < S5_PLUGIN_MAX_COUNT; ++i) {
+        if (s_slot_meta[i].reboot_only) {
+            s5_mutex_unlock(&s_plg_lock);
+            return S5_ERR_BUSY;
+        }
+    }
     static const char *const LIST_PATHS[2] = { "A:\\MODS\\LIST.TXT", "B:\\MODS\\LIST.TXT" };
     uint32_t list_fd = 0u;
     int found_drv = -1;
@@ -946,6 +980,11 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
+        /* Shared by direct unload and in-place replacement. Do not release
+         * services or detach a single callback for a reboot-only slot.
+         * Power-off uses deinit_all(), which can clear desc but not this latch. */
+        if (m->reboot_only)
+            return S5_ERR_BUSY;
         if (rec->status != S5_PLG_QUIESCING) {
             /* 0. Atomically verify no other live plugin borrows our services & detach them
              *    under ONE s_svc_lock acquisition (zero TOCTOU vs concurrent query_service). */
@@ -1064,6 +1103,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         if (c == '/' || c == '\\' || c == ':') return (int)S5_PLG_ERR_HDR;
     }
 
+    if (__atomic_load_n(&s_plg_shutting_down, __ATOMIC_ACQUIRE)) return S5_ERR_BUSY;
     /* Step 1: Parse & verify entire S5P3 header + CRC32 BEFORE unloading any live plugin! */
     S5PluginHeader hdr;
     __builtin_memcpy(&hdr, s5p_buf, sizeof(hdr));
@@ -1201,6 +1241,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     s_slot_meta[slot].alloc_size = alloc_size;
     s_slot_meta[slot].seg_idx    = seg_idx;
     s_slot_meta[slot].desc       = 0;
+    s_slot_meta[slot].reboot_only = 0u;
     s5_dmb_sy();
     s_slot_meta[slot].active     = 1u;
     s5_dmb_sy();
@@ -1210,6 +1251,7 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     const S5PluginDesc *desc = plg_invoke_entry(rec->name, load_base, hdr.entry_off);
     int rc = -1;
     if (plg_validate_desc(desc, load_base, hdr.payload_size)) {
+        plg_latch_lifetime(slot, desc);
         s_slot_meta[slot].desc = desc;
         plg_set_all_owners((int32_t)slot, rec->name);
         rc = desc->on_register(&s_slot_meta[slot].ctx);
@@ -1222,6 +1264,16 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
     if (out_init_rc) *out_init_rc = rc;
 
     if (rc != 0) {
+        if (plg_quarantine_failed(slot, rec)) {
+            int ci = plg_catalog_find_locked(name);
+            if (ci >= 0) {
+                plg_cat_write_begin();
+                s_catalog[ci].ledger_slot = (int8_t)slot;
+                plg_cat_write_end();
+            }
+            plg_recalc_ledger_counts();
+            return (int)S5_PLG_ERR_INIT;
+        }
         uint32_t removed_hooks = 0u;
         plg_release_all_owners((int32_t)slot, &removed_hooks);
         /* Wait for any concurrent EGL render, UI callback, translation table reader, or sched task

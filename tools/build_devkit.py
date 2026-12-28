@@ -488,7 +488,7 @@ def main() -> None:
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "lc3curve", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -636,6 +636,15 @@ def main() -> None:
         nroff_test_src, "-o", str(nroff_exe),
     ], check=True)
     subprocess.run([str(nroff_exe)], check=True)
+    # Exercise real plugin logic even in --no-firmware CI.
+    lc3_src = str(DEVKIT_ROOT / "tests" / "test_lc3curve.c")
+    lc3_exe = build_dir / _exe("test_lc3curve")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-DS5_HOST_TEST",
+        *host_includes, lc3_src, "-o", str(lc3_exe),
+    ], check=True)
+    subprocess.run([str(lc3_exe)], check=True)
+    subprocess.run([sys.executable, str(DEVKIT_ROOT / "tools" / "lc3curve_g28.py"), "--self-test"], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -680,6 +689,13 @@ def main() -> None:
             nroff_test_src, "-o", str(nroff_san_exe),
         ], check=True)
         subprocess.run([str(nroff_san_exe)], check=True)
+        lc3_san_exe = build_dir / _exe("test_lc3curve_san")
+        subprocess.run([
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-DS5_HOST_TEST",
+            *host_includes, lc3_src, "-o", str(lc3_san_exe),
+        ], check=True)
+        subprocess.run([str(lc3_san_exe)], check=True)
 
     internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
     legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
@@ -801,6 +817,7 @@ def main() -> None:
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
+            "# lc3curve.s5p\n"
             "# Video NR/sharpening (0%) is a built-in v_patch.s5p menu switch; restart to apply.\n"
         )
         (mods_out_dir / "LIST.TXT").write_text(default_list, encoding="utf-8")
@@ -986,7 +1003,7 @@ def main() -> None:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "lc3curve", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
