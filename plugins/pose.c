@@ -406,78 +406,81 @@ static void p_strcpy_n(char *dst, uint32_t cap, const char *src) {
  * (U+D800..U+DFFF), code points > U+10FFFF, BOM/noncharacters, ASCII control chars, and invalid
  * continuation bytes (e.g. GBK/ANSI) so nothing outside clean text reaches the OEM font engine.
  * Returns 1 on non-empty valid UTF-8, 0 if invalid or empty (never leaves partial mojibake). */
+/* Validate a single Unicode scalar character within [s, s+avail). Returns its UTF-8 byte
+ * length (1..4) on success, or 0 on invalid/unsupported sequence or any control/format char. */
+static uint32_t utf8_valid_char_len(const uint8_t *s, uint32_t avail) {
+    if (!s || avail == 0u) return 0u;
+    uint8_t b = s[0];
+    if (b < 0x80u) {
+        if (b < 0x20u || b == 0x7Fu) return 0u; /* ASCII control char */
+        return 1u;
+    }
+    uint32_t seq = 1u;
+    if (b >= 0xC2u && b <= 0xDFu) seq = 2u;
+    else if (b >= 0xE0u && b <= 0xEFu) seq = 3u;
+    else if (b >= 0xF0u && b <= 0xF4u) seq = 4u;
+    else return 0u; /* stray continuation, overlong 0xC0/0xC1, or > U+10FFFF lead (>0xF4) */
+    if (avail < seq) return 0u;
+    for (uint32_t k = 1u; k < seq; ++k) {
+        if ((s[k] & 0xC0u) != 0x80u) return 0u; /* bad continuation byte */
+    }
+    if (seq == 2u) {
+        if (b == 0xC2u && s[1] < 0xA0u) return 0u; /* C1 controls U+0080..U+009F (NEL, CSI) */
+    } else if (seq == 3u) {
+        uint8_t c1 = s[1], c2 = s[2];
+        if ((b == 0xE0u && c1 < 0xA0u) ||               /* overlong 3-byte */
+            (b == 0xEDu && c1 > 0x9Fu) ||               /* surrogate U+D800..U+DFFF */
+            (b == 0xEFu && (c1 == 0xBBu || c1 == 0xBFu))) { /* BOM U+FEFF / noncharacters FFFE/FFFF */
+            return 0u;
+        }
+        if (b == 0xE2u && c1 == 0x80u && c2 >= 0xA8u && c2 <= 0xAEu) return 0u; /* U+2028..U+202E line/bidi */
+        if (b == 0xE2u && c1 == 0x81u && c2 >= 0xA6u && c2 <= 0xA9u) return 0u; /* U+2066..U+2069 bidi isolate */
+    } else if (seq == 4u) {
+        uint8_t c1 = s[1];
+        if ((b == 0xF0u && c1 < 0x90u) || (b == 0xF4u && c1 > 0x8Fu)) return 0u; /* overlong / > U+10FFFF */
+    }
+    return seq;
+}
+
 static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
     if (!dst || cap == 0u) return 0;
     uint32_t i = 0u;
     if (src) {
         while (src[i]) {
-            uint8_t b = (uint8_t)src[i];
-            uint32_t seq = 1u;
-            if (b < 0x80u) {
-                if (b < 0x20u || b == 0x7Fu) {
-                    dst[0] = '\0';
-                    return 0; /* ASCII control character */
-                }
-                seq = 1u;
-            } else if (b >= 0xC2u && b <= 0xDFu) {
-                seq = 2u;
-            } else if (b >= 0xE0u && b <= 0xEFu) {
-                seq = 3u;
-            } else if (b >= 0xF0u && b <= 0xF4u) {
-                seq = 4u;
-            } else {
+            uint32_t seq = utf8_valid_char_len((const uint8_t *)(src + i), p_strlen(src + i));
+            if (seq == 0u) {
                 dst[0] = '\0';
-                return 0; /* Invalid UTF-8 lead byte (stray continuation, 0xC0/0xC1 overlong, >0xF4) */
+                return 0; /* reject whole string on any invalid byte/control/format char */
             }
             if (i + seq >= cap) break; /* Stop cleanly at last complete char boundary within cap */
-            for (uint32_t k = 1u; k < seq; ++k) {
-                uint8_t cb = (uint8_t)src[i + k];
-                if ((cb & 0xC0u) != 0x80u) {
-                    dst[0] = '\0';
-                    return 0; /* Invalid or truncated UTF-8 continuation byte */
-                }
-            }
-            if (seq == 2u) {
-                uint8_t c1 = (uint8_t)src[i + 1u];
-                if (b == 0xC2u && c1 < 0xA0u) {     /* U+0080..U+009F C1 control codes (NEL, CSI, etc.) */
-                    dst[0] = '\0';
-                    return 0;
-                }
-            } else if (seq == 3u) {
-                uint8_t c1 = (uint8_t)src[i + 1u];
-                uint8_t c2 = (uint8_t)src[i + 2u];
-                if ((b == 0xE0u && c1 < 0xA0u) ||   /* E0 80..9F: overlong 3-byte */
-                    (b == 0xEDu && c1 > 0x9Fu) ||   /* ED A0..BF: surrogate U+D800..U+DFFF */
-                    (b == 0xEFu && c1 == 0xBBu) ||  /* U+FEFF BOM / zero-width no-break space */
-                    (b == 0xEFu && c1 == 0xBFu)) {  /* U+FFFE / U+FFFF noncharacters */
-                    dst[0] = '\0';
-                    return 0;
-                }
-                if (b == 0xE2u && c1 == 0x80u &&
-                    ((c2 >= 0xA8u && c2 <= 0xAEu))) { /* U+2028/U+2029 line/paragraph separators + U+202A..E bidi controls */
-                    dst[0] = '\0';
-                    return 0;
-                }
-                if (b == 0xE2u && c1 == 0x81u && c2 >= 0xA6u && c2 <= 0xA9u) { /* U+2066..U+2069 isolate bidi controls */
-                    dst[0] = '\0';
-                    return 0;
-                }
-            } else if (seq == 4u) {
-                uint8_t c1 = (uint8_t)src[i + 1u];
-                if ((b == 0xF0u && c1 < 0x90u) ||   /* F0 80..8F: overlong 4-byte */
-                    (b == 0xF4u && c1 > 0x8Fu)) {   /* F4 90..BF: > U+10FFFF */
-                    dst[0] = '\0';
-                    return 0;
-                }
-            }
-            for (uint32_t k = 0u; k < seq; ++k) {
-                dst[i + k] = src[i + k];
-            }
+            for (uint32_t k = 0u; k < seq; ++k) dst[i + k] = src[i + k];
             i += seq;
         }
     }
     dst[i] = '\0';
     return (i > 0u) ? 1 : 0;
+}
+
+/* Sanitize an untrusted .ZPP table entry name (fixed field up to max_bytes, not necessarily
+ * NUL-terminated): keep valid UTF-8 text within cap, drop invalid/control bytes (e.g. GBK or
+ * a multi-byte char cut by the 31-byte field limit) byte-by-byte, never emit partial UTF-8. */
+static void p_sanitize_utf8_entry(char *dst, uint32_t cap, const char *src, uint32_t max_bytes) {
+    if (!dst || cap == 0u) return;
+    uint32_t o = 0u;
+    uint32_t k = 0u;
+    while (k < max_bytes && src[k] != '\0') {
+        uint32_t seq = utf8_valid_char_len((const uint8_t *)(src + k), max_bytes - k);
+        if (seq == 0u) {
+            k++; /* skip offending byte (e.g. GBK byte or dangling lead of truncated char) */
+            continue;
+        }
+        if (o + seq >= cap) break;
+        for (uint32_t j = 0u; j < seq; ++j) dst[o + j] = src[k + j];
+        o += seq;
+        k += seq;
+    }
+    if (o == 0u) dst[o++] = '?'; /* fallback non-empty label so menu row never looks broken */
+    dst[o] = '\0';
 }
 
 static void p_strcat_n(char *dst, uint32_t cap, const char *src) {
@@ -823,14 +826,12 @@ static uint8_t parse_group_and_angle(const char *raw_name, char *out_group, uint
             uint32_t fl = p_strlen(k_sufs[i].suf);
             if (n > fl) {
                 uint32_t gl = n - fl;
-                if (gl >= cap) gl = cap - 1u;
-                for (uint32_t k = 0u; k < gl; ++k) out_group[k] = raw_name[k];
-                out_group[gl] = '\0';
+                p_sanitize_utf8_entry(out_group, cap, raw_name, gl);
                 return k_sufs[i].ang;
             }
         }
     }
-    p_strcpy_n(out_group, cap, raw_name);
+    p_sanitize_utf8_entry(out_group, cap, raw_name, p_strlen(raw_name));
     return POSE_ANG_NONE;
 }
 
@@ -1032,8 +1033,9 @@ static int load_sd_pack(int32_t pack_idx) {
             return revert_to_builtin_on_error(-6);
         }
         PoseEntryMeta *dst = &s_items[s_item_cnt];
-        for (uint32_t k = 0u; k < 31u; ++k) dst->name[k] = (char)e[k];
-        dst->name[31] = '\0';
+        /* Entry name field is 32 B in the file; keep at most 31 chars bytes and sanitize UTF-8 so
+         * a 32 B non-NUL field or byte-truncated/GBK third-party name never reaches the font engine. */
+        p_sanitize_utf8_entry(dst->name, (uint32_t)sizeof(dst->name), (const char *)e, 31u);
         uint8_t inferred_ang = parse_group_and_angle(dst->name, dst->group, sizeof(dst->group));
         dst->category    = (e[32] <= POSE_CAT_CUSTOM) ? e[32] : POSE_CAT_CUSTOM;
         dst->flags       = e[33];
@@ -1538,6 +1540,11 @@ static void release_gpu_and_heap(int allow_vg_destroy) {
         s_vg_epoch = 0u;
         __asm__ volatile("dmb sy" ::: "memory");
         __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
+    }
+    /* Drain in-flight OpenVG DMA before releasing zero-copy backing heap, even when handles owned
+     * by other still-alive contexts cannot be vgDestroy'd from here (Iron Rule #11). */
+    if (vg_api_ok) {
+        fw_vg_finish();
     }
     if (s_heap && s_heap->free) {
         if (s_rgba_buf)   { s_heap->free(s_rgba_buf);   s_rgba_buf   = 0; }

@@ -1501,6 +1501,79 @@ def main() -> None:
             drain_jobs()
             print(f"[PASS] 4q. Chinese pack names (CUTE->清甜少女, MZ301->美姿3-01, GBK rejected, A/B isolated: {my_a_lbl} / {my_b_lbl}) OK")
 
+            # ---- 4r: Untrusted .ZPP table entry-name UTF-8 sanitization (byte-cut CJK, GBK, group truncation) ----
+            zb4r = bytearray(zpp_bytes)
+            name0_cut = "一二三四五六七八九十".encode("utf-8") + b"\xe6"  # 31 B, ends with dangling lead byte E6
+            assert len(name0_cut) == 31
+            zb4r[32:64] = name0_cut + b"\x99"  # 32 B field with NO NUL terminator
+            gbk_e1 = b"\xc4\xe3\xba\xc3POSE01" + b"\x00" * (32 - 10)  # GBK prefix + ASCII suffix
+            zb4r[32 + 48:32 + 80] = gbk_e1
+            sd[r"A:\POSES\BNAME.ZPP"] = bytes(zb4r)
+            w32("s_pack_idx", 0)
+            run_job_step(1)
+            bn_slot = pack_slot_1based("BNAME")
+            assert bn_slot > 0, f"4r: BNAME.ZPP not scanned (s_pack_cnt={r32('s_pack_cnt')})"
+            w32("s_pack_idx", bn_slot)
+            w32("s_pose_idx", 0)
+            run_job_step(2)
+            run_job_step(3)
+            items_va = base + psym.off("s_items")
+            from elftools.elf.elffile import ELFFile
+            from elftools.elf.sections import SymbolTableSection
+            items_size = 0
+            with pose_elf.open("rb") as _f:
+                _elf = ELFFile(_f)
+                for _sec in _elf.iter_sections():
+                    if isinstance(_sec, SymbolTableSection):
+                        for _s in _sec.iter_symbols():
+                            if _s.name == "s_items":
+                                items_size = _s["st_size"]
+            assert items_size % 128 == 0 and (items_size // 128) >= 76, f"unexpected s_items size {items_size}"
+            entry_sz = items_size // 128
+            for i in range(r32("s_item_cnt")):
+                nm_raw = bytes(g.rmem(items_va + i * entry_sz, 32)).split(b"\x00")[0]
+                nm_txt = nm_raw.decode("utf-8", "strict")  # raises if partial UTF-8 ever stored
+                gp_raw = bytes(g.rmem(items_va + i * entry_sz + 32, 32)).split(b"\x00")[0]
+                gp_raw.decode("utf-8", "strict")
+            nm0 = bytes(g.rmem(items_va, 32)).split(b"\x00")[0].decode("utf-8")
+            nm1 = bytes(g.rmem(items_va + entry_sz, 32)).split(b"\x00")[0].decode("utf-8")
+            assert nm0 == "一二三四五六七八九十", f"4r item0 sanitized name mismatch: {nm0!r}"
+            assert nm1 == "POSE01", f"4r item1 GBK-stripped ASCII name mismatch: {nm1!r}"
+            fmt_item_va4r = (base + psym.anywhere("ui_fmt_item")) | 1
+            for it4r in (0, 1):
+                w32("s_pose_idx", it4r)
+                vq.run_thumb(g, fmt_item_va4r, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=fmt_buf, r2=64)
+                fraw4r = bytes(g.rmem(fmt_buf, 64)).split(b"\x00")[0]
+                fraw4r.decode("utf-8", "strict")  # menu text fed to font engine is valid UTF-8
+
+            # All-GBK name falls back to non-empty '?'; long UTF-8 group prefix cut at char boundary (never mid-char)
+            zb4r_b = bytearray(zpp_bytes)
+            zb4r_b[32:64] = (b"\xc4\xe3\xba\xc3" + b"\x00" * 28)[:32]
+            zb4r_b[32 + 48:32 + 80] = ("这是一个非常非常长的中文姿势分组名称一二三四五六_front").encode("utf-8")[:32]
+            sd[r"A:\POSES\BNAME.ZPP"] = bytes(zb4r_b)
+            run_job_step(1)
+            bn_slot = pack_slot_1based("BNAME")
+            w32("s_pack_idx", bn_slot)
+            w32("s_pose_idx", 0)
+            run_job_step(2)
+            run_job_step(3)
+            for i in range(r32("s_item_cnt")):
+                nm_raw = bytes(g.rmem(items_va + i * entry_sz, 32)).split(b"\x00")[0]
+                gp_raw = bytes(g.rmem(items_va + i * entry_sz + 32, 32)).split(b"\x00")[0]
+                nm_s = nm_raw.decode("utf-8", "strict")
+                gp_s = gp_raw.decode("utf-8", "strict")
+                if i == 0:
+                    assert nm_s == "?", f"4r pure-GBK name fallback should be '?', got {nm_s!r}"
+                if i == 1:
+                    assert len(gp_raw) <= 31 and len(gp_s) > 0 and not gp_s.endswith("_front")
+            sd.pop(r"A:\POSES\BNAME.ZPP", None)
+            w32("s_pack_idx", 0)
+            run_job_step(1)
+            run_job_step(2)
+            run_job_step(3)
+            drain_jobs()
+            print("[PASS] 4r. .ZPP entry-name UTF-8 sanitize (31B mid-CJK cut, GBK strip, '?' fallback, group char-boundary) OK")
+
             # Restore built-in pose 0 state for clean unload test
             w32("s_pack_idx", 0)
             w32("s_pose_idx", 0)
