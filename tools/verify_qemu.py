@@ -16,7 +16,7 @@ the production plugins (lut17.s5p, v_patch.s5p, plus wfm.s5p for unlisted-plugin
   Test 9 : LIVE In-Camera Safe-To-Flash Gate v2 (0x068C7274 -> 0x070F8000): Valid PASS / 1-bit Ch4 ABORT
   Test 10: Default Shipped LIST.TXT (lut17 + v_patch) + 05_postboot1 Dynamic Rename ("Luminol") + Self-Heal
            + Real 1024x768 EGL Surface / 960x640 LCD Scanout + OpenVG Context Invariance + Modal Dialog + Unified S5_DK.LOG
-  Test 11: Unified A/B KV User Data Service (lut17 + v_patch) + Power-Loss Fallback + Strategy A Prune + Corrupt Retention
+  Test 11: Single-File Staged Async KV Service (lut17 + v_patch) + Power-Loss Staging-T Recovery + Retention
   Test 12: Sleep/Wake EGL Context Teardown + Same-Addr Ctx Reuse + Wrong-API Skip + Strict Handle Safety
   Test 13: Real DC-S5 V2.9 Hardware Fidelity (MMU Alias + 1024x768 Panasonic mat_p + FS_SEEK/S5_DK.LOG + lv_lut_apply)
   Test 14: Warm-Reboot (dram_sleep Self-Refresh, Battery Inserted) Automatic Core & Plugin Reload
@@ -1802,39 +1802,46 @@ def main() -> None:
             led11 = read_ledger(g, ledger_addr)
             assert led11["loaded_count"] == 2
 
-            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), Q -> flush Slot A (gen=1)
+            # Open UI, release guard, toggle lut17 row 0 (启用直出LUT), Q -> async flush single S5_UD_A.BIN (gen=1)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             press_phys(g, h, (0x00, 0x10, 0x2000))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             kv11_a = read_kv_state(g, kv_state_addr)
             assert kv11_a["magic"] == 0x5453564B and kv11_a["generation"] == 1 and kv11_a["active_slot"] == 1
             assert "A:\\S5_UD_A.BIN" in sd_11 and b"lut17" in sd_11["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_T.BIN" not in sd_11 and "A:\\S5_UD_B.BIN" not in sd_11
 
-            # Re-open UI, toggle again, Q -> flush Slot B (gen=2)
+            # Re-open UI, toggle again, Q -> async flush staged via T -> single S5_UD_A.BIN (gen=2)
             run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             press_phys(g, h, (0x00, 0x10, 0x2000))
+            run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             kv11_b = read_kv_state(g, kv_state_addr)
-            assert kv11_b["generation"] == 2 and kv11_b["active_slot"] == 2 and "A:\\S5_UD_B.BIN" in sd_11
+            assert kv11_b["generation"] == 2 and kv11_b["active_slot"] == 1
+            assert "A:\\S5_UD_A.BIN" in sd_11 and "A:\\S5_UD_T.BIN" not in sd_11 and "A:\\S5_UD_B.BIN" not in sd_11
 
-        # 11B: Cold Reboot #2 -> loads both A/B slots cleanly, picks newer Slot B (gen=2)
+        # 11B: Cold Reboot #2 -> loads single S5_UD_A.BIN cleanly (gen=2)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11b") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             kv11b = read_kv_state(g, kv_state_addr)
             ust11b = read_ui_state(g, ui_state_addr)
-            assert kv11b["load_ok_slots"] == 3 and kv11b["generation"] == 2 and kv11b["active_slot"] == 2
+            assert kv11b["load_ok_slots"] == 1 and kv11b["generation"] == 2 and kv11b["active_slot"] == 1
             assert ust11b["cfg_status"] == 1 and ust11b["cfg_loaded_records"] >= 1
 
-        # 11C: Power-Loss Recovery -> corrupt newer Slot B (gen=2) by 1 bit -> MUST fall back to Slot A (gen=1)!
-        bad_slot_b = bytearray(sd_11["A:\\S5_UD_B.BIN"])
-        bad_slot_b[24] ^= 0x01
-        sd_11["A:\\S5_UD_B.BIN"] = bytes(bad_slot_b)
+        # 11C: Power-Loss Recovery -> intact staging copy S5_UD_T.BIN + corrupted S5_UD_A.BIN -> MUST recover & clean T!
+        good_a = sd_11["A:\\S5_UD_A.BIN"]
+        sd_11["A:\\S5_UD_T.BIN"] = good_a
+        bad_slot_a = bytearray(good_a)
+        bad_slot_a[24] ^= 0x01
+        sd_11["A:\\S5_UD_A.BIN"] = bytes(bad_slot_a)
         with QemuBox(args.qemu, "3G", QEMU_LOADS, td_path / "t11c") as qb:
             g, h, _, _ = init_box(qb, sd_11)
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             kv11c = read_kv_state(g, kv_state_addr)
-            assert kv11c["load_ok_slots"] == 1 and kv11c["generation"] == 1 and kv11c["active_slot"] == 1
+            assert kv11c["load_ok_slots"] == 4 and kv11c["generation"] == 2 and kv11c["active_slot"] == 1
+            assert "A:\\S5_UD_A.BIN" in sd_11 and "A:\\S5_UD_T.BIN" not in sd_11
 
         # 11D: Strategy A Listed-But-Corrupt Retention -> corrupt lut17.s5p 1 bit while still listed -> data RETAINED!
         sd_11["A:\\MODS\\lut17.s5p"] = bytes(bad_lut17)
@@ -1855,11 +1862,11 @@ def main() -> None:
             run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             kv11e = read_kv_state(g, kv_state_addr)
             assert kv11e["pruned_mods"] == 0, f"11E unexpectedly pruned disabled plugin KV: {kv11e}"
-            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"] or b"lut17" in sd_11["A:\\S5_UD_B.BIN"], "11E disabled lut17 KV lost!"
+            assert b"lut17" in sd_11["A:\\S5_UD_A.BIN"], "11E disabled lut17 KV lost!"
 
         print(
             "[PASS] QEMU Test 11 (KV User Data Service + lut17/v_patch): "
-            "A/B sync save/restore, 1-bit Slot-B fallback, disabled-plugin KV retention & listed-corrupt retention!"
+            "single-file staged async save/restore, staging-T recovery, disabled-plugin KV retention & listed-corrupt retention!"
         )
 
         # Test 12: Sleep/Wake EGL Context Teardown + Non-Sleep Multi-Context / Wrong-API Guard + Stale-Handle Zero-Tolerance + VG Error Capture -> unified A:\S5_DK.LOG!

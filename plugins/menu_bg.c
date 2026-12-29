@@ -121,7 +121,7 @@ static page_compose_fn  s_next_comp1 = 0;
 static uint32_t         s_stock_comp0_insn = 0u;
 static uint32_t         s_stock_comp1_insn = 0u;
 
-/* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via S5_UI_FLAG_PERSIST) */
+/* User-configurable settings (persisted in A:\S5_UD_A.BIN via S5_UI_FLAG_PERSIST) */
 static int32_t          s_bg_mode     = 0; /* 0=Off, 1=Built-in, 2..9=SD 01..08 */
 static int32_t          s_opacity_idx = 1; /* 0=15%, 1=25%, 2=35%, 3=50% */
 static uint8_t          s_bg_ready    = 0u;

@@ -7,16 +7,22 @@
  * Lumix DC-S5 (V2.9) DevKit Key-Value User Data Service ABI
  *
  * Storage layout on SD card (strictly FAT32 8.3 compliant):
- *   A:\S5_UD_A.BIN  &  A:\S5_UD_B.BIN  (fallback: B:\S5_UD_A.BIN / B:\S5_UD_B.BIN)
+ *   A:\S5_UD_A.BIN (fallback: B:\S5_UD_A.BIN) — single steady-state KV file.
+ *   A:\S5_UD_T.BIN (fallback: B:\S5_UD_T.BIN) — transient staging file written
+ *     before updating S5_UD_A.BIN and deleted immediately on commit (prevents
+ *     half-written loss on power-cut without requiring a VFS rename syscall).
+ *   A:\S5_UD_B.BIN (fallback: B:\S5_UD_B.BIN) — legacy dual-slot file read once
+ *     for upgrade migration / recovery, then deleted after consolidation to A.
  *
  * Guarantees:
  *   - Namespaced by canonical normalized mod_name (LIST.TXT stem, lowercase, no .s5p)
  *   - Isolated per-mod handles (S5KvHandle) obtained via api->kv_open_self()
- *   - Synchronous A/B ping-pong persistence with monotonic generation + IEEE CRC32
+ *   - Safe staged single-file persistence with monotonic generation + IEEE CRC32
+ *   - Coalesced debounced async flush via s5_sched (S5_SCHED_PRIO_LOW) + pre-poweroff drain
  *   - Disabled plugin namespaces are preserved persistently across reboots (never
  *     auto-wiped at boot) so toggling a plugin off/on restores its full configuration;
  *     s5_kv_prune_disabled() remains available for explicit manual cleanup.
- *   - Zero malloc, zero unaligned access, static .bss pool
+ *   - Zero malloc, zero unaligned access, lean static .bss with lazy heap backing
  * ============================================================================ */
 
 #define S5_KV_FILE_MAGIC       0x564B3553u  /* "S5KV" */
@@ -33,7 +39,8 @@
 #define S5_KV_POOL_BYTES       32768u       /* 32 KiB lazy heap value arena */
 #define S5_KV_MOD_QUOTA        4096u        /* 4 KB per-mod value quota */
 #define S5_KV_MAX_VAL_BYTES    1024u        /* max single value length */
-#define S5_KV_WIRE_BUF_BYTES   49152u       /* 48 KiB transient wire buffer */
+#define S5_KV_WIRE_BUF_BYTES    49152u       /* 48 KiB transient wire buffer */
+#define S5_KV_ASYNC_DEBOUNCE_MS 600u         /* Coalescing debounce window for UI edits */
 
 typedef int32_t S5KvHandle;
 #define S5_KV_INVALID_HANDLE   ((S5KvHandle)-1)
@@ -61,16 +68,16 @@ typedef struct {
     uint32_t magic;            /* S5_KV_STATE_MAGIC */
     uint8_t  initialized;
     uint8_t  drive_idx;        /* 0='A', 1='B' */
-    uint8_t  active_slot;      /* 0=none, 1=A, 2=B */
+    uint8_t  active_slot;      /* 0=none, 1=A (2=legacy B, 3=staging T before consolidation) */
     uint8_t  dirty;
-    uint32_t generation;       /* Active A/B generation counter */
+    uint32_t generation;       /* Active monotonic generation counter */
     uint32_t mod_count;        /* Active mod namespaces in RAM */
     uint32_t entry_count;      /* Active KV entries in RAM */
-    uint32_t pool_used_bytes;  /* Used bytes in static value pool */
-    uint32_t load_ok_slots;    /* bit0=slotA valid, bit1=slotB valid */
+    uint32_t pool_used_bytes;  /* Used bytes in lazy heap value pool */
+    uint32_t load_ok_slots;    /* bit0=A valid, bit1=legacy B valid, bit2=staging T valid */
     uint32_t flush_count;      /* Successful disk flushes */
-    uint32_t pruned_mods;      /* Disabled mods purged at boot */
-    uint32_t pruned_entries;   /* Disabled entries purged at boot */
+    uint32_t pruned_mods;      /* Disabled mods explicitly pruned via s5_kv_prune_disabled() */
+    uint32_t pruned_entries;   /* Disabled entries explicitly pruned via s5_kv_prune_disabled() */
 } S5KvRuntimeState;
 
 extern S5KvRuntimeState g_kv_state;
@@ -79,6 +86,16 @@ extern S5KvRuntimeState g_kv_state;
 void       s5_kv_init(uint8_t preferred_drive);
 void       s5_kv_shutdown(void);
 void       s5_kv_shutdown_poweroff(void);
+void       s5_kv_set_ready(uint8_t ready);
+void       s5_kv_set_flush_cb(void (*on_flush)(int rc));
+void       s5_kv_set_defer_cb(int (*should_defer)(void));
+void       s5_kv_block_async(void);
+void       s5_kv_auto_flush_pause(void);
+void       s5_kv_auto_flush_resume(void);
+int        s5_kv_flush_async(void);
+int        s5_kv_flush_async_delay(uint32_t delay_ms);
+int        s5_kv_flush_pre_poweroff(void);
+int        s5_kv_is_async_pending(void);
 void       s5_kv_set_loading_owner(const char *raw_plugin_name);
 void       s5_kv_normalize_mod_name(const char *raw, char *out, uint32_t cap);
 S5KvHandle s5_kv_open_internal(const char *raw_or_norm_name, uint8_t is_system);

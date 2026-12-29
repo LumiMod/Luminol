@@ -934,7 +934,7 @@ def main() -> None:
         #   - param+0x58 == 1 & param+0x74 == 0xFFFFFFFF tag estimate passes
         #   - CH 0 & CH 1 interleave in burst shooting; DRAM pool reuses (Y_ADDR, C_ADDR) across shots
         def boot_mode(mode_steps: int):
-            for kv in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN"):
+            for kv in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_T.BIN", "A:\\S5_UD_B.BIN"):
                 sd.pop(kv, None)                           # default settings (Bayer ON)
             qb, g, h, c, _, key = boot_lut17()
             key(b0=0)

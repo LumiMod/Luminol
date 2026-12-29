@@ -17,7 +17,7 @@
  *      - 0x0663EB5A / 0x0663E87E / 0x0663FE34 / 0x0663E3A6 (4-way anti-penetration)
  *      - 0x064759C6 (Soft key dispatch for QEMU / serial test injection)
  *      - 0x064C3CDA (eglSwapBuffers OpenVG overlay)
- *   5. Unified Key-Value Config Persistence via s5_kv (A:\S5_UD_A.BIN / S5_UD_B.BIN)
+ *   5. Unified Key-Value Config Persistence via s5_kv (single A:\S5_UD_A.BIN via transient S5_UD_T.BIN)
  */
 #include "s5_ui_abi.h"
 #include "s5_key_abi.h"
@@ -200,6 +200,7 @@ static S5TryLock         s_plg_op_busy         = S5_TRYLOCK_INIT;
 static volatile uint8_t  s_sys_refresh_pending = 0u;
 static volatile uint8_t  s_plg_scan_pending    = 0u;
 static volatile uint8_t  s_ui_poff_flushed     = 0u;
+static volatile uint8_t  s_ui_boot_done        = 0u;
 static volatile uint32_t s_plg_list_dirty      = 0u;
 static volatile uint32_t s_plg_list_retry      = 0u;
 static volatile uint8_t  s_plg_list_due_now    = 0u;
@@ -1676,10 +1677,6 @@ void s5_ui_invalidate(void) {
     ui_commit_now(0);
 }
 
-void s5_ui_mark_cfg_dirty(void) {
-    g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-}
-
 static void ui_sync_clock_ms(uint32_t fallback_dt_ms) {
 #ifndef S5_HOST_TEST
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
@@ -1979,6 +1976,9 @@ void s5_ui_open(S5UiHandle page) {
     ui_commit_now(1);
 }
 
+static void ui_collect_owner_to_kv(int8_t target_owner);
+static int  ui_get_item_snapshot(S5UiHandle item, S5UiItemSpec *out_spec, int8_t *out_owner);
+
 void s5_ui_close(int save_cfg) {
     if (s5_key_learn_is_active())
         s5_key_learn_cancel();
@@ -2000,8 +2000,10 @@ void s5_ui_close(int save_cfg) {
     s5_dmb_sy();
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_mutex_unlock(&s_modal_lock);
-    if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u))
-        (void)s5_ui_cfg_save();
+    /* Async flush on close instead of blocking the exit key:
+     * all persisted edits are already in RAM KV, so just expedite pending flush to delay_ms=0. */
+    if (save_cfg && g_kv_state.dirty != 0u)
+        (void)s5_kv_flush_async_delay(0u);
     s_plg_mgr_entered = 0u;
     if (s_plg_list_dirty || s_plg_list_retry)
         s_plg_list_due_now = 1u;
@@ -2017,9 +2019,10 @@ void s5_ui_close(int save_cfg) {
 
 static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     S5UiItemSpec sp_copy;
+    int8_t owner_slot = -1;
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    if (!s5_ui_get_item_spec_copy(item, &sp_copy)) {
+    if (!ui_get_item_snapshot(item, &sp_copy, &owner_slot)) {
         s5_dmb_sy();
         s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
         return;
@@ -2031,12 +2034,17 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
         return;
     }
 
+    int changed_persist = 0;
+    int32_t persist_val = 0;
     switch (sp->kind) {
     case S5_UI_TOGGLE: {
         int32_t cur = sp->get_val ? sp->get_val(sp->ctx) : 0;
         int32_t nv = cur ? 0 : 1;
         if (sp->set_val) sp->set_val(sp->ctx, nv);
-        if (sp->flags & S5_UI_FLAG_PERSIST) g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        if (sp->flags & S5_UI_FLAG_PERSIST) {
+            persist_val = sp->get_val ? sp->get_val(sp->ctx) : nv;
+            if (persist_val != cur) changed_persist = 1;
+        }
         break;
     }
     case S5_UI_ENUM: {
@@ -2047,7 +2055,10 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
         if (nv < 0) nv = cnt - 1;
         if (nv >= cnt) nv = 0;
         if (sp->set_val) sp->set_val(sp->ctx, nv);
-        if (sp->flags & S5_UI_FLAG_PERSIST) g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        if (sp->flags & S5_UI_FLAG_PERSIST) {
+            persist_val = sp->get_val ? sp->get_val(sp->ctx) : nv;
+            if (persist_val != cur) changed_persist = 1;
+        }
         break;
     }
     case S5_UI_INT: {
@@ -2070,7 +2081,10 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
         else if (nv > (int32_t)sp->int_max)
             nv = (int32_t)sp->int_max;
         if (sp->set_val) sp->set_val(sp->ctx, nv);
-        if (sp->flags & S5_UI_FLAG_PERSIST) g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        if (sp->flags & S5_UI_FLAG_PERSIST) {
+            persist_val = sp->get_val ? sp->get_val(sp->ctx) : nv;
+            if (persist_val != cur) changed_persist = 1;
+        }
         break;
     }
     case S5_UI_ACTION:
@@ -2092,6 +2106,13 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     }
     s5_dmb_sy();
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+
+    /* Immediately persist changed value (plus any linked sibling persisted items of the same owner)
+     * into RAM KV (< 10 us, zero SD I/O); s5_kv automatically schedules debounced async flush! */
+    if (changed_persist) {
+        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        ui_collect_owner_to_kv(owner_slot);
+    }
 }
 
 extern int  s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
@@ -2214,7 +2235,13 @@ void s5_ui_reset_defaults(void) {
     if (s_sys_refresh_pending)
         s5_ui_process_pending_ops();
 #endif
-    g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+    s5_kv_auto_flush_pause();
+    (void)s5_ui_cfg_collect();
+    s5_kv_auto_flush_resume();
+    if (g_kv_state.dirty != 0u) {
+        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        (void)s5_kv_flush_async();
+    }
     s5_ui_toast("CORE.reset_done", 1200u);
 }
 
@@ -2826,9 +2853,9 @@ void s5_ui_on_poll_tick(uint32_t elapsed_ms) {
 
 /* ========================= UNIFIED KV CONFIG PERSISTENCE ========================= */
 
-static S5KvHandle ui_item_kv_handle(const S5UiItemSlot *slot) {
-    if (slot->owner_slot >= 0 && (uint32_t)slot->owner_slot < g_plugin_ledger.listed_count)
-        return s5_kv_open_internal(g_plugin_ledger.records[slot->owner_slot].name, 0u);
+static S5KvHandle ui_owner_kv_handle(int8_t owner_slot) {
+    if (owner_slot >= 0 && (uint32_t)owner_slot < g_plugin_ledger.listed_count)
+        return s5_kv_open_internal(g_plugin_ledger.records[owner_slot].name, 0u);
     return s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
 }
 
@@ -2839,31 +2866,83 @@ static void ui_item_kv_key(uint16_t item_id, char *buf, uint32_t cap) {
     ui_strcat_lim(buf, nbuf, cap);
 }
 
-int s5_ui_cfg_save(void) {
-    uint32_t rec_cnt = 0u;
+static void ui_collect_owner_to_kv(int8_t target_owner) {
+    S5KvHandle h = ui_owner_kv_handle(target_owner);
+    if (h == S5_KV_INVALID_HANDLE)
+        return;
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
     s5_dmb_sy();
-    for (uint32_t i = 0u; i < s_item_cap; ++i) {
-        if (!s_items[i].used) continue;
-        const S5UiItemSpec *sp = &s_items[i].spec;
-        if (!(sp->flags & S5_UI_FLAG_PERSIST) || !sp->get_val) continue;
+    for (uint32_t i = 0u; i < icap; ++i) {
+        S5UiItemSpec sp_copy;
+        int8_t owner_slot = -1;
+        if (!ui_get_item_snapshot((S5UiHandle)i, &sp_copy, &owner_slot)) continue;
+        if (owner_slot != target_owner) continue;
+        if (!(sp_copy.flags & S5_UI_FLAG_PERSIST) || !sp_copy.get_val) continue;
+        char key[20];
+        ui_item_kv_key(sp_copy.item_id, key, sizeof(key));
+        (void)s5_kv_set_i32(h, key, sp_copy.get_val(sp_copy.ctx));
+    }
+    s5_dmb_sy();
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
+}
 
-        S5KvHandle h = ui_item_kv_handle(&s_items[i]);
+static int ui_kv_should_defer(void) {
+#ifndef S5_HOST_TEST
+    if (s5_ui_is_rendering())
+        return 1;
+#endif
+    return 0;
+}
+
+static void ui_on_kv_flushed(int rc) {
+    s5_dmb_sy();
+    if (rc == S5_KV_OK) {
+        g_ui_state.cfg_saved_records = g_kv_state.entry_count;
+        if (g_kv_state.dirty == 0u)
+            g_ui_state.cfg_status = S5_UI_CFG_SAVED;
+    } else {
+        g_ui_state.cfg_status = S5_UI_CFG_NO_SD;
+    }
+}
+
+int s5_ui_cfg_collect(void) {
+    uint32_t rec_cnt = 0u;
+    S5UiItemSlot *items = 0;
+    uint32_t icap = ui_load_items(&items);
+    s5_atomic_fetch_add_u32(&s_ui_cb_depth, 1u);
+    s5_dmb_sy();
+    for (uint32_t i = 0u; i < icap; ++i) {
+        S5UiItemSpec sp_copy;
+        int8_t owner_slot = -1;
+        if (!ui_get_item_snapshot((S5UiHandle)i, &sp_copy, &owner_slot)) continue;
+        if (!(sp_copy.flags & S5_UI_FLAG_PERSIST) || !sp_copy.get_val) continue;
+
+        S5KvHandle h = ui_owner_kv_handle(owner_slot);
         if (h == S5_KV_INVALID_HANDLE) continue;
         char key[20];
-        ui_item_kv_key(sp->item_id, key, sizeof(key));
-        if (s5_kv_set_i32(h, key, sp->get_val(sp->ctx)) == S5_KV_OK)
+        ui_item_kv_key(sp_copy.item_id, key, sizeof(key));
+        if (s5_kv_set_i32(h, key, sp_copy.get_val(sp_copy.ctx)) == S5_KV_OK)
             rec_cnt++;
     }
     s5_dmb_sy();
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 
     rec_cnt += (uint32_t)s5_key_cfg_save();
+    return (int)rec_cnt;
+}
+
+int s5_ui_cfg_save(void) {
+    s5_kv_auto_flush_pause();
+    int rec_cnt = s5_ui_cfg_collect();
+    s5_kv_auto_flush_resume();
 
     if (s5_kv_flush() == S5_KV_OK) {
-        g_ui_state.cfg_status = S5_UI_CFG_SAVED;
-        g_ui_state.cfg_saved_records = rec_cnt;
-        return (int)rec_cnt;
+        if (g_kv_state.dirty == 0u)
+            g_ui_state.cfg_status = S5_UI_CFG_SAVED;
+        g_ui_state.cfg_saved_records = (uint32_t)rec_cnt;
+        return rec_cnt;
     }
     g_ui_state.cfg_status = S5_UI_CFG_NO_SD;
     return -1;
@@ -2887,7 +2966,7 @@ int s5_ui_cfg_load_owner(int32_t owner_slot) {
         S5UiItemSpec *sp = &s_items[i].spec;
         if (!(sp->flags & S5_UI_FLAG_PERSIST) || !sp->set_val) continue;
 
-        S5KvHandle h = ui_item_kv_handle(&s_items[i]);
+        S5KvHandle h = ui_owner_kv_handle(s_items[i].owner_slot);
         if (h == S5_KV_INVALID_HANDLE) continue;
         char key[20];
         ui_item_kv_key(sp->item_id, key, sizeof(key));
@@ -3578,7 +3657,7 @@ static void ui_sys_on_key_learn_captured(void *ctx, const S5KeyCaptureInfo *cap)
     if (s_learn_target_act < 0)
         return;
     if (s5_key_action_set_binding(s_learn_target_act, cap->key_id, cap->hold_key_id) == S5_OK) {
-        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        (void)s5_key_cfg_save();
         S5KeyBindingInfo bi;
         const S5KeyDesc *kd = s5_key_get_desc(cap->key_id);
         const S5KeyDesc *hd = (cap->hold_key_id != 0u) ? s5_key_get_desc(cap->hold_key_id) : 0;
@@ -3629,7 +3708,7 @@ static void ui_sys_set_action_preset(void *ctx, int32_t v) {
     S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
     uint32_t idx = (v >= 0 && (uint32_t)v < K_BIND_PRESET_CNT) ? (uint32_t)v : 0u;
     if (s5_key_action_set_binding(ah, k_bind_presets[idx], 0u) == S5_OK)
-        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        (void)s5_key_cfg_save();
 }
 
 static void ui_sys_fmt_action_binding(void *ctx, char *buf, uint32_t max_len) {
@@ -3928,6 +4007,10 @@ void s5_ui_finalize_boot(void) {
     s5_wifi_ui_register_ui();
 
     (void)s5_ui_cfg_load();
+    s5_kv_set_flush_cb(ui_on_kv_flushed);
+    s5_kv_set_defer_cb(ui_kv_should_defer);
+    s_ui_boot_done = 1u;
+    s5_kv_set_ready(1u);
     ui_sync_active_content_page(1);
 }
 
@@ -4546,6 +4629,7 @@ void s5_ui_init(void) {
     s_sys_refresh_pending = 0u;
     s_plg_scan_pending = 0u;
     s_ui_poff_flushed = 0u;
+    s_ui_boot_done = 0u;
     s_plg_list_dirty = 0u;
     s_plg_list_retry = 0u;
     s_plg_list_due_now = 0u;
@@ -4607,8 +4691,15 @@ void s5_ui_install_hooks(void) {
 #endif
 }
 
+void s5_ui_suppress_poff_io(void) {
+    s_ui_poff_flushed = 1u;
+    s_ui_boot_done = 0u;
+    s5_dmb_sy();
+}
+
 void s5_ui_flush_pre_poweroff(void) {
     s_ui_poff_flushed = 1u;
+    s_ui_boot_done = 0u;
     s5_dmb_sy();
     (void)ui_flush_list_locked(0);
 }
@@ -4652,6 +4743,7 @@ void s5_ui_shutdown(void) {
     s_plg_list_due_now    = 0u;
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
+    s_ui_boot_done        = 0u;
     ui_release_heap_tables();
 }
 
@@ -4680,6 +4772,7 @@ void s5_ui_shutdown_poweroff(void) {
     s_plg_list_due_now    = 0u;
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
+    s_ui_boot_done        = 0u;
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
     s5_dmb_sy();
@@ -4780,7 +4873,7 @@ const S5UiItemSpec *s5_ui_get_item_spec(S5UiHandle item) {
     return &items[item].spec;
 }
 
-int s5_ui_get_item_spec_copy(S5UiHandle item, S5UiItemSpec *out_spec) {
+static int ui_get_item_snapshot(S5UiHandle item, S5UiItemSpec *out_spec, int8_t *out_owner) {
     if (!out_spec || item < 0) return 0;
     for (uint32_t tries = 0u; tries < 16u; ++tries) {
         uint32_t seq0 = s_ui_item_seq;
@@ -4800,13 +4893,19 @@ int s5_ui_get_item_spec_copy(S5UiHandle item, S5UiItemSpec *out_spec) {
             continue;
         }
         S5UiItemSpec snap = items[item].spec;
+        int8_t owner = items[item].owner_slot;
         s5_dmb_sy();
         if (s_ui_item_seq == seq0) {
             *out_spec = snap;
+            if (out_owner) *out_owner = owner;
             return 1;
         }
     }
     return 0;
+}
+
+int s5_ui_get_item_spec_copy(S5UiHandle item, S5UiItemSpec *out_spec) {
+    return ui_get_item_snapshot(item, out_spec, 0);
 }
 
 /* Strictly read-only: expiration clearing is owned exclusively by s5_ui_on_poll_tick() */

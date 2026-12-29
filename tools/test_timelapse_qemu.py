@@ -47,8 +47,8 @@ KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_SET, KEY_DELETE = 0x01, 0x02, 0x08, 0x10, 0x8
 
 
 def saved_settings(sd):
-    slots = [sd[path] for path in (r"A:\S5_UD_A.BIN", r"A:\S5_UD_B.BIN") if path in sd]
-    raw = max(slots, key=lambda slot: struct.unpack_from("<I", slot, 8)[0])
+    raw = sd[r"A:\S5_UD_A.BIN"]
+    assert r"A:\S5_UD_B.BIN" not in sd and r"A:\S5_UD_T.BIN" not in sd
     modules = struct.unpack_from("<H", raw, 12)[0]
     offset = 32
     for _ in range(modules):
@@ -240,17 +240,19 @@ def main():
             key(dial=2)                           # 2/3 EV
             edit_menu_value(up_twice_then_down)   # 2/3 -> 1 -> 1+1/3 -> 1 EV
             select_numeric(6)                     # consecutive frames
-            slots = (r"A:\S5_UD_A.BIN", r"A:\S5_UD_B.BIN")
+            slots = (r"A:\S5_UD_A.BIN", r"A:\S5_UD_T.BIN")
             before_return = [sd.get(path) for path in slots]
             edit_menu_value(up_twice_then_down, finish=KEY_DELETE)  # two frames
             assert [sd.get(path) for path in slots] == before_return
-            key(KEY_DELETE)                       # backing out of the list saves and closes
+            key(KEY_DELETE)                       # backing out closes UI and schedules immediate async flush
+            g.bp(0x06475E66)
+            run(0x06475E62, stop=0x06475E66)      # heartbeat drains S5_SCHED_PRIO_LOW async KV flush
             ui = read_ui()
-            assert not ui["visible"] and ui["cfg_saved_records"] == 7, ui
+            assert not ui["visible"] and ui["cfg_status"] == 2 and ui["cfg_saved_records"] == 7, ui
             saved = saved_settings(sd)
             assert saved == {b"_ui.1": 1, b"_ui.2": 1, b"_ui.3": 6, b"_ui.4": -36,
                              b"_ui.5": 6, b"_ui.6": 3, b"_ui.7": 2}, saved
-            print("[PASS] Left/right edit all six values. Delete keeps edits and saves when leaving the list")
+            print("[PASS] Left/right edit all six values. Delete keeps edits and flushes asynchronously on heartbeat")
 
             # Start again and observe two distinct native releases. Re-entering
             # record AE within one release must use the same plan.
@@ -354,6 +356,8 @@ def main():
             key()
             key(KEY_SET)                          # shutter priority
             key(0x100)
+            g.bp(0x06475E66)
+            run(0x06475E62, stop=0x06475E66)      # heartbeat drains async KV flush
             put8(FIXED_INTERVAL, 1)
             put8(0x08CC1C51, 1)
             put16(0x08CC1C54, 6)

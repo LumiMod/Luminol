@@ -809,7 +809,6 @@ static void astro_on_photo(void *ctx, S5PhotoPass *pass)
                                 motion.dtheta_udeg, 0, 0, 0);
         recompute_tmax();
         s_mode = MODE_TRACK; /* Auto-arm 3-axis tracking! */
-        if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
         if (s_api->ui_invalidate)     s_api->ui_invalidate();
         log_msg("CAL_OK", s_cal.vx_nm_s, s_cal.vy_nm_s, s_cal.omega_udeg_s);
         if (s_api->ui_toast)

@@ -684,13 +684,16 @@ def main() -> None:
             send_ui_key(g, h, 0)
             send_ui_key(g, h, K_CENTER)  # ALWAYS -> OFF
             send_ui_key(g, h, 0)
-            # Closing UI may flush Core logs / Core KV (S5_UD_A/B.BIN), but NEVER plugin-private files!
+            # Closing UI may flush Core logs / Core KV (S5_UD_A/T.BIN), but NEVER plugin-private files!
             send_ui_key(g, h, K_Q_MENU, expect_rv=1)
             send_ui_key(g, h, 0, expect_rv=0)
             ui_opens = [e for e in st["fs_events"][fs_n0:] if e[0] == "open"]
-            allowed_core_files = ("A:\\S5_DK.LOG", "A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")
+            allowed_core_files = ("A:\\S5_DK.LOG", "A:\\S5_UD_A.BIN", "A:\\S5_UD_T.BIN")
             assert all(e[1] in allowed_core_files for e in ui_opens), \
                 f"Unexpected non-Core SD file opened during UI lifecycle: {ui_opens}"
+            # Drain any pending async KV flush BEFORE testing OFF pass with zero FS I/O
+            g.bp(0x06475E66)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             fs_n1 = len(st["fs_events"])
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1)
             fire_poff_site(g, h, VA_POFF_S4_BL)
@@ -710,8 +713,10 @@ def main() -> None:
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_2a_close") as qb:
             g, h, st, _rec, diag_va, _vg = boot_box(qb, sd_after_once, ledger_addr, diag_off)
             arm_once_in_ui(g, h, close_menu=True)
-            assert any(k in sd_after_once for k in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")), \
-                "Expected Core KV save on UI close"
+            g.bp(0x06475E66)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert "A:\\S5_UD_A.BIN" in sd_after_once, \
+                "Expected Core KV save after async flush"
             fs_before_close = fs_snapshot(st)
 
             st["init_hw_ram"](reason=0x01, phys_sw=0, vbatt=780, is_open=1, shtcnt=100)
@@ -800,6 +805,8 @@ def main() -> None:
             s_state_va = rec["load_base"] + s_state_off
             assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
             set_mode_in_ui(g, h, presses=3, close_menu=True)  # ALWAYS -> OFF -> ONCE -> ALWAYS + save KV
+            g.bp(0x06475E66)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert struct.unpack("<I", g.rmem(s_state_va, 4))[0] == SHTO_ST_ARMED_ALWAYS
             fs_pre = fs_snapshot(st)
 
@@ -942,11 +949,22 @@ def main() -> None:
                 fs_pre = fs_snapshot(st)
                 st["init_hw_ram"](**hw_kw)
                 fire_poff_site(g, h, VA_POFF_S4_BL)
-                assert fs_snapshot(st) == fs_pre, f"Forbidden FS I/O in {tag}: {st['fs_events'][len(fs_pre):]}"
+                new_fs = st["fs_events"][len(fs_pre):]
+                if hw_kw.get("reason", 0) & 0x000004D4:
+                    assert len(new_fs) == 0, f"Forbidden emergency-poff FS I/O in {tag}: {new_fs}"
+                else:
+                    # Core flushes its own dirty single-file KV (S5_UD_T/A.BIN) on normal & Eco-sleep (0x08) power-off,
+                    # never plugin-private files.
+                    new_opens = [e for e in new_fs if e[0] == "open"]
+                    assert all(e[1] in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_T.BIN") for e in new_opens), \
+                        f"Forbidden non-Core FS I/O in {tag}: {new_fs}"
+                    if hw_kw.get("reason", 0) == 0x08:
+                        assert any(e[1] == "A:\\S5_UD_A.BIN" for e in new_opens), \
+                            f"Eco Sleep (0x08) MUST flush dirty Core KV: {new_fs}"
                 lockout_after = g.rmem(VA_MSHUT_DRV + 3, 1)[0]
                 return read_diag(g, diag_va), st, lockout_after
 
-        for tag, rsn in [("rsn_lowbatt", 0x04), ("rsn_heat", 0x08), ("rsn_syserr", 0x402),
+        for tag, rsn in [("rsn_lowbatt", 0x04), ("rsn_ecosleep", 0x08), ("rsn_emerg", 0x10), ("rsn_syserr", 0x402),
                          ("rsn_unk21", 0x21), ("rsn_s6_40", 0x40), ("rsn_unk801", 0x801)]:
             d, st, _ = run_guard_case(tag, reason=rsn, phys_sw=0, vbatt=780)
             assert d["rc"] == SHTO_RC_SKIP_REASON and len(st["enqueued"]) == 0 and st["save_calls"] == [8], (tag, d)
@@ -1022,9 +1040,11 @@ def main() -> None:
             g.wmem(name_va, b"shutoff.s5p\x00")
             _, rc_un = vq.run_thumb(g, unload_fn, MAIN_SP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0
-            assert g.rmem(VA_POFF_S4_BL, 4) == stock_s4 and g.rmem(VA_POFF_S6_BL, 4) == stock_s6
+            # Core holds the HEAD hook on VA_POFF_S4_BL (0x066C0D9C) for pre-poweroff KV flush;
+            # S6 save BL (0x066C113C) is shutoff-only and must return byte-for-byte to stock_s6.
+            assert g.rmem(VA_POFF_S6_BL, 4) == stock_s6
             assert fs_snapshot(st) == fs_pre, f"Forbidden FS I/O during hot-unload: {st['fs_events'][len(fs_pre):]}"
-            print("[PASS] QEMU Test 6A (Idle DevLink Hot-Unload, Zero FS I/O): S4/S6 restored byte-for-byte")
+            print("[PASS] QEMU Test 6A (Idle DevLink Hot-Unload, Zero FS I/O): S6 restored byte-for-byte, Core S4 HEAD preserved")
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_6b_deinit_mid") as qb:
             g, h, st, rec, diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
@@ -1046,8 +1066,8 @@ def main() -> None:
             name_va = SCRATCH + 0x300
             g.wmem(name_va, b"shutoff.s5p\x00")
             _, rc_un = vq.run_thumb(g, unload_fn, MAIN_SP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
-            assert rc_un == 0 and g.rmem(VA_POFF_S4_BL, 4) == stock_s4 and g.rmem(VA_POFF_S6_BL, 4) == stock_s6
-            print("[PASS] QEMU Test 6B (Mid-Close DEINIT Abort + Real Unload): lockout=1, tail-call OK, S4/S6 restored")
+            assert rc_un == 0 and g.rmem(VA_POFF_S6_BL, 4) == stock_s6
+            print("[PASS] QEMU Test 6B (Mid-Close DEINIT Abort + Real Unload): lockout=1, tail-call OK, S6 restored & Core S4 HEAD preserved")
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_6c_sleep") as qb:
             g, h, _st, _rec, _diag_va, _vg = boot_box(qb, dict(sd_main), ledger_addr, diag_off)
@@ -1064,8 +1084,8 @@ def main() -> None:
                 qb, dict(sd_main), ledger_addr, diag_off, expect_loaded=0,
                 pre_boot_hook=lambda g_: g_.wmem(VA_MSHUT_STAGE1, b"\x00\xbf\x00\xbf"),
             )
-            assert g.rmem(VA_POFF_S4_BL, 4) == stock_s4 and g.rmem(VA_POFF_S6_BL, 4) == stock_s6
-            print("[PASS] QEMU Test 6D (Runtime Fingerprint Fail-Closed): mismatched Stage 1 rejected with 0 hooks")
+            assert g.rmem(VA_POFF_S6_BL, 4) == stock_s6
+            print("[PASS] QEMU Test 6D (Runtime Fingerprint Fail-Closed): mismatched Stage 1 rejected with 0 plugin hooks (Core S4 HEAD intact)")
 
     print(f"[DONE] ALL 6/6 shutoff.s5p Cortex-A7 QEMU E2E TESTS PASSED in {time.perf_counter() - t0:.1f}s!")
 

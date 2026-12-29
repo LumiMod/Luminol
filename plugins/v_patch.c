@@ -1694,11 +1694,10 @@ static int32_t vp_nroff_get_enabled(void *ctx) {
     return s_nroff_enabled;
 }
 
-/* Stage the boot request into RAM KV immediately without synchronous SD I/O.
- * UI_FLAG_PERSIST alone only copies into KV when the menu closes; staging via
- * kv_set_i32() marks g_kv_state.dirty=1 so core_pre_power_off_flush() still
- * flushes it on normal power-off from inside the menu, without blocking uiTSK
- * on a 48 KiB SD write or flushing mid-loop during s5_ui_reset_defaults(). */
+/* Stage the boot request into RAM KV immediately; kv_set_i32() auto-schedules
+ * a non-blocking debounced async flush (drained by core_pre_power_off_flush()
+ * on normal power-off), without blocking uiTSK on a 48 KiB SD write or
+ * flushing mid-loop during s5_ui_reset_defaults(). */
 static int vp_nroff_persist_enabled(int32_t v) {
     if (!s_api || !s_api->kv_set_i32)
         return 0;

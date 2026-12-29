@@ -13,7 +13,6 @@
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_net_abi.h"
-#include "s5_sched_abi.h"
 #include "s5_sync.h"
 #include "s5_sdk.h"
 
@@ -71,7 +70,6 @@ typedef struct {
     uint8_t  target_sec;
     uint8_t  target_band;    /* 0=auto(prefer 5G), 2=2.4G, 5=5G */
     uint8_t  deferred_release;
-    uint8_t  kv_flush_pending;
     uint8_t  sta_wait_transition;
     uint8_t  sta_wait_need_leave;
     uint32_t sta_wait_deadline_ms;
@@ -241,40 +239,11 @@ static void wifi_kv_load_ctx(S5WifiUiCtx *w) {
     wifi_refresh_saved_labels_ctx(w);
 }
 
-#ifndef S5_HOST_TEST
-static void wifi_deferred_kv_flush_job(void *ctx) {
-    (void)ctx;
-    S5WifiUiCtx *w = wctx_acquire();
-    if (w) {
-        w->kv_flush_pending = 0u;
-        wctx_release();
-    }
-    (void)s5_ui_cfg_save();
-}
-#endif
-
-static void wifi_schedule_kv_flush_ctx(S5WifiUiCtx *w) {
-#ifdef S5_HOST_TEST
-    (void)w;
-    (void)s5_ui_cfg_save();
-#else
-    if (!w) { (void)s5_ui_cfg_save(); return; }
-    if (w->kv_flush_pending) return;
-    w->kv_flush_pending = 1u;
-    if (s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, wifi_deferred_kv_flush_job, 0) != S5_OK) {
-        w->kv_flush_pending = 0u;
-        (void)s5_ui_cfg_save();
-    }
-#endif
-}
-
-static void wifi_kv_save_profiles_ctx(S5WifiUiCtx *w, int flush_now) {
+static void wifi_kv_save_profiles_ctx(S5WifiUiCtx *w) {
     if (!w || w->kv == S5_KV_INVALID_HANDLE) return;
     w->store.magic = S5_WIFI_PROF_MAGIC;
     (void)s5_kv_set_blob(w->kv, S5_WIFI_KV_PROFILES, &w->store,
                          (uint32_t)sizeof(w->store));
-    s5_ui_mark_cfg_dirty();
-    if (flush_now) wifi_schedule_kv_flush_ctx(w);
 }
 
 static int wifi_find_profile_ctx(S5WifiUiCtx *w, const char *ssid) {
@@ -338,7 +307,7 @@ int s5_wifi_ui_save_profile(const char *ssid, const char *psk, uint8_t sec) {
     w_strcpy(pr->psk, psk ? psk : "", sizeof(pr->psk));
     wifi_refresh_saved_labels_ctx(w);
     wifi_sync_saved_ui_items_ctx(w);
-    wifi_kv_save_profiles_ctx(w, 1);
+    wifi_kv_save_profiles_ctx(w);
     wctx_release();
     return idx;
 }
@@ -354,7 +323,7 @@ int s5_wifi_ui_delete_profile(const char *ssid) {
     w_zero_secure(&w->store.items[S5_WIFI_MAX_SAVED - 1u], (uint32_t)sizeof(S5WifiProfile));
     wifi_refresh_saved_labels_ctx(w);
     wifi_sync_saved_ui_items_ctx(w);
-    wifi_kv_save_profiles_ctx(w, 1);
+    wifi_kv_save_profiles_ctx(w);
     wctx_release();
     return 0;
 }
@@ -366,7 +335,6 @@ int s5_wifi_ui_set_auto_connect(int enable) {
     w->auto_connect = enable ? 1u : 0u;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_AUTO, (int32_t)w->auto_connect);
-    s5_ui_mark_cfg_dirty();
     wctx_release();
     return 0;
 }
@@ -387,8 +355,6 @@ int s5_wifi_ui_set_perf_mode(int mode) {
     w->perf_mode = m;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_PERF, (int32_t)m);
-    s5_ui_mark_cfg_dirty();
-    wifi_schedule_kv_flush_ctx(w);
     wctx_release();
     if (s5_net_is_enabled()) {
         S5NetWifiCtrlReq req;
@@ -426,8 +392,6 @@ int s5_wifi_ui_set_band_pref(int mode) {
     w->band_pref = m;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_BAND, (int32_t)m);
-    s5_ui_mark_cfg_dirty();
-    wifi_schedule_kv_flush_ctx(w);
 
     /* If actively connected/connecting on a mismatched band under an Only mode, switch immediately */
     uint8_t want_ch = wifi_band_pref_to_ch_ctx(w);
@@ -1614,7 +1578,7 @@ void s5_wifi_ui_on_poll_tick(uint32_t elapsed_ms) {
                     int pidx = wifi_find_profile_ctx(w, si.sta_ssid[0] ? si.sta_ssid : w->target_ssid);
                     if (pidx >= 0) {
                         w->store.items[pidx].last_ok_seq = ++w->store.seq;
-                        wifi_kv_save_profiles_ctx(w, 0);
+                        wifi_kv_save_profiles_ctx(w);
                     }
                     s5_ui_toast("CORE.net.connected", 1800u);
                     w_invalidate_if_open();

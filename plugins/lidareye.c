@@ -171,12 +171,14 @@ static const S5HookSvc  *s_hook           = 0;
 static const S5UiSvc    *s_ui             = 0;
 static const S5SchedSvc *s_sched          = 0;
 static const S5KeySvc   *s_key            = 0;
+static const S5KvSvc    *s_kv             = 0;
+static S5KvHandle        s_kv_h           = S5_KV_INVALID_HANDLE;
 static S5HookId          s_hk_lidar       = S5_HOOK_INVALID_ID;
 static lidar_ptp_fn      s_next_lidar     = 0;
 static S5SchedHandle     s_pb5_timer      = S5_SCHED_INVALID_HANDLE;
 static S5KeyHandle       s_key_dial_h     = S5_KEY_INVALID_HANDLE;
 
-/* User switches & signed distance offset (persisted via Luminol unified A/B KV) */
+/* User switches & signed distance offset (persisted via Luminol unified KV) */
 static int32_t           s_enable_lidar   = 1; /* Unlock PTP 0x03010031 / 0x03010032 */
 static int32_t           s_spoof_s5d      = 1; /* Report "DC-S5D" over USB iProduct + PTP GetDeviceInfo */
 static int32_t           s_offset         = 0; /* Signed distance offset applied to 0x03010031 (-1000..+1000) */
@@ -365,9 +367,10 @@ static int eye_on_dial_key(void *ctx, const S5KeyEvent *ev) {
     *(volatile int32_t *)&s_offset = new_off;
     s5_dmb_sy();
 
+    if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32)
+        (void)s_kv->set_i32(s_kv_h, "_ui.8", new_off);
+
     if (s_ui) {
-        if (s_ui->mark_cfg_dirty)
-            s_ui->mark_cfg_dirty();
         if (s_ui->toast) {
             char tbuf[S5_UI_TOAST_MAX];
             uint32_t pos = 0u;
@@ -666,17 +669,19 @@ static int eye_on_register(const S5PluginCtx *ctx) {
 
     /* Pre-load persisted values BEFORE touching 09_postboot5 literals so
      * a user who disabled DC-S5D spoofing never gets transient spoof on boot. */
+    s_kv = kv_svc;
+    s_kv_h = S5_KV_INVALID_HANDLE;
     if (kv_svc && kv_svc->open_self && kv_svc->get_i32) {
-        S5KvHandle kv = kv_svc->open_self();
-        if (kv != S5_KV_INVALID_HANDLE) {
+        s_kv_h = kv_svc->open_self();
+        if (s_kv_h != S5_KV_INVALID_HANDLE) {
             int32_t v = 0;
-            if (kv_svc->get_i32(kv, "_ui.1", &v) == S5_KV_OK)
+            if (kv_svc->get_i32(s_kv_h, "_ui.1", &v) == S5_KV_OK)
                 s_enable_lidar = v ? 1 : 0;
-            if (kv_svc->get_i32(kv, "_ui.2", &v) == S5_KV_OK)
+            if (kv_svc->get_i32(s_kv_h, "_ui.2", &v) == S5_KV_OK)
                 s_spoof_s5d = v ? 1 : 0;
-            if (kv_svc->get_i32(kv, "_ui.8", &v) == S5_KV_OK)
+            if (kv_svc->get_i32(s_kv_h, "_ui.8", &v) == S5_KV_OK)
                 s_offset = eye_clamp_offset(v);
-            if (kv_svc->get_i32(kv, "_ui.9", &v) == S5_KV_OK)
+            if (kv_svc->get_i32(s_kv_h, "_ui.9", &v) == S5_KV_OK)
                 s_dial_offset = v ? 1 : 0;
         }
     }

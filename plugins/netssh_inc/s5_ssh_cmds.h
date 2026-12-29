@@ -324,7 +324,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  ui <open|close|status>       - Inspect or toggle Luminol Control Center UI\n"
         "  bench <on|off|status>        - Start/stop Wi-Fi throughput benchmark server (:2224)\n"
         "  beep [0..27]                 - Play native camera sound ID (default 1)\n"
-        "  kv_flush                     - Flush DevKit A/B KV store to SD card\n"
+        "  kv_flush                     - Flush DevKit KV store to SD card\n"
         " [Memory Inspection & Firewall-Guarded Live Patching]\n"
         "  mem_read <addr> [len]        - Hex+ASCII dump (1..4096 B, alias: hexdump)\n"
         "  peek <addr> [8|16|32]        - Read single 8/16/32-bit value\n"

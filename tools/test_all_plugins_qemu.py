@@ -147,7 +147,7 @@ def main() -> None:
                 assert float(canvas.fb[641:, :, :3].max()) == 0.0, f"{tag}: leaked below 640!"
                 canvas.save_png(DEVKIT_ROOT / "out" / out_name, crop=(960, 640))
 
-            # 1) Open panel (17 L1 tabs -> overflow L1 ▲/▼ + 1/17 paging cue, top-right green saved dot)
+            # 1) Open panel (17 L1 tabs -> overflow L1 ▲/▼ + 1/17 paging cue, clean header right without save LED)
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             render_frame("allplg_list", "ui_allplg_list.png")
             # Verify L1 bottom unified bidirectional paging footer ("▲  1/17  ▼", y=594..640, l1_w=252)
@@ -156,12 +156,8 @@ def main() -> None:
             assert float(canvas.fb[608:628, 212:234, :3].max()) > 0.15, "L1 bottom ▼ cue missing!"
             # Verify permanent 4px right scrollbar (x=944..948, y=92..582) even when list <= 7 items
             assert float(canvas.fb[100:560, 944:948, :3].max()) > 0.15, "Permanent 4px right scrollbar missing!"
-            # Verify top-right save status dot (centered at x=928, y=39) is green when clean
-            dot_clean = canvas.fb[36:42, 925:931, :3]
-            assert float(dot_clean[:, :, 1].max()) > 0.75 and float(dot_clean[:, :, 0].max()) < 0.35, \
-                "Top-right save dot should be green when clean!"
-            # Top right toast slot (x=276..894, y=14..64) MUST be empty before Toast
-            assert float(canvas.fb[14:64, 276:894, :3].max()) == 0.0, "Top header toast slot not clean!"
+            # Entire top-right header area (x=276..956, y=14..64) MUST be completely clean (no save LED, no Toast)
+            assert float(canvas.fb[14:64, 276:956, :3].max()) == 0.0, "Top header right area not clean!"
 
             # 2) Move focus to L1, navigate to "闪光灯优化" (idx 6 -> has L2 rail) -> verify expanded L1/L2 & dynamic collapsed L1 on L3 focus
             press_gate(0x00)  # clear open guard
@@ -219,26 +215,19 @@ def main() -> None:
                 assert float(dlg_accent[:, :, 0].max()) > 0.9 and float(dlg_accent[:, :, 1].max()) > 0.65, \
                     f"Dialog full-width amber header accent missing in x={ax0}..{ax1}!"
 
-            # 4) Confirm reset (RIGHT -> SET) to trigger real Toast ("已恢复默认") right-aligned left of amber dirty dot!
+            # 4) Confirm reset (RIGHT -> SET) to trigger real Toast ("已恢复默认") right-aligned to vp_w - 24!
             press_gate(0x02)  # RIGHT -> focus "确认"
-            press_gate(0x10)  # SET -> executes reset & posts toast & marks cfg dirty
+            press_gate(0x10)  # SET -> executes reset & posts toast
             assert vq.read_ui_state(g, ui_state_addr)["dialog_open"] == 0
             render_frame("allplg_top_toast", "ui_allplg_toast.png")
-            # Verify clean diamond-free Toast right-aligned left of save LED (x~765..893) + full-width 3px amber rail
-            toast_txt = canvas.fb[24:56, 765:895, :3]
-            assert float(toast_txt.max()) > 0.85, "Top Toast white text not visible right-aligned left of LED!"
-            assert float(canvas.fb[24:56, 897:914, :3].max()) == 0.0, "Gap between Toast and save LED ring missing!"
+            # Verify clean diamond-free Toast right-aligned (x~800..936) + clean 24px right margin + full-width 3px amber rail
+            toast_txt = canvas.fb[24:56, 800:938, :3]
+            assert float(toast_txt.max()) > 0.85, "Top Toast white text not visible right-aligned in header!"
+            assert float(canvas.fb[24:56, 940:958, :3].max()) == 0.0, "Right margin after Toast not clean!"
             for rx0, rx1 in ((10, 120), (420, 540), (840, 950)):
                 seg = canvas.fb[77:80, rx0:rx1, :3]
                 assert float(seg[:, :, 0].max()) > 0.9 and float(seg[:, :, 1].max()) > 0.65, \
                     f"Top Toast full-width 3px amber rail missing in x={rx0}..{rx1}!"
-            # Verify top-right save status LED dot AND outer bezel ring (centered at x=928, y=39) both lit amber when dirty
-            dot_dirty = canvas.fb[36:42, 925:931, :3]
-            assert float(dot_dirty[:, :, 0].max()) > 0.9 and float(dot_dirty[:, :, 2].max()) < 0.2, \
-                "Top-right save dot should turn amber when config is dirty!"
-            ring_dirty = canvas.fb[27:31, 924:932, :3]
-            assert float(ring_dirty[:, :, 0].max()) > 0.7 and float(ring_dirty[:, :, 2].max()) < 0.25, \
-                "Top-right save dot outer bezel ring should highlight amber when dirty!"
 
             # Close UI cleanly before power-off check
             press_gate(0x2000)  # Q_MENU -> close

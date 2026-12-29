@@ -364,12 +364,18 @@ int s5_auth_rotate_epoch(char out_new_key[S5_AUTH_KEY_LEN + 1u]) {
     /* Persist new epoch BEFORE mutating RAM state or revoking active sessions,
      * so SD-card removal / full / write-protect never leaves RAM & NAND split-brained. */
     S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
-    if (kv == S5_KV_INVALID_HANDLE || s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, new_ep) != S5_KV_OK) {
+    s5_kv_auto_flush_pause();
+    int set_rc = (kv != S5_KV_INVALID_HANDLE)
+        ? s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, new_ep) : S5_KV_ERR_PERM;
+    s5_kv_auto_flush_resume();
+    if (set_rc != S5_KV_OK) {
         __atomic_store_n(&s_auth_rotating, 0u, __ATOMIC_RELEASE);
         return S5_AUTH_ERR_PERSIST;
     }
     if (s5_kv_flush() != S5_KV_OK) {
+        s5_kv_auto_flush_pause();
         (void)s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, old_ep);
+        s5_kv_auto_flush_resume();
         __atomic_store_n(&s_auth_rotating, 0u, __ATOMIC_RELEASE);
         return S5_AUTH_ERR_PERSIST;
     }

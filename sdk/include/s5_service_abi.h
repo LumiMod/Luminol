@@ -131,7 +131,7 @@ typedef struct {
     int      (*size64)(uint32_t fd, uint64_t *out_size);
 } S5FsSvc;
 
-/* --- 6. Scoped Persistent A/B Key-Value Store --- */
+/* --- 6. Scoped Persistent Single-File Key-Value Store (auto async flush on set/del) --- */
 typedef struct {
     uint32_t    version;
     uint32_t    struct_size;
@@ -172,14 +172,13 @@ typedef struct {
     S5UiHandle (*register_hud)(const S5UiHudSpec *spec);
     int        (*set_hud_visible)(S5UiHandle hud, int visible);
     void       (*invalidate)(void);
-    void       (*mark_cfg_dirty)(void);
     void       (*toast)(const char *utf8_msg, uint16_t duration_ms);
     int        (*show_dialog)(const S5UiDialogSpec *spec);
     void       (*close_dialog)(void);
     int        (*is_open)(void);
     void       (*open)(S5UiHandle page);
     void       (*close)(int save_cfg);
-    /* v2 extensions (i18n translation table — backward-compatible via struct_size) */
+    /* i18n translation table */
     uint8_t     (*get_lang)(void);
     uint8_t     (*get_lang_mode)(void);
     int         (*set_lang_mode)(uint8_t mode);

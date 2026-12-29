@@ -615,7 +615,6 @@ static void    ui_set_en(void *ctx, int32_t v) {
         return;
     }
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "en", s_enable);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     s_api->ui_toast(s_enable ? "geo.toast.on" : "geo.toast.off", 1400u);
     geo_ui_refresh_if_open();
 }
@@ -629,7 +628,6 @@ static void    ui_set_clk_en(void *ctx, int32_t v) {
     geo_core_unlock(&s_geo, fl);
     if (!s_boot_ready) return;
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "clk_en", s_clk_en);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     geo_ui_refresh_if_open();
 }
 
@@ -639,7 +637,6 @@ static void    ui_set_lp_ble(void *ctx, int32_t v) {
     s_lp_ble = v ? 1 : 0;
     if (!s_boot_ready) return;
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "lp_ble", s_lp_ble);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_ble_bus && s_ble_bus->set_low_power)
         (void)s_ble_bus->set_low_power(s_lp_ble);
     geo_ui_refresh_if_open();
@@ -651,7 +648,6 @@ static void    ui_set_hud_en(void *ctx, int32_t v) {
     s_hud_en = v ? 1 : 0;
     if (!s_boot_ready) return;
     if (s_kv != S5_KV_INVALID_HANDLE) (void)s_api->kv_set_i32(s_kv, "hud_en", s_hud_en);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     geo_sync_hud_vis();
     geo_ui_refresh_if_open();
 }
