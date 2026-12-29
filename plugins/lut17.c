@@ -322,6 +322,7 @@ static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
 static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle      s_act_h       = S5_KEY_INVALID_HANDLE;
 static uint8_t          s_picker_open = 0u;
+static volatile uint8_t s_picker_save_due = 0u; /* Quick Picker changes not yet written to SD */
 static uint16_t         s_picker_scroll = 0u;
 
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
@@ -4577,9 +4578,39 @@ static int lut17_labidx_changed_locked(void) {
     return (got != s_labidx_len || crc != s_labidx_crc) ? 1 : 0;
 }
 
+/* Publish a Quick Picker change after its data is stored (key handler -> sched timer). */
+static inline void lut17_picker_save_request(void) {
+    s5_dmb_sy();
+    s_picker_save_due = 1u;
+}
+
+/* Write Quick Picker changes (LUT, strength, enable) to SD once the picker is closed, instead of
+ * relying on a later menu close or the power-off flush. No reconfig lock: the KV store has its own
+ * mutex, and Core holds off hot unload while a sched callback runs. A change made during the write
+ * sets the flag again and is saved on the next tick. A failed write is not retried here; the next
+ * picker change or menu close writes it again.
+ *
+ * By design (AI code review):
+ * - The flush exceeds the 4 ms s5_sched tick budget. Measured on a DC-S5 with an exFAT card, 16
+ *   saves: typically 25 ms, worst 51 ms. One small file write cannot be sliced, and it runs only
+ *   once after the picker closes; no delay was noticeable in camera use.
+ * - kv_flush() holds the Core KV lock during the write, so a LUT change in that window waits for it.
+ * - A half-shutter press closes the picker, so the write can coincide with taking a photo. */
+static void lut17_picker_save(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_set_i32 || !s_api->kv_flush)
+        return;
+    s_picker_save_due = 0u;
+    s5_dmb_sy(); /* clear before reading, so a concurrent change is not lost */
+    (void)s_api->kv_set_i32(s_kv, "_ui.1", s_enabled ? 1 : 0); /* it_en  */
+    (void)s_api->kv_set_i32(s_kv, "_ui.3", s_strength);        /* it_str */
+    (void)s_api->kv_flush();
+}
+
 /* Safe s5_sched periodic timer (50 ms): executes deferred SD LUT rescan outside OSD render priority */
 static void lut17_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
+    if (s_picker_save_due && !s_picker_open && !s_unloading)
+        lut17_picker_save();
     if (s_rescan_due && !s_unloading) {
         if (lut17_reconfig_try_enter()) {
             s_rescan_due = 0u;
@@ -5035,6 +5066,7 @@ static void lut17_picker_select_row(uint32_t row) {
         s_enabled = 1;
         set_mode(0, (int32_t)row);
     }
+    lut17_picker_save_request();
     lut17_sync_picker_scroll(row);
     if (s_api && s_api->ui_mark_cfg_dirty)
         s_api->ui_mark_cfg_dirty();
@@ -5348,12 +5380,14 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
     }
     if (key == S5_UI_KEY_LEFT) {
         set_strength(0, s_strength - 5);
+        lut17_picker_save_request();
         if (s_api && s_api->ui_mark_cfg_dirty)
             s_api->ui_mark_cfg_dirty();
         return 1;
     }
     if (key == S5_UI_KEY_RIGHT) {
         set_strength(0, s_strength + 5);
+        lut17_picker_save_request();
         if (s_api && s_api->ui_mark_cfg_dirty)
             s_api->ui_mark_cfg_dirty();
         return 1;
