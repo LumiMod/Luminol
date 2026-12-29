@@ -67,6 +67,7 @@ A:\ (卡槽 1，缺失时自动回退卡槽 2 B:\)
 ├── LUT\                 # lut17 滤镜目录（.S5L / .VLT / .CUB，exFAT 卡支持 .CUBE）
 ├── SFX\                 # sfx 提示音目录（00.WAV ~ 27.WAV）
 ├── BG\                  # menu_bg 菜单壁纸目录（*.S5B）
+├── POSES\               # pose 人像姿势线稿目录（*.ZPP / NAMES.TXT；A:+B: 合计最多 16 个包）
 └── SPK\                 # spktr 物理胶片资产包（仅启用 spktr 时需要）
 ```
 

@@ -1457,6 +1457,18 @@ def main() -> None:
             run_job_step(1)
             assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "𠀀", "valid 4-byte UTF-8 falsely rejected"
 
+            # Fullwidth yen sign U+FFE5 (EF BF A5) must NOT be killed by the U+FFFE/U+FFFF guard
+            sd[r"A:\POSES\NAMES.TXT"] = "CUTE = 特价￥99\r\n".encode("utf-8")
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "特价￥99", "valid U+FFE5 ￥ falsely rejected"
+
+            # Alias exceeding 23 B cap with illegal GBK tail: validate past cap and reject WHOLE line
+            over_gbk = "特价促销人像棚拍超长名字".encode("utf-8") + b"\xc4\xe3\xba\xc3"
+            assert len(over_gbk) > 23
+            sd[r"A:\POSES\NAMES.TXT"] = b"CUTE = " + over_gbk + b"\r\n"
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "清甜少女", "overlong alias with GBK tail was accepted!"
+
             # Inline comments: whitespace + '#' stripped; '#' inside token (C#) preserved; '= #...' ignored
             sd[r"A:\POSES\NAMES.TXT"] = (
                 "MZ301 = 美姿精选A # 主卷注释\r\n"
@@ -1599,6 +1611,45 @@ def main() -> None:
             fp_un = rgb_footprint(canvas)
             assert fp_un["count"] == 0, f"HUD still drawing after unload: {fp_un}"
             print("[PASS] 6. Hot-unload removes HUD, zero residual draw")
+
+            # ---- 4s: no-EGL-context hot unload must not call bare vgFinish (Iron Rule #12) ----
+            for tag, zero_dpy, zero_ctx in (("dpy0", True, False), ("ctx0", False, True)):
+                qb_n, g_n, h_n, canvas_n, _sd_n = harness.boot(run_dir="run_noegl_" + tag)
+                try:
+                    key_n, pump_n, open_menu_n, live_on_n, render_n, ledger_n, _ui_n = make_helpers(g_n, h_n, exported)
+                    assert ledger_n()["loaded_count"] == 1
+                    open_menu_n()
+                    key_n(0)
+                    key_n(K_LEFT)
+                    key_n(K_RIGHT)
+                    key_n(K_RIGHT)
+                    key_n(K_SET)
+                    key_n(K_DELETE)
+                    live_on_n()
+                    pump_n(ms=60, rounds=4)
+                    render_n()
+                    base_n = ledger_n()["records"][0]["load_base"]
+                    assert struct.unpack("<I", g_n.rmem(base_n + psym.off("s_rgba_buf"), 4))[0] != 0, \
+                        f"4s {tag}: zero-copy RGBA buffer not allocated"
+                    assert canvas_n.images, f"4s {tag}: VGImage not created before unload"
+                    # Drop the live EGL display/context BEFORE hot-unload: pose may still hold
+                    # s_rgba_buf + s_vg_img, but must not issue a bare vgFinish() without a context.
+                    if zero_dpy:
+                        h_n[0x064C39DC] = lambda gdb: gdb.wreg(0, 0)
+                    if zero_ctx:
+                        canvas_n.egl_ctx = 0
+                    fin_before = canvas_n.vg_finishes
+                    unload_va_n = int(exported["s5_plugin_unload"], 16)
+                    name_va_n = 0x0A004200
+                    g_n.wmem(name_va_n, b"pose.s5p\x00")
+                    _, rc_n = vq.run_thumb(g_n, unload_va_n, SP, {RET_TRAP}, h_n, r0=name_va_n, lr=RET_TRAP)
+                    assert rc_n == 0, f"4s {tag}: hot unload rc={rc_n}"
+                    assert canvas_n.vg_finishes == fin_before, (
+                        f"4s {tag}: bare vgFinish() called on context-less hot unload "
+                        f"({canvas_n.vg_finishes - fin_before} calls)")
+                finally:
+                    qb_n.__exit__(None, None, None)
+            print("[PASS] 4s. Context-less hot unload (dpy=0 / ctx=0): vgFinish==0, zero leak")
 
             saved_sd = dict(sd)  # preserve KV for warm reboot test
         finally:

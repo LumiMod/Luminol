@@ -430,7 +430,8 @@ static uint32_t utf8_valid_char_len(const uint8_t *s, uint32_t avail) {
         uint8_t c1 = s[1], c2 = s[2];
         if ((b == 0xE0u && c1 < 0xA0u) ||               /* overlong 3-byte */
             (b == 0xEDu && c1 > 0x9Fu) ||               /* surrogate U+D800..U+DFFF */
-            (b == 0xEFu && (c1 == 0xBBu || c1 == 0xBFu))) { /* BOM U+FEFF / noncharacters FFFE/FFFF */
+            (b == 0xEFu && ((c1 == 0xBBu && c2 == 0xBFu) ||    /* BOM U+FEFF */
+                            (c1 == 0xBFu && c2 >= 0xBEu)))) { /* noncharacters U+FFFE/U+FFFF */
             return 0u;
         }
         if (b == 0xE2u && c1 == 0x80u && c2 >= 0xA8u && c2 <= 0xAEu) return 0u; /* U+2028..U+202E line/bidi */
@@ -444,21 +445,24 @@ static uint32_t utf8_valid_char_len(const uint8_t *s, uint32_t avail) {
 
 static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
     if (!dst || cap == 0u) return 0;
-    uint32_t i = 0u;
+    uint32_t o = 0u; /* output byte count */
+    uint32_t i = 0u; /* input byte offset */
     if (src) {
         while (src[i]) {
             uint32_t seq = utf8_valid_char_len((const uint8_t *)(src + i), p_strlen(src + i));
             if (seq == 0u) {
                 dst[0] = '\0';
-                return 0; /* reject whole string on any invalid byte/control/format char */
+                return 0; /* reject whole string on any invalid byte/control/format char, even past cap */
             }
-            if (i + seq >= cap) break; /* Stop cleanly at last complete char boundary within cap */
-            for (uint32_t k = 0u; k < seq; ++k) dst[i + k] = src[i + k];
-            i += seq;
+            if (o + seq < cap) { /* copy only complete chars that fit before cap - 1 */
+                for (uint32_t k = 0u; k < seq; ++k) dst[o + k] = src[i + k];
+                o += seq;
+            }
+            i += seq; /* keep validating the remaining tail after cap is reached */
         }
     }
-    dst[i] = '\0';
-    return (i > 0u) ? 1 : 0;
+    dst[o] = '\0';
+    return (o > 0u) ? 1 : 0;
 }
 
 /* Sanitize an untrusted .ZPP table entry name (fixed field up to max_bytes, not necessarily
@@ -1156,7 +1160,7 @@ static void load_pack_names_file(const char *path) {
         for (uint32_t k = v_start; k < v_end; ++k) {
             if (s_names_io_buf[k] == '#' &&
                 (k == v_start || s_names_io_buf[k - 1u] == ' ' || s_names_io_buf[k - 1u] == '\t')) {
-                v_end = k - 1u;
+                v_end = k;
                 while (v_end > v_start && (s_names_io_buf[v_end - 1u] == ' ' || s_names_io_buf[v_end - 1u] == '\t'))
                     v_end--;
                 break;
@@ -1542,8 +1546,9 @@ static void release_gpu_and_heap(int allow_vg_destroy) {
         __atomic_store_n(&s_vg_img, 0u, __ATOMIC_RELEASE);
     }
     /* Drain in-flight OpenVG DMA before releasing zero-copy backing heap, even when handles owned
-     * by other still-alive contexts cannot be vgDestroy'd from here (Iron Rule #11). */
-    if (vg_api_ok) {
+     * by other still-alive contexts cannot be vgDestroy'd from here (Iron Rule #11). Never call
+     * bare vgFinish() without a live EGL context or a zero-copy buffer to protect. */
+    if (vg_api_ok && cur_dpy != 0u && cur_ctx != 0u && s_rgba_buf != 0) {
         fw_vg_finish();
     }
     if (s_heap && s_heap->free) {
