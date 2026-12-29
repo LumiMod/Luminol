@@ -1462,6 +1462,16 @@ def main() -> None:
             run_job_step(1)
             assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "特价￥99", "valid U+FFE5 ￥ falsely rejected"
 
+            # Truncation latch: once a char does not fit, later short ASCII must NOT fill its place
+            sd[r"A:\POSES\NAMES.TXT"] = "CUTE = 室外古风人像精选-A\r\n".encode("utf-8")
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "室外古风人像精", \
+                "truncation latch failed (trailing ASCII appended past dropped char)"
+            sd[r"A:\POSES\NAMES.TXT"] = "CUTE = 七个中文汉字七八1\r\n".encode("utf-8")
+            run_job_step(1)
+            assert fmt_pack_by_path(r"A:\POSES\CUTE.ZPP") == "七个中文汉字七", \
+                "truncation latch failed for trailing '1'"
+
             # Alias exceeding 23 B cap with illegal GBK tail: validate past cap and reject WHOLE line
             over_gbk = "特价促销人像棚拍超长名字".encode("utf-8") + b"\xc4\xe3\xba\xc3"
             assert len(over_gbk) > 23

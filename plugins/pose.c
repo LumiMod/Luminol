@@ -447,6 +447,7 @@ static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
     if (!dst || cap == 0u) return 0;
     uint32_t o = 0u; /* output byte count */
     uint32_t i = 0u; /* input byte offset */
+    int trunc = 0;
     if (src) {
         while (src[i]) {
             uint32_t seq = utf8_valid_char_len((const uint8_t *)(src + i), p_strlen(src + i));
@@ -454,9 +455,11 @@ static int p_strcpy_utf8_n(char *dst, uint32_t cap, const char *src) {
                 dst[0] = '\0';
                 return 0; /* reject whole string on any invalid byte/control/format char, even past cap */
             }
-            if (o + seq < cap) { /* copy only complete chars that fit before cap - 1 */
+            if (!trunc && o + seq < cap) { /* copy only complete chars that fit before cap - 1 */
                 for (uint32_t k = 0u; k < seq; ++k) dst[o + k] = src[i + k];
                 o += seq;
+            } else {
+                trunc = 1; /* latch on first non-fitting char: keep validating tail, never append past it */
             }
             i += seq; /* keep validating the remaining tail after cap is reached */
         }
