@@ -316,6 +316,8 @@ typedef struct {
     int           (*auth_verify_secret)(const char *input, uint32_t len,
                                         const char *custom_secret, uint32_t *out_retry_sec);
     uint32_t      (*auth_get_epoch)(void);
+    /* KV v2 debounced coalesced async flush */
+    int           (*kv_flush_async)(void);
 } S5CoreApi;
 
 /* ============================================================================
@@ -506,7 +508,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
             out->dir_exists  = fs->dir_exists; out->file_size64 = fs->size64;
         }
     }
-    if (kv && kv->struct_size >= (uint32_t)sizeof(S5KvSvc)) {
+    if (kv && kv->struct_size >= (uint32_t)(offsetof(S5KvSvc, flush) + sizeof(kv->flush))) {
         out->kv_open_self = kv->open_self; out->kv_mod_name = kv->mod_name;
         out->kv_get_i32 = kv->get_i32; out->kv_set_i32 = kv->set_i32;
         out->kv_get_u32 = kv->get_u32; out->kv_set_u32 = kv->set_u32;
@@ -515,6 +517,8 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->kv_get_blob = kv->get_blob; out->kv_set_blob = kv->set_blob;
         out->kv_exists = kv->exists; out->kv_del = kv->del;
         out->kv_clear_self = kv->clear_self; out->kv_flush = kv->flush;
+        if (kv->struct_size >= (uint32_t)(offsetof(S5KvSvc, flush_async) + sizeof(kv->flush_async)))
+            out->kv_flush_async = kv->flush_async;
     }
     if (ui && ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, close) + sizeof(ui->close))) {
         out->gfx_rect_rgba8 = ui->gfx_rect_rgba8; out->gfx_fill_rrect = ui->gfx_fill_rrect;

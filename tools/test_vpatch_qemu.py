@@ -25,7 +25,7 @@ Proves against real decrypted stock MC801 V2.90 03_program.bin + 05_postboot1.bi
   5. [HIGH #1] Recording-State Lock (0x0B3939D8 == 1): blocks bitrate & master UI toggles, keeps
      VBV2 and active profile strictly invariant during recording, and unlocks once recording stops.
   6. Full PAL Support (5.4K/5.9K 210M + PAL Extra) + strict NTSC/PAL isolation + OpenGate/ALL-I
-     UI toggles + Refresh Action + unified A/B KV persistence under "v_patch" namespace.
+     UI toggles + Refresh Action + single-file staged async KV persistence under "v_patch" namespace.
   7. Power-Off / dram_sleep (0x0644F9BE) restores 100% of 6 hooks, 13 fmt words, 6 VBV2, live menu,
      and 0x08CC2048.
   8. MP4 / Non-MOV Boot Safety: skips live 0x08A6836C safely without corrupting MP4.
@@ -717,9 +717,11 @@ def main() -> None:
             log_ref = vsd_a["A:\\S5_DK.LOG"].decode("ascii", errors="replace")
             assert "br=265M vbv2=258905" in log_ref, f"Bad refreshed unified S5_DK.LOG: {log_ref!r}"
 
-            # Close & persist KV under "v_patch" namespace (A/B ping-pong from pre-seeded Slot A -> Slot B)!
+            # Close & persist KV under "v_patch" namespace (single S5_UD_A.BIN via async flush)!
             key(0x2000)
-            assert "A:\\S5_UD_B.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_B.BIN"]
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
+            assert "A:\\S5_UD_A.BIN" in vsd_a and b"v_patch" in vsd_a["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_B.BIN" not in vsd_a and "A:\\S5_UD_T.BIN" not in vsd_a
 
             # Full PAL Support + Strict NTSC/PAL Isolation (at 265M -> PAL clamped to 210M!)
             g.wmem(ADDR_SYS_FREQ_PAL, b"\x01")

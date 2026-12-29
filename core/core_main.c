@@ -24,6 +24,7 @@
 #define VA_CH4_PROTECTED        0x063C8BE2u /* Ch4 early boot -> MUST block (-2) */
 #define VA_SAFE_UPDATER_GATE    0x070F8000u /* Safe-To-Flash gate -> MUST block (-2) */
 #define VA_POWER_OFF_DRAM_SLEEP 0x0644F9BEu /* Sole dram_sleep / power-off entry in 03_program.bin */
+#define VA_POFF_PRE_FLUSH_S4    0x066C0D9Cu /* State 4: BL 0x06839C02(8) normal power-off before EEPROM flush */
 #define VA_POFF_PRE_FLUSH_A     0x066C0038u /* BL 0x066BFE9A (pre-EEPROM / pre-SD-unmount shutdown) */
 #define VA_POFF_PRE_FLUSH_B     0x066C114Eu /* BL 0x066BFE9A (S6 pre-EEPROM / pre-SD-unmount shutdown) */
 
@@ -122,7 +123,7 @@ static const S5FsSvc g_svc_fs = {
 };
 
 static const S5KvSvc g_svc_kv = {
-    .version     = 1u,
+    .version     = 2u,
     .struct_size = (uint32_t)sizeof(S5KvSvc),
     .open_self   = s5_kv_open_self,
     .mod_name    = s5_kv_mod_name,
@@ -140,6 +141,7 @@ static const S5KvSvc g_svc_kv = {
     .del         = s5_kv_del,
     .clear_self  = s5_kv_clear_self,
     .flush       = s5_kv_flush,
+    .flush_async = s5_kv_flush_async,
 };
 
 static const S5UiSvc g_svc_ui = {
@@ -275,7 +277,7 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_HOOK,   g_svc_hook.version, &g_svc_hook);
     (void)s5_service_register(S5_SVC_HEAP,   1u, &g_svc_heap);
     (void)s5_service_register(S5_SVC_FS,     g_svc_fs.version, &g_svc_fs);
-    (void)s5_service_register(S5_SVC_KV,     1u, &g_svc_kv);
+    (void)s5_service_register(S5_SVC_KV,     g_svc_kv.version, &g_svc_kv);
     (void)s5_service_register(S5_SVC_UI,     g_svc_ui.version, &g_svc_ui);
     (void)s5_service_register(S5_SVC_KEY,    1u, &g_svc_key);
     (void)s5_service_register(S5_SVC_PHOTO,  1u, &g_svc_photo);
@@ -284,31 +286,51 @@ static void core_register_services(void) {
     (void)s5_service_register(S5_SVC_BLEBUS, g_svc_blebus.version, &g_svc_blebus);
 }
 
-static volatile S5BootstrapEnv *s_boot_env       = 0;
-static S5HookId                 s_hk_power_off   = S5_HOOK_INVALID_ID;
-static S5HookId                 s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
-static S5HookId                 s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
+static volatile S5BootstrapEnv *s_boot_env        = 0;
+static S5HookId                 s_hk_power_off    = S5_HOOK_INVALID_ID;
+static S5HookId                 s_hk_pre_poff_s4  = S5_HOOK_INVALID_ID;
+static S5HookId                 s_hk_pre_poff_a   = S5_HOOK_INVALID_ID;
+static S5HookId                 s_hk_pre_poff_b   = S5_HOOK_INVALID_ID;
 static void                   (*s_next_power_off)(void) = 0;
+static uint32_t               (*s_next_pre_poff_s4)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) = 0;
 static uint32_t               (*s_next_pre_poff_a)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) = 0;
 static uint32_t               (*s_next_pre_poff_b)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) = 0;
-static volatile uint32_t        s_powering_off   = 0u;
-static volatile uint32_t        s_pre_poff_done  = 0u;
+static volatile uint32_t        s_powering_off    = 0u;
+static volatile uint32_t        s_pre_poff_done   = 0u;
 
 static void dummy_stub(void) {}
 
-/* Pre-power-off flush (runs at BL 0x066BFE9A BEFORE EEPROM NAND commit & BEFORE SD unmount):
- * safely closes any active DevLink FILE_WRITE stream, flushes dirty KV to SD while mounted,
+/* Pre-power-off flush (runs at S4 0x066C0D9C, Non-S4/S6 0x066C0038, and S6 0x066C114E
+ * BEFORE EEPROM NAND commit & BEFORE SD unmount):
+ * safely closes any active DevLink FILE_WRITE stream, collects persisted UI config into RAM KV,
+ * blocks late async KV jobs and flushes dirty KV once synchronously while SD is mounted,
  * and gracefully tears down s5_net / MT6630 while CPU3 Linux & PMIC SPI are still live. */
 static void core_pre_power_off_flush(void) {
     if (__sync_lock_test_and_set(&s_pre_poff_done, 1u) != 0u)
         return;
     s5_devlink_flush_pre_poweroff();
-    s5_ui_flush_pre_poweroff();
-    if (g_kv_state.initialized && g_kv_state.dirty)
-        (void)s5_kv_flush();
+#ifndef S5_HOST_TEST
+    /* Skip synchronous SD writes (KV & LIST.TXT) during emergency power-off reasons:
+     * 0x04=Low-Batt, 0x10=Emergency, 0x40=Forced-S6, 0x80=Fault, 0x400=SysErr.
+     * Note: bit 3 (0x08) is normal Eco Sleep / qsleep (0x06844A42 -> 0x066C1486(8)) and MUST flush! */
+    uint32_t poff_rsn = S5_VAR_POFF_REASON;
+    if ((poff_rsn & 0x000004D4u) != 0u) {
+        s5_ui_suppress_poff_io();
+        s5_kv_block_async();
+    } else
+#endif
+    {
+        s5_ui_flush_pre_poweroff();
+        (void)s5_kv_flush_pre_poweroff();
+    }
     s5_net_prepare_shutdown();
     s5_ble_bus_shutdown();
     s5_net_shutdown();
+}
+
+static uint32_t core_hook_pre_poff_s4(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    core_pre_power_off_flush();
+    return s_next_pre_poff_s4 ? s_next_pre_poff_s4(r0, r1, r2, r3) : 0u;
 }
 
 static uint32_t core_hook_pre_poff_a(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
@@ -347,12 +369,14 @@ static void core_hook_power_off(void) {
         s5_kv_shutdown_poweroff();
         s5_fs_dma_shutdown();
         s5_heap_shutdown_poweroff();
-        s_hk_power_off  = S5_HOOK_INVALID_ID;
-        s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
-        s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
-        s_next_power_off  = 0;
-        s_next_pre_poff_a = 0;
-        s_next_pre_poff_b = 0;
+        s_hk_power_off   = S5_HOOK_INVALID_ID;
+        s_hk_pre_poff_s4 = S5_HOOK_INVALID_ID;
+        s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
+        s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
+        s_next_power_off   = 0;
+        s_next_pre_poff_s4 = 0;
+        s_next_pre_poff_a  = 0;
+        s_next_pre_poff_b  = 0;
 
         S5_LOG_BLOCK({
             char pline[48];
@@ -402,21 +426,22 @@ int core_shutdown(void) {
     s5_log_shutdown();
     s5_fs_dma_shutdown();
     s5_heap_shutdown();
-    s_hk_power_off  = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
-    s_next_power_off  = 0;
-    s_next_pre_poff_a = 0;
-    s_next_pre_poff_b = 0;
+    s_hk_power_off   = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_s4 = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
+    s_next_power_off   = 0;
+    s_next_pre_poff_s4 = 0;
+    s_next_pre_poff_a  = 0;
+    s_next_pre_poff_b  = 0;
     return (int)s5_hook_active_count();
 }
 
 static void core_cold_reboot(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
     S5_LOG("[core] cold_reboot requested\n");
-    (void)s5_ui_cfg_save();
     s5_ui_flush_pre_poweroff();
-    (void)s5_kv_flush();
+    (void)s5_kv_flush_pre_poweroff();
     s5_devlink_flush_pre_poweroff();
     s5_net_prepare_shutdown();
     s5_sched_shutdown();
@@ -436,12 +461,14 @@ static void core_cold_reboot(void) {
     s5_log_shutdown();
     s5_fs_dma_shutdown();
     s5_heap_shutdown();
-    s_hk_power_off  = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_b = S5_HOOK_INVALID_ID;
-    s_next_power_off  = 0;
-    s_next_pre_poff_a = 0;
-    s_next_pre_poff_b = 0;
+    s_hk_power_off   = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_s4 = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
+    s_next_power_off   = 0;
+    s_next_pre_poff_s4 = 0;
+    s_next_pre_poff_a  = 0;
+    s_next_pre_poff_b  = 0;
 #ifndef S5_HOST_TEST
     /* Clear legacy s5_net boot marker in retained DRAM so next early boot never
      * observes stale "LXNT" before CPU3 Linux cold-boots. */
@@ -542,13 +569,15 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     uint32_t t_entry = s5_sys_tick_ms();
     s_boot_env       = env;
     s_powering_off   = 0u;
-    s_pre_poff_done  = 0u;
-    s_hk_power_off   = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_a  = S5_HOOK_INVALID_ID;
-    s_hk_pre_poff_b  = S5_HOOK_INVALID_ID;
-    s_next_power_off  = 0;
-    s_next_pre_poff_a = 0;
-    s_next_pre_poff_b = 0;
+    s_pre_poff_done   = 0u;
+    s_hk_power_off    = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_s4  = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_a   = S5_HOOK_INVALID_ID;
+    s_hk_pre_poff_b   = S5_HOOK_INVALID_ID;
+    s_next_power_off   = 0;
+    s_next_pre_poff_s4 = 0;
+    s_next_pre_poff_a  = 0;
+    s_next_pre_poff_b  = 0;
 
     s5_log_set_enabled(0);
     s5_log_set_boot_drive(env->drive_idx);
@@ -614,6 +643,8 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
      *    as HEAD BEFORE any plugin loads so plugin slot pressure can never starve teardown! */
     s5_ui_install_phys_gate_hook();
     s5_pwr_init();
+    (void)s5_hook_bl(VA_POFF_PRE_FLUSH_S4, (void *)core_hook_pre_poff_s4,
+                     &s_hk_pre_poff_s4, (void **)&s_next_pre_poff_s4);
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
                      &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,

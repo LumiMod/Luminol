@@ -131,7 +131,7 @@ typedef struct {
     int      (*size64)(uint32_t fd, uint64_t *out_size);
 } S5FsSvc;
 
-/* --- 6. Scoped Persistent A/B Key-Value Store --- */
+/* --- 6. Scoped Persistent Single-File Key-Value Store (v2 adds flush_async) --- */
 typedef struct {
     uint32_t    version;
     uint32_t    struct_size;
@@ -151,6 +151,8 @@ typedef struct {
     int         (*del)(S5KvHandle h, const char *key);
     int         (*clear_self)(S5KvHandle h);
     int         (*flush)(void);
+    /* v2 extension (backward-compatible via struct_size) */
+    int         (*flush_async)(void);
 } S5KvSvc;
 
 /* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n language API) --- */

@@ -95,10 +95,22 @@ static int vsd_find_or_alloc(const char *path) {
     return -1;
 }
 
+static const char *v_fail_open_path_a = 0;
+static const char *v_fail_open_path_b = 0;
+static const char *v_fail_open_path_c = 0;
+static int         v_block_temp_write = 0;
+
 uint32_t s5_fw_fs_parse_path(const char *p, uint32_t *d, const char **r, uint16_t *f) { *d = 1u; *r = p; *f = 0u; return 0u; }
 uint32_t s5_fw_fs_open(uint32_t d, uint32_t *fd, const char *r, uint32_t m) {
     (void)d; assert(m != 0x0401u);
     if (!v_sd_present) return 0xA406u;
+    if (m != S5_FS_MODE_READ) {
+        if ((v_fail_open_path_a && strcmp(r, v_fail_open_path_a) == 0) ||
+            (v_fail_open_path_b && strcmp(r, v_fail_open_path_b) == 0) ||
+            (v_fail_open_path_c && strcmp(r, v_fail_open_path_c) == 0) ||
+            (v_block_temp_write && strcmp(r, "A:\\S5_UD_T.BIN") == 0))
+            return 0xA406u;
+    }
     int idx = vsd_find(r);
     if (m == S5_FS_MODE_READ) {
         if (idx < 0) return 0xA406u;
@@ -965,6 +977,30 @@ static int buf_contains_ascii(const uint8_t *buf, uint32_t len, const char *need
     return 0;
 }
 
+static uint32_t s_kv_pre_flush_calls = 0u;
+static uint32_t s_kv_on_flush_calls  = 0u;
+static int      s_kv_need_collect    = 0;
+static S5KvHandle s_kv_pre_flush_h   = S5_KV_INVALID_HANDLE;
+
+static void kv_test_noop_job(void *ctx) {
+    if (ctx) (*(uint32_t *)ctx)++;
+}
+
+static int kv_test_pre_flush(int do_collect) {
+    if (!do_collect) return s_kv_need_collect;
+    s_kv_pre_flush_calls++;
+    if (s_kv_need_collect && s_kv_pre_flush_h != S5_KV_INVALID_HANDLE) {
+        assert(s5_kv_set_i32(s_kv_pre_flush_h, "collected", 42) == S5_KV_OK);
+        s_kv_need_collect = 0;
+    }
+    return 1;
+}
+
+static void kv_test_on_flush(int rc) {
+    assert(rc == S5_KV_OK);
+    s_kv_on_flush_calls++;
+}
+
 static void test_kv_service(void) {
     vsd_reset();
     s5_kv_init(0u);
@@ -1024,14 +1060,19 @@ static void test_kv_service(void) {
     assert(s5_kv_del(hb, "q2") == S5_KV_OK);
     assert(s5_kv_del(hb, "q3") == S5_KV_OK);
 
-    /* Flush #1 -> Slot A (gen=1); Mutate & Flush #2 -> Slot B (gen=2) */
+    /* Flush #1 -> Single primary S5_UD_A.BIN (gen=1); Mutate & Flush #2 -> staged via S5_UD_T.BIN -> S5_UD_A.BIN (gen=2) */
     assert(s5_kv_flush() == S5_KV_OK && g_kv_state.active_slot == 1u && g_kv_state.generation == 1u);
+    assert(vsd_find("A:\\S5_UD_A.BIN") >= 0);
+    assert(vsd_find("A:\\S5_UD_T.BIN") < 0);
+    assert(vsd_find("A:\\S5_UD_B.BIN") < 0);
     assert(s5_kv_set_i32(ha, "k_i32", 555) == S5_KV_OK);
-    assert(s5_kv_flush() == S5_KV_OK && g_kv_state.active_slot == 2u && g_kv_state.generation == 2u);
+    assert(s5_kv_flush() == S5_KV_OK && g_kv_state.active_slot == 1u && g_kv_state.generation == 2u);
+    assert(vsd_find("A:\\S5_UD_T.BIN") < 0);
+    assert(vsd_find("A:\\S5_UD_B.BIN") < 0);
 
-    /* Cold reboot: MUST pick Slot B (gen=2, k_i32=555) */
+    /* Cold reboot: MUST load single S5_UD_A.BIN (gen=2, k_i32=555) */
     s5_kv_init(0u);
-    assert(g_kv_state.generation == 2u && g_kv_state.active_slot == 2u && g_kv_state.load_ok_slots == 3u);
+    assert(g_kv_state.generation == 2u && g_kv_state.active_slot == 1u && g_kv_state.load_ok_slots == 1u);
     ha = s5_kv_open_internal("lut17.s5p", 0u);
     int32_t v_i32 = 0; uint32_t v_u32 = 0u; int64_t v_i64 = 0;
     char v_str[32]; uint8_t v_blob[16]; uint32_t blen = 0u;
@@ -1042,35 +1083,155 @@ static void test_kv_service(void) {
     assert(s5_kv_get_blob(ha, "k_blob", v_blob, sizeof(v_blob), &blen) == S5_KV_OK &&
            blen == sizeof(blob_in) && memcmp(v_blob, blob_in, sizeof(blob_in)) == 0);
 
-    /* Power-loss test: 1-bit tamper in newer Slot B -> MUST fall back cleanly to intact Slot A (gen=1, k_i32=-98765)! */
-    int idx_b = vsd_find("A:\\S5_UD_B.BIN");
-    assert(idx_b >= 0);
-    v_files[idx_b].data[24] ^= 0x80u;
+    /* Legacy migration & power-loss recovery:
+     * Place valid gen=2 copy in S5_UD_B.BIN and corrupt S5_UD_A.BIN -> MUST recover gen=2, rewrite A, unlink B! */
+    int idx_a = vsd_find("A:\\S5_UD_A.BIN");
+    assert(idx_a >= 0);
+    uint8_t saved_good[S5_KV_WIRE_BUF_BYTES];
+    uint32_t saved_len = v_files[idx_a].len;
+    assert(saved_len <= sizeof(saved_good));
+    memcpy(saved_good, v_files[idx_a].data, saved_len);
+    assert(s5_file_write_all("A:\\S5_UD_B.BIN", saved_good, saved_len) == S5_OK);
+    v_files[idx_a].data[24] ^= 0x80u;
     s5_kv_init(0u);
-    assert(g_kv_state.generation == 1u && g_kv_state.active_slot == 1u && g_kv_state.load_ok_slots == 1u);
+    assert(g_kv_state.generation == 2u && g_kv_state.active_slot == 1u && g_kv_state.load_ok_slots == 2u);
+    assert(vsd_find("A:\\S5_UD_A.BIN") >= 0 && vsd_find("A:\\S5_UD_B.BIN") < 0 && vsd_find("A:\\S5_UD_T.BIN") < 0);
     ha = s5_kv_open_internal("lut17", 0u);
-    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == -98765);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 555);
 
-    /* Strategy A Prune: Disable v_patch (only lut17 in LIST.TXT) -> v_patch scrubbed from RAM AND BOTH A/B slots! */
+    /* Staging crash-recovery test: corrupt A + intact staging T -> MUST recover T, rewrite A, unlink T! */
+    idx_a = vsd_find("A:\\S5_UD_A.BIN");
+    assert(idx_a >= 0);
+    assert(s5_file_write_all("A:\\S5_UD_T.BIN", saved_good, saved_len) == S5_OK);
+    v_files[idx_a].data[24] ^= 0x80u;
+    s5_kv_init(0u);
+    assert(g_kv_state.generation == 2u && g_kv_state.active_slot == 1u && g_kv_state.load_ok_slots == 4u);
+    assert(vsd_find("A:\\S5_UD_A.BIN") >= 0 && vsd_find("A:\\S5_UD_T.BIN") < 0 && vsd_find("A:\\S5_UD_B.BIN") < 0);
+    ha = s5_kv_open_internal("lut17", 0u);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 555);
+
+    /* Async coalescing + pre-poweroff drain test */
+    s5_sched_init();
+    s5_kv_set_ready(1u);
+    uint32_t fc_before = g_kv_state.flush_count;
+    assert(s5_kv_set_i32(ha, "k_i32", 777) == S5_KV_OK);
+    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK);
+    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    S5SchedStats sst;
+    s5_sched_get_stats(&sst);
+    assert(sst.pending_jobs == 1u); /* Coalesced into a SINGLE deferred job! */
+    assert(s5_kv_flush_pre_poweroff() == S5_KV_OK);
+    assert(g_kv_state.flush_count == fc_before + 1u && g_kv_state.dirty == 0u && s5_kv_is_async_pending() == 0);
+    /* Re-init after pre-poweroff block */
+    s5_kv_init(0u);
+    ha = s5_kv_open_internal("lut17", 0u);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 888);
+
+    /* P0-1 regression: Step 2 (S5_UD_A.BIN) write failure MUST protect S5_UD_T.BIN
+     * across retries (even if writing T again would fail!). */
+    assert(s5_kv_set_i32(ha, "k_i32", 999) == S5_KV_OK);
+    v_fail_open_path_a = "A:\\S5_UD_A.BIN";
+    v_fail_open_path_b = "B:\\S5_UD_T.BIN";
+    v_fail_open_path_c = "B:\\S5_UD_A.BIN";
+    assert(s5_kv_flush() == S5_KV_ERR_IO);
+    assert(vsd_find("A:\\S5_UD_T.BIN") >= 0); /* Sole intact copy created! */
+    /* Retry while BOTH T and A writes fail -> T MUST stay untouched & intact! */
+    v_block_temp_write = 1;
+    assert(s5_kv_flush() == S5_KV_ERR_IO);
+    assert(vsd_find("A:\\S5_UD_T.BIN") >= 0);
+    v_fail_open_path_a = 0;
+    v_fail_open_path_b = 0;
+    v_fail_open_path_c = 0;
+    v_block_temp_write = 0;
+    /* Next flush commits A using protected T without overwriting T, then cleans T! */
+    assert(s5_kv_flush() == S5_KV_OK);
+    assert(vsd_find("A:\\S5_UD_A.BIN") >= 0 && vsd_find("A:\\S5_UD_T.BIN") < 0);
+    s5_kv_init(0u);
+    ha = s5_kv_open_internal("lut17", 0u);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 999);
+
+    /* P1-2 regression: delay_ms=0 post failure when sched queue is full MUST roll back pending! */
+    s5_sched_init();
+    s5_kv_set_ready(1u);
+    assert(s5_kv_set_i32(ha, "k_i32", 1234) == S5_KV_OK);
+    uint32_t dummy_cnt = 0u;
+    for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS; ++i)
+        assert(s5_sched_post_deferred(1000u, S5_SCHED_PRIO_LOW, kv_test_noop_job, &dummy_cnt) == S5_OK);
+    assert(s5_kv_flush_async_delay(0u) == S5_KV_ERR_IO);
+    assert(s5_kv_is_async_pending() == 0); /* Rolled back, NOT permanently stuck! */
+    s5_sched_init();
+    assert(s5_kv_flush_async_delay(0u) == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    s5_sched_tick(100u);
+    assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u);
+
+    /* P1-1 regression: pre_flush_cb lets ui_mark_cfg_dirty() collect & flush even when g_kv_state.dirty == 0 */
+    s_kv_pre_flush_calls = 0u;
+    s_kv_on_flush_calls  = 0u;
+    s_kv_need_collect    = 1;
+    s_kv_pre_flush_h     = ha;
+    s5_kv_set_pre_flush_cb(kv_test_pre_flush);
+    s5_kv_set_flush_cb(kv_test_on_flush);
+    assert(g_kv_state.dirty == 0u);
+    assert(s5_kv_flush_async_delay(0u) == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    s5_sched_tick(200u);
+    assert(s_kv_pre_flush_calls == 1u && s_kv_on_flush_calls == 1u && g_kv_state.dirty == 0u);
+    assert(s5_kv_get_i32(ha, "collected", &v_i32) == S5_KV_OK && v_i32 == 42);
+    /* P1-A / P2-A regression: delay_ms=0 superseding a delayed job when sched is full
+     * clears pending cleanly without rolling back gen; sync flush keeps pending task if ui_need==1. */
+    s_kv_need_collect = 1;
+    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_flush() == S5_KV_OK && s5_kv_is_async_pending() == 1); /* Kept because ui_need==1! */
+    s_kv_need_collect = 0;
+    uint32_t on_flush_before = s_kv_on_flush_calls;
+    assert(s5_kv_flush() == S5_KV_OK && s5_kv_is_async_pending() == 0); /* Cleared once ui_need==0! */
+    assert(s_kv_on_flush_calls == on_flush_before + 1u);                /* P2-1: sync flush notifies UI! */
+    s5_sched_init();
+    assert(s5_kv_set_i32(ha, "k_i32", 1235) == S5_KV_OK);
+    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS - 1u; ++i)
+        assert(s5_sched_post_deferred(1000u, S5_SCHED_PRIO_LOW, kv_test_noop_job, &dummy_cnt) == S5_OK);
+    assert(s5_kv_flush_async_delay(0u) == S5_KV_ERR_IO && s5_kv_is_async_pending() == 0);
+    s5_sched_init();
+    assert(s5_kv_flush_async_delay(0u) == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    s5_sched_tick(300u);
+    assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u);
+    s5_kv_set_pre_flush_cb(0);
+    s5_kv_set_flush_cb(0);
+
+    s5_kv_init(0u);
+    ha = s5_kv_open_internal("lut17", 0u);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 1235);
+    assert(s5_kv_get_i32(ha, "collected", &v_i32) == S5_KV_OK && v_i32 == 42);
+    assert(s5_kv_del(ha, "collected") == S5_KV_OK);
+
+    /* ABI v3 forward/backward compat static check for S5KvSvc v1/v2 */
+    assert(offsetof(S5KvSvc, flush) + sizeof(((S5KvSvc *)0)->flush) < sizeof(S5KvSvc));
+    assert(offsetof(S5KvSvc, flush_async) + sizeof(((S5KvSvc *)0)->flush_async) == sizeof(S5KvSvc));
+
+    /* Restore k_i32=888 before Strategy A prune check below */
+    assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK);
+    assert(s5_kv_flush() == S5_KV_OK);
+
+    /* Strategy A Prune: Disable v_patch (only lut17 in LIST.TXT) -> v_patch scrubbed from RAM AND S5_UD_A.BIN (no B/T left)! */
     const char *enabled_only_a[1] = { "lut17.s5p" };
     assert(s5_kv_prune_disabled(enabled_only_a, 1u) == 1);
     assert(g_kv_state.pruned_mods == 1u && g_kv_state.pruned_entries == 2u);
 
-    int idx_a = vsd_find("A:\\S5_UD_A.BIN");
-    idx_b = vsd_find("A:\\S5_UD_B.BIN");
-    assert(idx_a >= 0 && idx_b >= 0);
+    idx_a = vsd_find("A:\\S5_UD_A.BIN");
+    assert(idx_a >= 0 && vsd_find("A:\\S5_UD_B.BIN") < 0 && vsd_find("A:\\S5_UD_T.BIN") < 0);
     assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "v_patch"));
     assert(!buf_contains_ascii(v_files[idx_a].data, v_files[idx_a].len, "vpatch_only_payload"));
-    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "v_patch"));
-    assert(!buf_contains_ascii(v_files[idx_b].data, v_files[idx_b].len, "vpatch_only_payload"));
 
-    /* Cold reboot after prune: lut17 & __core__ intact; re-opening v_patch is completely empty! */
+    /* P2-3 regression: shutdown MUST clear g_kv_state.initialized so stale flushes do not wipe disk */
+    s5_kv_shutdown();
+    assert(g_kv_state.initialized == 0u);
     s5_kv_init(0u);
-    assert(g_kv_state.load_ok_slots == 3u);
+    assert(g_kv_state.load_ok_slots == 1u && g_kv_state.active_slot == 1u);
     ha   = s5_kv_open_internal("lut17", 0u);
     hb   = s5_kv_open_internal("v_patch", 0u);
     hsys = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
-    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == -98765);
+    assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 888);
     assert(s5_kv_get_i32(hsys, "sys_flag", &v_i32) == S5_KV_OK && v_i32 == 7);
     assert(s5_kv_get_i32(hb, "k_i32", &v_i32) == S5_KV_ERR_NOT_FOUND);
     assert(s5_kv_get_str(hb, "secret", v_str, sizeof(v_str), 0) == S5_KV_ERR_NOT_FOUND);
@@ -7371,6 +7532,6 @@ int main(void) {
     test_lab_tls_resumption();
     test_lab_gallery_video_and_thumb();
     test_sched_and_sync();
-    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + KV A/B Store + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
+    printf("[PASS] Tier 1 Host Tests: Hook Engine (19/19, ABC*->AC*->C*, -7, -2) + UI Framework + Single-File Staged Async KV + s5_net/s5_bt/ZC + DevLink PTP + Managed DRAM Heap + Photo Pipeline SDK + s5_dir_list + s5_key + s5_sched/s5_sync + BLE GATT (Generic + LUMIX Lab) + LUMIX Lab TLS Resumption & Gallery/Video\n");
     return 0;
 }

@@ -627,7 +627,8 @@ def main() -> None:
             assert w_restored == 0xEEFF0E09, (
                 f"dualiso unload MUST clear high nibbles while preserving live 0xEEFF_E_9, got 0x{w_restored:08X}"
             )
-            assert g.rmem(VA_POFF_S4_BL, 4) == stock_poff_s4_bl, "dualiso S4 hook not restored on unload!"
+            # Core holds the HEAD hook on VA_POFF_S4_BL (0x066C0D9C) for pre-poweroff KV flush;
+            # S6 save BL and async EEPROM BL are plugin-only and must return byte-for-byte to stock.
             assert g.rmem(VA_POFF_S6_BL, 4) == stock_poff_s6_bl, "dualiso S6 hook not restored on unload!"
             assert g.rmem(VA_EEP_ASYNC_BL, 4) == stock_eep_async, "dualiso async EEPROM hook not restored on unload!"
 

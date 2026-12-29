@@ -401,7 +401,9 @@ def main() -> None:
             send_ui_key(g, h, K_DOWN); send_ui_key(g, h, 0)
             send_ui_key(g, h, K_CENTER); send_ui_key(g, h, 0)
             send_ui_key(g, h, K_Q_MENU, expect_rv=1); send_ui_key(g, h, 0, expect_rv=0)
-            assert any(k in sd_kv for k in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN")), "KV not saved on UI close"
+            tick_heartbeat(g, h)
+            assert "A:\\S5_UD_A.BIN" in sd_kv and "A:\\S5_UD_B.BIN" not in sd_kv and "A:\\S5_UD_T.BIN" not in sd_kv, \
+                f"Single-file KV not saved on async flush: {list(sd_kv.keys())}"
             print(f"[PASS] QEMU Test 1 (Boot, Menu/Playback Passthrough, OpenVG, KV): arena={arena_sz} B (.bss={rec['bss_size']} B), vg_px={px}")
 
         # ------------------------------------------------------------------

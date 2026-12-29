@@ -427,12 +427,14 @@ int        s5_ui_drain_injected_key(void);
 void       s5_ui_on_poll_tick(uint32_t elapsed_ms);
 int        s5_ui_cfg_load(void);
 int        s5_ui_cfg_load_owner(int32_t owner_slot);
+int        s5_ui_cfg_collect(void);
 int        s5_ui_cfg_save(void);
 void       s5_ui_reset_defaults(void);
 void       s5_ui_refresh_system_pages(void);
 void       s5_ui_request_system_refresh(void);
 void       s5_ui_process_pending_ops(void);
 void       s5_ui_flush_pre_poweroff(void);
+void       s5_ui_suppress_poff_io(void);
 int        s5_ui_is_mutating(void);
 
 /* Renderer entrypoints (implemented in s5_ui_render.c) */

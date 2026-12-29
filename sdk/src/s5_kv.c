@@ -1,14 +1,17 @@
 /* Lumix DC-S5 (V2.9) DevKit Key-Value User Data Service
  *
  * Implements:
- *   - Static zero-malloc KV store grouped by canonical normalized mod_name
- *   - Strict FAT32 8.3 A/B ping-pong files: A:\S5_UD_A.BIN & A:\S5_UD_B.BIN (fallback B:\)
+ *   - Static lean-.bss KV store (lazy heap-backed) grouped by canonical mod_name
+ *   - Strict FAT32 8.3 single steady-state file: A:\S5_UD_A.BIN (fallback B:\)
+ *   - Safe staged write via transient A:\S5_UD_T.BIN -> A:\S5_UD_A.BIN -> unlink T
+ *   - One-time legacy migration/recovery from A:\S5_UD_B.BIN (unlinked after commit)
  *   - Byte-wise little-endian wire encoding/decoding (zero unaligned memory access)
- *   - Synchronous flush & double-slot atomic scrub when pruning disabled mods (Strategy A)
+ *   - Coalesced debounced async flush via s5_sched (S5_SCHED_PRIO_LOW) + pre-poweroff drain
  */
 #include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_plugin_abi.h"
+#include "s5_sched_abi.h"
 #include "s5_sdk.h"
 
 #define S5_KV_HDR_BYTES      32u
@@ -41,12 +44,26 @@ static S5KvEntry        *s_entries = 0; /* Lazily allocated from s5_heap (0 B .b
 static uint8_t          *s_pool = 0;    /* Lazily allocated from s5_heap (0 B .bss, 0 heap when empty) */
 static char              s_loading_mod[S5_KV_NAME_MAX];
 static uint8_t           s_has_loading_mod = 0u;
-static S5TaskMutex       s_kv_lock = S5_TASK_MUTEX_INIT;
+static S5TaskMutex       s_kv_lock    = S5_TASK_MUTEX_INIT;
+static S5TaskMutex       s_kv_io_lock = S5_TASK_MUTEX_INIT; /* Lock order: ALWAYS s_kv_io_lock -> s_kv_lock */
 
-static const char *const KV_PATHS[2][2] = {
-    { "A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN" },
-    { "B:\\S5_UD_A.BIN", "B:\\S5_UD_B.BIN" },
-};
+static const char *const KV_PRIMARY_PATHS[2]  = { "A:\\S5_UD_A.BIN", "B:\\S5_UD_A.BIN" };
+static const char *const KV_LEGACY_B_PATHS[2] = { "A:\\S5_UD_B.BIN", "B:\\S5_UD_B.BIN" };
+static const char *const KV_TEMP_PATHS[2]     = { "A:\\S5_UD_T.BIN", "B:\\S5_UD_T.BIN" };
+
+static uint8_t  s_legacy_b_seen[2]       = { 0u, 0u };
+static uint8_t  s_primary_uncommitted[2] = { 0u, 0u }; /* 1 when T holds unique valid copy after A write failed */
+static uint8_t  s_kv_ready               = 0u;
+static uint8_t  s_kv_async_blocked       = 0u;
+static uint8_t  s_kv_async_pending       = 0u;
+static uint8_t  s_kv_async_urgent        = 0u;
+static uint8_t  s_kv_async_retry         = 0u;
+static uint32_t s_kv_async_gen           = 0u;
+static uint32_t s_kv_dirty_seq           = 0u;
+static uint32_t s_kv_async_due_ms        = 0u;
+static void   (*s_kv_on_flush_cb)(int rc)        = 0;
+static int    (*s_kv_defer_cb)(void)             = 0;
+static int    (*s_kv_pre_flush_cb)(int collect)  = 0;
 
 /* ========================= LOCK & BYTE HELPERS ========================= */
 
@@ -288,7 +305,7 @@ static int kv_put_unlocked(int32_t mod_idx, const char *key, uint32_t key_len,
             ent->val_len = (uint16_t)val_len;
         }
         mod->used_bytes = new_mod_bytes;
-        if (mark_dirty) g_kv_state.dirty = 1u;
+        if (mark_dirty) { g_kv_state.dirty = 1u; s_kv_dirty_seq++; }
         return S5_KV_OK;
     }
 
@@ -317,7 +334,7 @@ static int kv_put_unlocked(int32_t mod_idx, const char *key, uint32_t key_len,
     mod->entry_count++;
     mod->used_bytes = new_mod_bytes;
     g_kv_state.entry_count++;
-    if (mark_dirty) g_kv_state.dirty = 1u;
+    if (mark_dirty) { g_kv_state.dirty = 1u; s_kv_dirty_seq++; }
     return S5_KV_OK;
 }
 
@@ -338,7 +355,7 @@ static int kv_del_entry_unlocked(int32_t eidx, int mark_dirty) {
     if (mod->entry_count > 0u) mod->entry_count--;
     if (mod->used_bytes >= old_len) mod->used_bytes -= old_len;
     if (g_kv_state.entry_count > 0u) g_kv_state.entry_count--;
-    if (mark_dirty) g_kv_state.dirty = 1u;
+    if (mark_dirty) { g_kv_state.dirty = 1u; s_kv_dirty_seq++; }
     return S5_KV_OK;
 }
 
@@ -362,12 +379,12 @@ static uint32_t kv_clear_mod_unlocked(int32_t mod_idx, int free_mod_slot, int ma
         s_mods[mod_idx].used_bytes = 0u;
         s_mods[mod_idx].name[0] = '\0';
         if (g_kv_state.mod_count > 0u) g_kv_state.mod_count--;
-        if (mark_dirty) g_kv_state.dirty = 1u;
+        if (mark_dirty) { g_kv_state.dirty = 1u; s_kv_dirty_seq++; }
     }
     return removed;
 }
 
-/* ========================= WIRE CODEC & A/B SLOT IO ========================= */
+/* ========================= WIRE CODEC & STAGED SINGLE-FILE IO ========================= */
 
 static int kv_validate_wire(const uint8_t *buf, uint32_t len, uint32_t *out_gen) {
     if (len < S5_KV_HDR_BYTES + S5_KV_CRC_BYTES) return 0;
@@ -543,18 +560,43 @@ static int kv_encode_wire_unlocked(uint8_t *wire, uint32_t wire_cap,
     return S5_KV_OK;
 }
 
+static void kv_consolidate_to_primary_unlocked(uint8_t drv, uint8_t win_slot,
+                                               int saw_b, int saw_t, uint8_t *wire) {
+    if (win_slot != 1u) {
+        /* Safe boot recovery / migration: the winning source (legacy B or staging T)
+         * remains intact on disk while we write S5_UD_A.BIN, then we unlink B/T. */
+        uint32_t wire_len = 0u;
+        int rc = kv_encode_wire_unlocked(wire, S5_KV_WIRE_BUF_BYTES, g_kv_state.generation, &wire_len);
+        if (rc != S5_KV_OK || s5_file_write_all(KV_PRIMARY_PATHS[drv], wire, wire_len) != S5_OK) {
+            /* Keep staging T protected so subsequent flushes never overwrite/unlink it! */
+            if (win_slot == 3u) s_primary_uncommitted[drv] = 1u;
+            return;
+        }
+    }
+    s_primary_uncommitted[drv] = 0u;
+    if (saw_t)
+        (void)s5_file_unlink(KV_TEMP_PATHS[drv]);
+    if (saw_b) {
+        if (s5_file_unlink(KV_LEGACY_B_PATHS[drv]) == S5_OK)
+            s_legacy_b_seen[drv] = 0u;
+    }
+    g_kv_state.active_slot = 1u;
+}
+
 static int kv_try_load_drive_unlocked(uint8_t drv) {
     /* Open sequentially (1 FD at a time) & lazily allocate wire buffer ONLY if a KV file exists
-     * (preserves lazy s5_heap NONE state when no KV files exist, with 0 double opens!). */
+     * (preserves lazy s5_heap NONE state when no KV files exist, with 0 double opens when A wins!). */
     uint8_t *wire = 0;
     uint32_t ok_mask = 0u;
-    uint32_t gen_a = 0u, gen_b = 0u;
-    uint32_t len_a = 0u, len_b = 0u;
+    uint32_t gen_a = 0u, gen_b = 0u, gen_t = 0u;
+    uint32_t len_a = 0u, len_b = 0u, len_t = 0u;
     int decoded_a = 0;
+    int saw_b = 0, saw_t = 0;
+    uint8_t wire_holds = 0u; /* 1=A, 2=B, 3=T */
 
-    /* Probe Slot A and decode immediately into RAM so we NEVER need a 3rd SD re-read if A wins! */
+    /* Probe primary S5_UD_A.BIN and decode immediately into RAM so normal boots do 0 re-reads! */
     uint32_t fd = 0u;
-    if (s5_file_open(KV_PATHS[drv][0], S5_FOPEN_READ, &fd) == S5_OK) {
+    if (s5_file_open(KV_PRIMARY_PATHS[drv], S5_FOPEN_READ, &fd) == S5_OK) {
         wire = (uint8_t *)s5_heap_alloc_for_owner(S5_KV_WIRE_BUF_BYTES, 64u, -1);
         if (!wire) {
             s5_file_stream_close(fd);
@@ -562,6 +604,7 @@ static int kv_try_load_drive_unlocked(uint8_t drv) {
         }
         len_a = s5_file_stream_read(fd, wire, S5_KV_WIRE_BUF_BYTES);
         s5_file_stream_close(fd);
+        wire_holds = 1u;
         if (len_a > 0u && kv_validate_wire(wire, len_a, &gen_a)) {
             if (kv_decode_wire_unlocked(wire, len_a) == 0) {
                 ok_mask |= 1u;
@@ -570,8 +613,10 @@ static int kv_try_load_drive_unlocked(uint8_t drv) {
         }
     }
 
-    /* Probe Slot B */
-    if (s5_file_open(KV_PATHS[drv][1], S5_FOPEN_READ, &fd) == S5_OK) {
+    /* Probe legacy dual-slot S5_UD_B.BIN (one-time upgrade migration / recovery) */
+    if (s5_file_open(KV_LEGACY_B_PATHS[drv], S5_FOPEN_READ, &fd) == S5_OK) {
+        saw_b = 1;
+        s_legacy_b_seen[drv] = 1u;
         if (!wire) {
             wire = (uint8_t *)s5_heap_alloc_for_owner(S5_KV_WIRE_BUF_BYTES, 64u, -1);
             if (!wire) {
@@ -581,8 +626,27 @@ static int kv_try_load_drive_unlocked(uint8_t drv) {
         }
         len_b = s5_file_stream_read(fd, wire, S5_KV_WIRE_BUF_BYTES);
         s5_file_stream_close(fd);
+        wire_holds = 2u;
         if (len_b > 0u && kv_validate_wire(wire, len_b, &gen_b)) {
             ok_mask |= 2u;
+        }
+    }
+
+    /* Probe transient staging S5_UD_T.BIN (crash recovery if power died updating A) */
+    if (s5_file_open(KV_TEMP_PATHS[drv], S5_FOPEN_READ, &fd) == S5_OK) {
+        saw_t = 1;
+        if (!wire) {
+            wire = (uint8_t *)s5_heap_alloc_for_owner(S5_KV_WIRE_BUF_BYTES, 64u, -1);
+            if (!wire) {
+                s5_file_stream_close(fd);
+                return 0;
+            }
+        }
+        len_t = s5_file_stream_read(fd, wire, S5_KV_WIRE_BUF_BYTES);
+        s5_file_stream_close(fd);
+        wire_holds = 3u;
+        if (len_t > 0u && kv_validate_wire(wire, len_t, &gen_t)) {
+            ok_mask |= 4u;
         }
     }
 
@@ -594,84 +658,179 @@ static int kv_try_load_drive_unlocked(uint8_t drv) {
         return 0;
     }
 
+    /* Choose highest generation among valid {A, T, B} (tie-break: A > T > B) */
     uint8_t win_slot = 0u;
-    if (ok_mask == 1u) {
-        win_slot = 1u;
-    } else if (ok_mask == 2u) {
-        win_slot = 2u;
-    } else {
-        win_slot = (gen_b >= gen_a) ? 2u : 1u;
+    uint32_t win_gen = 0u;
+    if (ok_mask & 1u) { win_slot = 1u; win_gen = gen_a; }
+    if ((ok_mask & 4u) && (win_slot == 0u || gen_t > win_gen)) { win_slot = 3u; win_gen = gen_t; }
+    if ((ok_mask & 2u) && (win_slot == 0u || gen_b > win_gen)) { win_slot = 2u; win_gen = gen_b; }
+
+    int loaded_ok = 0;
+    if (win_slot == 1u && decoded_a) {
+        loaded_ok = 1;
+    } else if (win_slot == 3u) {
+        /* Staging T is always the last probed file, so wire already holds its bytes. */
+        loaded_ok = (kv_decode_wire_unlocked(wire, len_t) == 0);
+    } else if (win_slot == 2u) {
+        if (wire_holds == 2u)
+            loaded_ok = (kv_decode_wire_unlocked(wire, len_b) == 0);
+        else if (s5_file_read_all(KV_LEGACY_B_PATHS[drv], wire, S5_KV_WIRE_BUF_BYTES, &len_b) == S5_OK)
+            loaded_ok = (kv_decode_wire_unlocked(wire, len_b) == 0);
     }
 
-    if (win_slot == 2u) {
-        if (kv_decode_wire_unlocked(wire, len_b) != 0) {
-            if (!decoded_a) {
-                s5_heap_free(wire);
-                return 0;
-            }
-            /* Fallback to already-valid Slot A */
-            if (s5_file_read_all(KV_PATHS[drv][0], wire, S5_KV_WIRE_BUF_BYTES, &len_a) != S5_OK ||
-                kv_decode_wire_unlocked(wire, len_a) != 0) {
-                s5_heap_free(wire);
-                return 0;
-            }
+    /* Fallback to already-valid A if winning T/B failed structural decode */
+    if (!loaded_ok && win_slot != 1u && (ok_mask & 1u)) {
+        if (s5_file_read_all(KV_PRIMARY_PATHS[drv], wire, S5_KV_WIRE_BUF_BYTES, &len_a) == S5_OK &&
+            kv_decode_wire_unlocked(wire, len_a) == 0) {
             win_slot = 1u;
-            ok_mask &= ~2u;
+            loaded_ok = 1;
         }
-    } else if (!decoded_a) {
+    }
+
+    if (!loaded_ok) {
         s5_heap_free(wire);
         return 0;
     }
 
-    s5_heap_free(wire);
     g_kv_state.drive_idx = drv;
     g_kv_state.active_slot = win_slot;
     g_kv_state.load_ok_slots = ok_mask;
+
+    /* Normal steady-state boot (valid A, no B/T): 0 writes, 0 unlinks! */
+    if (win_slot != 1u || saw_b || saw_t)
+        kv_consolidate_to_primary_unlocked(drv, win_slot, saw_b, saw_t, wire);
+    s5_heap_free(wire);
     return 1;
 }
 
-static int kv_flush_single_slot_unlocked(uint8_t target_slot) {
+/* Caller MUST hold s_kv_io_lock and MUST NOT hold s_kv_lock.
+ * Takes a brief RAM snapshot under s_kv_lock (< 100 us), releases s_kv_lock for
+ * the entire SD I/O sequence so concurrent UI kv_set_* calls never block on SD,
+ * then briefly re-acquires s_kv_lock to commit metadata & clear dirty only if unchanged. */
+static int kv_flush_snapshot_io_locked(int only_if_dirty, int scrub_legacy_b) {
+    kv_lock_acquire();
+    if (!g_kv_state.initialized || (only_if_dirty && !g_kv_state.dirty)) {
+        kv_lock_release();
+        return S5_KV_OK;
+    }
     uint8_t *wire = (uint8_t *)s5_heap_alloc_for_owner(S5_KV_WIRE_BUF_BYTES, 64u, -1);
-    if (!wire) return S5_KV_ERR_IO;
+    if (!wire) {
+        kv_lock_release();
+        return S5_KV_ERR_IO;
+    }
 
-    uint32_t next_gen = g_kv_state.generation + 1u;
-    uint32_t wire_len = 0u;
+    uint32_t next_gen      = g_kv_state.generation + 1u;
+    uint32_t snap_dirty_sq = s_kv_dirty_seq;
+    uint8_t  first_drv     = (g_kv_state.drive_idx <= 1u) ? g_kv_state.drive_idx : 0u;
+    uint8_t  uncomm[2]     = { s_primary_uncommitted[0], s_primary_uncommitted[1] };
+    uint8_t  leg_b[2]      = { s_legacy_b_seen[0], s_legacy_b_seen[1] };
+    uint32_t wire_len      = 0u;
     int rc = kv_encode_wire_unlocked(wire, S5_KV_WIRE_BUF_BYTES, next_gen, &wire_len);
+    kv_lock_release();
+
     if (rc != S5_KV_OK) {
         s5_heap_free(wire);
         return rc;
     }
 
-    uint8_t slot_idx = (target_slot == 2u) ? 1u : 0u;
-    uint8_t first_drv = (g_kv_state.drive_idx <= 1u) ? g_kv_state.drive_idx : 0u;
     uint8_t order[2] = { first_drv, (uint8_t)(first_drv ^ 1u) };
+    int ok = 0;
+    uint8_t win_drv = first_drv;
 
     for (uint32_t i = 0u; i < 2u; ++i) {
-        if (s5_file_write_all(KV_PATHS[order[i]][slot_idx], wire, wire_len) == S5_OK) {
-            s5_heap_free(wire);
-            g_kv_state.drive_idx = order[i];
-            g_kv_state.generation = next_gen;
-            g_kv_state.active_slot = target_slot;
-            g_kv_state.dirty = 0u;
-            g_kv_state.flush_count++;
-            return S5_KV_OK;
+        uint8_t drv = order[i];
+        /* Step 1: If staging T already holds the sole intact copy after an earlier
+         * failed A write, NEVER overwrite or unlink T — retry writing primary A first! */
+        if (!uncomm[drv]) {
+            if (s5_file_write_all(KV_TEMP_PATHS[drv], wire, wire_len) != S5_OK) {
+                (void)s5_file_unlink(KV_TEMP_PATHS[drv]);
+                continue;
+            }
         }
+        /* Step 2: Write primary S5_UD_A.BIN.
+         * If power dies or write fails here, S5_UD_T.BIN remains protected as the sole valid copy! */
+        if (s5_file_write_all(KV_PRIMARY_PATHS[drv], wire, wire_len) != S5_OK) {
+            uncomm[drv] = 1u;
+            continue;
+        }
+        /* Step 3: Commit complete -> clear protection, unlink staging T and any legacy B! */
+        uncomm[drv] = 0u;
+        (void)s5_file_unlink(KV_TEMP_PATHS[drv]);
+        if (leg_b[drv] || scrub_legacy_b || drv != first_drv) {
+            if (s5_file_unlink(KV_LEGACY_B_PATHS[drv]) == S5_OK)
+                leg_b[drv] = 0u;
+        }
+        /* On cross-slot failover (drv != first_drv), scrub stale A/T/B on original drive
+         * so an older staging/primary copy on Drive A cannot shadow newer Drive B data! */
+        if (drv != first_drv) {
+            (void)s5_file_unlink(KV_PRIMARY_PATHS[first_drv]);
+            if (s5_file_unlink(KV_TEMP_PATHS[first_drv]) == S5_OK)
+                uncomm[first_drv] = 0u;
+            if (s5_file_unlink(KV_LEGACY_B_PATHS[first_drv]) == S5_OK)
+                leg_b[first_drv] = 0u;
+        }
+        win_drv = drv;
+        ok = 1;
+        break;
     }
+
     s5_heap_free(wire);
-    return S5_KV_ERR_IO;
+
+    kv_lock_acquire();
+    s_primary_uncommitted[0] = uncomm[0];
+    s_primary_uncommitted[1] = uncomm[1];
+    s_legacy_b_seen[0]       = leg_b[0];
+    s_legacy_b_seen[1]       = leg_b[1];
+    if (ok) {
+        g_kv_state.drive_idx     = win_drv;
+        g_kv_state.generation    = next_gen;
+        g_kv_state.active_slot   = 1u;
+        g_kv_state.load_ok_slots = 1u;
+        g_kv_state.flush_count++;
+        if (s_kv_dirty_seq == snap_dirty_sq)
+            g_kv_state.dirty = 0u;
+    }
+    kv_lock_release();
+    return ok ? S5_KV_OK : S5_KV_ERR_IO;
 }
 
 /* ========================= PUBLIC LIFECYCLE API ========================= */
 
 void s5_kv_shutdown(void) {
+    s5_mutex_lock(&s_kv_io_lock);
     kv_lock_acquire();
+    g_kv_state.initialized = 0u;
+    s_kv_ready = 0u;
+    s_kv_async_blocked = 1u;
+    s_kv_async_pending = 0u;
+    s_kv_async_urgent = 0u;
+    s_kv_async_retry = 0u;
+    s_kv_async_gen++;
+    s_kv_async_due_ms = 0u;
+    s_kv_on_flush_cb = 0;
+    s_kv_defer_cb = 0;
+    s_kv_pre_flush_cb = 0;
+    s_primary_uncommitted[0] = 0u;
+    s_primary_uncommitted[1] = 0u;
     kv_reset_ram_store();
     kv_release_pool_unlocked();
     kv_lock_release();
+    s5_mutex_unlock(&s_kv_io_lock);
 }
 
 void s5_kv_shutdown_poweroff(void) {
     int got_lock = s5_mutex_trylock_bounded(&s_kv_lock, 1024u);
+    g_kv_state.initialized = 0u;
+    s_kv_ready = 0u;
+    s_kv_async_blocked = 1u;
+    s_kv_async_pending = 0u;
+    s_kv_async_urgent = 0u;
+    s_kv_async_retry = 0u;
+    s_kv_async_due_ms = 0u;
+    s_kv_async_gen++;
+    s_kv_on_flush_cb = 0;
+    s_kv_defer_cb = 0;
+    s_kv_pre_flush_cb = 0;
     kv_reset_ram_store();
     /* In dram_sleep power-off, skip s5_heap_free(); Core tears down the entire slab next. */
     s_entries = 0;
@@ -681,6 +840,7 @@ void s5_kv_shutdown_poweroff(void) {
 }
 
 void s5_kv_init(uint8_t preferred_drive) {
+    s5_mutex_lock(&s_kv_io_lock);
     kv_lock_acquire();
 
     uint8_t *p = (uint8_t *)&g_kv_state;
@@ -690,6 +850,21 @@ void s5_kv_init(uint8_t preferred_drive) {
 
     s_loading_mod[0] = '\0';
     s_has_loading_mod = 0u;
+    s_legacy_b_seen[0] = 0u;
+    s_legacy_b_seen[1] = 0u;
+    s_primary_uncommitted[0] = 0u;
+    s_primary_uncommitted[1] = 0u;
+    s_kv_ready = 0u;
+    s_kv_async_blocked = 0u;
+    s_kv_async_pending = 0u;
+    s_kv_async_urgent = 0u;
+    s_kv_async_retry = 0u;
+    s_kv_async_gen++;
+    s_kv_dirty_seq = 0u;
+    s_kv_async_due_ms = 0u;
+    s_kv_on_flush_cb = 0;
+    s_kv_defer_cb = 0;
+    s_kv_pre_flush_cb = 0;
 
     g_kv_state.magic = S5_KV_STATE_MAGIC;
     g_kv_state.initialized = 1u;
@@ -702,6 +877,47 @@ void s5_kv_init(uint8_t preferred_drive) {
     }
 
     kv_lock_release();
+    s5_mutex_unlock(&s_kv_io_lock);
+}
+
+void s5_kv_set_ready(uint8_t ready) {
+    kv_lock_acquire();
+    s_kv_ready = ready ? 1u : 0u;
+    kv_lock_release();
+}
+
+void s5_kv_set_flush_cb(void (*on_flush)(int rc)) {
+    kv_lock_acquire();
+    s_kv_on_flush_cb = on_flush;
+    kv_lock_release();
+}
+
+void s5_kv_set_defer_cb(int (*should_defer)(void)) {
+    kv_lock_acquire();
+    s_kv_defer_cb = should_defer;
+    kv_lock_release();
+}
+
+void s5_kv_set_pre_flush_cb(int (*pre_flush)(int do_collect)) {
+    kv_lock_acquire();
+    s_kv_pre_flush_cb = pre_flush;
+    kv_lock_release();
+}
+
+void s5_kv_block_async(void) {
+    kv_lock_acquire();
+    s_kv_ready = 0u;
+    s_kv_async_blocked = 1u;
+    s_kv_async_pending = 0u;
+    s_kv_async_urgent = 0u;
+    s_kv_async_retry = 0u;
+    s_kv_async_gen++;
+    kv_lock_release();
+}
+
+int s5_kv_is_async_pending(void) {
+    s5_sync_dmb();
+    return s_kv_async_pending ? 1 : 0;
 }
 
 void s5_kv_set_loading_owner(const char *raw_plugin_name) {
@@ -768,25 +984,15 @@ int s5_kv_prune_disabled(const char *const *enabled_raw_names, uint32_t enabled_
     g_kv_state.pruned_mods += pruned_mods;
     g_kv_state.pruned_entries += pruned_entries;
 
-    /* Strategy A double-slot atomic scrub:
-     * Write gen+1 to inactive slot first; once committed, write gen+2 to the other slot
-     * so BOTH S5_UD_A.BIN and S5_UD_B.BIN on SD card contain 0 bytes of disabled mod data!
-     * Record initial drive so we also detect failover and avoid leaving stale data on Drive A. */
-    if (pruned_mods > 0u) {
-        uint8_t orig_drv = (g_kv_state.drive_idx <= 1u) ? g_kv_state.drive_idx : 0u;
-        uint8_t first_slot = (g_kv_state.active_slot == 1u) ? 2u : 1u;
-        uint8_t second_slot = (first_slot == 1u) ? 2u : 1u;
-        if (kv_flush_single_slot_unlocked(first_slot) == S5_KV_OK) {
-            (void)kv_flush_single_slot_unlocked(second_slot);
-            if (g_kv_state.drive_idx != orig_drv) {
-                /* Best-effort remove stale KV on original drive so it cannot resurrect on next boot */
-                (void)s5_file_unlink(KV_PATHS[orig_drv][0]);
-                (void)s5_file_unlink(KV_PATHS[orig_drv][1]);
-            }
-        }
-    }
-
+    /* Safe single-file scrub: release s_kv_lock, take s_kv_io_lock -> s_kv_lock snapshot,
+     * stage gen+1 into S5_UD_T.BIN, commit to S5_UD_A.BIN, unlink T and any legacy B
+     * (plus orig_drv copies on failover) so 0 bytes of disabled mod data remain on SD card! */
     kv_lock_release();
+    if (pruned_mods > 0u) {
+        s5_mutex_lock(&s_kv_io_lock);
+        (void)kv_flush_snapshot_io_locked(0, 1);
+        s5_mutex_unlock(&s_kv_io_lock);
+    }
     return (int)pruned_mods;
 }
 
@@ -992,10 +1198,237 @@ int s5_kv_clear_self(S5KvHandle h) {
     return S5_KV_OK;
 }
 
-int s5_kv_flush(void) {
+static void kv_async_flush_job(void *ctx);
+
+/* Post deferred flush job outside s_kv_lock; roll back pending/urgent/due_ms if posting fails.
+ * Never rolls back s_kv_async_gen so any superseded older job exits cleanly on gen mismatch. */
+static int kv_post_async_job(uint32_t delay_ms, uint32_t gen) {
+    if (s5_sched_post_deferred(delay_ms, S5_SCHED_PRIO_LOW,
+                               kv_async_flush_job, (void *)(uintptr_t)gen) == S5_OK)
+        return S5_KV_OK;
     kv_lock_acquire();
-    uint8_t target_slot = (g_kv_state.active_slot == 1u) ? 2u : 1u;
-    int rc = kv_flush_single_slot_unlocked(target_slot);
+    if (s_kv_async_gen == gen) {
+        s_kv_async_pending = 0u;
+        s_kv_async_urgent  = 0u;
+        s_kv_async_due_ms  = 0u;
+    }
     kv_lock_release();
+    return S5_KV_ERR_IO;
+}
+
+static void kv_async_flush_job(void *ctx) {
+    uint32_t my_gen = (uint32_t)(uintptr_t)ctx;
+    int (*defer_cb)(void) = 0;
+    int (*pre_flush_cb)(int do_collect) = 0;
+    void (*on_flush)(int rc) = 0;
+
+    kv_lock_acquire();
+    /* Drop superseded/stale delayed jobs immediately so they never amplify in s5_sched! */
+    if (my_gen != s_kv_async_gen) {
+        kv_lock_release();
+        return;
+    }
+    if (s_kv_async_blocked || !s_kv_ready || !g_kv_state.initialized) {
+        s_kv_async_pending = 0u;
+        s_kv_async_urgent = 0u;
+        s_kv_async_retry = 0u;
+        kv_lock_release();
+        return;
+    }
+
+    uint32_t now = s5_sys_tick_ms();
+    if (now != 0u && s_kv_async_due_ms != 0u && (int32_t)(now - s_kv_async_due_ms) < 0) {
+        uint32_t rem = (uint32_t)(s_kv_async_due_ms - now);
+        if (rem > 60000u) rem = 60000u;
+        kv_lock_release();
+        (void)kv_post_async_job(rem, my_gen);
+        return;
+    }
+    defer_cb     = s_kv_defer_cb;
+    pre_flush_cb = s_kv_pre_flush_cb;
+    on_flush     = s_kv_on_flush_cb;
+    kv_lock_release();
+
+    /* Yield briefly while EGL / UI frame draw is active */
+    if (defer_cb && defer_cb()) {
+        (void)kv_post_async_job(50u, my_gen);
+        return;
+    }
+
+    /* Collect any UI-only dirty items (from ui_mark_cfg_dirty() callers) outside s_kv_lock */
+    if (pre_flush_cb)
+        (void)pre_flush_cb(1);
+
+    /* Query ui_need strictly outside s_kv_lock */
+    int ui_need_pre = (pre_flush_cb && pre_flush_cb(0)) ? 1 : 0;
+
+    kv_lock_acquire();
+    if (my_gen != s_kv_async_gen) {
+        kv_lock_release();
+        return;
+    }
+    if (s_kv_async_blocked || !s_kv_ready || !g_kv_state.initialized) {
+        s_kv_async_pending = 0u;
+        s_kv_async_urgent = 0u;
+        s_kv_async_retry = 0u;
+        kv_lock_release();
+        return;
+    }
+    if (!g_kv_state.dirty) {
+        s_kv_async_pending = 0u;
+        s_kv_async_urgent = 0u;
+        s_kv_async_retry = 0u;
+        uint32_t repost_gen_ui = 0u;
+        if (ui_need_pre) {
+            uint32_t t = s5_sys_tick_ms();
+            repost_gen_ui = ++s_kv_async_gen;
+            s_kv_async_pending = 1u;
+            s_kv_async_due_ms = (t != 0u) ? (t + S5_KV_ASYNC_DEBOUNCE_MS) : 0u;
+        }
+        kv_lock_release();
+        if (ui_need_pre)
+            (void)kv_post_async_job(S5_KV_ASYNC_DEBOUNCE_MS, repost_gen_ui);
+        else if (on_flush)
+            on_flush(S5_KV_OK);
+        return;
+    }
+    s_kv_async_pending = 0u;
+    s_kv_async_urgent = 0u;
+    kv_lock_release();
+
+    s5_mutex_lock(&s_kv_io_lock);
+    int rc = kv_flush_snapshot_io_locked(1, 0);
+    s5_mutex_unlock(&s_kv_io_lock);
+
+    if (rc == S5_KV_OK) {
+        kv_lock_acquire();
+        s_kv_async_retry = 0u;
+        kv_lock_release();
+    }
+
+    if (on_flush)
+        on_flush(rc);
+
+    /* If new mutations or UI-only dirty marks landed during SD I/O (or transient I/O failed), reschedule safely */
+    int ui_need_post = (pre_flush_cb && pre_flush_cb(0)) ? 1 : 0;
+    int repost = 0;
+    uint32_t repost_delay = 0u;
+    uint32_t repost_gen = 0u;
+    kv_lock_acquire();
+    if (!s_kv_async_blocked && s_kv_ready && (g_kv_state.dirty || ui_need_post) && !s_kv_async_pending) {
+        if (rc == S5_KV_OK) {
+            repost_delay = S5_KV_ASYNC_DEBOUNCE_MS;
+            repost = 1;
+        } else if (s_kv_async_retry < 2u) {
+            s_kv_async_retry++;
+            repost_delay = 2000u;
+            repost = 1;
+        }
+        if (repost) {
+            uint32_t t = s5_sys_tick_ms();
+            repost_gen = ++s_kv_async_gen;
+            s_kv_async_pending = 1u;
+            s_kv_async_urgent = 0u;
+            s_kv_async_due_ms = (t != 0u) ? (t + repost_delay) : 0u;
+        }
+    }
+    kv_lock_release();
+    if (repost)
+        (void)kv_post_async_job(repost_delay, repost_gen);
+}
+
+int s5_kv_flush(void) {
+    s5_mutex_lock(&s_kv_io_lock);
+    int rc = kv_flush_snapshot_io_locked(0, 0);
+    s5_mutex_unlock(&s_kv_io_lock);
+    if (rc == S5_KV_OK) {
+        kv_lock_acquire();
+        int (*pre_cb)(int) = s_kv_pre_flush_cb;
+        void (*on_flush)(int) = s_kv_on_flush_cb;
+        int still_dirty = g_kv_state.dirty ? 1 : 0;
+        kv_lock_release();
+
+        /* Query pre_cb outside s_kv_lock; cancel pending async task & notify UI only if clean! */
+        int ui_need = (!still_dirty && pre_cb && pre_cb(0)) ? 1 : 0;
+        int notify_ui = 0;
+        if (!still_dirty && !ui_need) {
+            kv_lock_acquire();
+            if (!g_kv_state.dirty) {
+                s_kv_async_pending = 0u;
+                s_kv_async_urgent = 0u;
+                s_kv_async_retry = 0u;
+                s_kv_async_gen++;
+                notify_ui = 1;
+            }
+            kv_lock_release();
+            if (notify_ui && on_flush)
+                on_flush(S5_KV_OK);
+        }
+    }
+    return rc;
+}
+
+int s5_kv_flush_async_delay(uint32_t delay_ms) {
+    kv_lock_acquire();
+    int (*pre_flush_cb)(int do_collect) = s_kv_pre_flush_cb;
+    int can_run = (g_kv_state.initialized && !s_kv_async_blocked && s_kv_ready) ? 1 : 0;
+    int dirty = g_kv_state.dirty ? 1 : 0;
+    kv_lock_release();
+
+    if (!can_run)
+        return S5_KV_OK;
+    if (!dirty && !(pre_flush_cb && pre_flush_cb(0)))
+        return S5_KV_OK;
+
+    int need_post = 0;
+    uint32_t my_gen = 0u;
+
+    kv_lock_acquire();
+    if (!g_kv_state.initialized || s_kv_async_blocked || !s_kv_ready) {
+        kv_lock_release();
+        return S5_KV_OK;
+    }
+    uint32_t now = s5_sys_tick_ms();
+    uint32_t target_due = (now != 0u) ? (now + delay_ms) : 0u;
+
+    if (s_kv_async_pending) {
+        if (delay_ms == 0u && !s_kv_async_urgent) {
+            /* Supersede delayed job with one urgent job (old job exits on gen mismatch) */
+            my_gen = ++s_kv_async_gen;
+            s_kv_async_due_ms = now;
+            s_kv_async_urgent = 1u;
+            need_post = 1;
+        } else if (s_kv_async_urgent && delay_ms > 0u) {
+            /* Preserve already-scheduled urgent flush deadline */
+            kv_lock_release();
+            return S5_KV_OK;
+        } else {
+            if (delay_ms == 0u || now != 0u)
+                s_kv_async_due_ms = target_due;
+            kv_lock_release();
+            return S5_KV_OK;
+        }
+    } else {
+        my_gen = ++s_kv_async_gen;
+        s_kv_async_pending = 1u;
+        s_kv_async_urgent = (delay_ms == 0u) ? 1u : 0u;
+        s_kv_async_due_ms = target_due;
+        s_kv_async_retry = 0u;
+        need_post = 1;
+    }
+    kv_lock_release();
+
+    return need_post ? kv_post_async_job(delay_ms, my_gen) : S5_KV_OK;
+}
+
+int s5_kv_flush_async(void) {
+    return s5_kv_flush_async_delay(S5_KV_ASYNC_DEBOUNCE_MS);
+}
+
+int s5_kv_flush_pre_poweroff(void) {
+    s5_kv_block_async();
+    s5_mutex_lock(&s_kv_io_lock);
+    int rc = kv_flush_snapshot_io_locked(1, 0);
+    s5_mutex_unlock(&s_kv_io_lock);
     return rc;
 }

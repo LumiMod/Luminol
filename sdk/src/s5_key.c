@@ -7,7 +7,7 @@
  *   3. Priority-ordered plugin key dispatch (`s5_key_dispatch_pkt`) with bit-level
  *      surgical consumption, modifier chords (`hold_key_id`), long-press detection,
  *      switch-change events, and 3-dial detent + body switch telemetry.
- *   4. Global rebindable action registry + conflict detection + KV A/B persistence +
+ *   4. Global rebindable action registry + conflict detection + single-file KV persistence +
  *      interactive Key Learn & live spy capture (`s5_key_register_action`, `s5_key_learn_start`).
  */
 #include "s5_key_abi.h"

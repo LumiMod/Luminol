@@ -311,6 +311,8 @@ static void set_lang_mode(void *ctx, int32_t v) {
         } else {
             s_ext_langs = 1;
             sync_active_labels();
+            if (s_ui && s_ui->is_open && s_ui->is_open() && s_ui->mark_cfg_dirty)
+                s_ui->mark_cfg_dirty();
         }
     }
     s_lang_mode = v;
@@ -328,6 +330,8 @@ static void set_ext_langs(void *ctx, int32_t v) {
     sync_active_labels();
     if (!s_ext_langs && s_lang_mode >= MODE_COMPACT_COUNT) {
         s_lang_mode = MODE_STOCK;
+        if (s_ui && s_ui->is_open && s_ui->is_open() && s_ui->mark_cfg_dirty)
+            s_ui->mark_cfg_dirty();
         (void)apply_live_lang_if_ready();
     } else {
         ui_invalidate_if_open();
@@ -405,7 +409,9 @@ static int cn_lang_on_register(const S5PluginCtx *ctx) {
     s_kv_stock_dirty = 0u;
     s_pb1_wait_ticks = 0u;
     s_pb1_timer      = S5_SCHED_INVALID_HANDLE;
-    s_kv_h           = (s_kv && s_kv->struct_size >= (uint32_t)sizeof(S5KvSvc) && s_kv->open_self)
+    s_kv_h           = (s_kv &&
+                        s_kv->struct_size >= (uint32_t)(offsetof(S5KvSvc, flush) + sizeof(s_kv->flush)) &&
+                        s_kv->open_self)
                          ? s_kv->open_self() : S5_KV_INVALID_HANDLE;
 
     (void)S5_UI_REG_TR(s_ui, k_cn_tr);

@@ -10,7 +10,7 @@ MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
        0x0733E5C8 with zero AVIO_SetWfm overrides.
   2. Luminol UI Waveform Mode + Real AVIO_SetWfm + Exterior OpenVG Graticule:
      - Opens Luminol ("波形图"), sets mode=亮度波形图 (Medium, BR), closes panel
-       (persisting unified A/B KV), and invokes real 0x0727BEC2 in Video Live View
+       (scheduling async single-file KV flush), and invokes real 0x0727BEC2 in Video Live View
        on Rear LCD (960x640).
      - Verifies stock 0x0733E5C8 is bypassed, AVIO_SetWfm(1, 448, 384, 488, 198)
        is called once (deduplicated on repeat frames, auto-heals if 0x08A9D564
@@ -24,7 +24,7 @@ MC801 V2.90 03_program.bin + 05_postboot1.bin + 07_postboot3.bin:
      - Switches to Vectorscope: verifies Medium 264x198 @ (672, 384) on Rear LCD
        vs Panasonic's exact circular 264x264 @ (736, 400) on EVF (0x08A9D664=1),
        Large 396x264 @ TL (24, 58) LCD / (24, 104) EVF, and Vectorscope crosshair HUD.
-  5. Unified A/B KV Persistence + DevLink Hot-Unload & Warm-Reboot dram_sleep:
+  5. Single-File Staged Async KV Persistence + DevLink Hot-Unload & Warm-Reboot dram_sleep:
      - Verifies s5_plugin_unload("wfm.s5p") restores 0x0727BEC2 byte-for-byte to
        stock BL 0x0733E5C8 (c2 f0 81 fb), and warm-reboot dram_sleep (0x0644F9BE)
        cleanly tears down without RTOS IPC and auto-restores persisted KV settings.
@@ -261,7 +261,7 @@ def main() -> None:
             assert stock_wfm_stub_hits[0] == 0, "Stock 0x0733E5C8 must stay bypassed while WFM enabled!"
             assert avio_log == [(0, 0, 0, 0, 0)], f"Expected hidden WFM while panel open, got {avio_log}"
 
-            # Close Luminol panel (auto-saves unified A/B KV!)
+            # Close Luminol panel (schedules async single-file KV flush!)
             key(K_BACK)
 
             avio_log.clear()
@@ -382,6 +382,8 @@ def main() -> None:
             # ------------------------------------------------------------------
             # Test 5: KV Persistence + Hot-Unload deinit + Warm-Reboot dram_sleep
             # ------------------------------------------------------------------
+            g.bp(0x06475E66)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
             assert "A:\\S5_UD_A.BIN" in sd and len(sd["A:\\S5_UD_A.BIN"]) >= 32, "Unified KV A:\\S5_UD_A.BIN not saved!"
 
             # 5A: DevLink Hot-Unload restores 0x0727BEC2 byte-for-byte to stock
@@ -461,6 +463,8 @@ def main() -> None:
             key(K_DOWN); key(0)
             key(K_CENTER); key(0)  # Row 2: TL (3) -> BR (0)
             key(K_BACK)
+            g.bp(0x06475E66)
+            vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
 
             set_camera_state(g, video_mode=True, is_evf=False)
             avio_log.clear()
