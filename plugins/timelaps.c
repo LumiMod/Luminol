@@ -134,6 +134,8 @@ static void (*s_next_release)(uint32_t event);
 static NativeRecordAe s_next_record_ae;
 static const S5UiSvc *s_ui;
 static const S5SysSvc *s_sys;
+static const S5KvSvc *s_kv;
+static S5KvHandle s_kv_h = S5_KV_INVALID_HANDLE;
 static S5IrqSpinlock s_release_lock = S5_IRQ_SPINLOCK_INIT;
 static S5TryLock s_planner_lock = S5_TRYLOCK_INIT;
 static uint32_t s_hooks_in_flight;
@@ -589,8 +591,11 @@ static int editor_key(void *ctx, uint32_t key)
     item->set_val(item->ctx, previous + (decrease ? -item->int_step : item->int_step));
     const bool at_limit = item->get_val(item->ctx) == previous;
     __atomic_store_n(&s_editor_at_limit, at_limit, __ATOMIC_RELAXED);
-    if (!at_limit)
-        s_ui->mark_cfg_dirty();
+    if (!at_limit && s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32 &&
+        item->item_id >= 1u && item->item_id <= 7u) {
+        char key[6] = { '_', 'u', 'i', '.', (char)('0' + item->item_id), '\0' };
+        (void)s_kv->set_i32(s_kv_h, key, item->get_val(item->ctx));
+    }
     return 1;
 }
 
@@ -765,6 +770,8 @@ static int timelapse_on_register(const S5PluginCtx *ctx)
 
     s_sys = sys;
     s_ui = ui;
+    s_kv = ctx->query_service(S5_SVC_KV, 1u);
+    s_kv_h = (s_kv && s_kv->open_self) ? s_kv->open_self() : S5_KV_INVALID_HANDLE;
     (void)S5_UI_REG_TR(s_ui, k_timelaps_tr);
     const S5UiHandle l1 = ui->add_l1_tab("tl.tab", TL_FOURCC);
     if (l1 < 0)

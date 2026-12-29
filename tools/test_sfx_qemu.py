@@ -521,7 +521,8 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
             vg_p1 = vq.OpenVGCanvas(960, 640)
             h, _c, _cv = vq.make_hle(vsd_persist, vg_p1)
-            for a in list(h) + [0x064759CA, 0x06642F60, 0x0685942E]:
+            h[0x06839C02] = lambda gdb: gdb.wreg(0, 0)  # stub stock S4 EEPROM save target
+            for a in list(h) + [0x064759CA, 0x06642F60, 0x066C0DA0, 0x0685942E]:
                 g.bp(a)
 
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
@@ -537,19 +538,26 @@ def main() -> None:
                 assert rv == 1
 
             key_p(0)
-            key_p(K_SET)    # Row 0 ("对焦提示音静音"): ON -> immediately flushed to KV!
+            key_p(K_SET)    # Row 0 ("对焦提示音静音"): ON -> queued for debounced async KV flush!
             key_p(K_LEFT)   # List -> L2 ("对焦与全局")
             key_p(K_DOWN)   # L2 -> "28槽管理"
             key_p(K_RIGHT)  # L2 -> List Row 0 ("选择提示音槽位" = 01)
             key_p(K_SET); key_p(K_SET); key_p(K_SET)  # 01 -> 02 -> 03 -> 20
             key_p(K_DOWN); key_p(K_DOWN)              # Row 2 ("加载当前槽WAV")
-            key_p(K_SET)    # Load Slot 20 WAV -> immediately persisted in KV "slots"!
+            key_p(K_SET)    # Load Slot 20 WAV -> staged in KV "slots" + async flush queued!
             sil1 = read_sound_entry(g, 1)[1]
             e20_pre = read_sound_entry(g, 20)[1]
             assert HEAP_PB3_LO <= sil1 < HEAP_PB3_HI and (sil1 & 127) == 0
             assert HEAP_PB3_LO <= e20_pre < HEAP_PB3_HI and (e20_pre & 127) == 0 and e20_pre != sil1
-            # Note: deliberately do NOT press Q/BACK — test direct power-switch OFF survival!
+            assert "A:\\S5_UD_A.BIN" not in vsd_persist, (
+                "sfx UI callback unexpectedly performed synchronous SD flush inside uiTSK!"
+            )
+            # Deliberately do NOT press Q/BACK — fire normal State-4 pre-power-off (0x066C0D9C)
+            # to prove pending async KV drains cleanly into single A:\S5_UD_A.BIN on direct power-off!
+            g.wmem(0x08AA10FC + 0x34, struct.pack("<I", 0))  # normal power-off reason = 0
+            vq.run_thumb(g, 0x066C0D9C, 0x0A002FF0, {0x066C0DA0}, h)
             assert "A:\\S5_UD_A.BIN" in vsd_persist and b"slots" in vsd_persist["A:\\S5_UD_A.BIN"]
+            assert "A:\\S5_UD_B.BIN" not in vsd_persist and "A:\\S5_UD_T.BIN" not in vsd_persist
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_persist_2") as qb:
             g = qb.gdb

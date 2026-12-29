@@ -343,11 +343,20 @@ static uint64_t gal_splitmix64(uint64_t *x) {
     return z ^ (z >> 31);
 }
 
+static volatile uint32_t s_ap_creds_lock = 0u;
+
 /* Generate (and persist in KV) a unique per-camera SSID suffix + independent 10-char WPA2/3 PSK.
  * SSID and PSK are derived with separate domain-separated SHA-256 digests so observing the
- * plaintext SSID reveals 0 bits of the PSK. */
+ * plaintext SSID reveals 0 bits of the PSK. Task-context only (never call from EGL render!). */
 static void gal_ensure_ap_creds(void) {
-    if (s_srv.ap_creds_ready) return;
+    if (__atomic_load_n(&s_srv.ap_creds_ready, __ATOMIC_ACQUIRE)) return;
+    while (__atomic_exchange_n(&s_ap_creds_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        if (s_api && s_api->yield_ms) s_api->yield_ms(1u);
+    }
+    if (__atomic_load_n(&s_srv.ap_creds_ready, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_ap_creds_lock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     uint8_t secret[32];
     uint32_t got_len = 0u;
     int have_secret = 0;
@@ -432,7 +441,8 @@ static void gal_ensure_ap_creds(void) {
     for (uint32_t i = 0u; i < 10u; ++i)
         s_srv.ap_psk[i] = k_psk[psk_h[i] & 31u];
     s_srv.ap_psk[10] = '\0';
-    s_srv.ap_creds_ready = 1u;
+    __atomic_store_n(&s_srv.ap_creds_ready, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ap_creds_lock, 0u, __ATOMIC_RELEASE);
 }
 
 static void gal_keep_awake_tick(void) {
@@ -2324,7 +2334,6 @@ static void ui_set_en(void *ctx, int32_t v) {
             if (s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
         }
     }
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_api->ui_invalidate) s_api->ui_invalidate();
 }
 
@@ -2333,7 +2342,6 @@ static void ui_set_perf(void *ctx, int32_t v) {
     s_auto_perf = v ? 1 : 0;
     if (!s_boot_ready) return;
     if (gal_load_u8(&s_running) && s_srv.conn_id >= 0) gal_apply_perf(s_auto_perf);
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
 }
 
 static void ui_set_ap(void *ctx, int32_t v) {
@@ -2344,6 +2352,7 @@ static void ui_set_ap(void *ctx, int32_t v) {
         if (s_api->ui_invalidate) s_api->ui_invalidate();
         return;
     }
+    if (v) gal_ensure_ap_creds();
     s_ap_en = v ? 1 : 0;
     if (gal_load_u8(&s_running)) {
         uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
@@ -2382,11 +2391,11 @@ static void ui_fmt_addr(void *ctx, char *buf, uint32_t cap) {
 static void ui_fmt_ap_info(void *ctx, char *buf, uint32_t cap) {
     (void)ctx;
     uint32_t pos = 0u;
-    if (!s_ap_en) {
+    /* Pure read-only EGL render callback: never touch KV/heap/mutex here! */
+    if (!s_ap_en || !__atomic_load_n(&s_srv.ap_creds_ready, __ATOMIC_ACQUIRE)) {
         s5_str_append(buf, &pos, cap, "-");
         return;
     }
-    gal_ensure_ap_creds();
     s5_str_append(buf, &pos, cap, s_srv.ap_ssid);
     s5_str_append(buf, &pos, cap, " / ");
     s5_str_append(buf, &pos, cap, s_srv.ap_psk);
@@ -2448,6 +2457,7 @@ static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
     }
 
     if (band != 0u) {
+        gal_ensure_ap_creds();
         s_srv.ap_req_channel = want_ch;
         s_srv.ap_req_hs      = high_speed ? 1u : 0u;
         s_srv.ap_req_force   = 1u;
@@ -2603,7 +2613,6 @@ static void ui_set_ble(void *ctx, int32_t v) {
         (void)gal_ble_apply(0);
         if (s_api->ui_toast) s_api->ui_toast("gal.toast.ble_off", 1400u);
     }
-    if (s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_api->ui_invalidate) s_api->ui_invalidate();
 }
 

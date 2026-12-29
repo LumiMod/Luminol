@@ -131,7 +131,7 @@
 - **核心用法与异步落盘**：
   - `s_kv = api->kv_open_self();` 自动按 `LIST.TXT` 规范化插件名（去 `.s5p` 转小写）分配隔离命名空间，跨插件零越权。
   - 支持 `i32 / u32 / i64 / str / blob`（单值上限 `1024 B`，单插件配额 `4 KB`，全局堆池 `32 KB`），同时自动托管勾选 `S5_UI_FLAG_PERSIST` 的 UI 控件（键名 `_ui.<item_id>`）。
-  - UI 修改生效后立即写入 RAM KV 并经 `s5_kv_flush_async()` 走 `s5_sched` (`S5_SCHED_PRIO_LOW`) 做 **600 ms 滑动防抖合并异步落盘**（写盘期间释放 `s_kv_lock`，不阻塞 UI/KV 内存读写；关闭菜单时 `delay_ms=0` 提前触发，绝不在退出键上同步阻塞）。插件可调用 `api->kv_flush_async()`（`S5KvSvc` v2）触发合并落盘，或保留 `api->kv_flush()` 显式同步写盘。
+  - 任意 `kv_set_*` / `kv_del` / `kv_clear_self` 变更（以及 UI 修改生效后即时写入的 RAM KV）均自动经内部 `s5_kv_flush_async()` 走 `s5_sched` (`S5_SCHED_PRIO_LOW`) 做 **600 ms 滑动防抖合并异步落盘**（写盘期间释放 `s_kv_lock`，不阻塞 UI/KV 内存读写；关闭菜单时 `delay_ms=0` 提前触发，绝不在退出键上同步阻塞）。插件无需手动刷盘，`S5KvSvc` 保持简洁 v1 接口，仅保留 `api->kv_flush()` 用于显式手动同步刷新。
   - Core 在 `S4 (0x066C0D9C)`、`Non-S4/S6 (0x066C0038)` 与 `S6 (0x066C114E)` 预关机路径挂接统一收集与排空（放行 `0x08` Eco Sleep / `qsleep` 正常落盘；紧急低电/紧急/强关/故障/系统错 `0x4D4` 自动跳过 SD 写入并抑制 `LIST.TXT` / 异步 KV）。
   - **停用配置持久化保留**：关闭插件或从 `LIST.TXT` 注释/移除时，开机不再自动清零其 KV 命名空间（`S5_KV_MAX_MODS = 33`），以便用户后续在「全局设置 → 插件管理」重新启用时无损恢复配置。
 

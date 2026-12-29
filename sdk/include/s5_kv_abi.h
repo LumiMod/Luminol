@@ -89,8 +89,10 @@ void       s5_kv_shutdown_poweroff(void);
 void       s5_kv_set_ready(uint8_t ready);
 void       s5_kv_set_flush_cb(void (*on_flush)(int rc));
 void       s5_kv_set_defer_cb(int (*should_defer)(void));
-void       s5_kv_set_pre_flush_cb(int (*pre_flush)(int do_collect));
 void       s5_kv_block_async(void);
+void       s5_kv_auto_flush_pause(void);
+void       s5_kv_auto_flush_resume(void);
+int        s5_kv_flush_async(void);
 int        s5_kv_flush_async_delay(uint32_t delay_ms);
 int        s5_kv_flush_pre_poweroff(void);
 int        s5_kv_is_async_pending(void);
@@ -119,6 +121,5 @@ int s5_kv_exists(S5KvHandle h, const char *key, uint8_t *out_type, uint32_t *out
 int s5_kv_del(S5KvHandle h, const char *key);
 int s5_kv_clear_self(S5KvHandle h);
 int s5_kv_flush(void);
-int s5_kv_flush_async(void);
 
 #endif /* S5_KV_ABI_H */

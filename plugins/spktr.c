@@ -12,7 +12,7 @@
  *   3. 3-Core SMP parallel on-camera LUT baking:
  *        - 9^3 6-bit 0xBEEF Live View ISP LUT (real-time 60fps WYSIWYG EVF/LCD/HDMI preview!)
  *        - 17^3 (19.6 KB) or 33^3 (143.7 KB) Direct-YCbCr 8-bit SOOC JPEG LUT
- *   4. Full darkroom controls in LumixTools UI with A/B KV persistence:
+ *   4. Full darkroom controls in LumixTools UI with unified KV persistence:
  *      Stock, Paper, Negative/Slide Scan, V-Log/Natural/Flat input, Exposure EV, Push/Pull Gamma,
  *      Enlarger Y/M Dichroic CC Filters, Pre-flash, Developer Exhaustion, DIR Couplers, Gamut Comp.
  *   5. 24MP CDU Hardware JPEG Hook (0x06890D38 / 0x0677A6E6 -> 0x068243C0) with 3-Core SMP + NEON:
@@ -387,7 +387,7 @@ typedef struct {
 
 typedef void (*exif_ifd_write_fn)(S5IfdWriterState *state, uint32_t *out_end_off);
 
-/* Persistent user configuration (stored in A/B KV blob "cfg", clean v2 SPK6 schema) */
+/* Persistent user configuration (stored in unified KV blob "cfg", clean v2 SPK6 schema) */
 #define SPK_CFG_MAGIC    0x364B5053u /* "SPK6" (Full upstream spektrafilm physical parity) */
 
 static const uint16_t SPK_FMT_MM_X10[4] = { 160u, 240u, 350u, 600u };
@@ -2514,7 +2514,7 @@ static void maybe_ensure_hsp_hook(void) {
 }
 
 /* ============================================================================
- * DevKit A/B KV Persistence (Immediate Flush + SPK2->SPK3 Migration)
+ * DevKit Unified KV Persistence (Debounced Async Flush + SPK2->SPK3 Migration)
  * ============================================================================ */
 
 static void cfg_set_defaults(void) {
@@ -2601,9 +2601,6 @@ static void save_cfg(void) {
     if (!s_api || s_kv == S5_KV_INVALID_HANDLE) return;
     s_cfg.magic = SPK_CFG_MAGIC;
     (void)s_api->kv_set_blob(s_kv, "cfg", &s_cfg, (uint32_t)sizeof(s_cfg));
-    s_api->ui_mark_cfg_dirty();
-    /* Synchronous A/B ping-pong flush so settings survive sudden power-off / sleep! */
-    (void)s_api->kv_flush();
 }
 
 static void load_cfg(void) {

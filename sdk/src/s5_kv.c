@@ -58,12 +58,12 @@ static uint8_t  s_kv_async_blocked       = 0u;
 static uint8_t  s_kv_async_pending       = 0u;
 static uint8_t  s_kv_async_urgent        = 0u;
 static uint8_t  s_kv_async_retry         = 0u;
+static uint32_t s_kv_auto_pause_depth    = 0u;
 static uint32_t s_kv_async_gen           = 0u;
 static uint32_t s_kv_dirty_seq           = 0u;
 static uint32_t s_kv_async_due_ms        = 0u;
 static void   (*s_kv_on_flush_cb)(int rc)        = 0;
 static int    (*s_kv_defer_cb)(void)             = 0;
-static int    (*s_kv_pre_flush_cb)(int collect)  = 0;
 
 /* ========================= LOCK & BYTE HELPERS ========================= */
 
@@ -290,6 +290,17 @@ static int kv_put_unlocked(int32_t mod_idx, const char *key, uint32_t key_len,
 
     if (eidx >= 0) {
         S5KvEntry *ent = &s_entries[eidx];
+        if (ent->val_type == val_type && old_len == val_len) {
+            int same = 1;
+            for (uint32_t i = 0u; i < val_len; ++i) {
+                if (s_pool[ent->val_off + i] != val[i]) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same)
+                return S5_KV_OK;
+        }
         if (old_len == val_len) {
             ent->val_type = val_type;
             for (uint32_t i = 0u; i < val_len; ++i)
@@ -805,11 +816,11 @@ void s5_kv_shutdown(void) {
     s_kv_async_pending = 0u;
     s_kv_async_urgent = 0u;
     s_kv_async_retry = 0u;
+    s_kv_auto_pause_depth = 0u;
     s_kv_async_gen++;
     s_kv_async_due_ms = 0u;
     s_kv_on_flush_cb = 0;
     s_kv_defer_cb = 0;
-    s_kv_pre_flush_cb = 0;
     s_primary_uncommitted[0] = 0u;
     s_primary_uncommitted[1] = 0u;
     kv_reset_ram_store();
@@ -826,11 +837,11 @@ void s5_kv_shutdown_poweroff(void) {
     s_kv_async_pending = 0u;
     s_kv_async_urgent = 0u;
     s_kv_async_retry = 0u;
+    s_kv_auto_pause_depth = 0u;
     s_kv_async_due_ms = 0u;
     s_kv_async_gen++;
     s_kv_on_flush_cb = 0;
     s_kv_defer_cb = 0;
-    s_kv_pre_flush_cb = 0;
     kv_reset_ram_store();
     /* In dram_sleep power-off, skip s5_heap_free(); Core tears down the entire slab next. */
     s_entries = 0;
@@ -859,12 +870,12 @@ void s5_kv_init(uint8_t preferred_drive) {
     s_kv_async_pending = 0u;
     s_kv_async_urgent = 0u;
     s_kv_async_retry = 0u;
+    s_kv_auto_pause_depth = 0u;
     s_kv_async_gen++;
     s_kv_dirty_seq = 0u;
     s_kv_async_due_ms = 0u;
     s_kv_on_flush_cb = 0;
     s_kv_defer_cb = 0;
-    s_kv_pre_flush_cb = 0;
 
     g_kv_state.magic = S5_KV_STATE_MAGIC;
     g_kv_state.initialized = 1u;
@@ -898,12 +909,6 @@ void s5_kv_set_defer_cb(int (*should_defer)(void)) {
     kv_lock_release();
 }
 
-void s5_kv_set_pre_flush_cb(int (*pre_flush)(int do_collect)) {
-    kv_lock_acquire();
-    s_kv_pre_flush_cb = pre_flush;
-    kv_lock_release();
-}
-
 void s5_kv_block_async(void) {
     kv_lock_acquire();
     s_kv_ready = 0u;
@@ -912,6 +917,19 @@ void s5_kv_block_async(void) {
     s_kv_async_urgent = 0u;
     s_kv_async_retry = 0u;
     s_kv_async_gen++;
+    kv_lock_release();
+}
+
+void s5_kv_auto_flush_pause(void) {
+    kv_lock_acquire();
+    s_kv_auto_pause_depth++;
+    kv_lock_release();
+}
+
+void s5_kv_auto_flush_resume(void) {
+    kv_lock_acquire();
+    if (s_kv_auto_pause_depth > 0u)
+        s_kv_auto_pause_depth--;
     kv_lock_release();
 }
 
@@ -1071,8 +1089,13 @@ static int kv_set_raw(S5KvHandle h, const char *key, uint8_t val_type,
     if (!kv_valid_key(key, &klen)) return S5_KV_ERR_INVAL;
 
     kv_lock_acquire();
+    uint32_t seq_before = s_kv_dirty_seq;
     int rc = kv_put_unlocked((int32_t)h, key, klen, val_type, val, val_len, 1);
+    int auto_flush = (rc == S5_KV_OK && s_kv_dirty_seq != seq_before &&
+                      s_kv_ready && !s_kv_async_blocked && s_kv_auto_pause_depth == 0u) ? 1 : 0;
     kv_lock_release();
+    if (auto_flush)
+        (void)s5_kv_flush_async();
     return rc;
 }
 
@@ -1182,8 +1205,13 @@ int s5_kv_del(S5KvHandle h, const char *key) {
         return S5_KV_ERR_PERM;
     }
     int32_t eidx = kv_find_entry_unlocked((uint8_t)h, key, klen);
+    uint32_t seq_before = s_kv_dirty_seq;
     int rc = kv_del_entry_unlocked(eidx, 1);
+    int auto_flush = (rc == S5_KV_OK && s_kv_dirty_seq != seq_before &&
+                      s_kv_ready && !s_kv_async_blocked && s_kv_auto_pause_depth == 0u) ? 1 : 0;
     kv_lock_release();
+    if (auto_flush)
+        (void)s5_kv_flush_async();
     return rc;
 }
 
@@ -1193,8 +1221,13 @@ int s5_kv_clear_self(S5KvHandle h) {
         kv_lock_release();
         return S5_KV_ERR_PERM;
     }
+    uint32_t seq_before = s_kv_dirty_seq;
     (void)kv_clear_mod_unlocked((int32_t)h, 0, 1);
+    int auto_flush = (s_kv_dirty_seq != seq_before &&
+                      s_kv_ready && !s_kv_async_blocked && s_kv_auto_pause_depth == 0u) ? 1 : 0;
     kv_lock_release();
+    if (auto_flush)
+        (void)s5_kv_flush_async();
     return S5_KV_OK;
 }
 
@@ -1219,7 +1252,6 @@ static int kv_post_async_job(uint32_t delay_ms, uint32_t gen) {
 static void kv_async_flush_job(void *ctx) {
     uint32_t my_gen = (uint32_t)(uintptr_t)ctx;
     int (*defer_cb)(void) = 0;
-    int (*pre_flush_cb)(int do_collect) = 0;
     void (*on_flush)(int rc) = 0;
 
     kv_lock_acquire();
@@ -1244,9 +1276,8 @@ static void kv_async_flush_job(void *ctx) {
         (void)kv_post_async_job(rem, my_gen);
         return;
     }
-    defer_cb     = s_kv_defer_cb;
-    pre_flush_cb = s_kv_pre_flush_cb;
-    on_flush     = s_kv_on_flush_cb;
+    defer_cb = s_kv_defer_cb;
+    on_flush = s_kv_on_flush_cb;
     kv_lock_release();
 
     /* Yield briefly while EGL / UI frame draw is active */
@@ -1254,13 +1285,6 @@ static void kv_async_flush_job(void *ctx) {
         (void)kv_post_async_job(50u, my_gen);
         return;
     }
-
-    /* Collect any UI-only dirty items (from ui_mark_cfg_dirty() callers) outside s_kv_lock */
-    if (pre_flush_cb)
-        (void)pre_flush_cb(1);
-
-    /* Query ui_need strictly outside s_kv_lock */
-    int ui_need_pre = (pre_flush_cb && pre_flush_cb(0)) ? 1 : 0;
 
     kv_lock_acquire();
     if (my_gen != s_kv_async_gen) {
@@ -1278,17 +1302,8 @@ static void kv_async_flush_job(void *ctx) {
         s_kv_async_pending = 0u;
         s_kv_async_urgent = 0u;
         s_kv_async_retry = 0u;
-        uint32_t repost_gen_ui = 0u;
-        if (ui_need_pre) {
-            uint32_t t = s5_sys_tick_ms();
-            repost_gen_ui = ++s_kv_async_gen;
-            s_kv_async_pending = 1u;
-            s_kv_async_due_ms = (t != 0u) ? (t + S5_KV_ASYNC_DEBOUNCE_MS) : 0u;
-        }
         kv_lock_release();
-        if (ui_need_pre)
-            (void)kv_post_async_job(S5_KV_ASYNC_DEBOUNCE_MS, repost_gen_ui);
-        else if (on_flush)
+        if (on_flush)
             on_flush(S5_KV_OK);
         return;
     }
@@ -1309,13 +1324,12 @@ static void kv_async_flush_job(void *ctx) {
     if (on_flush)
         on_flush(rc);
 
-    /* If new mutations or UI-only dirty marks landed during SD I/O (or transient I/O failed), reschedule safely */
-    int ui_need_post = (pre_flush_cb && pre_flush_cb(0)) ? 1 : 0;
+    /* If new mutations landed during SD I/O (or transient I/O failed), reschedule safely */
     int repost = 0;
     uint32_t repost_delay = 0u;
     uint32_t repost_gen = 0u;
     kv_lock_acquire();
-    if (!s_kv_async_blocked && s_kv_ready && (g_kv_state.dirty || ui_need_post) && !s_kv_async_pending) {
+    if (!s_kv_async_blocked && s_kv_ready && g_kv_state.dirty && !s_kv_async_pending) {
         if (rc == S5_KV_OK) {
             repost_delay = S5_KV_ASYNC_DEBOUNCE_MS;
             repost = 1;
@@ -1342,49 +1356,30 @@ int s5_kv_flush(void) {
     int rc = kv_flush_snapshot_io_locked(0, 0);
     s5_mutex_unlock(&s_kv_io_lock);
     if (rc == S5_KV_OK) {
-        kv_lock_acquire();
-        int (*pre_cb)(int) = s_kv_pre_flush_cb;
-        void (*on_flush)(int) = s_kv_on_flush_cb;
-        int still_dirty = g_kv_state.dirty ? 1 : 0;
-        kv_lock_release();
-
-        /* Query pre_cb outside s_kv_lock; cancel pending async task & notify UI only if clean! */
-        int ui_need = (!still_dirty && pre_cb && pre_cb(0)) ? 1 : 0;
+        void (*on_flush)(int) = 0;
         int notify_ui = 0;
-        if (!still_dirty && !ui_need) {
-            kv_lock_acquire();
-            if (!g_kv_state.dirty) {
-                s_kv_async_pending = 0u;
-                s_kv_async_urgent = 0u;
-                s_kv_async_retry = 0u;
-                s_kv_async_gen++;
-                notify_ui = 1;
-            }
-            kv_lock_release();
-            if (notify_ui && on_flush)
-                on_flush(S5_KV_OK);
+        kv_lock_acquire();
+        if (!g_kv_state.dirty) {
+            s_kv_async_pending = 0u;
+            s_kv_async_urgent = 0u;
+            s_kv_async_retry = 0u;
+            s_kv_async_gen++;
+            on_flush = s_kv_on_flush_cb;
+            notify_ui = 1;
         }
+        kv_lock_release();
+        if (notify_ui && on_flush)
+            on_flush(S5_KV_OK);
     }
     return rc;
 }
 
 int s5_kv_flush_async_delay(uint32_t delay_ms) {
-    kv_lock_acquire();
-    int (*pre_flush_cb)(int do_collect) = s_kv_pre_flush_cb;
-    int can_run = (g_kv_state.initialized && !s_kv_async_blocked && s_kv_ready) ? 1 : 0;
-    int dirty = g_kv_state.dirty ? 1 : 0;
-    kv_lock_release();
-
-    if (!can_run)
-        return S5_KV_OK;
-    if (!dirty && !(pre_flush_cb && pre_flush_cb(0)))
-        return S5_KV_OK;
-
     int need_post = 0;
     uint32_t my_gen = 0u;
 
     kv_lock_acquire();
-    if (!g_kv_state.initialized || s_kv_async_blocked || !s_kv_ready) {
+    if (!g_kv_state.initialized || s_kv_async_blocked || !s_kv_ready || !g_kv_state.dirty) {
         kv_lock_release();
         return S5_KV_OK;
     }

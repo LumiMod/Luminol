@@ -141,6 +141,14 @@ def main() -> None:
 
                     if "s_ap_en" in plg_syms:
                         g.wmem(load_base + plg_syms["s_ap_en"], struct.pack("<i", 1))
+                        # Pure read-only EGL render guard: before gal_ensure_ap_creds(), ui_fmt_ap_info MUST return "-"
+                        g.wmem(FMT_BUF_VA, b"\x00" * 64)
+                        vq.run_thumb(g, fmt_ap_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=FMT_BUF_VA, r2=64, lr=RET_TRAP)
+                        ap_pre_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")
+                        assert ap_pre_txt == "-", f"ui_fmt_ap_info unexpectedly generated creds in render: {ap_pre_txt}"
+                        # Task-context gal_ensure_ap_creds() generates & publishes unique creds cleanly
+                        ensure_va = (load_base + plg_syms["gal_ensure_ap_creds"]) | 1
+                        vq.run_thumb(g, ensure_va, RET_TRAP, {RET_TRAP}, h, lr=RET_TRAP)
                         g.wmem(FMT_BUF_VA, b"\x00" * 64)
                         vq.run_thumb(g, fmt_ap_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=FMT_BUF_VA, r2=64, lr=RET_TRAP)
                         ap_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")

@@ -131,7 +131,7 @@ typedef struct {
     int      (*size64)(uint32_t fd, uint64_t *out_size);
 } S5FsSvc;
 
-/* --- 6. Scoped Persistent Single-File Key-Value Store (v2 adds flush_async) --- */
+/* --- 6. Scoped Persistent Single-File Key-Value Store (auto async flush on set/del) --- */
 typedef struct {
     uint32_t    version;
     uint32_t    struct_size;
@@ -151,8 +151,6 @@ typedef struct {
     int         (*del)(S5KvHandle h, const char *key);
     int         (*clear_self)(S5KvHandle h);
     int         (*flush)(void);
-    /* v2 extension (backward-compatible via struct_size) */
-    int         (*flush_async)(void);
 } S5KvSvc;
 
 /* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n language API) --- */
@@ -174,14 +172,13 @@ typedef struct {
     S5UiHandle (*register_hud)(const S5UiHudSpec *spec);
     int        (*set_hud_visible)(S5UiHandle hud, int visible);
     void       (*invalidate)(void);
-    void       (*mark_cfg_dirty)(void);
     void       (*toast)(const char *utf8_msg, uint16_t duration_ms);
     int        (*show_dialog)(const S5UiDialogSpec *spec);
     void       (*close_dialog)(void);
     int        (*is_open)(void);
     void       (*open)(S5UiHandle page);
     void       (*close)(int save_cfg);
-    /* v2 extensions (i18n translation table — backward-compatible via struct_size) */
+    /* i18n translation table */
     uint8_t     (*get_lang)(void);
     uint8_t     (*get_lang_mode)(void);
     int         (*set_lang_mode)(uint8_t mode);

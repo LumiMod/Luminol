@@ -253,7 +253,7 @@ const S5PluginDesc *s5_plugin_entry(void) {
 - **3 级刷新**：L1（按键事件驱动，空闲 0 开销）、L2（后台改态后调 `api->ui_invalidate()`，内置 50ms 防抖）、L3（`S5_UI_FLAG_LIVE` + `refresh_ms` 默认 100ms / 最快 50ms，FNV-1a 文本哈希未变不重绘）。
 - **物理按键语义**：上/下/拨轮移光标，左/右在 `一级条 ↔ 二级条 ↔ 右侧列表` 间切列（存在三列菜单且进入最右侧列表时，最左侧一级主菜单自动折叠为竖线指示栏），前后拨盘在列表内 `-1/+1`，`SET`/`AF-ON`/摇杆中键确认，`Q.MENU`/`PLAY`/`BACK` 关弹窗或保存退出，`DISP.` 查看被省略为 `...` 的条目全文（恢复默认位于 **「全局设置 → 配置管理」**）。
 - **原生官方 FDL 矢量字库（无需补字、零 TTF 依赖）**：`S5_DK.BIN` 直接调用相机 `05_postboot1` 原生 FDL 矢量字库引擎，复用 `2,411` 基础/ASCII/全角标点字形 + `20_osdover` 内置 `21,107` 简中字形（含 **`20,902/20,902` 全部 Unicode 基本汉字 `U+4E00..U+9FA5`**，100% 覆盖 GB2312 一二级汉字）。插件文案可任意使用中英文与标点，**永远不需要重新生成字库或重编 `S5_DK.BIN`**。
-- **统一单文件安全暂存 KV 存储（`A:\S5_UD_A.BIN`，`KV3 ` v2）**：`api->kv_open_self()` 按规范化插件名自动隔离；支持 `i32/u32/i64/str/blob`（单值 `<= 1024 B`）及 `S5_UI_FLAG_PERSIST` 控件托管；写入期经临时 `A:\S5_UD_T.BIN` 安全暂存后提交并清理（升级自动迁移清理旧 `S5_UD_B.BIN`）；UI 修改即时写 RAM KV 并通过 `s5_kv_flush_async()` 600 ms 防抖合并异步落盘（`api->kv_flush()` 仍可用于显式同步写盘）；停用插件（或注释 `LIST.TXT`）时其 KV 命名空间会持久化保留（不自动清零），重新启用后自动恢复原有配置。
+- **统一单文件安全暂存 KV 存储（`A:\S5_UD_A.BIN`，`KV3 ` v1）**：`api->kv_open_self()` 按规范化插件名自动隔离；支持 `i32/u32/i64/str/blob`（单值 `<= 1024 B`）及 `S5_UI_FLAG_PERSIST` 控件托管；写入期经临时 `A:\S5_UD_T.BIN` 安全暂存后提交并清理（升级自动迁移清理旧 `S5_UD_B.BIN`）；任意 `kv_set_*` / `kv_del` / `kv_clear_self` 与 UI 修改自动走 `s5_sched` 600 ms 防抖合并异步落盘并在正常关机前排空，插件无需手动刷盘（`api->kv_flush()` 仅保留给显式同步刷新）；停用插件（或注释 `LIST.TXT`）时其 KV 命名空间会持久化保留（不自动清零），重新启用后自动恢复原有配置。
 - **可扩展键值表国际化（`sdk/include/s5_i18n.h` · `UI3 ` v2）**：
   - 用户可在 **「全局设置 → 配置管理 → 界面语言（UI Language）」** 选择 **跟随系统（默认，简/繁中 OSD 映射为中文，其余语言映射为英文）/ 简体中文 / English**，持久化于 `__core__/_ui.61441`，切换即时生效无需重启。
   - **在文件顶部声明翻译表（强命名规范）**：使用 `TRANSLATION(key, lang_id, text)`（`lang_id` 为可扩展枚举 `S5LangId`：`S5_LANG_EN`、`S5_LANG_ZH`，后续可直接扩展新语言）定义 `static const S5TrEntry k_<mod>_tr[]`（纯 `.rodata`，零堆拷贝，每键必须同时提供 `S5_LANG_ZH` 与 `S5_LANG_EN`）。**键名规范**：Core 层统一以 `CORE.<key>` 命名（如 `CORE.settings`），每个插件以独享的 `<简短插件名>.<key>` 命名（2–8 位小写字母/数字/下划线，如 `wfm.tab`、`fl.ttl_mode`、`spktr.tab`，严禁使用 `CORE.`/`core.` 或跨插件冲突）。
@@ -319,5 +319,5 @@ python3 tools/deploy_sd.py sync-mods --target /path/to/sd_card
 
 1. **开机激活**：开机按任意实体键触发 Stage-1 加载 `S5_DK.BIN` 与 `LIST.TXT` 插件；进入机身 **「设置 → 其他 → Luminol」** 打开控制面板。
 2. **机内诊断与熔断**：在「全局设置 → 插件管理」查看各插件状态、`SET` 一键开关、拨轮调序、`DISP` 查加载基址；排障时在 **「全局设置 → 配置管理 → 调试日志」** 开启开关，全部启动/UI/插件日志将统一落盘至 `A:\S5_DK.LOG`（回退 `B:\S5_DK.LOG`，默认关闭以保持 SD 卡零日志文件、零额外 I/O）。若新插件导致连续异常重启达 `2` 次，Stage-1 自动进入 `safe_mode` 退回原厂（拔卡或注释 `LIST.TXT` 即可恢复）。
-3. **停用 / 调序 / 兼容**：机内关闭插件或在 `LIST.TXT` 加 `#` 注释均会持久化保留该插件的 KV 配置；机内拨轮或调整 `LIST.TXT` 行序即可修改 UI 与 Hook 优先级（写入 `LIST.TXT` 后重启相机生效，免重编）；修改持久化配置语义时请换新 `item_id` 或 KV key。
+3. **停用 / 调序 / 演进**：机内关闭插件或在 `LIST.TXT` 加 `#` 注释均会持久化保留该插件的 KV 配置；机内拨轮或调整 `LIST.TXT` 行序即可修改 UI 与 Hook 优先级（写入 `LIST.TXT` 后重启相机生效，免重编）；Core 与所有内置插件随仓库同步构建，ABI 接口可按需直接精简重构，无需保留废弃字段或向后兼容包袱。
 4. **首刷底座与通道 4 应急救砖**：完整步骤见 [`install-and-rescue.md`](../user/install-and-rescue.md)。

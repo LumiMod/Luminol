@@ -888,7 +888,38 @@ static void test_ui_framework(void) {
     assert(g_ui_state.live_diff_redraws == 1u && g_ui_state.total_commits == c_before + 1u);
 
     /* 5. Unified KV Config Save, Reset, Cold Reload, & Corrupt Slot Rejection */
+    s5_sched_init();
     assert(s5_ui_cfg_save() == 5); /* ToggleA, EnumA, IntSub, Global Debug Log (0xF005), UI Language (0xF001) */
+    {
+        /* P2-1 regression: s5_ui_cfg_save() MUST NOT leave zombie s5_sched jobs! */
+        S5SchedStats sst_save;
+        s5_sched_get_stats(&sst_save);
+        assert(sst_save.pending_jobs == 0u && s5_kv_is_async_pending() == 0);
+
+        /* P2-1 regression: s5_ui_close(1) expedites dirty RAM KV with 1 urgent job (0 zombie jobs) */
+        S5KvHandle h_sys_ui = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+        assert(h_sys_ui != S5_KV_INVALID_HANDLE);
+        s5_ui_open(S5_UI_PAGE_ROOT);
+        s5_kv_auto_flush_pause();
+        assert(s5_kv_set_i32(h_sys_ui, "_ui.102", 45) == S5_KV_OK);
+        s5_kv_auto_flush_resume();
+        assert(g_kv_state.dirty == 1u && s5_kv_is_async_pending() == 0);
+        s5_ui_close(1);
+        s5_sched_get_stats(&sst_save);
+        assert(sst_save.pending_jobs == 1u && s5_kv_is_async_pending() == 1);
+        s5_sched_tick(10u);
+        assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u && g_ui_state.cfg_status == S5_UI_CFG_SAVED);
+
+        /* P1-2 regression: s5_kv_block_async() before s5_ui_flush_pre_poweroff() posts 0 jobs & drains KV */
+        assert(s5_kv_set_i32(h_sys_ui, "_ui.102", 40) == S5_KV_OK);
+        s5_sched_init();
+        s5_kv_block_async();
+        s5_ui_flush_pre_poweroff();
+        s5_sched_get_stats(&sst_save);
+        assert(sst_save.pending_jobs == 0u && s5_kv_is_async_pending() == 0);
+        assert(s5_kv_flush_pre_poweroff() == S5_KV_OK && g_kv_state.dirty == 0u);
+        g_ui_state.cfg_status = S5_UI_CFG_SAVED;
+    }
     int slot_a = vsd_find("A:\\S5_UD_A.BIN");
     assert(g_ui_state.cfg_status == S5_UI_CFG_SAVED && slot_a >= 0 && v_files[slot_a].len > 36u);
     m_toggle = 0; m_enum = 0; m_int = 0;
@@ -977,23 +1008,10 @@ static int buf_contains_ascii(const uint8_t *buf, uint32_t len, const char *need
     return 0;
 }
 
-static uint32_t s_kv_pre_flush_calls = 0u;
-static uint32_t s_kv_on_flush_calls  = 0u;
-static int      s_kv_need_collect    = 0;
-static S5KvHandle s_kv_pre_flush_h   = S5_KV_INVALID_HANDLE;
+static uint32_t s_kv_on_flush_calls = 0u;
 
 static void kv_test_noop_job(void *ctx) {
     if (ctx) (*(uint32_t *)ctx)++;
-}
-
-static int kv_test_pre_flush(int do_collect) {
-    if (!do_collect) return s_kv_need_collect;
-    s_kv_pre_flush_calls++;
-    if (s_kv_need_collect && s_kv_pre_flush_h != S5_KV_INVALID_HANDLE) {
-        assert(s5_kv_set_i32(s_kv_pre_flush_h, "collected", 42) == S5_KV_OK);
-        s_kv_need_collect = 0;
-    }
-    return 1;
 }
 
 static void kv_test_on_flush(int rc) {
@@ -1110,14 +1128,13 @@ static void test_kv_service(void) {
     ha = s5_kv_open_internal("lut17", 0u);
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 555);
 
-    /* Async coalescing + pre-poweroff drain test */
+    /* Auto-async coalescing on kv_set_* + pre-poweroff drain test (0 manual flush calls!) */
     s5_sched_init();
     s5_kv_set_ready(1u);
     uint32_t fc_before = g_kv_state.flush_count;
-    assert(s5_kv_set_i32(ha, "k_i32", 777) == S5_KV_OK);
-    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
-    assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK);
-    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_set_i32(ha, "k_i32", 777) == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK && s5_kv_is_async_pending() == 1); /* idempotent */
     S5SchedStats sst;
     s5_sched_get_stats(&sst);
     assert(sst.pending_jobs == 1u); /* Coalesced into a SINGLE deferred job! */
@@ -1152,9 +1169,9 @@ static void test_kv_service(void) {
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 999);
 
     /* P1-2 regression: delay_ms=0 post failure when sched queue is full MUST roll back pending! */
+    assert(s5_kv_set_i32(ha, "k_i32", 1234) == S5_KV_OK); /* s_kv_ready==0 -> staged only */
     s5_sched_init();
     s5_kv_set_ready(1u);
-    assert(s5_kv_set_i32(ha, "k_i32", 1234) == S5_KV_OK);
     uint32_t dummy_cnt = 0u;
     for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS; ++i)
         assert(s5_sched_post_deferred(1000u, S5_SCHED_PRIO_LOW, kv_test_noop_job, &dummy_cnt) == S5_OK);
@@ -1165,30 +1182,17 @@ static void test_kv_service(void) {
     s5_sched_tick(100u);
     assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u);
 
-    /* P1-1 regression: pre_flush_cb lets ui_mark_cfg_dirty() collect & flush even when g_kv_state.dirty == 0 */
-    s_kv_pre_flush_calls = 0u;
-    s_kv_on_flush_calls  = 0u;
-    s_kv_need_collect    = 1;
-    s_kv_pre_flush_h     = ha;
-    s5_kv_set_pre_flush_cb(kv_test_pre_flush);
+    /* on_flush_cb notification & delay_ms=0 superseding when sched is full */
+    s_kv_on_flush_calls = 0u;
     s5_kv_set_flush_cb(kv_test_on_flush);
     assert(g_kv_state.dirty == 0u);
-    assert(s5_kv_flush_async_delay(0u) == S5_KV_OK && s5_kv_is_async_pending() == 1);
-    s5_sched_tick(200u);
-    assert(s_kv_pre_flush_calls == 1u && s_kv_on_flush_calls == 1u && g_kv_state.dirty == 0u);
-    assert(s5_kv_get_i32(ha, "collected", &v_i32) == S5_KV_OK && v_i32 == 42);
-    /* P1-A / P2-A regression: delay_ms=0 superseding a delayed job when sched is full
-     * clears pending cleanly without rolling back gen; sync flush keeps pending task if ui_need==1. */
-    s_kv_need_collect = 1;
-    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
-    assert(s5_kv_flush() == S5_KV_OK && s5_kv_is_async_pending() == 1); /* Kept because ui_need==1! */
-    s_kv_need_collect = 0;
+    assert(s5_kv_set_i32(ha, "collected", 42) == S5_KV_OK);
+    assert(s5_kv_is_async_pending() == 1);
     uint32_t on_flush_before = s_kv_on_flush_calls;
-    assert(s5_kv_flush() == S5_KV_OK && s5_kv_is_async_pending() == 0); /* Cleared once ui_need==0! */
-    assert(s_kv_on_flush_calls == on_flush_before + 1u);                /* P2-1: sync flush notifies UI! */
+    assert(s5_kv_flush() == S5_KV_OK && s5_kv_is_async_pending() == 0); /* Sync flush cancels pending & notifies UI! */
+    assert(s_kv_on_flush_calls == on_flush_before + 1u);
     s5_sched_init();
-    assert(s5_kv_set_i32(ha, "k_i32", 1235) == S5_KV_OK);
-    assert(s5_kv_flush_async() == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    assert(s5_kv_set_i32(ha, "k_i32", 1235) == S5_KV_OK && s5_kv_is_async_pending() == 1);
     for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS - 1u; ++i)
         assert(s5_sched_post_deferred(1000u, S5_SCHED_PRIO_LOW, kv_test_noop_job, &dummy_cnt) == S5_OK);
     assert(s5_kv_flush_async_delay(0u) == S5_KV_ERR_IO && s5_kv_is_async_pending() == 0);
@@ -1196,18 +1200,25 @@ static void test_kv_service(void) {
     assert(s5_kv_flush_async_delay(0u) == S5_KV_OK && s5_kv_is_async_pending() == 1);
     s5_sched_tick(300u);
     assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u);
-    s5_kv_set_pre_flush_cb(0);
+    /* P2-2 regression: idempotent write of identical value when clean MUST NOT dirty or post async job! */
+    assert(g_kv_state.dirty == 0u && s5_kv_is_async_pending() == 0);
+    s5_sched_init();
+    assert(s5_kv_set_i32(ha, "k_i32", 1235) == S5_KV_OK);
+    s5_sched_get_stats(&sst);
+    assert(g_kv_state.dirty == 0u && s5_kv_is_async_pending() == 0 && sst.pending_jobs == 0u);
+    /* Auto-async on s5_kv_del() */
+    assert(s5_kv_del(ha, "collected") == S5_KV_OK && s5_kv_is_async_pending() == 1);
+    s5_sched_tick(1000u);
+    assert(s5_kv_is_async_pending() == 0 && g_kv_state.dirty == 0u);
     s5_kv_set_flush_cb(0);
 
     s5_kv_init(0u);
     ha = s5_kv_open_internal("lut17", 0u);
     assert(s5_kv_get_i32(ha, "k_i32", &v_i32) == S5_KV_OK && v_i32 == 1235);
-    assert(s5_kv_get_i32(ha, "collected", &v_i32) == S5_KV_OK && v_i32 == 42);
-    assert(s5_kv_del(ha, "collected") == S5_KV_OK);
+    assert(s5_kv_get_i32(ha, "collected", &v_i32) == S5_KV_ERR_NOT_FOUND);
 
-    /* ABI v3 forward/backward compat static check for S5KvSvc v1/v2 */
-    assert(offsetof(S5KvSvc, flush) + sizeof(((S5KvSvc *)0)->flush) < sizeof(S5KvSvc));
-    assert(offsetof(S5KvSvc, flush_async) + sizeof(((S5KvSvc *)0)->flush_async) == sizeof(S5KvSvc));
+    /* ABI v3 check: S5KvSvc stays clean v1 with single manual flush() */
+    assert(offsetof(S5KvSvc, flush) + sizeof(((S5KvSvc *)0)->flush) == sizeof(S5KvSvc));
 
     /* Restore k_i32=888 before Strategy A prune check below */
     assert(s5_kv_set_i32(ha, "k_i32", 888) == S5_KV_OK);
@@ -7373,8 +7384,24 @@ static void test_s5_auth_and_gates(void) {
     s5_auth_test_set_now_ms(55000u);
     assert(s5_auth_verify_plain_key("XXXXXX", 6u, &retry) == S5_AUTH_ERR_LOCKED && retry == 300u);
 
+    /* P2-1 regression: s5_auth_rotate_epoch() success & SD-fail rollback MUST NOT post zombie s5_sched jobs! */
+    s5_sched_init();
+    s5_kv_set_ready(1u);
     assert(s5_auth_rotate_epoch(k1) != S5_AUTH_ERR_INVAL);
     assert(strcmp(k0, k1) != 0);
+    {
+        S5SchedStats sst_auth;
+        s5_sched_get_stats(&sst_auth);
+        assert(sst_auth.pending_jobs == 0u && s5_kv_is_async_pending() == 0);
+        char k_fail[8];
+        v_fail_open_path_a = "A:\\S5_UD_T.BIN";
+        v_fail_open_path_b = "B:\\S5_UD_T.BIN";
+        assert(s5_auth_rotate_epoch(k_fail) == S5_AUTH_ERR_PERSIST);
+        v_fail_open_path_a = 0;
+        v_fail_open_path_b = 0;
+        s5_sched_get_stats(&sst_auth);
+        assert(sst_auth.pending_jobs == 0u && s5_kv_is_async_pending() == 0);
+    }
     assert(s5_auth_verify_plain_key(k1, 6u, &retry) == S5_AUTH_OK);
     /* Unified custom secret check shares the global lockout table */
     assert(s5_auth_verify_secret("mysecret", 8u, "mysecret", &retry) == S5_AUTH_OK);

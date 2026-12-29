@@ -4615,8 +4615,6 @@ static void lut17_save_active_lut_kv(void) {
         str_append(val, &pos, sizeof(val), s_catalog[s_mode - 1].fname);
     }
     (void)s_api->kv_set_str(s_kv, "active_lut", val);
-    if (s_api->ui_mark_cfg_dirty)
-        s_api->ui_mark_cfg_dirty();
 }
 
 static void lut17_restore_active_lut_kv(void) {
@@ -5032,12 +5030,13 @@ static void lut17_picker_select_row(uint32_t row) {
     if (row == 0u) {
         set_mode(0, 0);
     } else {
+        int32_t prev_en = s_enabled;
         s_enabled = 1;
+        if (s_enabled != prev_en && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
+            (void)s_api->kv_set_i32(s_kv, "_ui.1", s_enabled);
         set_mode(0, (int32_t)row);
     }
     lut17_sync_picker_scroll(row);
-    if (s_api && s_api->ui_mark_cfg_dirty)
-        s_api->ui_mark_cfg_dirty();
     lut17_invalidate_hud();
 }
 
@@ -5347,15 +5346,17 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
         return 1;
     }
     if (key == S5_UI_KEY_LEFT) {
+        int32_t prev = s_strength;
         set_strength(0, s_strength - 5);
-        if (s_api && s_api->ui_mark_cfg_dirty)
-            s_api->ui_mark_cfg_dirty();
+        if (s_strength != prev && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
+            (void)s_api->kv_set_i32(s_kv, "_ui.3", s_strength);
         return 1;
     }
     if (key == S5_UI_KEY_RIGHT) {
+        int32_t prev = s_strength;
         set_strength(0, s_strength + 5);
-        if (s_api && s_api->ui_mark_cfg_dirty)
-            s_api->ui_mark_cfg_dirty();
+        if (s_strength != prev && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
+            (void)s_api->kv_set_i32(s_kv, "_ui.3", s_strength);
         return 1;
     }
     if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || lut17_is_trigger_key(key)) {

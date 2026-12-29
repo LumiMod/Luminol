@@ -399,7 +399,6 @@ S5UiHandle s5_ui_register_hud(const S5UiHudSpec *spec);
 int        s5_ui_set_hud_visible(S5UiHandle hud, int visible);
 
 void       s5_ui_invalidate(void);
-void       s5_ui_mark_cfg_dirty(void);
 void       s5_ui_toast(const char *utf8_msg, uint16_t duration_ms);
 int        s5_ui_show_dialog(const S5UiDialogSpec *spec);
 void       s5_ui_close_dialog(void);

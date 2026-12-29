@@ -605,6 +605,7 @@ typedef struct {
 } Fn2State;
 
 static const S5CoreApi *s_api = 0;
+static S5KvHandle       s_kv  = S5_KV_INVALID_HANDLE;
 
 /* Symbols referenced from Thumb-2 asm trampolines */
 static volatile TtlState s_ttl __asm__("s_ttl_sym") __attribute__((used));
@@ -2475,11 +2476,34 @@ static void fl_set_bright_min(void *ctx, int32_t v) {
     s_ttl.bright_min = (uint8_t)v;
 }
 
+static void fl_persist_tuning_kv(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_set_i32) return;
+    (void)s_api->kv_set_i32(s_kv, "_ui.7",  s_ttl_fb_lock);
+    (void)s_api->kv_set_i32(s_kv, "_ui.30", s_pf_fallback);
+    (void)s_api->kv_set_i32(s_kv, "_ui.31", s_pf_low);
+    (void)s_api->kv_set_i32(s_kv, "_ui.32", s_pf_mid);
+    (void)s_api->kv_set_i32(s_kv, "_ui.33", s_pf_high);
+    (void)s_api->kv_set_i32(s_kv, "_ui.34", s_amb_thresh_k);
+    (void)s_api->kv_set_i32(s_kv, "_ui.35", s_bright_min);
+}
+
+static void fl_persist_all_kv(void) {
+    if (!s_api || s_kv == S5_KV_INVALID_HANDLE || !s_api->kv_set_i32) return;
+    (void)s_api->kv_set_i32(s_kv, "_ui.1",  s_ttl_mode);
+    (void)s_api->kv_set_i32(s_kv, "_ui.9",  s_ttl_bounce);
+    (void)s_api->kv_set_i32(s_kv, "_ui.8",  s_ttl_use_dist);
+    (void)s_api->kv_set_i32(s_kv, "_ui.10", s_fps_mode);
+    (void)s_api->kv_set_i32(s_kv, "_ui.4",  s_mburst_en);
+    (void)s_api->kv_set_i32(s_kv, "_ui.11", s_ttl_burst_en);
+    (void)s_api->kv_set_i32(s_kv, "_ui.5",  s_fn2_en);
+    fl_persist_tuning_kv();
+}
+
 static void fl_action_reset_params(void *ctx) {
     (void)ctx;
     ttl_reset_tuning_defaults();
+    fl_persist_tuning_kv();
     if (s_api) {
-        s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
         s_api->ui_toast("fl.toast_tune_reset", 1600u);
     }
@@ -2570,8 +2594,8 @@ static void fl_action_reset_all(void *ctx) {
     if (!fps_policy_apply(FPS_MODE_STOCK60)) ok = 0;
     if (!burst_hooks_sync())                 ok = 0;
     if (!fn2_apply(0))                       ok = 0;
+    fl_persist_all_kv();
     if (s_api) {
-        s_api->ui_mark_cfg_dirty();
         s_api->ui_invalidate();
         s_api->ui_toast(ok ? "fl.toast_reset_ok" : "fl.toast_reset_err", 2000u);
     }
@@ -2849,6 +2873,7 @@ static int flash_on_register(const S5PluginCtx *ctx) {
         return -1;
     const S5CoreApi *api = &s_api_store;
     s_api = api;
+    s_kv  = api->kv_open_self ? api->kv_open_self() : S5_KV_INVALID_HANDLE;
     (void)S5_API_REG_TR(api, k_fl_tr);
 
     /* Initialize TTL & lifecycle defaults */

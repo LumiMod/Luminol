@@ -9,7 +9,7 @@
  *      - Full unencrypted ATT/GATT server (1fe71b85-..., MTU>=57, 27B ACL
  *        fragmentation/reassembly) handling the 4-step USB-C pairing handshake
  *        (INITIAL_INFORM, APP_UUID, APP_INFO, FRIENDLY_NAME)
- *      - Persists paired phone UUID in Luminol A/B KV so subsequent USB-C
+ *      - Persists paired phone UUID in Luminol unified KV so subsequent USB-C
  *        connections skip BLE immediately via 0xC221 (j10=1)
  *
  *   2. EEPROM-Safe USB PID (0x2387) & Model ("DC-S9") Emulation:
@@ -1471,7 +1471,6 @@ static void lab_persist_pair_if_dirty(void) {
             (void)s_api->kv_set_str(s_kv, "pair_name", s_ble.paired_phone);
             lab_copy_str(s_saved_phone, sizeof(s_saved_phone), s_ble.paired_phone, 35u);
         }
-        if (s_api->kv_flush) (void)s_api->kv_flush();
         S5_API_LOG(s_api, "[lab] KV pair saved!\n");
         if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
             s_api->ui_invalidate();
@@ -1582,12 +1581,8 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         s_ble.wifi_band_dirty = 0u;
         s_ap_5g = s_ble.wifi_5g_en ? 1 : 0;
         s_ble.ap_notified = 0u;
-        if (s_api && s_api->ui_mark_cfg_dirty)
-            s_api->ui_mark_cfg_dirty();
-        if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
+        if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
             (void)s_api->kv_set_i32(s_kv, "_ui.7", s_ap_5g);
-            if (s_api->kv_flush) (void)s_api->kv_flush();
-        }
         if (s_enable_ap) {
             if (lab_apply_ap(1) != 0) s_enable_ap = 0;
         }
@@ -1890,10 +1885,8 @@ static void lab_set_enable(void *ctx, int32_t new_val) {
     s_enable_lab = new_val ? 1 : 0;
     lab_ensure_hooks();
     int from_ui = (s_api && s_api->ui_is_open && s_api->ui_is_open()) ? 1 : 0;
-    if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32) {
+    if (from_ui && s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_set_i32)
         (void)s_api->kv_set_i32(s_kv, "en_lab", s_enable_lab);
-        if (s_api->kv_flush) (void)s_api->kv_flush();
-    }
     int ble_warn = 0;
     if (s_enable_lab) {
         /* Only open /dev/stpbt on interactive UI toggle (never silently on boot
@@ -2147,7 +2140,6 @@ static void lab_do_clear_pair(void) {
     if (s_api && s_kv != S5_KV_INVALID_HANDLE && s_api->kv_del) {
         (void)s_api->kv_del(s_kv, "pair_uuid");
         (void)s_api->kv_del(s_kv, "pair_name");
-        if (s_api->kv_flush) (void)s_api->kv_flush();
     }
     s_ble.sd2_present = (uint8_t)lab_probe_sd_present('B');
     int rc = lab_ble_set_active(&s_ble, 1, 1u);

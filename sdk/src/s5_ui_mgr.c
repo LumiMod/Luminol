@@ -201,9 +201,6 @@ static volatile uint8_t  s_sys_refresh_pending = 0u;
 static volatile uint8_t  s_plg_scan_pending    = 0u;
 static volatile uint8_t  s_ui_poff_flushed     = 0u;
 static volatile uint8_t  s_ui_boot_done        = 0u;
-static volatile uint8_t  s_ui_need_collect     = 0u;
-static volatile uint32_t s_ui_dirty_gen        = 0u;
-static volatile uint32_t s_ui_last_cfg_recs    = 0u;
 static volatile uint32_t s_plg_list_dirty      = 0u;
 static volatile uint32_t s_plg_list_retry      = 0u;
 static volatile uint8_t  s_plg_list_due_now    = 0u;
@@ -1680,20 +1677,6 @@ void s5_ui_invalidate(void) {
     ui_commit_now(0);
 }
 
-static void ui_notify_cfg_dirty(int need_collect) {
-    if (need_collect)
-        s_ui_need_collect = 1u;
-    (void)s5_atomic_fetch_add_u32(&s_ui_dirty_gen, 1u);
-    s5_dmb_sy();
-    g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-    if (s_ui_boot_done && !s_ui_poff_flushed)
-        (void)s5_kv_flush_async();
-}
-
-void s5_ui_mark_cfg_dirty(void) {
-    ui_notify_cfg_dirty(1);
-}
-
 static void ui_sync_clock_ms(uint32_t fallback_dt_ms) {
 #ifndef S5_HOST_TEST
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
@@ -1993,7 +1976,6 @@ void s5_ui_open(S5UiHandle page) {
     ui_commit_now(1);
 }
 
-static int ui_collect_cfg_clear_need(void);
 static void ui_collect_owner_to_kv(int8_t target_owner);
 static int  ui_get_item_snapshot(S5UiHandle item, S5UiItemSpec *out_spec, int8_t *out_owner);
 
@@ -2019,11 +2001,9 @@ void s5_ui_close(int save_cfg) {
     (void)s5_atomic_fetch_add_u32(&s_osk_seq, 1u);
     s5_mutex_unlock(&s_modal_lock);
     /* Async flush on close instead of blocking the exit key:
-     * collect any remaining persisted values into RAM KV and schedule S5_SCHED_PRIO_LOW flush. */
-    if (save_cfg && (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u || s_ui_need_collect)) {
-        (void)ui_collect_cfg_clear_need();
+     * all persisted edits are already in RAM KV, so just expedite pending flush to delay_ms=0. */
+    if (save_cfg && g_kv_state.dirty != 0u)
         (void)s5_kv_flush_async_delay(0u);
-    }
     s_plg_mgr_entered = 0u;
     if (s_plg_list_dirty || s_plg_list_retry)
         s_plg_list_due_now = 1u;
@@ -2128,13 +2108,10 @@ static void ui_adjust_item(S5UiHandle item, int dir, int is_set) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 
     /* Immediately persist changed value (plus any linked sibling persisted items of the same owner)
-     * into RAM KV (< 10 us, zero SD I/O) and schedule coalesced async flush!
-     * Mark DIRTY BEFORE writing RAM KV so a concurrent flush cannot race and leave cfg_status stuck. */
+     * into RAM KV (< 10 us, zero SD I/O); s5_kv automatically schedules debounced async flush! */
     if (changed_persist) {
         g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-        s5_dmb_sy();
         ui_collect_owner_to_kv(owner_slot);
-        ui_notify_cfg_dirty(0);
     }
 }
 
@@ -2258,10 +2235,13 @@ void s5_ui_reset_defaults(void) {
     if (s_sys_refresh_pending)
         s5_ui_process_pending_ops();
 #endif
-    g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-    s5_dmb_sy();
-    (void)ui_collect_cfg_clear_need();
-    ui_notify_cfg_dirty(0);
+    s5_kv_auto_flush_pause();
+    (void)s5_ui_cfg_collect();
+    s5_kv_auto_flush_resume();
+    if (g_kv_state.dirty != 0u) {
+        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
+        (void)s5_kv_flush_async();
+    }
     s5_ui_toast("CORE.reset_done", 1200u);
 }
 
@@ -2908,16 +2888,6 @@ static void ui_collect_owner_to_kv(int8_t target_owner) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 }
 
-static int ui_collect_cfg_clear_need(void) {
-    s5_dmb_sy();
-    uint32_t snap_gen = s_ui_dirty_gen;
-    int rec_cnt = s5_ui_cfg_collect();
-    s5_dmb_sy();
-    if (s_ui_dirty_gen == snap_gen)
-        s_ui_need_collect = 0u;
-    return rec_cnt;
-}
-
 static int ui_kv_should_defer(void) {
 #ifndef S5_HOST_TEST
     if (s5_ui_is_rendering())
@@ -2926,29 +2896,15 @@ static int ui_kv_should_defer(void) {
     return 0;
 }
 
-static int ui_kv_pre_flush(int do_collect) {
-    if (!do_collect)
-        return s_ui_need_collect ? 1 : 0;
-    if (s_ui_need_collect)
-        (void)ui_collect_cfg_clear_need();
-    return 1;
-}
-
 static void ui_on_kv_flushed(int rc) {
     s5_dmb_sy();
-    uint8_t prev_status = g_ui_state.cfg_status;
     if (rc == S5_KV_OK) {
-        if (s_ui_last_cfg_recs != 0u)
-            g_ui_state.cfg_saved_records = s_ui_last_cfg_recs;
-        /* g_kv_state.dirty (guarded by s_kv_dirty_seq) and s_ui_need_collect (guarded by s_ui_dirty_gen)
-         * precisely capture any concurrent edit landed while SD I/O was in flight. */
-        if (g_kv_state.dirty == 0u && !s_ui_need_collect)
+        g_ui_state.cfg_saved_records = g_kv_state.entry_count;
+        if (g_kv_state.dirty == 0u)
             g_ui_state.cfg_status = S5_UI_CFG_SAVED;
     } else {
         g_ui_state.cfg_status = S5_UI_CFG_NO_SD;
     }
-    if (g_ui_state.cfg_status != prev_status && s5_ui_is_open())
-        s5_ui_invalidate();
 }
 
 int s5_ui_cfg_collect(void) {
@@ -2974,15 +2930,16 @@ int s5_ui_cfg_collect(void) {
     s5_atomic_fetch_add_u32(&s_ui_cb_depth, 0xFFFFFFFFu);
 
     rec_cnt += (uint32_t)s5_key_cfg_save();
-    s_ui_last_cfg_recs = rec_cnt;
     return (int)rec_cnt;
 }
 
 int s5_ui_cfg_save(void) {
-    int rec_cnt = ui_collect_cfg_clear_need();
+    s5_kv_auto_flush_pause();
+    int rec_cnt = s5_ui_cfg_collect();
+    s5_kv_auto_flush_resume();
 
     if (s5_kv_flush() == S5_KV_OK) {
-        if (g_kv_state.dirty == 0u && !s_ui_need_collect)
+        if (g_kv_state.dirty == 0u)
             g_ui_state.cfg_status = S5_UI_CFG_SAVED;
         g_ui_state.cfg_saved_records = (uint32_t)rec_cnt;
         return rec_cnt;
@@ -3700,10 +3657,7 @@ static void ui_sys_on_key_learn_captured(void *ctx, const S5KeyCaptureInfo *cap)
     if (s_learn_target_act < 0)
         return;
     if (s5_key_action_set_binding(s_learn_target_act, cap->key_id, cap->hold_key_id) == S5_OK) {
-        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-        s5_dmb_sy();
         (void)s5_key_cfg_save();
-        ui_notify_cfg_dirty(0);
         S5KeyBindingInfo bi;
         const S5KeyDesc *kd = s5_key_get_desc(cap->key_id);
         const S5KeyDesc *hd = (cap->hold_key_id != 0u) ? s5_key_get_desc(cap->hold_key_id) : 0;
@@ -3753,12 +3707,8 @@ static int32_t ui_sys_get_action_preset(void *ctx) {
 static void ui_sys_set_action_preset(void *ctx, int32_t v) {
     S5KeyHandle ah = (S5KeyHandle)(intptr_t)ctx;
     uint32_t idx = (v >= 0 && (uint32_t)v < K_BIND_PRESET_CNT) ? (uint32_t)v : 0u;
-    if (s5_key_action_set_binding(ah, k_bind_presets[idx], 0u) == S5_OK) {
-        g_ui_state.cfg_status = S5_UI_CFG_DIRTY;
-        s5_dmb_sy();
+    if (s5_key_action_set_binding(ah, k_bind_presets[idx], 0u) == S5_OK)
         (void)s5_key_cfg_save();
-        ui_notify_cfg_dirty(0);
-    }
 }
 
 static void ui_sys_fmt_action_binding(void *ctx, char *buf, uint32_t max_len) {
@@ -4059,7 +4009,6 @@ void s5_ui_finalize_boot(void) {
     (void)s5_ui_cfg_load();
     s5_kv_set_flush_cb(ui_on_kv_flushed);
     s5_kv_set_defer_cb(ui_kv_should_defer);
-    s5_kv_set_pre_flush_cb(ui_kv_pre_flush);
     s_ui_boot_done = 1u;
     s5_kv_set_ready(1u);
     ui_sync_active_content_page(1);
@@ -4681,9 +4630,6 @@ void s5_ui_init(void) {
     s_plg_scan_pending = 0u;
     s_ui_poff_flushed = 0u;
     s_ui_boot_done = 0u;
-    s_ui_need_collect = 0u;
-    s_ui_dirty_gen = 0u;
-    s_ui_last_cfg_recs = 0u;
     s_plg_list_dirty = 0u;
     s_plg_list_retry = 0u;
     s_plg_list_due_now = 0u;
@@ -4756,11 +4702,6 @@ void s5_ui_flush_pre_poweroff(void) {
     s_ui_boot_done = 0u;
     s5_dmb_sy();
     (void)ui_flush_list_locked(0);
-    if (g_ui_state.cfg_status == S5_UI_CFG_DIRTY ||
-        g_ui_state.cfg_status == S5_UI_CFG_NO_SD ||
-        s_ui_need_collect) {
-        (void)s5_ui_cfg_collect();
-    }
 }
 
 void s5_ui_shutdown(void) {
@@ -4803,8 +4744,6 @@ void s5_ui_shutdown(void) {
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
     s_ui_boot_done        = 0u;
-    s_ui_need_collect     = 0u;
-    s_ui_last_cfg_recs    = 0u;
     ui_release_heap_tables();
 }
 
@@ -4834,7 +4773,6 @@ void s5_ui_shutdown_poweroff(void) {
     s_plg_mgr_entered     = 0u;
     s_ui_sys_mutating     = 0u;
     s_ui_boot_done        = 0u;
-    s_ui_need_collect     = 0u;
     s_page_cap      = S5_UI_INLINE_PAGES;
     s_item_cap      = S5_UI_INLINE_ITEMS;
     s5_dmb_sy();

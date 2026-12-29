@@ -248,7 +248,7 @@ def main():
             g.bp(0x06475E66)
             run(0x06475E62, stop=0x06475E66)      # heartbeat drains S5_SCHED_PRIO_LOW async KV flush
             ui = read_ui()
-            assert not ui["visible"] and ui["cfg_saved_records"] == 9, ui
+            assert not ui["visible"] and ui["cfg_status"] == 2 and ui["cfg_saved_records"] == 7, ui
             saved = saved_settings(sd)
             assert saved == {b"_ui.1": 1, b"_ui.2": 1, b"_ui.3": 6, b"_ui.4": -36,
                              b"_ui.5": 6, b"_ui.6": 3, b"_ui.7": 2}, saved

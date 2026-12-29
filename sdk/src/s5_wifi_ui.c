@@ -244,7 +244,6 @@ static void wifi_kv_save_profiles_ctx(S5WifiUiCtx *w) {
     w->store.magic = S5_WIFI_PROF_MAGIC;
     (void)s5_kv_set_blob(w->kv, S5_WIFI_KV_PROFILES, &w->store,
                          (uint32_t)sizeof(w->store));
-    s5_ui_mark_cfg_dirty();
 }
 
 static int wifi_find_profile_ctx(S5WifiUiCtx *w, const char *ssid) {
@@ -336,7 +335,6 @@ int s5_wifi_ui_set_auto_connect(int enable) {
     w->auto_connect = enable ? 1u : 0u;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_AUTO, (int32_t)w->auto_connect);
-    s5_ui_mark_cfg_dirty();
     wctx_release();
     return 0;
 }
@@ -357,7 +355,6 @@ int s5_wifi_ui_set_perf_mode(int mode) {
     w->perf_mode = m;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_PERF, (int32_t)m);
-    s5_ui_mark_cfg_dirty();
     wctx_release();
     if (s5_net_is_enabled()) {
         S5NetWifiCtrlReq req;
@@ -395,7 +392,6 @@ int s5_wifi_ui_set_band_pref(int mode) {
     w->band_pref = m;
     if (w->kv != S5_KV_INVALID_HANDLE)
         (void)s5_kv_set_i32(w->kv, S5_WIFI_KV_BAND, (int32_t)m);
-    s5_ui_mark_cfg_dirty();
 
     /* If actively connected/connecting on a mismatched band under an Only mode, switch immediately */
     uint8_t want_ch = wifi_band_pref_to_ch_ctx(w);

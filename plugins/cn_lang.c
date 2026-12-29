@@ -162,13 +162,8 @@ static void cn_lang_deferred_kv_flush(void *ctx) {
     (void)ctx;
     if (s_deinit || !s_kv_stock_dirty) return;
     s_kv_stock_dirty = 0u;
-    if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32) {
+    if (s_kv && s_kv_h != S5_KV_INVALID_HANDLE && s_kv->set_i32)
         (void)s_kv->set_i32(s_kv_h, "_ui.1", MODE_STOCK);
-        if (s_kv->flush)
-            (void)s_kv->flush();
-    } else if (s_ui && s_ui->mark_cfg_dirty) {
-        s_ui->mark_cfg_dirty();
-    }
 }
 
 static void ui_invalidate_if_open(void) {
@@ -219,11 +214,8 @@ static void hook_pb1_set_lang(uint32_t lang_id) {
             /* Defer SD KV flush off stock OSD language hook onto uiTSK scheduler job
              * so native Setup -> Language never blocks on SD card I/O inside OSD task! */
             s_kv_stock_dirty = 1u;
-            if (s_sched && s_sched->post_deferred) {
+            if (s_sched && s_sched->post_deferred)
                 (void)s_sched->post_deferred(0u, 0u, cn_lang_deferred_kv_flush, 0);
-            } else if (s_ui && s_ui->mark_cfg_dirty) {
-                s_ui->mark_cfg_dirty();
-            }
         }
         if (s_next_set_lang)
             s_next_set_lang(lang_id);
@@ -311,8 +303,6 @@ static void set_lang_mode(void *ctx, int32_t v) {
         } else {
             s_ext_langs = 1;
             sync_active_labels();
-            if (s_ui && s_ui->is_open && s_ui->is_open() && s_ui->mark_cfg_dirty)
-                s_ui->mark_cfg_dirty();
         }
     }
     s_lang_mode = v;
@@ -330,8 +320,6 @@ static void set_ext_langs(void *ctx, int32_t v) {
     sync_active_labels();
     if (!s_ext_langs && s_lang_mode >= MODE_COMPACT_COUNT) {
         s_lang_mode = MODE_STOCK;
-        if (s_ui && s_ui->is_open && s_ui->is_open() && s_ui->mark_cfg_dirty)
-            s_ui->mark_cfg_dirty();
         (void)apply_live_lang_if_ready();
     } else {
         ui_invalidate_if_open();

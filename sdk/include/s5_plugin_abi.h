@@ -167,7 +167,6 @@ typedef struct {
     S5UiHandle (*ui_register_hud)(const S5UiHudSpec *spec);
     int        (*ui_set_hud_visible)(S5UiHandle hud, int visible);
     void       (*ui_invalidate)(void);
-    void       (*ui_mark_cfg_dirty)(void);
     void       (*ui_toast)(const char *utf8_msg, uint16_t duration_ms);
     int        (*ui_show_dialog)(const S5UiDialogSpec *spec);
     void       (*ui_close_dialog)(void);
@@ -316,8 +315,6 @@ typedef struct {
     int           (*auth_verify_secret)(const char *input, uint32_t len,
                                         const char *custom_secret, uint32_t *out_retry_sec);
     uint32_t      (*auth_get_epoch)(void);
-    /* KV v2 debounced coalesced async flush */
-    int           (*kv_flush_async)(void);
 } S5CoreApi;
 
 /* ============================================================================
@@ -517,8 +514,6 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->kv_get_blob = kv->get_blob; out->kv_set_blob = kv->set_blob;
         out->kv_exists = kv->exists; out->kv_del = kv->del;
         out->kv_clear_self = kv->clear_self; out->kv_flush = kv->flush;
-        if (kv->struct_size >= (uint32_t)(offsetof(S5KvSvc, flush_async) + sizeof(kv->flush_async)))
-            out->kv_flush_async = kv->flush_async;
     }
     if (ui && ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, close) + sizeof(ui->close))) {
         out->gfx_rect_rgba8 = ui->gfx_rect_rgba8; out->gfx_fill_rrect = ui->gfx_fill_rrect;
@@ -528,7 +523,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->ui_create_page = ui->create_page; out->ui_register_item = ui->register_item;
         out->ui_unregister_item = ui->unregister_item; out->ui_register_hud = ui->register_hud;
         out->ui_set_hud_visible = ui->set_hud_visible; out->ui_invalidate = ui->invalidate;
-        out->ui_mark_cfg_dirty = ui->mark_cfg_dirty; out->ui_toast = ui->toast;
+        out->ui_toast = ui->toast;
         out->ui_show_dialog = ui->show_dialog; out->ui_close_dialog = ui->close_dialog;
         out->ui_is_open = ui->is_open; out->ui_open = ui->open; out->ui_close = ui->close;
         if (ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, tr) + sizeof(ui->tr))) {

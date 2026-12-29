@@ -123,7 +123,7 @@ static const S5FsSvc g_svc_fs = {
 };
 
 static const S5KvSvc g_svc_kv = {
-    .version     = 2u,
+    .version     = 1u,
     .struct_size = (uint32_t)sizeof(S5KvSvc),
     .open_self   = s5_kv_open_self,
     .mod_name    = s5_kv_mod_name,
@@ -141,7 +141,6 @@ static const S5KvSvc g_svc_kv = {
     .del         = s5_kv_del,
     .clear_self  = s5_kv_clear_self,
     .flush       = s5_kv_flush,
-    .flush_async = s5_kv_flush_async,
 };
 
 static const S5UiSvc g_svc_ui = {
@@ -161,7 +160,6 @@ static const S5UiSvc g_svc_ui = {
     .register_hud         = s5_ui_register_hud,
     .set_hud_visible      = s5_ui_set_hud_visible,
     .invalidate           = s5_ui_invalidate,
-    .mark_cfg_dirty       = s5_ui_mark_cfg_dirty,
     .toast                = s5_ui_toast,
     .show_dialog          = s5_ui_show_dialog,
     .close_dialog         = s5_ui_close_dialog,
@@ -320,6 +318,7 @@ static void core_pre_power_off_flush(void) {
     } else
 #endif
     {
+        s5_kv_block_async();
         s5_ui_flush_pre_poweroff();
         (void)s5_kv_flush_pre_poweroff();
     }
@@ -440,6 +439,7 @@ int core_shutdown(void) {
 static void core_cold_reboot(void) {
     if (__sync_lock_test_and_set(&s_powering_off, 1u) != 0u) return;
     S5_LOG("[core] cold_reboot requested\n");
+    s5_kv_block_async();
     s5_ui_flush_pre_poweroff();
     (void)s5_kv_flush_pre_poweroff();
     s5_devlink_flush_pre_poweroff();

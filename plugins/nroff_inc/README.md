@@ -101,7 +101,7 @@ A:\MODS\v_patch.s5p
 
 补充约束：
 
-- 开机 KV 回放（`s5_ui_finalize_boot()` → `set_val()`）不会写 KV/SD；`on_config_ready()` 之后的真实用户切换在非录制态下通过纯内存 `kv_set_i32()` 暂存 `_ui.9`（标脏 `g_kv_state.dirty`，由关闭菜单或关机前 `core_pre_power_off_flush()` 自动落盘），不阻塞 `uiTSK` 也不干扰「恢复默认设置」；
+- 开机 KV 回放（`s5_ui_finalize_boot()` → `set_val()`）不会写 KV/SD；`on_config_ready()` 之后的真实用户切换在非录制态下通过纯内存 `kv_set_i32()` 暂存 `_ui.9` 并调度异步防抖落盘（关机前由 `core_pre_power_off_flush()` 兜底排空），不阻塞 `uiTSK` 也不干扰「恢复默认设置」；
 - 应用失败会尽力回滚，避免本次开机停在半补丁状态；
 - 还原是否成功以实际半字状态为准，不只依赖内存标志。
 

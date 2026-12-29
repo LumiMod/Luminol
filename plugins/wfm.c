@@ -174,7 +174,7 @@ static S5HookId         s_hk_vsc_cfg   = S5_HOOK_INVALID_ID;
 static avio_set_cfg_fn  s_next_vsc_cfg = 0;
 static S5UiHandle       s_hud_handle   = S5_UI_INVALID_HANDLE;
 
-/* User-configurable settings (persisted in A:\S5_UD_A/B.BIN via unified A/B KV) */
+/* User-configurable settings (persisted in A:\S5_UD_A.BIN via unified KV) */
 static int32_t          s_wfm_mode     = WFM_MODE_OFF;
 static int32_t          s_wfm_size     = WFM_SZ_MED;
 static int32_t          s_wfm_pos      = WFM_POS_BR;

@@ -134,7 +134,7 @@ static uint32_t         s_bg_stk[4096] __attribute__((aligned(64))); /* 16 KiB V
 static int32_t          s_bg_tid      = 0;
 static const volatile uint32_t *s_bg_tcb = 0;
 
-/* User settings (persisted in A:\S5_UD_A/B.BIN) */
+/* User settings (persisted in A:\S5_UD_A.BIN) */
 static volatile int32_t s_enabled      = 0;
 static volatile int32_t s_auto_inject  = 1; /* default ON: auto-inject Hxxxxxxx.JPG */
 static volatile int32_t s_headroom_idx = 1; /* default +3.0 EV */

@@ -833,15 +833,12 @@ static uint32_t sfx_load_all_sd(uint32_t *out_too_large) {
 }
 
 static void sfx_persist_now(int flush_if_open) {
+    (void)flush_if_open;
     if (!s_api) return;
     if (s_kv != S5_KV_INVALID_HANDLE) {
         (void)s_api->kv_set_u32(s_kv, "slots", s_slot_mask);
         (void)s_api->kv_set_i32(s_kv, "_ui.1", s_mute_focus);
         (void)s_api->kv_set_i32(s_kv, "_ui.2", s_auto_load);
-    }
-    if (flush_if_open && s_api->ui_is_open()) {
-        s_api->ui_mark_cfg_dirty();
-        (void)s_api->kv_flush();
     }
 }
 
@@ -1178,7 +1175,7 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
             return -21;
     }
 
-    /* 3. Restore pure-RAM persisted flags from unified A/B KV AFTER UI registration succeeds
+    /* 3. Restore pure-RAM persisted flags from unified KV AFTER UI registration succeeds
      *    (warm-reboot dram_sleep teardown runs cleanly via Core ABI v3 on_deinit(S5_DEINIT_POWER_OFF)). */
     if (s_kv != S5_KV_INVALID_HANDLE) {
         int32_t v = 0;

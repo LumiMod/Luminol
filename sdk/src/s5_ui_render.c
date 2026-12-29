@@ -14,7 +14,6 @@
  *   - SoftFP-ABI, zero malloc, zero per-frame GPU handle leaks
  */
 #include "s5_ui_abi.h"
-#include "s5_kv_abi.h"
 #include "s5_heap_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
@@ -116,8 +115,6 @@ static const uint32_t C_LINE[4]         = { 0x3E60E0E1u, 0x3E60E0E1u, 0x3E60E0E1
 static const uint32_t C_LINE_STRONG[4]  = { 0x3EC4C4C5u, 0x3EC4C4C5u, 0x3EC4C4C5u, 0x3F800000u }; /* #626262 ancestor bar */
 static const uint32_t C_HIGHLIGHT[4]    = { 0x3F800000u, 0x3F33B3B4u, 0x3DB0B0B1u, 0x3F800000u }; /* #FFB316 Lumix amber */
 static const uint32_t C_DIALOG_SCRIM[4] = { 0x00000000u, 0x00000000u, 0x00000000u, 0x3F3D70A4u }; /* 74% black scrim */
-static const uint32_t C_DOT_SAVED[4]    = { 0x00000000u, 0x3F58D8D9u, 0x3EE4E4E5u, 0x3F800000u }; /* #00D872 saved */
-static const uint32_t C_DOT_ERR[4]      = { 0x3F77F7F8u, 0x3E808081u, 0x3E808081u, 0x3F800000u }; /* #F74040 no SD */
 static const uint32_t C_ARROW_DIM[4]    = { 0x3E78F8F9u, 0x3E78F8F9u, 0x3E78F8F9u, 0x3F800000u }; /* #3E3E3E dim arrow */
 static const uint32_t C_ARROW_LIT[4]    = { 0x3F5CDCDDu, 0x3F5CDCDDu, 0x3F5CDCDDu, 0x3F800000u }; /* #DCDCDC lit arrow */
 static const uint32_t C_TRACK[4]        = { 0x3E008081u, 0x3E008081u, 0x3E008081u, 0x3F800000u }; /* #202020 scroll track */
@@ -1610,7 +1607,6 @@ static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t su
 #define S5_UI_SB_W             S5_UI_ROW_BAR_W /* 4px scrollbar matching selected-row vertical accent bar */
 #define S5_UI_L1_COLLAPSED_PAD 18              /* generous symmetric L/R padding around collapsed L1 vertical bars */
 #define S5_UI_L1_COLLAPSED_W   (S5_UI_L1_COLLAPSED_PAD + S5_UI_ROW_BAR_W + S5_UI_L1_COLLAPSED_PAD) /* 40px */
-#define S5_UI_DOT_RIGHT_OFFSET 32              /* comfortable 21px margin from outer LED ring (r=11) to right screen edge */
 
 /* Exact layout-matched ellipsis truncation detector used by DISP full-text viewer in s5_ui_mgr.c */
 int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevron,
@@ -1806,21 +1802,8 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     ui_draw_double_slash(surf_h, slash_x, (hdr_h - 1 - 24) / 2, 24, C_HIGHLIGHT);
     ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, block_x + gap_w, ui_text_vcenter(0, hdr_h - 1, 0u), hdr_max_w, 0, hdr_title);
 
-    /* Header right: minimalist precision config save status LED with comfortable right margin (dot_cx = vp_w - 32)
-     * Permanent 4px right scrollbar has symmetric 12px left & 12px right padding (sb_x = 944..948). */
-    int is_dirty = (g_ui_state.cfg_status == S5_UI_CFG_DIRTY || g_kv_state.dirty != 0u) ? 1 : 0;
-    int is_err   = (!is_dirty && g_ui_state.cfg_status == S5_UI_CFG_NO_SD) ? 1 : 0;
-    const uint32_t *dot_col  = is_dirty ? C_HIGHLIGHT : (is_err ? C_DOT_ERR : C_DOT_SAVED);
-    const uint32_t *ring_col = is_dirty ? C_HIGHLIGHT : (is_err ? C_DOT_ERR : C_LINE);
-    int32_t sb_x   = vp_w - S5_UI_LIST_PAD - S5_UI_SB_W; /* 944..948 */
-    int32_t dot_cx = vp_w - S5_UI_DOT_RIGHT_OFFSET;      /* 928 — comfortable 21px from outer ring (r=11) to 960 */
-    int32_t dot_cy = (hdr_h - 1) / 2;
-    ui_set_solid(g_ui_state.paint_fill, C_SURF_RAISED);
-    ui_set_solid(g_ui_state.paint_stroke, ring_col);
-    s5_fw_vg_setf(VG_STROKE_LINE_WIDTH, F32_1_5);
-    ui_draw_rrect(surf_h, dot_cx - 11, dot_cy - 11, 22, 22, 11, VG_FILL_PATH | VG_STROKE_PATH);
-    ui_set_solid(g_ui_state.paint_fill, dot_col);
-    ui_draw_rrect(surf_h, dot_cx - 6, dot_cy - 6, 12, 12, 6, VG_FILL_PATH);
+    /* Permanent 4px right scrollbar has symmetric 12px left & 12px right padding (sb_x = 944..948). */
+    int32_t sb_x = vp_w - S5_UI_LIST_PAD - S5_UI_SB_W; /* 944..948 */
 
     /* 3. Dynamic Left Primary Rail (L1: collapses to 40px bar-only rail on 3-col L3 focus) & Expanded L2 Rail */
     ui_fill_solid_rect(surf_h, l1_w, hdr_h, 1, vp_h - hdr_h, C_LINE);
@@ -1975,19 +1958,18 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     }
 }
 
-/* Top Open Editorial Toast — clean borderless text right-aligned with breathing room left of the save status LED
+/* Top Open Editorial Toast — clean borderless text right-aligned in the header
  * + full-screen-width 3px amber notification rail along the header divider (falls back to clean centered dark strip
  * when floating over Live View with panel closed). */
 static void ui_render_toast(int32_t vp_w, int32_t surf_h, const char *toast, int panel_open) {
     if (!toast || !toast[0]) return;
     int32_t hdr_h = S5_UI_HDR_H;
     if (panel_open) {
-        int32_t dot_cx = vp_w - S5_UI_DOT_RIGHT_OFFSET; /* 928 */
         int32_t slot_l = S5_UI_L1_W + 24;
-        int32_t slot_r = dot_cx - 11 - 24; /* 893 — 24px clean gap left of save LED outer ring (917) */
+        int32_t slot_r = vp_w - 24;
         if (slot_r - slot_l < 120) {
             slot_l = 16;
-            slot_r = vp_w - 64;
+            slot_r = vp_w - 24;
         }
         int32_t max_w = slot_r - slot_l;
         if (max_w < 80) max_w = 80;
