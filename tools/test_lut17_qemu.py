@@ -2313,6 +2313,140 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 18: LUT Favorites (DISP toggle, rear-dial page switch, KV persist across reboot) ---
+        sd18 = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": s5l_id,
+            "A:\\LUT\\002.S5L": s5l_to,
+            "A:\\LUT\\003.S5L": s5l_nc,
+        }
+
+        def fav_hash(name: str) -> int:
+            h = 2166136261
+            for c in name.upper().encode("ascii"):
+                h ^= c
+                h = (h * 16777619) & 0xFFFFFFFF
+            return h or 1
+
+        def kv_latest_favs() -> list[int]:
+            found: list[tuple[int, list[int]]] = []
+            for kv_path in ("A:\\S5_UD_A.BIN", "A:\\S5_UD_B.BIN"):
+                blob = sd18.get(kv_path)
+                if not blob or blob[:4] != b"S5KV":
+                    continue
+                gen = struct.unpack_from("<I", blob, 8)[0]
+                mods = struct.unpack_from("<H", blob, 12)[0]
+                off = 32
+                for _ in range(mods):
+                    nlen = blob[off]
+                    kv_cnt = struct.unpack_from("<H", blob, off + 2)[0]
+                    off += 8
+                    name = blob[off:off + nlen].decode("ascii", errors="replace")
+                    off += nlen
+                    for _ in range(kv_cnt):
+                        klen, _vtype = blob[off], blob[off + 1]
+                        vlen = struct.unpack_from("<H", blob, off + 2)[0]
+                        off += 4
+                        key = blob[off:off + klen].decode("ascii", errors="replace")
+                        off += klen
+                        val = blob[off:off + vlen]
+                        off += vlen
+                        if name == "lut17" and key == "favs":
+                            vals = list(struct.unpack("<%dI" % (vlen // 4), val)) if vlen else []
+                            found.append((gen, vals))
+            assert found, "No S5_UD_A/B.BIN with lut17.favs written to SD after favorite toggle!"
+            return max(found, key=lambda x: x[0])[1]
+
+        def set_fav_screen(g_: vq.GDB, screen_id: int, *, rec: int = 1, busy: int = 0,
+                           lv_act: int = 1, disp_en: int = 1, disp_supp: int = 0,
+                           disp_mode: int = 1) -> None:
+            g_.wmem(0x08A9288C, struct.pack("<H", screen_id))
+            g_.wmem(0x08AA1110, struct.pack("<I", rec))
+            g_.wmem(0x08AA1120, struct.pack("<I", busy))
+            g_.wmem(0x08A928B4, struct.pack("<I", lv_act))
+            g_.wmem(0x08AA0F96, struct.pack("<B", disp_en))
+            g_.wmem(0x08AA0FF8, struct.pack("<I", disp_supp))
+            g_.wmem(0x08AA0CA7, struct.pack("<B", disp_mode))
+
+        def tick_phys(g_: vq.GDB, h_: dict, b0: int = 0, b1: int = 0, touch: int = 0) -> int:
+            pkt = bytearray(0x58)
+            struct.pack_into("<I", pkt, 4, b0)
+            struct.pack_into("<I", pkt, 0x14, b1)
+            struct.pack_into("<I", pkt, 0x4C, touch)
+            g_.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+            _, rv = vq.run_thumb(g_, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h_)
+            return rv
+
+        def open_liveview_picker(g_: vq.GDB, h_: dict) -> None:
+            g_.wmem(0x08AA45B5, b"\x00")
+            g_.wmem(0x08CC1864, b"\x00")
+            set_fav_screen(g_, 0x5020, busy=1, lv_act=0, disp_en=0, disp_supp=1)
+            assert tick_phys(g_, h_, b0=0x00000080) == 1, "KEY_DELETE did not consume Back inside Luminol!"
+            assert tick_phys(g_, h_, b0=0) == 0, "Luminol did not close after Back!"
+            set_fav_screen(g_, 0x1001)
+            assert tick_phys(g_, h_, b0=0x00200000) == 1, "AF Mode did not open LUT picker!"
+            tick_phys(g_, h_, b0=0)
+
+        def render_hud(g_: vq.GDB, h_: dict) -> None:
+            vq.run_thumb(g_, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h_, r0=1, r1=2, lr=RET_TRAP)
+
+        def exif_sw_tag(g_: vq.GDB, h_: dict) -> str:
+            E_APP1, E_HDR, E_CUR, E_TAG = 0x0E010000, 0x0E011000, 0x0E011100, 0x0E011200
+            g_.wmem(E_APP1, b"\x00" * 0x280)
+            g_.wmem(E_HDR, struct.pack("<III", 0, E_APP1, 0))
+            g_.wmem(E_CUR, struct.pack("<6I", 0, 0, 0, 0, 0, 0x200))
+            g_.wmem(E_TAG, struct.pack("<HHIII", 0x0131, 2, 0, 0, 0x078B25D9))
+            _, rc_ex = vq.run_thumb(g_, VA_PB3_EXIF_SW_FN, RET_TRAP, {RET_TRAP}, h_,
+                                    r0=E_HDR, r1=0x20, r2=E_CUR, r3=E_TAG, lr=RET_TRAP)
+            assert rc_ex == 0
+            _, _, cnt_ex, _ = struct.unpack("<HHII", g_.rmem(E_APP1 + 0x20, 12))
+            return g_.rmem(E_APP1 + 0x200, cnt_ex).decode("ascii")
+
+        h001, h002 = fav_hash("001.S5L"), fav_hash("002.S5L")
+
+        # Session 1: favorite 001, then 002; every toggle must immediately flush KV to SD.
+        qb, g, h, c, canvas, key = boot_lut17(sd18)
+        try:
+            open_liveview_picker(g, h)
+            assert tick_phys(g, h, b0=0x00000040) == 1, "DISP not consumed by picker (favorite add)!"
+            tick_phys(g, h, b0=0)
+            assert kv_latest_favs() == [h001], f"KV favs after 1st favorite: {kv_latest_favs()!r}"
+            assert tick_phys(g, h, b1=0x02) == 1, "Front dial right did not select next LUT!"
+            assert tick_phys(g, h, b0=0x00000040) == 1, "DISP not consumed by picker (2nd favorite)!"
+            tick_phys(g, h, b0=0)
+            assert kv_latest_favs() == [h001, h002], f"KV favs after 2nd favorite: {kv_latest_favs()!r}"
+            assert tick_phys(g, h, b0=0x00200000) == 1, "Picker did not close on trigger key!"
+        finally:
+            qb.__exit__(None, None, None)
+
+        # Session 2 (reboot with the KV written above): favorites page auto-selects 001;
+        # removing 002 hops to 001; removing 001 leaves the active LUT untouched and empties favs.
+        qb, g, h, c, canvas, key = boot_lut17(sd18)
+        try:
+            open_liveview_picker(g, h)
+            assert tick_phys(g, h, b1=0x08) == 1, "Rear dial right not consumed by picker!"
+            render_hud(g, h)
+            sw = exif_sw_tag(g, h)
+            assert "Identity Test" in sw, f"Favorites page did not auto-select 001: EXIF={sw!r}"
+            assert tick_phys(g, h, b1=0x02) == 1, "Front dial right failed inside favorites page!"
+            assert tick_phys(g, h, b0=0x00000040) == 1, "DISP not consumed on favorites page!"
+            tick_phys(g, h, b0=0)
+            assert kv_latest_favs() == [h001], f"Favs after removing 002: {kv_latest_favs()!r}"
+            render_hud(g, h)
+            sw = exif_sw_tag(g, h)
+            assert "Identity Test" in sw, f"Removing 002 did not hop to adjacent favorite 001: EXIF={sw!r}"
+            assert tick_phys(g, h, b0=0x00000040) == 1, "DISP not consumed removing last favorite!"
+            tick_phys(g, h, b0=0)
+            assert kv_latest_favs() == [], f"Favs after removing last: {kv_latest_favs()!r}"
+            render_hud(g, h)
+            sw = exif_sw_tag(g, h)
+            assert "Identity Test" in sw, f"Removing last favorite must keep current LUT: EXIF={sw!r}"
+            print("[PASS] QEMU Test 18 (LUT Favorites: DISP add/remove + rear-dial page switch + KV flush/reboot persist + adjacent hop): 100% PASS!")
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -2323,7 +2457,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 17/17 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 18/18 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
