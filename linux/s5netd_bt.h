@@ -195,17 +195,10 @@ static void bt_open_dev(volatile uint8_t *shm, uint8_t flags) {
 
     /* Exact open flags verified from libbtdrv.so @ 0x416b566c: O_RDWR | O_NOCTTY | O_NONBLOCK */
     int fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
-    if (fd < 0 && (flags & S5_BT_FLAG_FORCE_WMT)) {
+    if (fd < 0 && fd != -EBUSY && ((flags & S5_BT_FLAG_FORCE_WMT) || fd == -ENOENT || fd == -ENODEV || fd == -ENXIO)) {
         /* When FORCE_WMT is requested, bring up WMT BEFORE modprobe mtk_stp_bt */
-        bt_ensure_wmt_loaded();
-        int had_mod = bt_file_exists("/sys/module/mtk_stp_bt/initstate");
-        char *av_mp[3] = { "/sbin/modprobe", "mtk_stp_bt", 0 };
-        bt_run_helper("/sbin/modprobe", av_mp, 1);
-        sys_sleep_ms(150u);
-        if (!had_mod && bt_file_exists("/sys/module/mtk_stp_bt/initstate"))
-            s_bt_mod_owned = 1u;
-        fd = sys_open(BT_DEV_PATH, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
-    } else if (fd < 0 && (fd == -ENOENT || fd == -ENODEV || fd == -ENXIO)) {
+        if (flags & S5_BT_FLAG_FORCE_WMT)
+            bt_ensure_wmt_loaded();
         int had_mod = bt_file_exists("/sys/module/mtk_stp_bt/initstate");
         char *av_mp[3] = { "/sbin/modprobe", "mtk_stp_bt", 0 };
         bt_run_helper("/sbin/modprobe", av_mp, 1);

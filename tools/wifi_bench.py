@@ -610,7 +610,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=30.0, help="Socket timeout in seconds (default: 30)")
     ap.add_argument("--ssh-auto", action="store_true", help="Auto-start/stop camera bench server via SSH Wire v2.0 (:2222)")
     ap.add_argument("--ssh-port", type=int, default=2222, help="SSH Wire v2.0 port for --ssh-auto (default: 2222)")
-    ap.add_argument("--ssh-pass", default="lumixs5", help="SSH Wire v2.0 password for --ssh-auto (default: lumixs5)")
+    ap.add_argument("--ssh-pass", default=os.environ.get("S5_SSH_PASS", ""), help="6-char Hardware Pairing Key or A:\\SSH.CFG pass for --ssh-auto (or env S5_SSH_PASS)")
     args = ap.parse_args()
     if args.size <= 0:
         print("[ERROR] --size must be > 0", file=sys.stderr)

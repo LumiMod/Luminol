@@ -188,15 +188,15 @@ if (s_api->net_is_enabled()) {
 
 一次性刷入 `out/S5___V29_DEVKIT_NET.bin` 与拷贝 `S5_DK.BIN` / `A:\MODS\LIST.TXT` 的通用流程见 [install-and-rescue.md](../user/install-and-rescue.md) 与 [plugins.md](../user/plugins.md)。启用 Core 内置无线调试服务（`s5_ssh_core.c`）时：
 
-1. **自定义口令（强烈建议）**：在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
+1. **配对密钥与自定义口令**：默认使用机内硬件配对密钥（**Luminol → 网络 → 安全** 查看 6 位字符；连续输错触发 3→2s / 5→15s / 8→300s 跨通道防爆破锁定）。如需覆盖调试服务口令，可在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
    ```ini
-   # 自定义调试服务口令（默认 lumixs5；仅限独立 AP / 受信局域网使用）
+   # 覆盖调试服务口令（仅限独立 AP / 受信局域网使用）
    pass=your_strong_pass
    ```
 2. **机内开启并连接**：进入 Luminol 控制中心 → **「网络 → 无线调试」** → 开启 **「调试服务(明文)」**（自动按需唤醒 `s5_net`）→ 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后整机立即恢复严格零开销）：
    ```bash
-   python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 exec "status"
-   python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 pull "A:\S5_DK.LOG" S5_DK.LOG
+   python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> exec "status"
+   python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> pull "A:\S5_DK.LOG" S5_DK.LOG
    ```
 3. **真机已验证范围**：CPU3 `/dev/icc2` 门铃唤醒、`/dev/mem (O_SYNC)` 384 KiB 共享窗口、MT6630 独立 `ap0` 5 GHz WPA3-SAE/WPA2-PSK AP、`/dev/stpbt` BLE GATT 配对广播、`s5_sae.ko` 装卸载及与原厂 Wi-Fi 共存均已在真实 DC-S5 机身完成验证。
 
@@ -207,7 +207,7 @@ if (s_api->net_is_enabled()) {
 为解决实机开发中“改代码 → 编译 → 拔 SD 卡 → 插电脑拷 `.s5p` → 插回重启 → 复现 → 再拔卡看日志”的低效闭环，Core 内置无线调试服务（[s5_ssh_debug.h](../../sdk/src/s5_ssh_inc/s5_ssh_debug.h)）与 PC 辅助 CLI（[tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py)）提供五种远程调试加速器：
 
 1. **零重编动态函数追踪（`trace_add / trace_list / trace_read / trace_del`）**：
-   - 借助 DevKit 动态链式 Hook 引擎（自动受 68 红线防火墙 + 代码区间白名单 + DevKit 核内防递归保护），在线对最多 8 个原厂函数/调用点挂探针，**即使断开连接后操作相机也会持续记录** `{时间戳, r0..r3, 返回值, LR}`（64 条环形记录），事后重连 `trace_read --clear` 读取，`trace_del all` 原子恢复原厂指令；关闭网络层总开关时亦会自动清理全部探针。
+   - 借助 DevKit 动态链式 Hook 引擎（自动受 68 红线防火墙 + 代码区间白名单 + DevKit 核内防递归保护），在线对最多 8 个原厂函数/调用点挂探针（支持 `[bt=0..8]` 与 `[dump=<r0..r3|ret|sp|0xADDR>:<1..32>[,<spec>]]`），**即使断开连接后操作相机也会持续记录** `{时间戳, r0..r3, 返回值, LR, CPU 核号, SP, 最多 8 层 Thumb-2 BL/BLX 校验调用栈 bt, 最多 2 路 1..32 B 指针/地址内存快照 dump}`（64 条环形记录）。`r0..r3`/`sp`/`0xADDR` 在目标函数执行前采样，`ret` 在返回后采样，全部受可读地址白名单保护。PC 端 `s5_ssh_dev.py trace read|watch` 自动完成 `registry/s5_v29.json` + Core `.elf` 符号解析及 `d0`/`d1` 字节/XOR/bit diff 标注；`trace_del all` 原子恢复原厂指令；关闭网络层总开关时亦会自动清理全部探针。
 2. **Cheat-Engine 级机内 RAM 快照对比（`mem_snap / mem_diff --update`）**：
    - 机内保存最多 16 KiB 快照（如 `0x08CC0000 0x4000` 覆盖核心状态区），拨动相机旋钮/菜单后执行 `mem_diff --update` 秒级定位精确变化的字节偏移。
 3. **机内高速特征扫描（`mem_find`）**：
@@ -230,7 +230,15 @@ if (s_api->net_is_enabled()) {
    python3 tools/s5_ssh_dev.py --host 192.168.54.1 c3 "cat /proc/version; cat /proc/interrupts"
    python3 tools/s5_ssh_dev.py --host 192.168.54.1 mod push lut17 --build
    python3 tools/s5_ssh_dev.py --host 192.168.54.1 hotrun -c 'hr_str(ctx, "tick="); hr_u32(ctx, api->tick_ms()); hr_str(ctx, "\n"); return 0;'
+
+   # 符号化调用栈 + 指针内存快照调试器（非暂停式 Frida/DTrace 风格）
+   python3 tools/s5_ssh_dev.py --host 192.168.54.1 trace add 0x06640468 bl --bt 8 --dump r0:24,r1:24
+   python3 tools/s5_ssh_dev.py --host 192.168.54.1 trace read --clear
+   python3 tools/s5_ssh_dev.py --host 192.168.54.1 trace watch --interval 0.25
+   python3 tools/s5_ssh_dev.py --host 192.168.54.1 trace del all
    ```
+
+> **CP14 硬件数据写断点（`hwwp`）与 `netssh.s5p` 拆分规划**：零售版 DC-S5 已实机验证放行 ARMv7.1 CP14 Monitor-Mode 观察点（`DBGDIDR=0x3515F002`, `wrp=4/brp=6`, 零改红线走 `VBAR` 影子向量表, `hits=1`, `fault_pc==store_pc`, `MOE=0b1010`）。因当前 `s5_ssh_core.c`（~46.3 KiB）已将 Core 剩余空间压至 `2,368 B`，后续分支计划将调试服务拆回独立 `netssh.s5p` 插件并将 3 核 SMP `hwwp` 一并纳入，详见 [`devlink-debugging.md` 第 6.5 节](../guides/devlink-debugging.md) 与 [`hardware-and-fw.md` 第 6.5 节](hardware-and-fw.md)。
 
 ---
 

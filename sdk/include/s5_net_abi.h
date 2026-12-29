@@ -126,8 +126,8 @@ typedef struct {
     volatile uint32_t rtos_drops;
     volatile uint32_t linux_drops;
     volatile uint32_t linux_ticks;
-    volatile uint32_t entropy_seq;  /* Incremented by Linux after populating entropy[32] */
-    uint8_t           entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
+    volatile uint32_t entropy_seq;  /* Odd/even seqlock incremented by Linux around entropy[32] writes */
+    volatile uint8_t  entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
 
     /* Plan A: Fixed-Slot Zero-Copy Packet Pool state (still well inside 4 KiB header) */
     volatile uint32_t zc_tx_pkts;
@@ -459,7 +459,14 @@ int  s5_net_is_enabled(void);
 int  s5_net_get_status(S5NetStatus *out);
 int  s5_net_get_sta_info(S5NetStaInfo *out);
 void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx);
+/* Listener authentication flags for s5_net_tcp_listen_ex() */
+#define S5_NET_LISTEN_F_NO_AUTH      (1u << 0) /* Explicit Core-only exemption (e.g. SSH :2222, Bench :2224) */
+#define S5_NET_LISTEN_F_REQUIRE_AUTH (1u << 1) /* Force LATH auth gate even for Core callers */
+
+int  s5_net_get_entropy(uint8_t out32[32]);
 int  s5_net_tcp_listen(uint16_t port, s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
+int  s5_net_tcp_listen_ex(uint16_t port, uint32_t flags,
+                          s5_net_accept_cb on_accept, s5_net_event_cb on_event, void *ctx);
 int  s5_net_tcp_unlisten(int32_t listener_id);
 int  s5_net_tcp_connect(uint32_t ipv4_be, uint16_t port, s5_net_event_cb on_event, void *ctx);
 int  s5_net_tcp_send(int32_t conn_id, const void *data, uint32_t len);

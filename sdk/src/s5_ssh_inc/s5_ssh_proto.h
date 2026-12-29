@@ -15,6 +15,7 @@
  * ============================================================================ */
 
 #include <stdint.h>
+#include "s5_auth.h"
 
 #define S5_WIRE_MAGIC        0x3553u /* 'S','5' little-endian */
 #define S5_WIRE_HDR_SIZE     8u
@@ -22,7 +23,6 @@
 #define S5_WIRE_RX_BUF_CAP   (S5_WIRE_HDR_SIZE + S5_WIRE_MAX_PAYLOAD + 64u)
 #define S5_WIRE_TX_BUF_CAP   (S5_WIRE_HDR_SIZE + S5_WIRE_MAX_PAYLOAD)
 #define S5_WIRE_IO_CHUNK     4088u
-#define S5_WIRE_MAX_FAILS    5u
 #define S5_WIRE_AUTH_TIMEOUT 250u    /* ~5s @ 50Hz */
 #define S5_WIRE_IDLE_TIMEOUT 15000u  /* ~300s @ 50Hz */
 
@@ -73,6 +73,7 @@ typedef struct {
     uint8_t    pad[2];
 
     int32_t    conn_id;
+    uint32_t   auth_epoch;
     uint32_t   idle_ticks;
     uint32_t   pending_exit_code;
 
@@ -97,23 +98,10 @@ typedef struct SshServer {
     SshSession sess;
     uint32_t   total_sessions;
     uint32_t   cmd_count;
-    uint32_t   auth_fails;
-    uint32_t   auth_lockout_until_ms;
-    uint8_t    auth_lockout_active;
-    uint8_t    pad_lock[3];
     uint8_t    wire_io_chunk[S5_WIRE_IO_CHUNK];
     uint8_t    rx_pay[S5_WIRE_MAX_PAYLOAD];
     char       exec_cmd_buf[1024];
 } SshServer;
-
-static inline uint32_t ssh_now_ms(void) {
-#ifdef S5_HOST_TEST
-    static uint32_t s_host_ms = 1000u;
-    return s_host_ms++;
-#else
-    return *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-#endif
-}
 
 /* ========================= TINY HELPERS (ZERO-LIBC) ====================== */
 
@@ -143,12 +131,6 @@ static void ssh_memmove(void *dst, const void *src, uint32_t n) {
 static void ssh_memset(void *dst, uint8_t v, uint32_t n) {
     uint8_t *d = (uint8_t *)dst;
     while (n--) *d++ = v;
-}
-
-static int ssh_ct_eq(const uint8_t *a, const uint8_t *b, uint32_t n) {
-    uint8_t diff = 0u;
-    for (uint32_t i = 0u; i < n; ++i) diff |= (uint8_t)(a[i] ^ b[i]);
-    return diff == 0u;
 }
 
 static int ssh_streq_buf(const uint8_t *buf, uint32_t len, const char *lit) {
@@ -409,6 +391,11 @@ static void ssh_server_tick(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
 
+    if (s->authed && srv->password[0] == '\0' && s5_auth_get_epoch() != s->auth_epoch) {
+        ssh_abort_session(srv);
+        return;
+    }
+
     s->idle_ticks++;
     uint32_t limit = s->authed ? S5_WIRE_IDLE_TIMEOUT : S5_WIRE_AUTH_TIMEOUT;
     if (s->cmd_mode != SSH_CMD_REBOOT_PENDING && s->idle_ticks > limit) {
@@ -522,45 +509,26 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     SshSession *s = &srv->sess;
 
     if (type == S5_FRM_AUTH) {
-        uint32_t raw_ms = ssh_now_ms();
-        uint32_t now_ms = (raw_ms != 0u) ? raw_ms : 1u;
-        if (srv->auth_lockout_active) {
-            if ((int32_t)(now_ms - srv->auth_lockout_until_ms) < 0) {
-                const char *m = "ERR auth locked out, retry later\n";
-                (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-                ssh_abort_session(srv);
-                return;
-            }
-            srv->auth_lockout_active = 0u;
-        }
-        uint32_t exp_len = ssh_strlen(srv->password);
-        uint8_t pad_in[32], pad_exp[32];
-        ssh_memset(pad_in, 0u, sizeof(pad_in));
-        ssh_memset(pad_exp, 0u, sizeof(pad_exp));
-        uint32_t cpy = (len < sizeof(pad_in)) ? len : (uint32_t)sizeof(pad_in);
-        ssh_memcpy(pad_in, pay, cpy);
-        ssh_memcpy(pad_exp, srv->password, exp_len);
-        int ok = ssh_ct_eq(pad_in, pad_exp, sizeof(pad_exp)) && (len == exp_len) && (exp_len > 0u);
-        ssh_memset(pad_in, 0u, sizeof(pad_in));
-        ssh_memset(pad_exp, 0u, sizeof(pad_exp));
-        if (ok) {
-            s->authed = 1u;
-            srv->auth_fails = 0u;
-            srv->auth_lockout_active = 0u;
+        uint32_t retry_sec = 0u;
+        int arc = s5_auth_verify_secret((const char *)pay, len, srv->password, &retry_sec);
+        if (arc == S5_AUTH_OK) {
+            s->authed     = 1u;
+            s->auth_epoch = s5_auth_get_epoch();
             (void)wire_send_frame(srv, S5_FRM_AUTH, 0, 0u);
             if (srv->backend.log_str) srv->backend.log_str(srv->backend.ctx, "[net] auth ok\n");
         } else {
-            srv->auth_fails++;
-            const char *m = "ERR bad token\n";
+            const char *m = (arc == S5_AUTH_ERR_LOCKED)
+                ? "ERR auth locked out, retry later\n"
+                : "ERR bad token\n";
             (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-            if (srv->auth_fails >= S5_WIRE_MAX_FAILS) {
-                /* Global cross-session wall-clock lockout: 30s after 5 fails, 120s after 10+ fails */
-                uint32_t dur_ms = (srv->auth_fails >= (S5_WIRE_MAX_FAILS * 2u)) ? 120000u : 30000u;
-                srv->auth_lockout_until_ms = now_ms + dur_ms;
-                srv->auth_lockout_active = 1u;
+            if (arc == S5_AUTH_ERR_LOCKED)
                 ssh_abort_session(srv);
-            }
         }
+        return;
+    }
+
+    if (s->authed && srv->password[0] == '\0' && s5_auth_get_epoch() != s->auth_epoch) {
+        ssh_abort_session(srv);
         return;
     }
 

@@ -11,7 +11,9 @@
 #include "s5_fs_abi.h"
 #include "s5_net_abi.h"
 #include "s5_bt_abi.h"
+#include "s5_ble_bus_abi.h"
 #include "s5_sched_abi.h"
+#include "s5_pwr_abi.h"
 
 /* ============================================================================
  * Luminol ABI v3 Modular Service Registry (s5_service_abi.h)
@@ -34,6 +36,7 @@
 #define S5_SVC_PHOTO       0x334F4850u /* "PHO3" */
 #define S5_SVC_NET         0x3354454Eu /* "NET3" */
 #define S5_SVC_BT          0x20335442u /* "BT3 " */
+#define S5_SVC_BLEBUS      0x42454C42u /* "BLEB" */
 
 struct S5PluginLedger;
 
@@ -61,6 +64,13 @@ typedef struct {
     int      (*plugin_hot_run)(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
                                char *out_buf, uint32_t out_cap, int32_t *out_rc);
     const struct S5PluginLedger *(*plugin_get_ledger)(void);
+    /* v4 extensions (Core power/sleep & standby keep-awake API)
+     * Task-context ONLY: NEVER call pwr_sleep / pwr_wake_standby / pwr_keep_awake
+     * from an ISR or S5_DEINIT_POWER_OFF! */
+    int      (*pwr_sleep)(uint32_t mode, uint32_t flags);
+    int      (*pwr_wake_standby)(void);
+    void     (*pwr_keep_awake)(int preserve_standby);
+    int      (*pwr_get_state)(S5PwrState *out_state);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */
@@ -260,6 +270,10 @@ typedef struct {
     int      (*adv_raw)(uint8_t connectable, uint16_t interval_ms,
                         const uint8_t *adv_data, uint8_t adv_len,
                         const uint8_t *scan_rsp, uint8_t scan_rsp_len);
+    /* v2 extensions: exclusive peripheral lease arbitration */
+    int      (*lease_acquire)(const char *tag);
+    int      (*lease_release)(void);
+    int      (*lease_get_owner)(uint8_t *out_active, char *out_tag, uint32_t tag_cap);
 } S5BtSvc;
 
 /* Core-internal Service Registry API */
@@ -274,6 +288,8 @@ void        s5_service_release_consumer(int32_t consumer_slot);
 int         s5_service_register(uint32_t fourcc, uint32_t version, const void *vtable);
 int         s5_service_unregister(uint32_t fourcc);
 const void *s5_service_query(uint32_t fourcc, uint32_t min_version);
+const void *s5_service_acquire(uint32_t fourcc, uint32_t min_version);
+void        s5_service_release(uint32_t fourcc);
 uint32_t    s5_service_count(void);
 
 #endif /* S5_SERVICE_ABI_H */

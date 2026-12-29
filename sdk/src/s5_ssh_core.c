@@ -6,8 +6,8 @@
  *   - All heavy state (SshServer + patches/trace/watch/BT rings + S5CoreApi) is lazily
  *     allocated on s5_heap ONLY when enabled and freed immediately when disabled!
  *   - Transport: CLEARTEXT S5Wire v2.0 TCP (:2222) intended ONLY for standalone camera AP
- *     or trusted local LAN debug, guarded by constant-time token auth ("lumixs5" or A:\SSH.CFG)
- *     + global cross-session lockout backoff.
+ *     or trusted local LAN debug, guarded by Core Hardware Pairing Key (or A:\SSH.CFG)
+ *     + global cross-channel lockout backoff via s5_auth.
  *   - Full command suite: files, cam_info/set, memory inspect/patch (redline guarded),
  *     trace/watch/call, bt_*, c3_sh (CPU3 Linux bash), mod_* (all .s5p plugins), hotrun.
  */
@@ -37,7 +37,6 @@ static inline void sshc_srv_unlock(void) { s5_mutex_unlock(&s_srv_lock); }
 
 #define S5_SSH_FOURCC        0x4853534Eu /* "NSSH" */
 #define S5_SSH_DEFAULT_PORT  2222
-#define S5_SSH_DEFAULT_PASS  "lumixs5"
 #define S5_SSH_KV_EN         "ssh.en"
 #define S5_SSH_KV_PORT       "ssh.port"
 
@@ -98,10 +97,7 @@ static void sshc_cold_reboot(void) {
 }
 
 static void sshc_load_cfg_pass(void) {
-    const char *def = S5_SSH_DEFAULT_PASS;
-    uint32_t n = 0u;
-    while (def[n] && n + 1u < sizeof(s_cfg_pass)) { s_cfg_pass[n] = def[n]; n++; }
-    s_cfg_pass[n] = '\0';
+    s_cfg_pass[0] = '\0';
     s_custom_pass = 0u;
 
     static const char *const PATHS[2] = { "A:\\SSH.CFG", "B:\\SSH.CFG" };
@@ -378,8 +374,10 @@ static void sshc_free_runtime(void) {
         s_cmd_out_box     = 0;
         s_watch_ring_box  = 0;
         s_ssh_bt_box      = 0;
-        if (rt)
+        if (rt) {
+            s5_auth_zero(rt->srv.password, (uint32_t)sizeof(rt->srv.password));
             s5_heap_free(rt);
+        }
     }
     sshc_reset_ring_counters();
 }
@@ -524,7 +522,8 @@ static int32_t sshc_start_listener(void) {
     s5_mutex_lock(&s_srv_lock);
     s_listening = 1u;
     s5_mutex_unlock(&s_srv_lock);
-    int32_t lid = s5_net_tcp_listen((uint16_t)s_ssh_port, sshc_on_accept, sshc_on_event, 0);
+    int32_t lid = s5_net_tcp_listen_ex((uint16_t)s_ssh_port, S5_NET_LISTEN_F_NO_AUTH,
+                                       sshc_on_accept, sshc_on_event, 0);
     if (lid < 0) {
         s5_mutex_lock(&s_srv_lock);
         s_listening = 0u;
@@ -807,7 +806,7 @@ static void ui_fmt_ssh_stats(void *ctx, char *out, uint32_t cap) {
     uint32_t sess = rt->srv.total_sessions;
     uint32_t cmds = rt->srv.cmd_count;
     sshc_rt_release();
-    sshc_append_str(out, &p, cap, s5_ui_tr(s_custom_pass ? "CORE.ssh.pass_custom" : "CORE.ssh.pass_def"));
+    sshc_append_str(out, &p, cap, s5_ui_tr(s_custom_pass ? "CORE.ssh.pass_custom" : "CORE.net.auth_key"));
     sshc_append_str(out, &p, cap, s5_ui_tr("CORE.ssh.sess"));
     sshc_append_u32(out, &p, cap, sess);
     sshc_append_str(out, &p, cap, s5_ui_tr("CORE.ssh.cmd"));

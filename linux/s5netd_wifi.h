@@ -494,6 +494,12 @@ static void wifi_ctrl_teardown(void) {
 
 static void wifi_ctrl_start_ap(S5NetShmHdr *hdr, const S5NetWifiCtrlReq *req) {
     wifi_ctrl_teardown();
+    if (hdr) {
+        hdr->wifi_up    = 0u;
+        hdr->ipv4_be    = 0u;
+        hdr->if_name[0] = '\0';
+        dmb_sy();
+    }
     if (s5netd_should_stop()) return;
 
     s_ap_act_state = 1u; s_ap_act_err = 0;

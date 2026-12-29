@@ -339,7 +339,7 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  log_clear                    - Clear persistent DevKit ring log\n"
         "  log_file [dk]                - View unified A:\\/B:\\ S5_DK.LOG\n"
         " [Fast Remote Debug (Zero-Recompile)]\n"
-        "  trace_add <0xADDR> [bl|inline]- Live dynamic hook capturing r0..r3, lr, ret\n"
+        "  trace_add <0xADDR> [bl|inline] [bt=0..8] [dump=r0:24,r1:24] - Hook+BT+mem\n"
         "  trace_list / trace_read [--clear] / trace_del <id|all>\n"
         "  mem_find <0xADDR> <len> <hex|str:TXT> - On-camera scanner (up to 4 MiB)\n"
         "  mem_snap <0xADDR> [len] / mem_diff [--update] - 16KB Cheat-Engine RAM diff\n"

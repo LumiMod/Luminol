@@ -314,6 +314,7 @@ def main() -> None:
             "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
             "A:\\S5_UD_A.BIN":      vq.make_debug_kv_bytes(1),
             "A:\\TESTDL.BIN":       dl_fixture,
+            "A:\\SSH.CFG":          b"pass=lumixs5\n",  # Deterministic auth token override for QEMU regression
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_netssh") as qb:
@@ -633,6 +634,29 @@ def main() -> None:
             assert r_tr == 0 and b"r0=0x00000100, r1=0x00000234" in o_tr and b"-> 0x00000334" in o_tr, f"trace_read: {r_tr} {o_tr!r}"
             r_td, o_td, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_del all"], ssh_env, cid=0)
             assert r_td == 0 and b"removed 1" in o_td and g.rmem(test_fn_addr, len(test_fn_code)) == test_fn_code, f"trace_del restore failed: {r_td} {o_td!r}"
+
+            # 2b) Upgraded debugger tracer: Thumb-2 backtrace + dual pointer/fixed memory dump
+            g.wmem(0x08D10200, bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]))
+            r_ta2, o_ta2, e_ta2 = run_ssh_with_qemu_bridge(
+                g, pump_tick, [f"trace_add 0x{test_fn_addr:08X} inline bt=8 dump=r0:8,0x08D10200:8"], ssh_env, cid=1
+            )
+            assert r_ta2 == 0 and b"OK trace #" in o_ta2 and b"bt=8" in o_ta2 and b"dump=2" in o_ta2, (
+                f"trace_add bt+dump failed: {r_ta2} {o_ta2!r} {e_ta2!r}"
+            )
+            r_c3, o_c3, e_c3 = run_ssh_with_qemu_bridge(
+                g, pump_tick, [f"call 0x{test_fn_addr:08X} 0x08D10200 0x00000004"], ssh_env, cid=2
+            )
+            assert r_c3 == 0 and b"r0=0x08D10204" in o_c3, f"bt+dump hooked call failed: {r_c3} {o_c3!r} {e_c3!r}"
+            r_tr2, o_tr2, e_tr2 = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_read --clear"], ssh_env, cid=3)
+            assert r_tr2 == 0 and b"cpu=" in o_tr2 and b"sp=0x" in o_tr2 and b"bt: 0x" in o_tr2, (
+                f"trace_read bt missing: {r_tr2} {o_tr2!r} {e_tr2!r}"
+            )
+            assert b"d0[0x08D10200]: 11 22 33 44 55 66 77 88" in o_tr2, f"trace_read d0 missing: {o_tr2!r}"
+            assert b"d1[0x08D10200]: 11 22 33 44 55 66 77 88" in o_tr2, f"trace_read d1 missing: {o_tr2!r}"
+            r_td2, o_td2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["trace_del all"], ssh_env, cid=0)
+            assert r_td2 == 0 and b"removed 1" in o_td2 and g.rmem(test_fn_addr, len(test_fn_code)) == test_fn_code, (
+                f"trace_del2 restore failed: {r_td2} {o_td2!r}"
+            )
 
             # 3) On-camera pattern scanner (`mem_find` ASCII + hex)
             g.wmem(0x08D10200, b"LUMIX_DBG_OK\xCA\xFE\xBA\xBE")

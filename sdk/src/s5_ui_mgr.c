@@ -26,6 +26,7 @@
 #include "s5_heap_abi.h"
 #include "s5_sched_abi.h"
 #include "s5_wifi_ui.h"
+#include "s5_pwr_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
 
@@ -349,6 +350,14 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.list.saved",          S5_LANG_ZH, "清单已保存，重启后生效"),
     TRANSLATION("CORE.net.add_manual",      S5_LANG_EN, "Add Wi-Fi Manually"),
     TRANSLATION("CORE.net.add_manual",      S5_LANG_ZH, "手动输入 Wi-Fi"),
+    TRANSLATION("CORE.net.auth_key",        S5_LANG_EN, "Pairing Key"),
+    TRANSLATION("CORE.net.auth_key",        S5_LANG_ZH, "配对密钥"),
+    TRANSLATION("CORE.net.auth_rst",        S5_LANG_EN, "Reset Pairing Key"),
+    TRANSLATION("CORE.net.auth_rst",        S5_LANG_ZH, "重置配对密钥"),
+    TRANSLATION("CORE.net.auth_rst_ok",     S5_LANG_EN, "Pairing key rotated"),
+    TRANSLATION("CORE.net.auth_rst_ok",     S5_LANG_ZH, "配对密钥已重置"),
+    TRANSLATION("CORE.net.auth_warn",       S5_LANG_EN, "Repeated auth failures! Locked 5m"),
+    TRANSLATION("CORE.net.auth_warn",       S5_LANG_ZH, "多次配对失败！已锁定5分钟"),
     TRANSLATION("CORE.net.auto_conn",       S5_LANG_EN, "Auto-Connect"),
     TRANSLATION("CORE.net.auto_conn",       S5_LANG_ZH, "开机自动连接"),
     TRANSLATION("CORE.net.band_2g",         S5_LANG_EN, "2.4G Only"),
@@ -419,6 +428,8 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.net.scanning",        S5_LANG_ZH, "正在扫描..."),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_EN, "Open"),
     TRANSLATION("CORE.net.sec_open",        S5_LANG_ZH, "开放"),
+    TRANSLATION("CORE.net.sec_tab",         S5_LANG_EN, "Security"),
+    TRANSLATION("CORE.net.sec_tab",         S5_LANG_ZH, "安全"),
     TRANSLATION("CORE.net.st_conn",         S5_LANG_EN, "Connected"),
     TRANSLATION("CORE.net.st_conn",         S5_LANG_ZH, "已连接"),
     TRANSLATION("CORE.net.st_dhcp",         S5_LANG_EN, "Acquiring IP..."),
@@ -569,8 +580,6 @@ static const S5TrEntry k_core_tr[] = {
     TRANSLATION("CORE.ssh.idle",            S5_LANG_ZH, " (SSH未监听)"),
     TRANSLATION("CORE.ssh.pass_custom",     S5_LANG_EN, "Custom pass"),
     TRANSLATION("CORE.ssh.pass_custom",     S5_LANG_ZH, "自定义口令"),
-    TRANSLATION("CORE.ssh.pass_def",        S5_LANG_EN, "Default pass"),
-    TRANSLATION("CORE.ssh.pass_def",        S5_LANG_ZH, "默认口令"),
     TRANSLATION("CORE.ssh.port",            S5_LANG_EN, "Listen Port"),
     TRANSLATION("CORE.ssh.port",            S5_LANG_ZH, "监听端口"),
     TRANSLATION("CORE.ssh.reboot",          S5_LANG_EN, "Cold Reboot"),
@@ -4047,6 +4056,7 @@ static void ui_hook_heartbeat(void) {
     int polled_net = 0;
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     s5_key_remote_tick(hw);
+    s5_pwr_poll_tick();
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             uint32_t delta = 1u;

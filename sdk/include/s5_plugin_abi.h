@@ -566,7 +566,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
             out->net_budp_get_port  = net->budp_get_port;
         }
     }
-    if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {
+    if (bt && bt->struct_size >= (uint32_t)(offsetof(S5BtSvc, adv_raw) + sizeof(bt->adv_raw))) {
         out->bt_set_enabled = bt->set_enabled; out->bt_get_status = bt->get_status;
         out->bt_register_cb = bt->register_cb; out->bt_unregister_cb = bt->unregister_cb;
         out->bt_hci_send = bt->hci_send; out->bt_scan_start = bt->scan_start;

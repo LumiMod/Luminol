@@ -40,6 +40,8 @@ void s5_yield_ms(uint32_t ms);
 #define S5_SEEK_CUR      1u
 #define S5_SEEK_END      2u
 
+void s5_fs_dma_init(void);
+void s5_fs_dma_shutdown(void);
 void s5_file_mkdir_parents(const char *path);
 int  s5_file_open(const char *path, uint32_t flags, uint32_t *out_fd);
 int  s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd);

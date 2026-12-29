@@ -2,8 +2,31 @@
 #include "s5_heap_abi.h"
 #include "s5_kv_abi.h"
 
-/* 64-byte aligned (Cortex-A7 L1 D-Cache line) 16 KiB DMA bounce buffer for fast FAT32/exFAT hardware DMA */
-static uint8_t       s_dma_buf[16384] __attribute__((aligned(64)));
+/* 64-byte aligned (Cortex-A7 L1 D-Cache line) DMA bounce buffer for fast FAT32/exFAT hardware DMA.
+ * Allocated lazily on s5_heap (16 KiB) after s5_heap_init() to keep Core .bss small;
+ * falls back to a 512 B static buffer before heap init or after shutdown. */
+static uint8_t       s_dma_fallback[512] __attribute__((aligned(64)));
+static uint8_t      *s_dma_heap_buf = 0;
+
+static uint8_t *fs_dma_buf_get(uint32_t *out_sz) {
+    uint8_t *p = __atomic_load_n(&s_dma_heap_buf, __ATOMIC_ACQUIRE);
+    if (p) {
+        *out_sz = 16384u;
+        return p;
+    }
+    *out_sz = (uint32_t)sizeof(s_dma_fallback);
+    return s_dma_fallback;
+}
+
+void s5_fs_dma_init(void) {
+    if (__atomic_load_n(&s_dma_heap_buf, __ATOMIC_ACQUIRE)) return;
+    void *p = s5_heap_alloc_for_owner(16384u, 64u, -1);
+    if (p) __atomic_store_n(&s_dma_heap_buf, (uint8_t *)p, __ATOMIC_RELEASE);
+}
+
+void s5_fs_dma_shutdown(void) {
+    __atomic_store_n(&s_dma_heap_buf, (uint8_t *)0, __ATOMIC_RELEASE);
+}
 static S5TaskMutex   s_fs_io_lock = S5_TASK_MUTEX_INIT;
 static S5IrqSpinlock s_log_lock   = S5_IRQ_SPINLOCK_INIT;
 static S5TryLock     s_log_flush_lock = S5_TRYLOCK_INIT;
@@ -295,12 +318,14 @@ int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len) {
     const uint8_t *src = (const uint8_t *)data;
     uint32_t off = 0u;
     fs_io_lock();
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (off < len) {
-        uint32_t chunk = (len - off > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - off);
-        __builtin_memcpy(s_dma_buf, src + off, chunk);
-        s5_dcache_clean((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (len - off > dma_sz) ? dma_sz : (len - off);
+        __builtin_memcpy(dma_buf, src + off, chunk);
+        s5_dcache_clean((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_write(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
+        if (s5_fw_fs_write(fd, dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
             fs_io_unlock();
             return S5_ERR_IO;
         }
@@ -366,6 +391,8 @@ int s5_file_stream_read_ex(uint32_t fd, void *dst, uint32_t len, uint32_t *out_r
     uint32_t off = 0u;
     int rc = S5_OK;
     fs_io_lock();
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (off < len) {
         uint32_t rem = len - off;
 #ifndef S5_HOST_TEST
@@ -391,15 +418,15 @@ int s5_file_stream_read_ex(uint32_t fd, void *dst, uint32_t len, uint32_t *out_r
             }
         }
 #endif
-        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (rem > dma_sz) ? dma_sz : rem;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        uint32_t frc = s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat);
+        uint32_t frc = s5_fw_fs_read(fd, dma_buf, 0u, chunk, 0u, stat);
         if (frc != 0u) { rc = S5_ERR_IO; break; }
         if (stat[1] == 0u) break;
         uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
-        __builtin_memcpy(out + off, s_dma_buf, got);
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, got);
+        __builtin_memcpy(out + off, dma_buf, got);
         off += got;
         if (got < chunk) break;
     }
@@ -449,6 +476,8 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
     uint8_t *out = (uint8_t *)dst;
     uint32_t total = 0u;
     uint32_t eof = 0u;
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (total < max_len) {
         uint32_t rem = max_len - total;
 #ifndef S5_HOST_TEST
@@ -476,16 +505,16 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
             }
         }
 #endif
-        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (rem > dma_sz) ? dma_sz : rem;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
+        if (s5_fw_fs_read(fd, dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
             eof = 1u;
             break;
         }
         uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, got);
-        __builtin_memcpy(out + total, s_dma_buf, got);
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, got);
+        __builtin_memcpy(out + total, dma_buf, got);
         total += got;
         if (got < chunk) {
             eof = 1u;

@@ -41,6 +41,31 @@ static uint32_t v_tick_ms = 100u;
 static int      v_drive_a_present = 1;
 volatile uint8_t  s5_var_osd_lang_id_mock = 6u;
 volatile uint32_t s5_var_osd_ready_flag_mock = 1u;
+volatile uint8_t  s5_var_eco_state_mock[4] = { 1u, 1u, 1u, 0u };
+volatile uint32_t s5_var_poff_reason_mock  = 0u;
+volatile uint32_t s5_var_phys_pwr_sw_mock  = 1u;
+volatile uint16_t s5_var_disp_mon_mask_mock = 0u;
+volatile uint8_t  s5_var_lv_standby_mock    = 0u;
+int      s5_fw_phys_key_gate(void) { return 0; }
+void     s5_fw_eco_timer_reset(void) {
+    s5_var_lv_standby_mock = 0u;
+    if (s5_fw_eco_is_mon_off() != 0u) s5_var_disp_mon_mask_mock &= (uint16_t)~2u;
+    if (s5_var_eco_state_mock[0] == 2u) s5_var_eco_state_mock[0] = 0u;
+}
+void     s5_fw_eco_5min_reset(void) {}
+uint32_t s5_fw_eco_can_sleep(uint32_t mode, uint32_t flag) { (void)mode; (void)flag; return 9u; }
+void     s5_fw_eco_fsm_step(void) {}
+void     s5_fw_eco_ps_lvf_sleep(void) { s5_var_eco_state_mock[0] = 5u; }
+uint32_t s5_fw_eco_is_mon_off(void) { return (s5_var_eco_state_mock[0] == 2u && s5_var_eco_state_mock[1] != 0u) ? 1u : 0u; }
+void     s5_fw_eco_key_sleep_req(void) { s5_var_eco_state_mock[0] = 4u; }
+void     s5_fw_eco_timer_stop(uint32_t timer_id) { (void)timer_id; }
+uint32_t s5_fw_eco_busy_check(void) { return 0u; }
+void     s5_fw_disp_mon_off_set(uint32_t enable, uint32_t mask) {
+    if (enable) s5_var_disp_mon_mask_mock |= (uint16_t)mask;
+    else        s5_var_disp_mon_mask_mock &= (uint16_t)~mask;
+}
+void     s5_fw_lv_standby_enter(void) { s5_var_lv_standby_mock = 1u; }
+void     s5_fw_lv_standby_exit(void) { s5_var_lv_standby_mock = 0u; }
 
 static void vsd_reset(void) {
     memset(v_files, 0, sizeof(v_files));

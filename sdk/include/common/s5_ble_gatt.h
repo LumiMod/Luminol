@@ -21,8 +21,12 @@
 
 #include <stdint.h>
 
+#ifndef S5_GATT_MAX_CHARS
 #define S5_GATT_MAX_CHARS          48u  /* LUMIX Lab: 44 characteristics */
+#endif
+#ifndef S5_GATT_MAX_ATTRS
 #define S5_GATT_MAX_ATTRS          160u /* 7 + 1 + 44 x (2..3) */
+#endif
 #define S5_GATT_MAX_PDU            200u
 #define S5_GATT_SERVER_MTU         185u
 #define S5_GATT_DEFAULT_ACL_MTU    27u
@@ -378,7 +382,7 @@ static inline int s5_gatt_notify(S5GattServer *g, uint16_t char_id,
             break;
         }
     }
-    if (val_h == 0u) return -1;
+    if (val_h == 0u || (len > 0u && !data)) return -1;
     uint32_t max_val = (g->att_mtu > 3u) ? ((uint32_t)g->att_mtu - 3u) : 20u;
     if (max_val > S5_GATT_MAX_PDU - 3u) max_val = S5_GATT_MAX_PDU - 3u;
     if (len > max_val) len = max_val;
@@ -526,11 +530,27 @@ static __attribute__((noinline, unused)) void s5_gatt_handle_read_type(S5GattSer
                 match = 1;
             else if (req_u16 == 0x2902u && a->kind == S5_GATTR_CCCD)
                 match = 1;
-            else if (a->kind == S5_GATTR_CHAR_VAL_16 && a->uuid16 == req_u16)
+            else if (a->kind == S5_GATTR_CHAR_VAL_16 && a->uuid16 == req_u16) {
+                if (a->char_idx < g->num_chars && (g->chars[a->char_idx].props & S5_GATT_PROP_READ) == 0u) {
+                    if (item_len == 0u) {
+                        s5_gatt_send_err(g, S5_ATT_OP_READ_TYPE_REQ, a->handle, S5_ATT_ERR_READ_NOT_PERM);
+                        return;
+                    }
+                    continue;
+                }
                 match = 1;
+            }
         } else if (a->kind == S5_GATTR_CHAR_VAL_128 && a->char_idx < g->num_chars) {
-            if (s5_gatt_memeq(g->chars[a->char_idx].uuid128_le, req_u128, 16u))
+            if (s5_gatt_memeq(g->chars[a->char_idx].uuid128_le, req_u128, 16u)) {
+                if ((g->chars[a->char_idx].props & S5_GATT_PROP_READ) == 0u) {
+                    if (item_len == 0u) {
+                        s5_gatt_send_err(g, S5_ATT_OP_READ_TYPE_REQ, a->handle, S5_ATT_ERR_READ_NOT_PERM);
+                        return;
+                    }
+                    continue;
+                }
                 match = 1;
+            }
         }
         if (!match) continue;
 
@@ -730,6 +750,12 @@ static inline void s5_gatt_on_hci_rx(S5GattServer *g, const uint8_t *pkt, uint32
         /* LE Meta Event (0x3E), Subevent 0x01 (LE Connection Complete) */
         if (evt == 0x3Eu && elen >= 19u && p[0] == 0x01u) {
             if (p[1] == 0x00u) {
+                if (g->connected) {
+                    uint16_t old_h = g->conn_handle;
+                    g->connected = 0u;
+                    s5_gatt_memset(g->char_cccd, 0u, (uint32_t)sizeof(g->char_cccd));
+                    if (g->on_conn) g->on_conn(g->user_ctx, S5_GATT_EV_DISCONNECTED, old_h);
+                }
                 g->conn_handle      = s5_gatt_rd16(p + 2u) & 0x0FFFu;
                 g->peer_addr_type   = p[5];
                 s5_gatt_memcpy(g->peer_addr, p + 6u, 6u);

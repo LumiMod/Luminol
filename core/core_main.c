@@ -15,7 +15,9 @@
 #include <stddef.h>
 #include "s5_sched_abi.h"
 #include "s5_cpu3.h"
+#include "s5_auth.h"
 #include "s5_wifi_ui.h"
+#include "s5_pwr_abi.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -46,7 +48,7 @@ static void core_cold_reboot(void);
  * ============================================================================ */
 
 static const S5SysSvc g_svc_sys = {
-    .version           = 3u,
+    .version           = 4u,
     .struct_size       = (uint32_t)sizeof(S5SysSvc),
     .dcache_clean      = s5_dcache_clean,
     .dcache_clean_inv  = s5_dcache_clean_inv,
@@ -63,6 +65,10 @@ static const S5SysSvc g_svc_sys = {
     .plugin_unload     = s5_plugin_unload,
     .plugin_hot_run    = s5_plugin_hot_run,
     .plugin_get_ledger = s5_plugin_get_ledger,
+    .pwr_sleep         = s5_pwr_sleep,
+    .pwr_wake_standby  = s5_pwr_wake_standby,
+    .pwr_keep_awake    = s5_pwr_keep_awake,
+    .pwr_get_state     = s5_pwr_get_state,
 };
 
 static const S5SchedSvc g_svc_sched = {
@@ -230,33 +236,48 @@ static const S5NetSvc g_svc_net = {
 };
 
 static const S5BtSvc g_svc_bt = {
-    .version       = 1u,
-    .struct_size   = (uint32_t)sizeof(S5BtSvc),
-    .set_enabled   = s5_bt_set_enabled,
-    .get_status    = s5_bt_get_status,
-    .register_cb   = s5_bt_register_cb,
-    .unregister_cb = s5_bt_unregister_cb,
-    .hci_send      = s5_bt_hci_send,
-    .scan_start    = s5_bt_scan_start,
-    .scan_stop     = s5_bt_scan_stop,
-    .adv_start     = s5_bt_adv_start,
-    .adv_stop      = s5_bt_adv_stop,
-    .adv_raw       = s5_bt_adv_raw,
+    .version         = 2u,
+    .struct_size     = (uint32_t)sizeof(S5BtSvc),
+    .set_enabled     = s5_bt_set_enabled,
+    .get_status      = s5_bt_get_status,
+    .register_cb     = s5_bt_register_cb,
+    .unregister_cb   = s5_bt_unregister_cb,
+    .hci_send        = s5_bt_hci_send,
+    .scan_start      = s5_bt_scan_start,
+    .scan_stop       = s5_bt_scan_stop,
+    .adv_start       = s5_bt_adv_start,
+    .adv_stop        = s5_bt_adv_stop,
+    .adv_raw         = s5_bt_adv_raw,
+    .lease_acquire   = s5_bt_lease_acquire,
+    .lease_release   = s5_bt_lease_release,
+    .lease_get_owner = s5_bt_lease_get_owner,
+};
+
+static const S5BleBusSvc g_svc_blebus = {
+    .version       = S5_BLE_BUS_SVC_VER,
+    .struct_size   = (uint32_t)sizeof(S5BleBusSvc),
+    .register_ep   = s5_ble_bus_register_ep,
+    .unregister_ep = s5_ble_bus_unregister_ep,
+    .set_active    = s5_ble_bus_set_active,
+    .send          = s5_ble_bus_send,
+    .get_link_info = s5_ble_bus_get_link_info,
+    .set_low_power = s5_ble_bus_set_low_power,
 };
 
 static void core_register_services(void) {
     s5_service_init();
-    (void)s5_service_register(S5_SVC_SYS,   g_svc_sys.version, &g_svc_sys);
-    (void)s5_service_register(S5_SVC_SCHED, 1u, &g_svc_sched);
-    (void)s5_service_register(S5_SVC_HOOK,  g_svc_hook.version, &g_svc_hook);
-    (void)s5_service_register(S5_SVC_HEAP,  1u, &g_svc_heap);
-    (void)s5_service_register(S5_SVC_FS,    g_svc_fs.version, &g_svc_fs);
-    (void)s5_service_register(S5_SVC_KV,    1u, &g_svc_kv);
-    (void)s5_service_register(S5_SVC_UI,    g_svc_ui.version, &g_svc_ui);
-    (void)s5_service_register(S5_SVC_KEY,   1u, &g_svc_key);
-    (void)s5_service_register(S5_SVC_PHOTO, 1u, &g_svc_photo);
-    (void)s5_service_register(S5_SVC_NET,   g_svc_net.version, &g_svc_net);
-    (void)s5_service_register(S5_SVC_BT,    1u, &g_svc_bt);
+    (void)s5_service_register(S5_SVC_SYS,    g_svc_sys.version, &g_svc_sys);
+    (void)s5_service_register(S5_SVC_SCHED,  1u, &g_svc_sched);
+    (void)s5_service_register(S5_SVC_HOOK,   g_svc_hook.version, &g_svc_hook);
+    (void)s5_service_register(S5_SVC_HEAP,   1u, &g_svc_heap);
+    (void)s5_service_register(S5_SVC_FS,     g_svc_fs.version, &g_svc_fs);
+    (void)s5_service_register(S5_SVC_KV,     1u, &g_svc_kv);
+    (void)s5_service_register(S5_SVC_UI,     g_svc_ui.version, &g_svc_ui);
+    (void)s5_service_register(S5_SVC_KEY,    1u, &g_svc_key);
+    (void)s5_service_register(S5_SVC_PHOTO,  1u, &g_svc_photo);
+    (void)s5_service_register(S5_SVC_NET,    g_svc_net.version, &g_svc_net);
+    (void)s5_service_register(S5_SVC_BT,     g_svc_bt.version, &g_svc_bt);
+    (void)s5_service_register(S5_SVC_BLEBUS, g_svc_blebus.version, &g_svc_blebus);
 }
 
 static volatile S5BootstrapEnv *s_boot_env       = 0;
@@ -282,6 +303,7 @@ static void core_pre_power_off_flush(void) {
     if (g_kv_state.initialized && g_kv_state.dirty)
         (void)s5_kv_flush();
     s5_net_prepare_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
 }
 
@@ -311,12 +333,15 @@ static void core_hook_power_off(void) {
         s5_ui_shutdown_poweroff();
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
+        s5_ble_bus_shutdown_poweroff();
         s5_net_shutdown_poweroff();
         s5_cpu3_shutdown_poweroff();
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
+        s5_pwr_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
         s5_kv_shutdown_poweroff();
+        s5_fs_dma_shutdown();
         s5_heap_shutdown_poweroff();
         s_hk_power_off  = S5_HOOK_INVALID_ID;
         s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -362,13 +387,16 @@ int core_shutdown(void) {
     s5_ui_shutdown();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
     s5_cpu3_shutdown();
     s5_key_shutdown();
     s5_photo_shutdown();
+    s5_pwr_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
+    s5_fs_dma_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -392,14 +420,17 @@ static void core_cold_reboot(void) {
     s5_ui_shutdown();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
+    s5_ble_bus_shutdown();
     s5_net_shutdown();
     s5_cpu3_shutdown();
     s5_cpu3_clear_marker();
     s5_key_shutdown();
     s5_photo_shutdown();
+    s5_pwr_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
+    s5_fs_dma_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -521,6 +552,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
 
     s5_hook_init();
     s5_heap_init();
+    s5_fs_dma_init();
     s5_ui_init();
     uint32_t t_kv0 = s5_sys_tick_ms();
     s5_kv_init(env->drive_idx);
@@ -553,8 +585,11 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     uint32_t t_sub0 = s5_sys_tick_ms();
     s5_photo_init();
     s5_key_init();
+    s5_auth_init();
+    s5_auth_load_kv();
     s5_net_init();
     s5_sched_init();
+    s5_ble_bus_init();
     s5_cpu3_init(env);
     core_register_services();
     s5_plugin_mgr_init();
@@ -574,6 +609,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     /* 0. Reserve physical key poll gate (0x06642F5C) AND Core power-off/pre-poff hooks
      *    as HEAD BEFORE any plugin loads so plugin slot pressure can never starve teardown! */
     s5_ui_install_phys_gate_hook();
+    s5_pwr_init();
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
                      &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,

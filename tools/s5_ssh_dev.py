@@ -32,7 +32,11 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import bisect
+import json
 import os
+import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -130,7 +134,7 @@ def pack_frame(ftype: int, payload: bytes = b"") -> bytes:
 class S5WireClient:
     """Zero-dependency direct TCP client for LumiMod DC-S5 Wire v2.0."""
 
-    def __init__(self, host: str, port: int = 2222, password: str = "lumixs5", timeout: float = 30.0) -> None:
+    def __init__(self, host: str, port: int = 2222, password: str = "", timeout: float = 30.0) -> None:
         self.host = host
         self.port = port
         self.password = password
@@ -666,11 +670,263 @@ def cmd_hotrun(args: argparse.Namespace) -> int:
     return rc
 
 
+_TRACE_MAIN_RE = re.compile(
+    r"^(\[\d+ms\] #\d+ )(0x[0-9A-Fa-f]{8})(\(.*? -> 0x[0-9A-Fa-f]{8} lr=)(0x[0-9A-Fa-f]{8})(.*)$"
+)
+_TRACE_BT_RE = re.compile(r"^(\s*bt:\s*)(.+)$")
+_TRACE_DUMP_RE = re.compile(r"^\s*d([01])\[0x[0-9A-Fa-f]{8}\]:\s*([0-9A-Fa-f ]+)\s*$")
+
+
+def _load_symbol_table() -> dict:
+    """Load symbol table from registry/s5_v29.json and optional build/s5_devkit_core.elf."""
+    exact: dict[int, str] = {}
+    redlines: list[tuple[int, int, str]] = []
+    func_map: dict[int, str] = {}
+
+    reg_path = DEVKIT_ROOT / "registry" / "s5_v29.json"
+    if reg_path.is_file():
+        try:
+            reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            for fn in reg.get("symbols", []):
+                if fn.get("kind") != "func":
+                    continue
+                addr_s = fn.get("addr")
+                name = fn.get("name")
+                if addr_s and name:
+                    a = int(addr_s, 16) & ~1
+                    exact.setdefault(a, name)
+                    func_map.setdefault(a, name)
+            for hk in reg.get("hooks", []):
+                addr_s = hk.get("addr")
+                hid = hk.get("id")
+                if addr_s and hid:
+                    a = int(addr_s, 16) & ~1
+                    exact.setdefault(a, f"hook:{hid}")
+                    func_map.setdefault(a, f"hook:{hid}")
+                tgt_s = hk.get("expected_target")
+                if tgt_s and hid:
+                    ta = int(tgt_s, 16) & ~1
+                    exact.setdefault(ta, f"target:{hid}")
+                    func_map.setdefault(ta, f"target:{hid}")
+            for rl in reg.get("protected_regions", []):
+                lo_s, hi_s, name = rl.get("lo"), rl.get("hi"), rl.get("name")
+                if lo_s and hi_s and name:
+                    redlines.append((int(lo_s, 16), int(hi_s, 16), f"redline:{name}"))
+        except Exception:
+            pass
+
+    core_elf = DEVKIT_ROOT / "build" / "s5_devkit_core.elf"
+    if core_elf.is_file():
+        nm_bin = shutil.which("arm-none-eabi-nm")
+        if not nm_bin:
+            try:
+                bd = _load_build_devkit()
+                cand = Path(bd.DEFAULT_ARM_BIN) / "arm-none-eabi-nm"
+                if cand.is_file():
+                    nm_bin = str(cand)
+            except Exception:
+                nm_bin = None
+        if nm_bin:
+            try:
+                out = subprocess.check_output([nm_bin, "-n", str(core_elf)], text=True, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[1] in ("T", "t"):
+                        a = int(parts[0], 16) & ~1
+                        name = f"core:{parts[2]}"
+                        exact.setdefault(a, name)
+                        func_map.setdefault(a, name)
+            except Exception:
+                pass
+
+    funcs = sorted(func_map.items(), key=lambda kv: kv[0])
+    return {
+        "exact": exact,
+        "funcs": funcs,
+        "func_addrs": [kv[0] for kv in funcs],
+        "redlines": redlines,
+    }
+
+
+def _sym_for_pc(pc: int, sym_tbl: dict, try_callsite: bool = False) -> str:
+    """Resolve a Thumb PC to an exact symbol, nearby +offset, or redline name."""
+    cands = [pc & ~1]
+    if try_callsite and (pc & ~1) >= 4:
+        cands.append((pc & ~1) - 4)
+    if (pc & ~1) >= 0x80000000:
+        low = (pc - 0x80000000) & ~1
+        cands.append(low)
+        if try_callsite and low >= 4:
+            cands.append(low - 4)
+
+    exact = sym_tbl["exact"]
+    for a in cands:
+        if a in exact:
+            return exact[a]
+
+    func_addrs = sym_tbl["func_addrs"]
+    funcs = sym_tbl["funcs"]
+    for a in cands:
+        idx = bisect.bisect_right(func_addrs, a) - 1
+        if idx >= 0:
+            fa, fn = funcs[idx]
+            delta = a - fa
+            if 0 < delta <= 0x2000:
+                return f"{fn}+0x{delta:X}"
+    for a in cands:
+        for lo, hi, rname in sym_tbl["redlines"]:
+            if lo <= a < hi:
+                return rname
+    return ""
+
+
+def _format_dump_diff(d0: bytes, d1: bytes) -> str:
+    if not d0 or len(d0) != len(d1):
+        return ""
+    diffs: list[str] = []
+    for i, (a, b) in enumerate(zip(d0, d1)):
+        if a != b:
+            xr = a ^ b
+            bits = ",".join(str(bit) for bit in range(8) if xr & (1 << bit))
+            diffs.append(f"+0x{i:02X}: {a:02X}->{b:02X} (xor={xr:02X} bit{bits})")
+    if not diffs:
+        return "  diff: (identical)"
+    return "  diff: " + ", ".join(diffs)
+
+
+def _format_trace_output(raw_text: str, sym_tbl: dict) -> str:
+    out_lines: list[str] = []
+    last_d0: bytes | None = None
+    for line in raw_text.splitlines():
+        m_main = _TRACE_MAIN_RE.match(line)
+        if m_main:
+            last_d0 = None
+            p1, addr_s, p2, lr_s, p3 = m_main.groups()
+            s_addr = _sym_for_pc(int(addr_s, 16), sym_tbl, try_callsite=False)
+            s_lr = _sym_for_pc(int(lr_s, 16), sym_tbl, try_callsite=True)
+            addr_disp = f"{addr_s}[{s_addr}]" if s_addr else addr_s
+            lr_disp = f"{lr_s}[{s_lr}]" if s_lr else lr_s
+            out_lines.append(f"{p1}{addr_disp}{p2}{lr_disp}{p3}")
+            continue
+
+        m_bt = _TRACE_BT_RE.match(line)
+        if m_bt:
+            prefix, chain = m_bt.groups()
+            items: list[str] = []
+            for tok in chain.split(" -> "):
+                tok = tok.strip()
+                if tok.startswith("0x") and len(tok) == 10:
+                    try:
+                        sym = _sym_for_pc(int(tok, 16), sym_tbl, try_callsite=True)
+                    except ValueError:
+                        sym = ""
+                    items.append(f"{tok}({sym})" if sym else tok)
+                else:
+                    items.append(tok)
+            out_lines.append(prefix + " -> ".join(items))
+            continue
+
+        m_dump = _TRACE_DUMP_RE.match(line)
+        if m_dump:
+            slot, hex_s = m_dump.groups()
+            out_lines.append(line)
+            try:
+                data = bytes(int(h, 16) for h in hex_s.split())
+            except ValueError:
+                data = b""
+            if slot == "0":
+                last_d0 = data
+            elif slot == "1" and last_d0 is not None:
+                diff_line = _format_dump_diff(last_d0, data)
+                if diff_line:
+                    out_lines.append(diff_line)
+                last_d0 = None
+            continue
+
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    """Symbolicated call-stack & pointer-dump remote debugger wrapper over Wire v2.0."""
+    act = args.trace_action
+    if act == "add":
+        parts = ["trace_add", args.addr]
+        if args.mode:
+            parts.append(args.mode)
+        if args.bt is not None:
+            parts.append(f"bt={args.bt}")
+        if args.dump:
+            parts.append(f"dump={args.dump}")
+        rc, out, err = run_wire(args.host, args.port, args.password, " ".join(parts))
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "list":
+        rc, out, err = run_wire(args.host, args.port, args.password, "trace_list")
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "del":
+        rc, out, err = run_wire(args.host, args.port, args.password, f"trace_del {args.target}")
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "read":
+        parts = ["trace_read"]
+        if args.count is not None:
+            parts.append(str(args.count))
+        if args.clear:
+            parts.append("--clear")
+        rc, out, err = run_wire(args.host, args.port, args.password, " ".join(parts))
+        if err:
+            sys.stderr.buffer.write(err)
+        if out:
+            text = out.decode("utf-8", errors="replace")
+            if not args.raw:
+                text = _format_trace_output(text, _load_symbol_table())
+            sys.stdout.write(text)
+        return rc
+    if act == "watch":
+        sym_tbl = _load_symbol_table()
+        t_end = (time.monotonic() + args.duration) if args.duration > 0 else 0.0
+        with S5WireClient(args.host, args.port, args.password, timeout=30.0) as cli:
+            cli.auth()
+            print(f"[trace watch] connected to {args.host}:{args.port} (interval={args.interval}s)", flush=True)
+            try:
+                while True:
+                    rc, out, err = cli.exec_cmd("trace_read --clear")
+                    if err:
+                        sys.stderr.buffer.write(err)
+                        sys.stderr.flush()
+                    if rc == 0 and out:
+                        text = out.decode("utf-8", errors="replace")
+                        stripped = text.strip()
+                        if stripped and stripped not in ("(no trace events captured yet)", "(trace ring unavailable)"):
+                            if not args.raw:
+                                text = _format_trace_output(text, sym_tbl)
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+                    if t_end and time.monotonic() >= t_end:
+                        return 0
+                    time.sleep(max(0.05, args.interval))
+            except KeyboardInterrupt:
+                print("\n[trace watch] stopped", flush=True)
+                return 0
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="LumiMod DC-S5 Direct Wire v2.0 Rapid Remote Debug CLI")
     ap.add_argument("--host", default=os.environ.get("S5_SSH_HOST", ""), help="Camera Wi-Fi IP (e.g. 192.168.54.1, or env S5_SSH_HOST)")
     ap.add_argument("--port", type=int, default=2222, help="Direct wire port (default: 2222)")
-    ap.add_argument("--password", default=os.environ.get("S5_SSH_PASS", "lumixs5"), help="Auth token (default: lumixs5 or env S5_SSH_PASS)")
+    ap.add_argument("--password", default=os.environ.get("S5_SSH_PASS", ""), help="6-char Hardware Pairing Key (Network -> Security) or A:\\SSH.CFG pass (or env S5_SSH_PASS)")
 
     sub = ap.add_subparsers(dest="sub", required=True)
 
@@ -738,6 +994,30 @@ def main() -> int:
     p_hr.add_argument("-q", "--quiet", action="store_true", help="Suppress stderr timing summary")
     p_hr.add_argument("--timeout", type=float, default=30.0)
     p_hr.set_defaults(fn=cmd_hotrun)
+
+    p_tr = sub.add_parser("trace", help="Symbolicated call-stack & pointer-dump remote debugger")
+    tr_sub = p_tr.add_subparsers(dest="trace_action", required=True)
+    p_tra = tr_sub.add_parser("add", help="Arm trace hook with Thumb-2 backtrace & optional memory dumps")
+    p_tra.add_argument("addr", help="Hook address (e.g. 0x06640468)")
+    p_tra.add_argument("mode", nargs="?", choices=["bl", "inline"], default=None)
+    p_tra.add_argument("--bt", type=int, default=None, help="Max backtrace frames (0..8)")
+    p_tra.add_argument("--dump", default=None, help="Memory dump spec (e.g. r0:24,r1:24)")
+    p_tr.set_defaults(fn=cmd_trace)
+
+    tr_sub.add_parser("list", help="List active trace hooks")
+
+    p_trr = tr_sub.add_parser("read", help="Read & symbolicate captured trace events")
+    p_trr.add_argument("count", nargs="?", type=int, default=None)
+    p_trr.add_argument("--clear", action="store_true")
+    p_trr.add_argument("--raw", action="store_true", help="Disable symbolication & dump diff")
+
+    p_trd = tr_sub.add_parser("del", help="Remove trace hook by id or 'all'")
+    p_trd.add_argument("target")
+
+    p_trw = tr_sub.add_parser("watch", help="Live-stream captured trace events over 1 persistent connection")
+    p_trw.add_argument("--interval", type=float, default=0.25)
+    p_trw.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
+    p_trw.add_argument("--raw", action="store_true", help="Disable symbolication & dump diff")
 
     args = ap.parse_args()
     if not args.host and not getattr(args, "compile_only", False):

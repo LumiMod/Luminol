@@ -24,6 +24,7 @@ Applies when editing build, deployment, verification, or QEMU harness scripts un
    - `python3 tools/s5_ssh_dev.py --host <IP> c3 "<cmd>"` — run `/bin/bash -c` on CPU3 Linux via `s5netd` ICC (15 s timeout, stdout+stderr+rc).
    - `python3 tools/s5_ssh_dev.py --host <IP> mod list | unload <name> | reload <name> | push <name> [--build]` — hot-reload/push any RTOS `.s5p` plugin in RAM (0 SD writes, 0 reboot).
    - `python3 tools/s5_ssh_dev.py --host <IP> hotrun [<file.c> | -c "<inline C>"] [--arg <str>]` — locally compiles & Gate-3-audits a `FLAG_HOTRUN` `S5P3` snippet (`s5_hotrun_main(S5HotRunCtx *ctx)`) and runs it once in RTOS RWX arena RAM (0 SD writes, immediately zeroed & freed).
+   - `python3 tools/s5_ssh_dev.py --host <IP> trace add <0xADDR> [bl|inline] [--bt 8] [--dump r0:24,r1:24] | read [--clear] | watch | del all` — non-stopping Thumb-2 `BL`/`BLX`-verified stack backtrace + pre/post pointer memory dumps with automatic symbolication (`registry/s5_v29.json` + optional `build/s5_devkit_core.elf`) and `d0`/`d1` XOR bit diffing.
 
 ## Mandatory Verification After Tooling Edits
 

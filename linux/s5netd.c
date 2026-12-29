@@ -526,7 +526,8 @@ static void probe_wifi_status(volatile uint8_t *shm, int force_push) {
         (void)sys_close(s);
     }
 
-    int changed = (hdr->wifi_up != (uint32_t)found_up) || (hdr->ipv4_be != found_ip);
+    int changed = (hdr->wifi_up != (uint32_t)found_up) || (hdr->ipv4_be != found_ip) ||
+                  !k_streq(hdr->if_name, found_if);
     hdr->wifi_up = found_up;
     hdr->ipv4_be = found_ip;
     k_strncpy(hdr->if_name, found_if, sizeof(hdr->if_name));
@@ -783,9 +784,11 @@ static void refresh_entropy(volatile uint8_t *shm) {
         }
         (void)sys_close(fd);
         if (got == 32) {
+            hdr->entropy_seq++; /* Odd: writer active */
+            dmb_sy();
             for (uint32_t i = 0u; i < 32u; ++i) hdr->entropy[i] = tmp[i];
             dmb_sy();
-            hdr->entropy_seq++;
+            hdr->entropy_seq++; /* Even: coherent snapshot ready */
             dmb_sy();
         }
     }
@@ -1611,9 +1614,17 @@ static void handle_budp_xfer(volatile uint8_t *shm, int mem_fd, int32_t bid,
             return;
         }
     }
-    /* Do NOT blindly discard queued UDP packets here: back-to-back pipelined chunks
-     * may already have packets for x->token in the socket buffer, while stale packets
-     * from earlier tokens are already filtered strictly by xid == b->token. */
+    if (!is_rx) {
+        /* Drain stale pre-TX packets (e.g. delayed SACKs / speculative cancel-SACKs)
+         * before starting TX: peer cannot have valid SACKs for x->token before packet 0 is sent! */
+        for (int dr = 0; dr < 8; ++dr) {
+            for (uint32_t k = 0u; k < S5_UDP_MMSG_BATCH; ++k)
+                udp_mmsg_set1(k, s_budp_sack_rx[k], sizeof(s_budp_sack_rx[k]),
+                              &s_udp_mpeer[k], sizeof(s_udp_mpeer[k]));
+            int32_t nr = sys_recvmmsg(b->fd, s_udp_mmsg, S5_UDP_MMSG_BATCH, MSG_DONTWAIT, 0);
+            if (nr < (int32_t)S5_UDP_MMSG_BATCH) break;
+        }
+    }
     uint32_t now = sys_mono_ms();
     uint32_t tmo = x->timeout_ms ? x->timeout_ms : 10000u;
     if (tmo < 500u) tmo = 500u;
@@ -3383,14 +3394,19 @@ static int run_active_session(int icc_fd, uint32_t shm_phys, uint32_t shm_size,
     s_teardown_hdr = hdr;
     s5netd_bump_teardown_ticks();
     c3sh_kill_and_reset(0, 0, 0);
+    int had_active_conn = 0;
+    for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
+        if (s_conns[i].active) { had_active_conn = 1; break; }
+    }
+    close_all_sockets();
+    if (had_active_conn)
+        sys_sleep_ms(15u);
     wifi_ctrl_teardown();
     hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
     hdr->ap_band = 0u; hdr->ap_channel = 0u; hdr->ap_bw_mhz = 0u; hdr->ap_sec = 0u;
     hdr->ap_state = 0u; hdr->ap_err = 0;
     wifi_sta_publish_shm(hdr);
     bt_close_dev(shm, 0);
-    close_all_sockets();
-    c3sh_kill_and_reset(0, 0, 0);
     for (uint32_t i = 0u; i < S5_NET_MAX_CONNS; ++i) {
         s_conns[i].phys_done_cnt        = 0u;
         s_conns[i].phys_q_valid         = 0u;
