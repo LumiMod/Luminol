@@ -22,6 +22,7 @@ Suites:
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
     - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
     - lumixlab : tools/test_lumixlab_qemu.py     (7 LUMIX Lab Route B USB-C + Route C TLS 1.2 Wi-Fi AP tests)
+    - pose     : tools/test_pose_qemu.py         (portrait pose line-art HUD, ZPP packs & lifecycle tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v   : tools/test_pvc03v_fullchain.py  (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
     - deploy   : tools/test_deploy_e2e.py        (offline SD + live pvc03v SVC EEPROM/unlock E2E)
@@ -86,6 +87,7 @@ SUITE_META = (
     ("lumixlab","L2"," ~6s", "7 LUMIX Lab v3.1.0 compat (BLE GATT pairing, USB-C PTP LUT/Gallery/Style, TLS 1.2 HTTPS :443, 0B leak)"),
     ("galios", "L2", " ~4s", "3 ABI v3 iOS High-Speed BUDP Gallery (galios.s5p) boot, AP creds, unload & poweroff tests"),
     ("geotag", "L2", " ~3s", "ABI v3 BLE Geotag (geotag.s5p) boot, lazy EP, GPS/Time staging, HUD, unload & poweroff tests"),
+    ("pose",   "L2", "~30s", "Portrait pose line-art HUD (pose.s5p) UI/shortcuts/SD ZPP packs/KV/reload/unload tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
@@ -95,7 +97,7 @@ TIER_MAP = {
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
-        "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag",
+        "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag", "pose",
     ),
     "l3": ("pvc03v", "deploy"),
 
@@ -177,6 +179,7 @@ def _save_failure_bundle(
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
             "galios.s5p": _sha256_if_exists(mods_dir / "galios.s5p"),
             "geotag.s5p": _sha256_if_exists(mods_dir / "geotag.s5p"),
+            "pose.s5p": _sha256_if_exists(mods_dir / "pose.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -239,6 +242,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_galios_qemu.py"), *common]
     if suite == "geotag":
         return [sys.executable, str(TOOLS_DIR / "test_geotag_qemu.py"), *common]
+    if suite == "pose":
+        return [sys.executable, str(TOOLS_DIR / "test_pose_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),
