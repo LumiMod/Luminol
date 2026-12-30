@@ -1118,16 +1118,25 @@ int s5_net_get_entropy(uint8_t out32[32]) {
     return S5_NET_ERR_DISABLED;
 }
 
+/* Auth-exempt plugins handle their own protocol authentication before executing commands:
+ *   - lumixlab.s5p : LUMIX Lab HTTP/HTTPS pairing flow
+ *   - netssh.s5p   : S5Wire v2.0 S5_FRM_AUTH via Core S5SysSvc::auth_verify_secret + lockout */
 static int net_is_auth_exempt_name(const char *name) {
-    static const char k_exempt[] = "lumixlab.s5p";
+    static const char *const k_exempt[2] = { "lumixlab.s5p", "netssh.s5p" };
     if (!name) return 0;
-    for (uint32_t i = 0u; ; ++i) {
-        char a = name[i];
-        char b = k_exempt[i];
-        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
-        if (a != b) return 0;
-        if (b == '\0') return 1;
+    for (uint32_t e = 0u; e < 2u; ++e) {
+        const char *ref = k_exempt[e];
+        int match = 1;
+        for (uint32_t i = 0u; ; ++i) {
+            char a = name[i];
+            char b = ref[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+            if (a != b) { match = 0; break; }
+            if (b == '\0') break;
+        }
+        if (match) return 1;
     }
+    return 0;
 }
 
 static int net_auth_ensure_slots(void) {

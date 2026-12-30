@@ -20,7 +20,6 @@
 #include "generated/s5_fw_api.h"
 #include "s5_devkit_abi.h"
 #include "s5_memmap.h"
-#include "s5_sdk.h"
 #include "s5_ssh_proto.h"
 
 #define SSH_PATCH_MAX_RECORDS 32u
@@ -341,6 +340,8 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         " [Fast Remote Debug (Zero-Recompile)]\n"
         "  trace_add <0xADDR> [bl|inline] [bt=0..8] [dump=r0:24,r1:24] - Hook+BT+mem\n"
         "  trace_list / trace_read [--clear] / trace_del <id|all>\n"
+        "  hwwp_add <0xADDR> [1|2|4] [w|r|rw] - 3-core SMP CP14 hardware watchpoint\n"
+        "  hwwp_status / hwwp_read [--clear|--rearm] / hwwp_del\n"
         "  mem_find <0xADDR> <len> <hex|str:TXT> - On-camera scanner (up to 4 MiB)\n"
         "  mem_snap <0xADDR> [len] / mem_diff [--update] - 16KB Cheat-Engine RAM diff\n"
         "  watch_add <0xADDR> [8|16|32] / watch_list / watch_read / watch_del <id|all>\n"
@@ -1042,11 +1043,16 @@ static void cmd_handle_log(const S5CoreApi *api, SshServer *srv, const char *arg
     }
 
     uint32_t seq = 0u;
-    char *lbuf = (api && api->heap_alloc && want_tail > sizeof(s_cmd_out))
+    if (!api || !api->log_read_linear) {
+        ssh_send_chan_str(srv, "ERR log_read requires newer S5_DK.BIN (S5SysSvc v5)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    char *lbuf = (api->heap_alloc && want_tail > sizeof(s_cmd_out))
                  ? (char *)api->heap_alloc(want_tail, 16u) : 0;
     char *dst  = lbuf ? lbuf : s_cmd_out;
     uint32_t cap = lbuf ? want_tail : ((want_tail < sizeof(s_cmd_out)) ? want_tail : (uint32_t)sizeof(s_cmd_out));
-    uint32_t total = s5_log_read_linear(dst, cap, &seq);
+    uint32_t total = api->log_read_linear(dst, cap, &seq);
     if (total == 0u || seq == 0u) {
         if (lbuf && api && api->heap_free) api->heap_free(lbuf);
         ssh_send_chan_str(srv, "(ring log empty)\n", 0);
@@ -1069,7 +1075,12 @@ static void cmd_handle_log_clear(const S5CoreApi *api, SshServer *srv, int from_
         cmd_finish(srv, from_shell, 1u);
         return;
     }
-    s5_log_clear();
+    if (!api || !api->log_clear) {
+        ssh_send_chan_str(srv, "ERR log_clear requires newer S5_DK.BIN (S5SysSvc v5)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    api->log_clear();
     ssh_send_chan_str(srv, "OK ring log cleared\n", 0);
     cmd_finish(srv, from_shell, 0u);
 }
@@ -1206,23 +1217,42 @@ static void cmd_handle_ui(const S5CoreApi *api, SshServer *srv, const char *arg,
     }
 }
 
+#include "s5_ssh_bench.h"
+
 __attribute__((noinline))
 static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
-    if (!api || !api->net_bench_set_enabled || !api->net_bench_is_enabled) {
-        ssh_send_chan_str(srv, "ERR bench control requires newer S5_DK.BIN\n", 1);
+    if (!api) {
+        ssh_send_chan_str(srv, "ERR bench unavailable\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
     char sub[16];
     const char *ap = arg;
     if (!cmd_next_tok(&ap, sub, sizeof(sub)) || cmd_streq(sub, "status")) {
-        int on = api->net_bench_is_enabled();
-        ssh_send_chan_str(srv, on ? "bench: on (port 2224)\n" : "bench: off\n", 0);
+        if (s5_ssh_bench_is_enabled()) {
+            ssh_bench_lock(api);
+            uint32_t rx_k = s_bench.last_rx_kibs;
+            uint32_t tx_k = s_bench.last_tx_kibs;
+            ssh_bench_unlock();
+            uint32_t p = 0u;
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "bench: on (port 2224)");
+            if (rx_k > 0u || tx_k > 0u) {
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), rx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " tx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), tx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " KiB/s");
+            }
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 0);
+        } else {
+            ssh_send_chan_str(srv, "bench: off\n", 0);
+        }
         cmd_finish(srv, from_shell, 0u);
         return;
     }
     if (cmd_streq(sub, "on") || cmd_streq(sub, "1")) {
-        int rc = api->net_bench_set_enabled(1);
+        int rc = s5_ssh_bench_set_enabled(api, 1);
         if (rc == 0) {
             ssh_send_chan_str(srv, "OK bench enabled (port 2224)\n", 0);
             cmd_finish(srv, from_shell, 0u);
@@ -1236,7 +1266,7 @@ static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *a
             cmd_finish(srv, from_shell, 1u);
         }
     } else if (cmd_streq(sub, "off") || cmd_streq(sub, "0")) {
-        (void)api->net_bench_set_enabled(0);
+        (void)s5_ssh_bench_set_enabled(api, 0);
         ssh_send_chan_str(srv, "OK bench disabled\n", 0);
         cmd_finish(srv, from_shell, 0u);
     } else {
@@ -1273,6 +1303,7 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
 /* ========================= MAIN EXTENDED DISPATCHER ====================== */
 
 #include "s5_ssh_debug.h"
+#include "s5_ssh_hwwp.h"
 #include "s5_ssh_bt.h"
 #include "s5_ssh_hotrun.h"
 
@@ -1311,6 +1342,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     }
     if (cmd_streq(verb, "beep"))       { cmd_handle_beep(srv, arg, from_shell); return 1; }
     if (s5_ssh_exec_debug(api, srv, verb, arg, from_shell)) return 1;
+    if (s5_ssh_exec_hwwp(api, srv, verb, arg, from_shell)) return 1;
     if (s5_ssh_exec_bt(api, srv, verb, arg, from_shell)) return 1;
     if (s5_ssh_exec_hotrun(api, srv, verb, arg, from_shell)) return 1;
     return 0;

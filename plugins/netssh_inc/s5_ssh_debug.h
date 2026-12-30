@@ -254,7 +254,7 @@ static uint32_t ssh_trace_dispatch(uint32_t idx, uint32_t r0, uint32_t r1,
         SshTraceEvent *ev = &rb->items[seq % SSH_TRACE_RING_CAP];
         ev->seq      = seq + 1u;
 #ifdef S5_HOST_TEST
-        ev->tick_ms  = s5_sys_tick_ms();
+        ev->tick_ms  = sshc_tick_ms();
 #else
         ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 #endif
@@ -348,7 +348,7 @@ static void s5_ssh_watch_tick(void) {
             SshWatchEvent *ev = &wb->items[seq % SSH_WATCH_RING_CAP];
             ev->seq      = seq + 1u;
 #ifdef S5_HOST_TEST
-            ev->tick_ms  = s5_sys_tick_ms();
+            ev->tick_ms  = sshc_tick_ms();
 #else
             ev->tick_ms  = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 #endif
@@ -367,7 +367,10 @@ static void s5_ssh_debug_cleanup_ex(const S5CoreApi *api, int poweroff) {
     if (!api) return;
     for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
         if (s_trace_slots[i].active) {
-            (void)api->hook_remove(s_trace_slots[i].hook_id);
+            /* On dram_sleep poweroff, skip blocking hook_remove(); Core's bounded
+             * s5_hook_remove_all_poweroff() tears down all hooks safely. */
+            if (!poweroff)
+                (void)api->hook_remove(s_trace_slots[i].hook_id);
             s_trace_slots[i].active = 0u;
             /* Keep next_fn intact for any in-flight SMP core until slot reuse */
         }
@@ -1138,10 +1141,10 @@ static void dbg_handle_call(SshServer *srv, const char *arg, int from_shell) {
     uint32_t dt  = 0u;
     (void)a;
 #else
-    uint32_t t0 = s5_sys_tick_ms();
+    uint32_t t0 = sshc_tick_ms();
     ssh_thumb4_fn fn = (ssh_thumb4_fn)(uintptr_t)(aligned | 1u);
     uint32_t ret = fn(a[0], a[1], a[2], a[3]);
-    uint32_t t1 = s5_sys_tick_ms();
+    uint32_t t1 = sshc_tick_ms();
     uint32_t dt  = t1 - t0;
 #endif
 

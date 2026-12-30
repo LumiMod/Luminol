@@ -1,7 +1,7 @@
 # Luminol DC-S5 (MC801 V2.9) 跨核 Wi-Fi / 蓝牙（`s5_net` + `s5_bt`）与轻量级网络调试插件技术与安全白皮书
 
 > **适用机型与基线**：Panasonic Lumix DC-S5（`MC801` / `V2.9`），统一对外底座 `out/S5___V29_DEVKIT_NET.bin`（基于内部中间产物 `build/S5___V29_DEVKIT_BASE.bin` 向 `[30] rootfs1` 注入纯 Stage-1 加载器 `/usr/pvc/bin/s5ldr` + `/etc/init.d/S99-s5ldr`；业务侧 `s5netd` + `s5_sae.ko` 打包进 `A:\S5_DK.BIN` 尾部 `S5BD` 统一容器，由 `s5_cpu3` 按需热加载至 CPU3；`S5_NET_SHM_VERSION = 2`，含 TCP 12 槽 / UDP 6 槽 / Plan A+B 零拷贝 / Wi-Fi STA & 5 GHz AP / 蓝牙 HCI / Core 内置 Wire v2.0 SSH）。  
-> **安全定位声明（Wire v2.0 明文调试协议）**：Core 内置远程调试服务（`s5_ssh_core.c`）采用极简帧化明文 TCP 协议 **S5Wire v2.0**（非 SSH-2.0，不含加密传输层，零密码学膨胀），**仅限相机独立热点或受信局域网内的开发者高速远程调试使用**（通过配套工具 [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 连接）。  
+> **安全定位声明（Wire v2.0 明文调试协议）**：独立无线调试插件 `netssh.s5p`（[`plugins/netssh.c`](../../plugins/netssh.c)）采用极简帧化明文 TCP 协议 **S5Wire v2.0**（非 SSH-2.0，不含加密传输层，零密码学膨胀），**仅限相机独立热点或受信局域网内的开发者高速远程调试使用**（通过配套工具 [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 连接）。  
 > **验证等级标注**：本文所有硬件地址、内核机制、协议行为均显式标注证据等级——`[反汇编]`（基于原厂 V2.9 固件/驱动静态反汇编实证）、`[QEMU]`（Cortex-A7 QEMU 端到端实测）、`[Host]`（宿主机原生单测实测）、`[实机验证]`（已在真实 DC-S5 机身完成验证）。
 
 ---
@@ -42,7 +42,7 @@ flowchart LR
     subgraph C0["CPU0~2 — μITRON RTOS (S5_DK.BIN + .s5p)"]
         ICC <-->|"0x068DA728 s5_fw_icc_write"| S5NET["sdk/src/s5_net.c<br/>通用跨核网络/蓝牙层 (S5CoreApi)"]
         SHM <-->|"0x00011C02 非缓存直访 + dmb sy"| S5NET
-        S5NET <-->|"事件回调: ACCEPT / DATA / CLOSED / TICK"| SSH["Core 内置 s5_ssh_core.c<br/>S5Wire v2.0 明文调试 + Wi-Fi 菜单"]
+        S5NET <-->|"事件回调: ACCEPT / DATA / CLOSED / TICK"| SSH["netssh.s5p 插件<br/>S5Wire v2.0 明文调试 + hwwp"]
         S5NET <-->|"TCP/UDP/BLE/AP/Plan-B 零拷贝"| LAB["mods/lumixlab.s5p 等插件<br/>(TLS 1.2 + HTTPS + BLE GATT)"]
         SSH -->|"流式 FAT32 8.3 DMA API"| SD["A:\ / B:\ SD 卡"]
         SSH -->|"KV 落盘 -> 停网 -> 清 0x70029CF4"| REB["0x06878F74 硬件冷重启"]
@@ -103,13 +103,13 @@ flowchart LR
   - 关机与重启统一遵循反向依赖顺序：`s5_net_prepare_shutdown()` → `s5_sched_shutdown()` → `s5_devlink_shutdown()` → `s5_ui_shutdown()` → `s5_plugin_deinit_all()` → `s5_service_shutdown()` → `s5_net_shutdown()` → `s5_cpu3_shutdown()` → `s5_key_shutdown()` → `s5_photo_shutdown()` → `s5_hook_remove_all()` → `s5_kv_shutdown()` → `s5_log_shutdown()` → `s5_heap_shutdown()`（冷重启入口在 `s5_net_prepare_shutdown()` 前先执行 `s5_kv_flush()`），确保回调、Wi-Fi/SSH 状态与共享内存有序静默退出。
   - `core_cold_reboot()` 具备 `s_powering_off` 重入防线，清零片上 SRAM `0x70029CF4 = 0; dsb sy;` 后调用 `s5_fw_hw_reboot()`（`0x06878F74`）。
 
-#### 4. 轻量级 S5Wire v2.0 远程调试协议与扩展指令引擎（Core 内置）：[s5_ssh_core.c](../../sdk/src/s5_ssh_core.c)、[s5_ssh_proto.h](../../sdk/src/s5_ssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../../sdk/src/s5_ssh_inc/s5_ssh_cmds.h)、[s5_ssh_debug.h](../../sdk/src/s5_ssh_inc/s5_ssh_debug.h)
+#### 4. 轻量级 S5Wire v2.0 远程调试协议与扩展指令引擎（`netssh.s5p`）：[netssh.c](../../plugins/netssh.c)、[s5_ssh_proto.h](../../plugins/netssh_inc/s5_ssh_proto.h)、[s5_ssh_cmds.h](../../plugins/netssh_inc/s5_ssh_cmds.h)、[s5_ssh_debug.h](../../plugins/netssh_inc/s5_ssh_debug.h)、[s5_ssh_hwwp.h](../../plugins/netssh_inc/s5_ssh_hwwp.h)
 - **极简帧化明文协议（S5Wire v2.0，无加密层）**：
   - 8 字节二进制帧头 `<HBBI`：`[2B LE magic 0x3553][1B type][1B flags][4B LE len][payload]`（单帧载荷上限 `4,088 B`），支持 `S5_FRM_AUTH (0x01)`、`S5_FRM_EXEC (0x02)`、`S5_FRM_DATA (0x03)`、`S5_FRM_STDERR (0x04)`、`S5_FRM_EOF (0x05)`、`S5_FRM_EXIT (0x06)`、`S5_FRM_ERR (0x07)`。
   - **认证与全局跨会话退避防爆破**：口令校验使用恒定时间 `ssh_ct_eq()`；`auth_fails` 与 `auth_lockout_until_ms`（基于 RTOS 1 ms 单调时钟 `0x08AB6394`）驻留在全局 `SshServer` 结构体上，跨连接累积计数（连续 5 次失败全服锁定 30s，10 次及以上锁定 120s），连接成功认证即清零；`A:\SSH.CFG`（缺失时自动回退 `B:\SSH.CFG`）支持 512 B 注释/配置读取；支持未认证握手 5s / 空闲 300s 自动超时，并在会话中断/插件卸载时清理 `cmd_mode` 防止误触发挂起重启。
   - 严格限定在相机独立热点或受信局域网内使用，搭配 PC 端 CLI [tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py) 完成全部交互。
-- **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h` / `s5_ssh_hotrun.h`，内置于 Core `S5_DK.BIN` 堆按需激活，0 B 占用 NAND 底包）**：
-  - **系统、网络与文件**：`status`、`reboot`、`get_file`、`send_file`、`rm`（严格 8.3 删除 SD 文件）、`stat`（检查文件/目录及 64-bit 大小）、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`udp_echo <port|off|status>`（Plan A 零拷贝 UDP 回显压测）、`bench <on|off|status>`（启停 `:2224` Wi-Fi 吞吐基准服务）。
+- **可扩展相机调试指令集（`s5_ssh_cmds.h` / `s5_ssh_debug.h` / `s5_ssh_hwwp.h` / `s5_ssh_bench.h` / `s5_ssh_hotrun.h`，随 `netssh.s5p` 插件按需加载，0 B 占用 Core 与 NAND 底包）**：
+  - **系统、网络与文件**：`status`、`reboot`、`get_file`、`send_file`、`rm`（严格 8.3 删除 SD 文件）、`stat`（检查文件/目录及 64-bit 大小）、`crc32`（流式计算 SD 文件 CRC32 + 精确字节数）、`udp_echo <port|off|status>`（Plan A 零拷贝 UDP 回显压测）、`bench <on|off|status>`（启停内置于 `netssh.s5p` 的 `:2224` Wi-Fi 吞吐基准服务，已从 Core `s5_wifi_ui.c` 迁出，支持 Plan B `SEND_PHYS` / Plan A 零拷贝 TX/RX 与 PING）。
   - **零重启热运行与在线模块管理（`s5_ssh_hotrun.h` + `S5SysSvc v3` + `S5NetSvc v2`）**：
     - `c3_sh <cmd>`（别名 `c3`）：经 `S5_NET_MSG_C3_EXEC_REQ/ABORT/OUT/DONE`（`0x0032/0x0033/0x8032/0x8033`）在 CPU3 Linux `s5netd` 上单槽执行 `/bin/bash -c`（15 s 超时自动 `SIGKILL` 返回 `124`，全 FD `O_CLOEXEC` + `execve` 前关闭 `3..63`），实时流式回传 stdout/stderr 与退出码。
     - `mod_list` / `mod_unload <name>` / `mod_reload <name>` / `mod_push <name>`：基于 `S5SysSvc v3`（`plugin_hot_load / plugin_unload / plugin_get_ledger`）零重启热管理任意 RTOS `.s5p` 插件（推迟至 `s5_net_poll()` 外部执行避免 `poll_busy` 自等）。
@@ -119,7 +119,7 @@ flowchart LR
   - **动态探针与安全 RPC**：`trace_add` / `call` 严格限制在核验固件代码区间（`0x06280000..0x079F78FF` 与 `0x87707000..0x879F78FF`），禁止调用 Arena 2（`0x070DD000..0x07267000`）/ BootEnv / DevKit / SHM / 堆 / 红线地址；探针计数与序号均采用原子递增。
   - **日志诊断（受全局「调试日志」开关管控）**：`log`（别名 `dmesg`，自动识别回绕并按时间顺序输出 `0x07202040` 4 KiB 暖启持久环形日志，支持 `[tail_bytes]`）、`log_clear`、`log_file [dk]`（读取单一统一 SD 诊断日志 `A:\S5_DK.LOG`，自动 `A:\ -> B:\` 回退；全局调试日志关闭时 `log`/`log_file`/`log_clear` 统一拒绝并提示开启）。
   - **CPU3 Linux `s5_sae.ko` `printk` 说明**：`linux/s5_sae.c` 内核调试输出仅写入 CPU3 Linux 内存 `dmesg`（不写 SD 卡）；因 `s5_sae.ko` 现已随 `S5_DK.BIN` `S5BD` 容器按需热加载，后续可直接通过 SD 热更新接入 `hdr->debug_log` 联控，无需重刷底包。
-- **Luminol 控制中心内置「网络 → 无线调试」（`s5_ssh_core.c`，默认关闭）**：直接集成在 Core「网络」一级标签页下的二级页「无线调试」，提供「调试服务(明文)」（默认 OFF，0 堆/0 监听/0 开销）、「监听端口 (22..9999)」、「连接地址（实时 IP:Port）」、「认证与统计（口令脱敏状态 + 会话/命令计数）」、「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
+- **Luminol 控制中心独立插件「无线调试」（`netssh.s5p`，默认关闭）**：作为按需加载插件（在 `A:\MODS\LIST.TXT` 中启用），提供「调试服务(明文)」（默认 OFF，0 堆/0 监听/0 开销）、「监听端口 (22..9999)」、「连接地址（实时 IP:Port）」、「认证与统计（口令脱敏状态 + 会话/命令计数）」、「相机冷重启（带模态二次确认弹窗）」。关闭再开启服务会自动重载 `A:\SSH.CFG`。
 
 ### 2.4 其他插件如何复用 `s5_net` 通用网络层（TCP + UDP / KCP 就绪）
 
@@ -186,14 +186,14 @@ if (s_api->net_is_enabled()) {
 
 ### 4.2 真机启用与 `A:\SSH.CFG` 配置 `[实机验证]`
 
-一次性刷入 `out/S5___V29_DEVKIT_NET.bin` 与拷贝 `S5_DK.BIN` / `A:\MODS\LIST.TXT` 的通用流程见 [install-and-rescue.md](../user/install-and-rescue.md) 与 [plugins.md](../user/plugins.md)。启用 Core 内置无线调试服务（`s5_ssh_core.c`）时：
+一次性刷入 `out/S5___V29_DEVKIT_NET.bin` 与拷贝 `S5_DK.BIN` / `A:\MODS\LIST.TXT` 的通用流程见 [install-and-rescue.md](../user/install-and-rescue.md) 与 [plugins.md](../user/plugins.md)。启用独立无线调试插件 `netssh.s5p` 时：
 
-1. **配对密钥与自定义口令**：默认使用机内硬件配对密钥（**Luminol → 网络 → 安全** 查看 6 位字符；连续输错触发 3→2s / 5→15s / 8→300s 跨通道防爆破锁定）。如需覆盖调试服务口令，可在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
+1. **配对密钥与自定义口令**：默认通过 Core `S5SysSvc` v5 复用机内硬件配对密钥（**Luminol → 网络 → 安全** 查看 6 位字符；连续输错触发 3→2s / 5→15s / 8→300s 跨通道防爆破锁定）。如需覆盖调试服务口令，可在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
    ```ini
    # 覆盖调试服务口令（仅限独立 AP / 受信局域网使用）
    pass=your_strong_pass
    ```
-2. **机内开启并连接**：进入 Luminol 控制中心 → **「网络 → 无线调试」** → 开启 **「调试服务(明文)」**（自动按需唤醒 `s5_net`）→ 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后整机立即恢复严格零开销）：
+2. **机内开启并连接**：在 `A:\MODS\LIST.TXT` 启用 `netssh.s5p`，进入 Luminol 控制中心 → **「无线调试」** → 开启 **「调试服务(明文)」**（自动按需唤醒 `s5_net`）→ 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后整机立即恢复严格零开销）：
    ```bash
    python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> exec "status"
    python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> pull "A:\S5_DK.LOG" S5_DK.LOG
@@ -204,7 +204,7 @@ if (s_api->net_is_enabled()) {
 
 ## 五、远程高速 Debug 工作流（免拔卡、免重编）
 
-为解决实机开发中“改代码 → 编译 → 拔 SD 卡 → 插电脑拷 `.s5p` → 插回重启 → 复现 → 再拔卡看日志”的低效闭环，Core 内置无线调试服务（[s5_ssh_debug.h](../../sdk/src/s5_ssh_inc/s5_ssh_debug.h)）与 PC 辅助 CLI（[tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py)）提供五种远程调试加速器：
+为解决实机开发中“改代码 → 编译 → 拔 SD 卡 → 插电脑拷 `.s5p` → 插回重启 → 复现 → 再拔卡看日志”的低效闭环，独立无线调试插件 `netssh.s5p`（[s5_ssh_debug.h](../../plugins/netssh_inc/s5_ssh_debug.h) / [s5_ssh_hwwp.h](../../plugins/netssh_inc/s5_ssh_hwwp.h)）与 PC 辅助 CLI（[tools/s5_ssh_dev.py](../../tools/s5_ssh_dev.py)）提供五种远程调试加速器：
 
 1. **零重编动态函数追踪（`trace_add / trace_list / trace_read / trace_del`）**：
    - 借助 DevKit 动态链式 Hook 引擎（自动受 68 红线防火墙 + 代码区间白名单 + DevKit 核内防递归保护），在线对最多 8 个原厂函数/调用点挂探针（支持 `[bt=0..8]` 与 `[dump=<r0..r3|ret|sp|0xADDR>:<1..32>[,<spec>]]`），**即使断开连接后操作相机也会持续记录** `{时间戳, r0..r3, 返回值, LR, CPU 核号, SP, 最多 8 层 Thumb-2 BL/BLX 校验调用栈 bt, 最多 2 路 1..32 B 指针/地址内存快照 dump}`（64 条环形记录）。`r0..r3`/`sp`/`0xADDR` 在目标函数执行前采样，`ret` 在返回后采样，全部受可读地址白名单保护。PC 端 `s5_ssh_dev.py trace read|watch` 自动完成 `registry/s5_v29.json` + Core `.elf` 符号解析及 `d0`/`d1` 字节/XOR/bit diff 标注；`trace_del all` 原子恢复原厂指令；关闭网络层总开关时亦会自动清理全部探针。
@@ -238,7 +238,7 @@ if (s_api->net_is_enabled()) {
    python3 tools/s5_ssh_dev.py --host 192.168.54.1 trace del all
    ```
 
-> **CP14 硬件数据写断点（`hwwp`）与 `netssh.s5p` 拆分规划**：零售版 DC-S5 已实机验证放行 ARMv7.1 CP14 Monitor-Mode 观察点（`DBGDIDR=0x3515F002`, `wrp=4/brp=6`, 零改红线走 `VBAR` 影子向量表, `hits=1`, `fault_pc==store_pc`, `MOE=0b1010`）。因当前 `s5_ssh_core.c`（~46.3 KiB）已将 Core 剩余空间压至 `2,368 B`，后续分支计划将调试服务拆回独立 `netssh.s5p` 插件并将 3 核 SMP `hwwp` 一并纳入，详见 [`devlink-debugging.md` 第 6.5 节](../guides/devlink-debugging.md) 与 [`hardware-and-fw.md` 第 6.5 节](hardware-and-fw.md)。
+> **3 核 SMP 硬件数据写断点（`hwwp`）**：现已内置于独立插件 `netssh.s5p`（为 Core 腾出 ~46 KiB 空间），支持 `hwwp_add <0xADDR> [1|2|4] [w|r|rw]`、`hwwp_status`、`hwwp_read [--clear|--rearm]`、`hwwp_del` 及 PC 端符号化 `s5_ssh_dev.py trace wp|wp-status|wp-read|wp-watch|wp-del`（零改红线走每核 `VBAR` 影子向量表，Low/High-VA 双别名）。详见 [`devlink-debugging.md` 第 6.5 节](../guides/devlink-debugging.md) 与 [`hardware-and-fw.md` 第 6.5 节](hardware-and-fw.md)。
 
 ---
 
@@ -261,7 +261,7 @@ if (s_api->net_is_enabled()) {
 - **直挂 `rootfs2` 避开原厂 `netstart`**：`bt_ensure_rfs2()` 直接将 `/dev/mtdblock1` 挂载至 `/mnt/rfs2`（绕开 `/etc/init.d/netstart` 防止拉起原厂 `/usr/pvc/bin/net` 与 `mtkbt`），并以 `s_rfs2_mounted` / `s_wmt_owned` / `s_bt_mod_owned` 精确追踪资源所有权。
 - **RTOS → Linux 消息**：`BT_CTRL (0x0020)`（开关与 `S5_BT_FLAG_FORCE_WMT`）、`BT_HCI_TX (0x0021)`（原始 H4 发送）、`BT_SCAN_CFG (0x0022)`（BLE / Classic / Dual 扫描参数）、`BT_ADV_RAW (0x0024)`（统一 31B Raw BLE 广播与 ScanRsp；`bt_adv_start`/`bt_adv_stop` 在 RTOS 侧复用该路径）。
 - **Linux → RTOS 消息**：`BT_STATUS (0x8020)`（状态、本机 6B BD_ADDR、`last_err`、TX/RX/发现计数）、`BT_HCI_RX (0x8021)`（原始 H4 事件/ACL 透传）、`BT_ADV_EV (0x8022)`（已解析的 `S5BtAdvReport`：地址、类型、RSSI、`is_classic`、设备名、原始 AD 载荷）。
-- **多插件并发订阅**：`S5CoreApi` 暴露 10 个一等接口（`bt_set_enabled / bt_get_status / bt_register_cb / bt_unregister_cb / bt_hci_send / bt_scan_start / bt_scan_stop / bt_adv_start / bt_adv_raw / bt_adv_stop`），核心层维护 4 路并发监听器，Core 内置 `s5_ssh_core.c`、`lumixlab.s5p` 与未来自定义 BLE 遥控/GPS/快门线插件可同时订阅并操作蓝牙。
+- **多插件并发订阅**：`S5CoreApi` 暴露 10 个一等接口（`bt_set_enabled / bt_get_status / bt_register_cb / bt_unregister_cb / bt_hci_send / bt_scan_start / bt_scan_stop / bt_adv_start / bt_adv_raw / bt_adv_stop`），核心层维护 4 路并发监听器，`netssh.s5p`、`lumixlab.s5p`、`geotag.s5p`、`galios.s5p` 与未来自定义 BLE 遥控/GPS/快门线插件可协同订阅并操作蓝牙。
 
 ```c
 #include "s5_plugin_abi.h"
@@ -290,7 +290,7 @@ if (s_api->net_is_enabled()) {
 
 1. **通用零堆 BLE GATT 服务端（[sdk/include/common/s5_ble_gatt.h](../../sdk/include/common/s5_ble_gatt.h)）**：
    - 运行在 `s5_bt` 原始 HCI H4 通道之上，实现完整 L2CAP ACL 分片重组与 ATT/GATT 外设服务端（纯通用 GATT 层，零厂商私有编解码耦合），供上层无线插件与自定义 BLE 外设插件直接复用。
-2. **远程调试蓝牙命令（[sdk/src/s5_ssh_inc/s5_ssh_bt.h](../../sdk/src/s5_ssh_inc/s5_ssh_bt.h)）**：
+2. **远程调试蓝牙命令（[plugins/netssh_inc/s5_ssh_bt.h](../../plugins/netssh_inc/s5_ssh_bt.h)）**：
    - `bt_on [wmt]` / `bt_off` / `bt_status`：开关 `/dev/stpbt` 桥接（加 `wmt` 参数可在未开原厂 Wi-Fi 时主动触发 `/etc/init.d/netdevstart` 初始化 WMT）并查询本机 BD_ADDR 与状态。
    - `bt_scan <start|stop|list|clear> [ble|classic|dual]`：启动/停止发现，按 RSSI 查看附近 BLE 与经典蓝牙设备清单。
    - `bt_adv <start [name]|stop>`：让 S5 作为 BLE 外设向手机/电脑广播自定义设备名（默认 `LumiMod-S5`）。

@@ -847,6 +847,41 @@ def _format_trace_output(raw_text: str, sym_tbl: dict) -> str:
     return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
 
 
+_HWWP_MAIN_RE = re.compile(r"^(#cpu\d+\s+t=\d+ms\s+hits=\d+\s+pc=)(0x[0-9A-Fa-f]{8})(\s+lr=)(0x[0-9A-Fa-f]{8})(.*)$")
+_HWWP_BT_RE = re.compile(r"^(\s*bt\[\d+\]:\s*)(.+)$")
+
+
+def _format_hwwp_output(raw_text: str, sym_tbl: dict) -> str:
+    out_lines: list[str] = []
+    for line in raw_text.splitlines():
+        m_main = _HWWP_MAIN_RE.match(line)
+        if m_main:
+            p1, pc_s, p2, lr_s, p3 = m_main.groups()
+            s_pc = _sym_for_pc(int(pc_s, 16), sym_tbl, try_callsite=False)
+            s_lr = _sym_for_pc(int(lr_s, 16), sym_tbl, try_callsite=True)
+            pc_disp = f"{pc_s}[{s_pc}]" if s_pc else pc_s
+            lr_disp = f"{lr_s}[{s_lr}]" if s_lr else lr_s
+            out_lines.append(f"{p1}{pc_disp}{p2}{lr_disp}{p3}")
+            continue
+        m_bt = _HWWP_BT_RE.match(line)
+        if m_bt:
+            prefix, rest = m_bt.groups()
+            items: list[str] = []
+            for tok in rest.split():
+                if tok.startswith("0x") and len(tok) == 10:
+                    try:
+                        sym = _sym_for_pc(int(tok, 16), sym_tbl, try_callsite=True)
+                    except ValueError:
+                        sym = ""
+                    items.append(f"{tok}({sym})" if sym else tok)
+                else:
+                    items.append(tok)
+            out_lines.append(prefix + " ".join(items))
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
+
+
 def cmd_trace(args: argparse.Namespace) -> int:
     """Symbolicated call-stack & pointer-dump remote debugger wrapper over Wire v2.0."""
     act = args.trace_action
@@ -918,6 +953,69 @@ def cmd_trace(args: argparse.Namespace) -> int:
                     time.sleep(max(0.05, args.interval))
             except KeyboardInterrupt:
                 print("\n[trace watch] stopped", flush=True)
+                return 0
+    if act == "wp":
+        parts = ["hwwp_add", args.addr, str(args.size), args.mode]
+        rc, out, err = run_wire(args.host, args.port, args.password, " ".join(parts))
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "wp-status":
+        rc, out, err = run_wire(args.host, args.port, args.password, "hwwp_status")
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "wp-del":
+        rc, out, err = run_wire(args.host, args.port, args.password, "hwwp_del")
+        if out:
+            sys.stdout.buffer.write(out)
+        if err:
+            sys.stderr.buffer.write(err)
+        return rc
+    if act == "wp-read":
+        parts = ["hwwp_read"]
+        if args.rearm:
+            parts.append("--rearm")
+        elif args.clear:
+            parts.append("--clear")
+        rc, out, err = run_wire(args.host, args.port, args.password, " ".join(parts))
+        if err:
+            sys.stderr.buffer.write(err)
+        if out:
+            text = out.decode("utf-8", errors="replace")
+            if not args.no_sym:
+                text = _format_hwwp_output(text, _load_symbol_table())
+            sys.stdout.write(text)
+        return rc
+    if act == "wp-watch":
+        sym_tbl = _load_symbol_table()
+        t_end = (time.monotonic() + args.duration) if args.duration > 0 else 0.0
+        cmd = "hwwp_read --rearm" if args.rearm else "hwwp_read --clear"
+        with S5WireClient(args.host, args.port, args.password, timeout=30.0) as cli:
+            cli.auth()
+            print(f"[trace wp-watch] connected to {args.host}:{args.port} (interval={args.interval}s, rearm={args.rearm})", flush=True)
+            try:
+                while True:
+                    rc, out, err = cli.exec_cmd(cmd)
+                    if err:
+                        sys.stderr.buffer.write(err)
+                        sys.stderr.flush()
+                    if rc == 0 and out:
+                        text = out.decode("utf-8", errors="replace")
+                        if text.strip() and text.strip() != "(no hwwp hits captured yet)":
+                            if not args.no_sym:
+                                text = _format_hwwp_output(text, sym_tbl)
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+                    if t_end and time.monotonic() >= t_end:
+                        return 0
+                    time.sleep(max(0.05, args.interval))
+            except KeyboardInterrupt:
+                print("\n[trace wp-watch] stopped", flush=True)
                 return 0
     return 1
 
@@ -1018,6 +1116,26 @@ def main() -> int:
     p_trw.add_argument("--interval", type=float, default=0.25)
     p_trw.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
     p_trw.add_argument("--raw", action="store_true", help="Disable symbolication & dump diff")
+
+    p_wpa = tr_sub.add_parser("wp", help="Arm 3-core SMP CP14 hardware data watchpoint")
+    p_wpa.add_argument("addr", help="Target DRAM address (e.g. 0x08D10300)")
+    p_wpa.add_argument("--size", type=int, choices=[1, 2, 4], default=4)
+    p_wpa.add_argument("--mode", choices=["w", "r", "rw"], default="w")
+
+    tr_sub.add_parser("wp-status", help="Show CP14 hardware watchpoint status across CPU0..2")
+
+    p_wpr = tr_sub.add_parser("wp-read", help="Read & symbolicate captured hardware watchpoint hits")
+    p_wpr.add_argument("--clear", action="store_true")
+    p_wpr.add_argument("--rearm", action="store_true", help="Clear and re-arm watchpoint after hit")
+    p_wpr.add_argument("--no-sym", action="store_true", help="Disable symbolication")
+
+    p_wpw = tr_sub.add_parser("wp-watch", help="Poll hardware watchpoint hits over 1 persistent connection")
+    p_wpw.add_argument("--interval", type=float, default=0.25)
+    p_wpw.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
+    p_wpw.add_argument("--rearm", action="store_true", help="Re-arm after each hit")
+    p_wpw.add_argument("--no-sym", action="store_true", help="Disable symbolication")
+
+    tr_sub.add_parser("wp-del", help="Disarm hardware watchpoint & restore VBAR on all cores")
 
     args = ap.parse_args()
     if not args.host and not getattr(args, "compile_only", False):

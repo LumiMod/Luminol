@@ -116,7 +116,7 @@ void s5_pwr_test_eye_sensor_hook(void *pkt, uint8_t prev_eye_byte, void (*orig_f
 #endif
 
 int s5_pwr_sleep(uint32_t mode, uint32_t flags) {
-    if (mode != S5_PWR_MODE_STANDBY || (flags & ~S5_PWR_F_VALID_MASK) != 0u)
+    if (mode > S5_PWR_MODE_SLEEP_5S || (flags & ~S5_PWR_F_VALID_MASK) != 0u)
         return S5_PWR_ERR_INVAL;
     if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u || S5_VAR_POFF_REASON != 0u)
         return S5_PWR_ERR_POFF;
@@ -124,14 +124,18 @@ int s5_pwr_sleep(uint32_t mode, uint32_t flags) {
     uint32_t eco_st = (uint32_t)S5_VAR_ECO_STATE[0];
     if (eco_st == ECO_STATE_SLEEP_COMMIT || eco_st == ECO_STATE_SLEEP_PREP)
         return S5_PWR_ERR_ALREADY;
-    if (eco_st == ECO_STATE_PRE_MON_OFF || eco_st == ECO_STATE_DELAY_5S)
+    if (mode == S5_PWR_MODE_SLEEP_5S && eco_st == ECO_STATE_DELAY_5S)
+        return S5_PWR_ERR_ALREADY;
+    if (eco_st == ECO_STATE_PRE_MON_OFF ||
+        (mode == S5_PWR_MODE_STANDBY && eco_st == ECO_STATE_DELAY_5S))
         return S5_PWR_ERR_BUSY;
 
     if (s5_ui_is_open() && !(flags & S5_PWR_F_CLOSE_UI))
         return S5_PWR_ERR_UI_OPEN;
 
     /* Idempotent standby check BEFORE LiveView/gate checks because display is already off */
-    if ((S5_VAR_DISP_MON_MASK & 2u) != 0u && S5_VAR_LV_STANDBY != 0u) {
+    if (mode == S5_PWR_MODE_STANDBY &&
+        (S5_VAR_DISP_MON_MASK & 2u) != 0u && S5_VAR_LV_STANDBY != 0u) {
         if (s5_ui_is_open() && (flags & S5_PWR_F_CLOSE_UI))
             s5_ui_close(1);
         s5_fw_eco_timer_stop(1u);
@@ -149,6 +153,19 @@ int s5_pwr_sleep(uint32_t mode, uint32_t flags) {
 
     if (s5_ui_is_open())
         s5_ui_close(1);
+
+    if (mode == S5_PWR_MODE_SLEEP_IMM) {
+        s_standby_armed = 0u;
+        s5_dmb_sy();
+        s5_fw_eco_ps_lvf_sleep();
+        return S5_PWR_OK;
+    }
+    if (mode == S5_PWR_MODE_SLEEP_5S) {
+        s_standby_armed = 0u;
+        s5_dmb_sy();
+        s5_fw_eco_key_sleep_req();
+        return S5_PWR_OK;
+    }
 
     /* Never touch S5_VAR_ECO_STATE[1] — stock 0x06844EE8 reverts mismatches immediately. */
     s5_fw_eco_timer_stop(1u);

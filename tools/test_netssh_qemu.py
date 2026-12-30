@@ -89,8 +89,10 @@ MSG_UDP_CLOSE   = 0x0012
 MSG_UDP_ACK     = 0x8010
 MSG_UDP_RECV    = 0x8011
 MSG_ZC_TX       = 0x0030
+MSG_SEND_PHYS   = 0x0031
 MSG_C3_EXEC_REQ = 0x0032
 MSG_ZC_RX       = 0x8030
+MSG_SEND_PHYS_D = 0x8031
 MSG_C3_EXEC_OUT = 0x8032
 MSG_C3_EXEC_DON = 0x8033
 ZC_PROTO_TCP    = 1
@@ -178,6 +180,7 @@ def run_ssh_with_qemu_bridge(
     stdin_bytes: bytes | None = None,
     cid: int = 0,
     timeout_s: float = 25.0,
+    tx_capture: list[tuple[int, int, bytes]] | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run direct-wire v2.0 Python client (`S5WireClient`) over loopback TCP bridged into QEMU 0x87A00000 SHM!"""
     (void_env := ssh_env)
@@ -244,6 +247,8 @@ def run_ssh_with_qemu_bridge(
                 pump_tick_fn()
                 # 3. Drain QEMU TX ring -> send back to S5WireClient!
                 for mtype, hnd, pay in shm_pop_tx(g):
+                    if tx_capture is not None:
+                        tx_capture.append((mtype, hnd, pay))
                     if mtype == MSG_SEND_DATA and hnd == cid and cli is not None:
                         cli.sendall(pay)
                     elif mtype == MSG_CLOSE_CONN and hnd == cid and cli is not None:
@@ -261,7 +266,9 @@ def run_ssh_with_qemu_bridge(
             closed_sent = True
         for _ in range(4):
             pump_tick_fn()
-            shm_pop_tx(g)
+            for mtype, hnd, pay in shm_pop_tx(g):
+                if tx_capture is not None:
+                    tx_capture.append((mtype, hnd, pay))
         th.join(timeout=5.0)
     finally:
         if cli is not None:
@@ -280,13 +287,13 @@ def main() -> None:
     qemu_bin = vq.resolve_qemu_bin(args.qemu)
     fw_bin = args.firmware
     mod_bin = args.mod_bin
+    netssh_bin = args.mods_dir / "netssh.s5p"
     lut17_bin = args.mods_dir / "lut17.s5p"
     vpatch_bin = args.mods_dir / "v_patch.s5p"
     mod_man = json.loads(args.mod_manifest.read_text(encoding="utf-8"))
     exp = mod_man["exported_symbols"]
     ledger_addr = int(exp["g_plugin_ledger"], 16)
     poll_tick_addr = int(exp["s5_ui_on_poll_tick"], 16)
-    ssh_set_en_addr = int(exp["s5_ssh_core_set_enabled"], 16)
 
     dl_fixture = bytes(((i * 41 + 7) & 0xFF) for i in range(4096))
     up_fixture = bytes(((i * 73 + 91) & 0xFF) for i in range(4096))
@@ -308,13 +315,15 @@ def main() -> None:
         ]
 
         # ======================================================================
-        # Run A: Core Built-In Network -> Debug SSH (0 standalone .s5p plugins!)
+        # Run A: Standalone netssh.s5p Plugin (default OFF -> 0 overhead)
         # ======================================================================
         sd: dict[str, bytes] = {
-            "A:\\S5_DK.BIN":        mod_bin.read_bytes(),
-            "A:\\S5_UD_A.BIN":      vq.make_debug_kv_bytes(1),
-            "A:\\TESTDL.BIN":       dl_fixture,
-            "A:\\SSH.CFG":          b"pass=lumixs5\n",  # Deterministic auth token override for QEMU regression
+            "A:\\S5_DK.BIN":         mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT":    b"netssh.s5p\n",
+            "A:\\MODS\\netssh.s5p":  netssh_bin.read_bytes(),
+            "A:\\S5_UD_A.BIN":       vq.make_debug_kv_bytes(1),
+            "A:\\TESTDL.BIN":        dl_fixture,
+            "A:\\SSH.CFG":           b"pass=lumixs5\n",  # Deterministic auth token override for QEMU regression
         }
 
         with vq.QemuBox(qemu_bin, "3G", loads, td_path / "run_netssh") as qb:
@@ -433,19 +442,26 @@ def main() -> None:
                 _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
                 assert rv == 1
 
+            tick_ms_box = [1000]
+            g.wmem(0x08AB6394, struct.pack("<I", tick_ms_box[0]))
+
             def pump_tick() -> None:
                 if reboot_hits[0] > 0:
                     return
+                tick_ms_box[0] += 20
+                g.wmem(0x08AB6394, struct.pack("<I", tick_ms_box[0]))
                 vq.run_thumb(g, poll_tick_addr, 0x0A002FF0, {RET_TRAP}, h, r0=20, lr=RET_TRAP)
+                vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)
 
             # ------------------------------------------------------------------
-            # Test 1: Boot Core Debug SSH (Default OFF) -> Strict Zero-Overhead Check
+            # Test 1: Boot netssh.s5p (Default OFF) -> Strict Zero-Overhead Check
             # ------------------------------------------------------------------
             g.wmem(0x0A003000, struct.pack("<II", 3, 1))
             vq.run_thumb(g, 0x064759C6, 0x0A002FF0, {0x064759CA}, h, r0=0x0A003000)
             vq.run_thumb(g, 0x06475E62, 0x0A002FF0, {0x06475E66}, h)  # flush deferred S5_DK.LOG
             led = vq.read_ledger(g, ledger_addr)
-            assert led["loaded_count"] == 0, f"Expected 0 standalone plugins, got: {led}"
+            assert led["loaded_count"] == 1 and led["records"][0]["name"] == "netssh.s5p", f"Expected netssh.s5p loaded, got: {led}"
+            netssh_rec = led["records"][0]
 
             for _ in range(10):
                 pump_tick()
@@ -456,15 +472,16 @@ def main() -> None:
             vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
             vg_pre = canvas.snapshot_vg_state()
             vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
-            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak on Core Debug SSH OFF UI!"
+            assert canvas.snapshot_vg_state() == vg_pre, "OpenVG state leak on netssh.s5p OFF UI!"
             canvas.save_png(DEVKIT_ROOT / "out" / "netssh_ui_off.png")
-            print("[PASS] QEMU Test 1 (Zero-Overhead Disabled): 0 ICC kicks, 0x87A00000 untouched, UI rendered -> out/netssh_ui_off.png")
+            print(f"[PASS] QEMU Test 1 (Zero-Overhead Disabled): netssh.s5p payload={netssh_rec['payload_size']} B bss={netssh_rec['bss_size']} B, 0 ICC kicks, 0x87A00000 untouched -> out/netssh_ui_off.png")
 
             # ------------------------------------------------------------------
-            # Test 2: Enable Core Debug SSH (Network -> Debug SSH) -> Wire v2.0 `get_file`
+            # Test 2: Enable netssh.s5p via UI toggle (item 0: CENTER) -> Wire v2.0 `get_file`
             # ------------------------------------------------------------------
-            _, ssh_en_rc = vq.run_thumb(g, ssh_set_en_addr, 0x0A002FF0, {RET_TRAP}, h, r0=1, lr=RET_TRAP)
-            assert ssh_en_rc == 0, f"s5_ssh_core_set_enabled(1) failed: rc={ssh_en_rc}"
+            key(0)
+            key(0x00000010); key(0)  # Toggle Debug SSH (Plain) OFF -> ON
+            pump_tick()
             assert len(c3_boots) >= 1, f"Missing CPU3 Stage-2 launch doorbell on 0xC002: c3_boots={c3_boots}"
             assert struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0] == 1, "Expected s5ldr status=1 (RUNNING) after 0xC002 boot!"
             if not sae_verified:
@@ -583,7 +600,7 @@ def main() -> None:
 
             # 4) Persistent ring log (`log`), unified SD log (`log_file dk`), legacy per-plugin reject, Debug-OFF gate, `crc32`, `toast`, `status`
             r_lg, o_lg, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log"], ssh_env, cid=0)
-            assert r_lg == 0 and b"[ssh] core ready" in o_lg, f"log: {r_lg} {o_lg!r}"
+            assert r_lg == 0 and b"[netssh] plugin ready" in o_lg, f"log: {r_lg} {o_lg!r}"
             r_lf, o_lf, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file dk"], ssh_env, cid=1)
             assert r_lf == 0 and o_lf.startswith(b"S5_CORE_V3_UI_OK\n"), f"log_file: {r_lf} {o_lf!r}"
             r_lfb, _, e_lfb = run_ssh_with_qemu_bridge(g, pump_tick, ["log_file ui"], ssh_env, cid=1)
@@ -815,14 +832,167 @@ def main() -> None:
             r_c3, o_c3, e_c3 = run_ssh_with_qemu_bridge(g, pump_tick, ["c3_sh uname -a"], ssh_env, cid=1)
             assert r_c3 == 0 and b"c3_echo:uname -a" in o_c3, f"c3_sh: {r_c3} {o_c3!r} {e_c3!r}"
 
-            # 7) Hidden Wi-Fi bench service toggle via SSH (`bench on` / `bench status` / `bench off`)
-            r_bon2, o_bon2, e_bon2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench on"], ssh_env, cid=2)
-            assert r_bon2 == 0 and b"OK" in o_bon2, f"bench on: {r_bon2} {o_bon2!r} {e_bon2!r}"
+            # 7) Self-unload guard: netssh.s5p MUST refuse to unload/reload itself over Wire v2.0
+            r_self, _, e_self = run_ssh_with_qemu_bridge(g, pump_tick, ["mod_unload netssh.s5p"], ssh_env, cid=1)
+            assert r_self != 0 and b"cannot unload/reload active netssh.s5p" in e_self, f"self-unload guard failed: {r_self} {e_self!r}"
+
+            # 8) CP14 Hardware Data Watchpoint (hwwp_add -> firewall checks -> live STR trap -> hwwp_read -> hwwp_del)
+            r_hw_blk1, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_add 0x00000010 4 w"], ssh_env, cid=2)
+            assert r_hw_blk1 != 0, "hwwp_add must block redline vector address!"
+            r_hw_blk2, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_add 0x7C0151F4 4 w"], ssh_env, cid=3)
+            assert r_hw_blk2 != 0, "hwwp_add must block MMIO!"
+            r_hw_blk3, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, [f"hwwp_add 0x{netssh_rec['load_base']:08X} 4 w"], ssh_env, cid=0)
+            assert r_hw_blk3 != 0, "hwwp_add must block netssh.s5p own RAM!"
+
+            wp_target = 0x08D10300
+            low_vecs_before = g.rmem(0x00000000, 0x20)
+            g.wmem(wp_target, struct.pack("<I", 0x11223344))
+            r_hwa, o_hwa, e_hwa = run_ssh_with_qemu_bridge(g, pump_tick, [f"hwwp_add 0x{wp_target:08X} 4 w"], ssh_env, cid=1)
+            assert r_hwa == 0 and b"OK hwwp armed" in o_hwa and b"wcr=0x000001F7" in o_hwa, f"hwwp_add: {r_hwa} {o_hwa!r} {e_hwa!r}"
+
+            # ARM32 probe + Abort-mode DABT injection stubs (assembled with arm-none-eabi-as -mcpu=cortex-a7).
+            # QEMU 11.1.4 TCG stores CP14 DBGWVR/WCR accurately but does not emit Monitor-Mode watchpoint DABTs,
+            # so we verify CP14/VBAR readback and directly execute the real ARM32 VBAR+0x10 handler in Abort mode!
+            stub_va = 0x076E0100
+            probe_out_va = 0x076E0200
+            hwwp_stubs = bytes.fromhex(
+                "101f1cee001080e5d01e10ee041080e5d11e10ee081080e5f01e10ee0c1080e5"
+                "f11e10ee101080e51eff2fe16cd09fe56c409fe500408de504308de564e09fe5"
+                "0050a0e10160a0e10270a0e1d7000ef10240a0e3104f05ee106f06ee48409fe5"
+                "04f06fe144e09fe5104085e20600a0e10710a0e114ff2fe10050a0e10160a0e1"
+                "0270a0e1d7000ef10d40a0e3104f05ee104085e20600a0e10710a0e114ff2fe1"
+                "e82f000a4444444447006e073301006058006e07"
+            )
+            g.wmem(stub_va, hwwp_stubs)
+
+            def run_arm_stub(pc_va: int, stop_va: int, r0=0, r1=0, r2=0, r3=0, sp=0x0A002FE0, lr=RET_TRAP) -> int:
+                g.wreg(25, (g.rreg(25) & ~0x3F) | 0x13)  # SVC ARM state
+                g.wreg(0, r0); g.wreg(1, r1); g.wreg(2, r2); g.wreg(3, r3)
+                g.wreg(13, sp); g.wreg(14, lr | 1)
+                g.wreg(15, pc_va)
+                g.cont()
+                return g.rreg(15) & ~1
+
+            # Verify shadow VBAR + dual Low/High-VA CP14 watchpoint registers + untouched low vectors
+            assert run_arm_stub(stub_va + 0x00, RET_TRAP, r0=probe_out_va) == RET_TRAP
+            vbar_armed, wvr0_a, wvr1_a, wcr0_a, wcr1_a = struct.unpack("<5I", g.rmem(probe_out_va, 20))
+            assert vbar_armed != 0 and (vbar_armed & 31) == 0, f"bad shadow VBAR: 0x{vbar_armed:08X}"
+            assert (wvr0_a, wvr1_a, wcr0_a, wcr1_a) == (wp_target, wp_target | 0x80000000, 0x000001F7, 0x000001F7), \
+                f"CP14 mismatch: wvr0=0x{wvr0_a:08X} wvr1=0x{wvr1_a:08X} wcr0=0x{wcr0_a:08X} wcr1=0x{wcr1_a:08X}"
+            assert g.rmem(0x00000000, 0x20) == low_vecs_before, "redline low vectors modified!"
+
+            # Trigger real ARM32 VBAR+0x10 handler in Abort mode -> disarms WCR0/1 -> resumes Thumb-2 caller/leaf!
+            # caller @ 0x076E0040: push {r4, lr}; bl 0x076E0050; pop {r4, pc}
+            # leaf   @ 0x076E0050: str r1, [r0]; dsb sy; bx lr
+            g.wmem(0x076E0040, bytes([0x10, 0xB5, 0x00, 0xF0, 0x05, 0xF8, 0x10, 0xBD]))
+            g.wmem(0x076E0050, bytes([0x01, 0x60, 0xBF, 0xF3, 0x4F, 0x8F, 0x70, 0x47]))
+            stop_pc = run_arm_stub(stub_va + 0x2C, RET_TRAP, r0=vbar_armed, r1=wp_target, r2=0xCAFEBABE, r3=RET_TRAP | 1)
+            assert stop_pc == RET_TRAP, f"inj_dbg stopped at unexpected PC=0x{stop_pc:08X}"
+            after_val = struct.unpack("<I", g.rmem(wp_target, 4))[0]
+            assert after_val == 0xCAFEBABE, f"Expected faulting STR to commit 0xCAFEBABE, got 0x{after_val:08X}"
+
+            # Confirm one-shot disarm cleared DBGWCR0/1 in hardware registers
+            assert run_arm_stub(stub_va + 0x00, RET_TRAP, r0=probe_out_va) == RET_TRAP
+            _, _, _, wcr0_post, wcr1_post = struct.unpack("<5I", g.rmem(probe_out_va, 20))
+            assert wcr0_post == 0 and wcr1_post == 0, f"One-shot disarm failed: wcr0=0x{wcr0_post:X} wcr1=0x{wcr1_post:X}"
+
+            r_hwr, o_hwr, e_hwr = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_read --clear"], ssh_env, cid=2)
+            assert (
+                r_hwr == 0
+                and b"dfar=0x08D10300" in o_hwr
+                and b"dfsr=0x00000002" in o_hwr
+                and b"0x11223344->0xCAFEBABE" in o_hwr
+                and b"pc=0x076E0050" in o_hwr
+                and b"lr=0x076E0046" in o_hwr
+            ), f"hwwp_read mismatch: {r_hwr} {o_hwr!r} {e_hwr!r}"
+
+            # Verify non-debug Data Abort (DFSR=0x0D) forwards cleanly to stock 0x00000010 with R0/R1 intact
+            assert g.req("Z0,10,4") == "OK"
+            try:
+                stop_fwd = run_arm_stub(stub_va + 0x78, 0x00000010, r0=vbar_armed, r1=0x12345678, r2=0x9ABCDEF0)
+                assert stop_fwd == 0x00000010, f"non-debug DABT did not forward to 0x10: got 0x{stop_fwd:08X}"
+                assert g.rreg(0) == 0x12345678 and g.rreg(1) == 0x9ABCDEF0, "non-debug DABT corrupted R0/R1!"
+            finally:
+                assert g.req("z0,10,4") == "OK"
+                g.wreg(25, (g.rreg(25) & ~0x3F) | 0x13)  # restore SVC mode
+
+            r_hwd, o_hwd, e_hwd = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_del"], ssh_env, cid=3)
+            assert r_hwd == 0 and b"VBAR restored" in o_hwd, f"hwwp_del: {r_hwd} {o_hwd!r} {e_hwd!r}"
+            assert run_arm_stub(stub_va + 0x00, RET_TRAP, r0=probe_out_va) == RET_TRAP
+            vbar_rest, _, _, wcr0_rest, wcr1_rest = struct.unpack("<5I", g.rmem(probe_out_va, 20))
+            assert vbar_rest == 0 and wcr0_rest == 0 and wcr1_rest == 0, \
+                f"hwwp_del failed to restore VBAR/WCR: vbar=0x{vbar_rest:08X} wcr0=0x{wcr0_rest:X} wcr1=0x{wcr1_rest:X}"
+            assert g.rmem(0x00000000, 0x20) == low_vecs_before, "redline low vectors modified after hwwp_del!"
+
+            # Verify Bank-0 High-VA 0x90000100 gets dual Low-VA (0x10000100) + High-VA (0x90000100) aliases
+            r_hwb, o_hwb, e_hwb = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_add 0x90000100 4 w"], ssh_env, cid=0)
+            assert r_hwb == 0 and b"wvr0=0x10000100" in o_hwb and b"wvr1=0x90000100" in o_hwb, \
+                f"Bank-0 High-VA dual alias failed: {r_hwb} {o_hwb!r} {e_hwb!r}"
+            r_hwd2, _, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["hwwp_del"], ssh_env, cid=1)
+            assert r_hwd2 == 0, f"hwwp_del after dual-alias check failed: {r_hwd2}"
+            print("[PASS] QEMU Test 4G (Self-Unload Guard + 3-Core CP14 hwwp End-to-End): redline/MMIO/self blocked, DABT handler + forward + Bank-0 dual-alias verified (0x11223344->0xCAFEBABE), VBAR restored!")
+
+            # 9) Wi-Fi :2224 bench server inside netssh.s5p (toggle + live binary S5BM/S5BR ZC RX & Plan B SEND_PHYS TX)
+            bench_tx_log: list[tuple[int, int, bytes]] = []
+            r_bon2, o_bon2, e_bon2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench on"], ssh_env, cid=2, tx_capture=bench_tx_log)
+            assert r_bon2 == 0 and b"OK bench enabled (port 2224)" in o_bon2, f"bench on: {r_bon2} {o_bon2!r} {e_bon2!r}"
+            listen_2224 = [hnd for mtype, hnd, pay in bench_tx_log
+                           if mtype == MSG_LISTEN_REQ and len(pay) >= 2 and struct.unpack("<H", pay[:2])[0] == 2224]
+            assert len(listen_2224) == 1, f"Expected LISTEN_REQ(port=2224), got {bench_tx_log!r}"
+            bench_lid = listen_2224[0]
+
             r_bst2, o_bst2, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bench status"], ssh_env, cid=3)
-            assert r_bst2 == 0 and (b"ON" in o_bst2 or b"enabled=1" in o_bst2 or b"2224" in o_bst2), f"bench status: {r_bst2} {o_bst2!r}"
-            r_boff2, o_boff2, e_boff2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench off"], ssh_env, cid=0)
-            assert r_boff2 == 0 and b"OK" in o_boff2, f"bench off: {r_boff2} {o_boff2!r} {e_boff2!r}"
-            print("[PASS] QEMU Test 4F (PB3 Firewall + Hot-Run / Mod Push / Unload / c3_sh / bench) ALL PASS!")
+            assert r_bst2 == 0 and b"bench: on (port 2224)" in o_bst2, f"bench status: {r_bst2} {o_bst2!r}"
+
+            # Exercise binary :2224 RX (4,096 B over 2x 2,048 B ZC RX slots) -> S5BR response
+            bench_cid = 5
+            shm_push_rx(g, MSG_ACCEPT_EV, bench_cid, struct.pack("<IIHH", bench_lid, 0x0A01A8C0, 51234, 0))
+            shm_push_rx(g, MSG_RECV_DATA, bench_cid, struct.pack("<IBBHI", 0x4D423553, 1, 0, 0, 4096))
+            ZC_RX_OWNER_OFF_B = 208
+            for sl in (0, 1):
+                g.wmem(VA_SHM + ZC_RX_OWNER_OFF_B + sl, b"\x02")
+                shm_push_rx(g, MSG_ZC_RX, bench_cid, struct.pack("<HHBBHII", sl, 2048, ZC_PROTO_TCP, 0, 0, 0, 0))
+            pump_tick()
+            assert g.rmem(VA_SHM + ZC_RX_OWNER_OFF_B, 2) == b"\x00\x00", "Bench ZC RX slots not released!"
+            rx_frames = shm_pop_tx(g)
+            brsp_list = [pay for mtype, hnd, pay in rx_frames if mtype == MSG_SEND_DATA and hnd == bench_cid and len(pay) == 16]
+            assert len(brsp_list) == 1, f"Expected S5BR response, got {rx_frames!r}"
+            b_magic, b_done, _b_ms, b_pkts = struct.unpack("<IIII", brsp_list[0])
+            assert b_magic == 0x52423553 and b_done == 4096 and b_pkts == 2, f"Bad S5BR: {b_magic:#x} {b_done} {b_pkts}"
+
+            # Exercise binary :2224 TX (4,096 B via Plan B SEND_PHYS -> SEND_PHYS_DONE or Plan A ZC TX fallback)
+            shm_push_rx(g, MSG_RECV_DATA, bench_cid, struct.pack("<IBBHI", 0x4D423553, 2, 0, 0, 4096))
+            pump_tick()
+            tx_bytes = 0
+            tx_closed = False
+            for _ in range(4):
+                tx_frames = shm_pop_tx(g)
+                for mtype, hnd, pay in tx_frames:
+                    if mtype == MSG_SEND_PHYS and hnd == bench_cid and len(pay) >= 24:
+                        _pa, plen, ptok = struct.unpack("<III", pay[:12])
+                        tx_bytes += plen
+                        shm_push_rx(g, MSG_SEND_PHYS_D, bench_cid, struct.pack("<IiBBBB", ptok, plen, ZC_PROTO_TCP, 0, 0, 0))
+                    elif mtype == MSG_ZC_TX and hnd == bench_cid and len(pay) >= 16:
+                        sid, dlen = struct.unpack("<HH", pay[:4])
+                        tx_bytes += dlen
+                        g.wmem(VA_SHM + 144 + sid, b"\x00")
+                    elif mtype == MSG_CLOSE_CONN and hnd == bench_cid:
+                        tx_closed = True
+                if tx_bytes >= 4096 and tx_closed:
+                    break
+                pump_tick()
+            assert tx_bytes == 4096 and tx_closed, f"Bench TX mismatch: bytes={tx_bytes} closed={tx_closed}"
+
+            # Verify bench status reports measured KiB/s and bench off emits MSG_LISTEN_CLS
+            r_bst3, o_bst3, _ = run_ssh_with_qemu_bridge(g, pump_tick, ["bench status"], ssh_env, cid=3)
+            assert r_bst3 == 0 and b"rx=" in o_bst3 and b"tx=" in o_bst3, f"bench status stats missing: {o_bst3!r}"
+
+            bench_off_log: list[tuple[int, int, bytes]] = []
+            r_boff2, o_boff2, e_boff2 = run_ssh_with_qemu_bridge(g, pump_tick, ["bench off"], ssh_env, cid=0, tx_capture=bench_off_log)
+            assert r_boff2 == 0 and b"OK bench disabled" in o_boff2, f"bench off: {r_boff2} {o_boff2!r} {e_boff2!r}"
+            assert any(mtype == MSG_LISTEN_CLS and hnd == bench_lid for mtype, hnd, _ in bench_off_log), \
+                f"Expected MSG_LISTEN_CLS(lid={bench_lid}), got {bench_off_log!r}"
+            print("[PASS] QEMU Test 4F (PB3 Firewall + Hot-Run / Mod Push / Unload / c3_sh / :2224 bench ZC RX+TX) ALL PASS!")
 
             # ------------------------------------------------------------------
             # Test 5: Real ssh.exe `reboot` -> Safe KV Flush + ICC Disable + Warm Flag Clear + 0x06878F74!

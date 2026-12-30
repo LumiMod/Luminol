@@ -460,7 +460,7 @@ int  s5_net_get_status(S5NetStatus *out);
 int  s5_net_get_sta_info(S5NetStaInfo *out);
 void s5_net_set_wifi_scan_cb(s5_net_wifi_scan_cb cb, void *ctx);
 /* Listener authentication flags for s5_net_tcp_listen_ex() */
-#define S5_NET_LISTEN_F_NO_AUTH      (1u << 0) /* Explicit Core-only exemption (e.g. SSH :2222, Bench :2224) */
+#define S5_NET_LISTEN_F_NO_AUTH      (1u << 0) /* Explicit Core-only exemption (plugins use net_is_auth_exempt_name) */
 #define S5_NET_LISTEN_F_REQUIRE_AUTH (1u << 1) /* Force LATH auth gate even for Core callers */
 
 int  s5_net_get_entropy(uint8_t out32[32]);

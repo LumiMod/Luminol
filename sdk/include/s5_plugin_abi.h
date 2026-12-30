@@ -310,6 +310,12 @@ typedef struct {
     int           (*net_budp_recv_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
     int           (*net_budp_close)(int32_t budp_id);
     uint16_t      (*net_budp_get_port)(int32_t budp_id);
+    /* Sys v5 ring-log inspection & Core hardware pairing key auth bridge */
+    uint32_t      (*log_read_linear)(char *dst, uint32_t cap, uint32_t *out_seq);
+    void          (*log_clear)(void);
+    int           (*auth_verify_secret)(const char *input, uint32_t len,
+                                        const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t      (*auth_get_epoch)(void);
 } S5CoreApi;
 
 /* ============================================================================
@@ -469,6 +475,12 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->plugin_unload     = sys->plugin_unload;
         out->plugin_hot_run    = sys->plugin_hot_run;
         out->plugin_get_ledger = sys->plugin_get_ledger;
+    }
+    if (sys->struct_size >= (uint32_t)(offsetof(S5SysSvc, auth_get_epoch) + sizeof(sys->auth_get_epoch))) {
+        out->log_read_linear    = sys->log_read_linear;
+        out->log_clear          = sys->log_clear;
+        out->auth_verify_secret = sys->auth_verify_secret;
+        out->auth_get_epoch     = sys->auth_get_epoch;
     }
 
     out->hook_bl = hk->hook_bl; out->hook_inline = hk->hook_inline;

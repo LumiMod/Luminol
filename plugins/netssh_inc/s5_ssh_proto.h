@@ -15,7 +15,6 @@
  * ============================================================================ */
 
 #include <stdint.h>
-#include "s5_auth.h"
 
 #define S5_WIRE_MAGIC        0x3553u /* 'S','5' little-endian */
 #define S5_WIRE_HDR_SIZE     8u
@@ -61,6 +60,9 @@ typedef struct {
     void   (*ext_on_eof)(void *ctx, struct SshServer *srv);
     void   (*ext_on_abort)(void *ctx, struct SshServer *srv);
     void   (*yield_ms)(void *ctx, uint32_t ms);
+    int    (*auth_verify)(void *ctx, const char *input, uint32_t len,
+                          const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t (*auth_get_epoch)(void *ctx);
 } SshBackend;
 
 typedef struct {
@@ -391,7 +393,9 @@ static void ssh_server_tick(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
 
-    if (s->authed && srv->password[0] == '\0' && s5_auth_get_epoch() != s->auth_epoch) {
+    if (s->authed && srv->password[0] == '\0' &&
+        srv->backend.auth_get_epoch &&
+        srv->backend.auth_get_epoch(srv->backend.ctx) != s->auth_epoch) {
         ssh_abort_session(srv);
         return;
     }
@@ -510,24 +514,28 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
 
     if (type == S5_FRM_AUTH) {
         uint32_t retry_sec = 0u;
-        int arc = s5_auth_verify_secret((const char *)pay, len, srv->password, &retry_sec);
-        if (arc == S5_AUTH_OK) {
+        int arc = srv->backend.auth_verify
+            ? srv->backend.auth_verify(srv->backend.ctx, (const char *)pay, len, srv->password, &retry_sec)
+            : -1;
+        if (arc == 0) {
             s->authed     = 1u;
-            s->auth_epoch = s5_auth_get_epoch();
+            s->auth_epoch = srv->backend.auth_get_epoch ? srv->backend.auth_get_epoch(srv->backend.ctx) : 0u;
             (void)wire_send_frame(srv, S5_FRM_AUTH, 0, 0u);
             if (srv->backend.log_str) srv->backend.log_str(srv->backend.ctx, "[net] auth ok\n");
         } else {
-            const char *m = (arc == S5_AUTH_ERR_LOCKED)
+            const char *m = (arc == -2)
                 ? "ERR auth locked out, retry later\n"
                 : "ERR bad token\n";
             (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-            if (arc == S5_AUTH_ERR_LOCKED)
+            if (arc == -2)
                 ssh_abort_session(srv);
         }
         return;
     }
 
-    if (s->authed && srv->password[0] == '\0' && s5_auth_get_epoch() != s->auth_epoch) {
+    if (s->authed && srv->password[0] == '\0' &&
+        srv->backend.auth_get_epoch &&
+        srv->backend.auth_get_epoch(srv->backend.ctx) != s->auth_epoch) {
         ssh_abort_session(srv);
         return;
     }

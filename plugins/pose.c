@@ -30,7 +30,7 @@
 #define POSE_HDR_BYTES              32u
 #define POSE_ENTRY_BYTES            48u
 #define POSE_MAX_ITEMS              128u
-#define POSE_MAX_PACKS              16u
+#define POSE_MAX_PACKS              64u
 #define POSE_MAX_BUNDLE_BYTES       (512u * 1024u)         /* <=512 KiB cached in DRAM heap */
 #define POSE_FLAG_PORTRAIT_SRC      (1u << 0)
 

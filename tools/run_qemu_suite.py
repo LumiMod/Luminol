@@ -17,14 +17,12 @@ Suites:
     - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
     - custom   : tools/test_custom_suite_qemu.py (6 5-plugin custom suite + CAS/cinhud/wfm tests)
     - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
-    - pose     : tools/test_pose_qemu.py         (portrait pose line-art HUD, ZPP packs & lifecycle tests)
     - vpnroff  : tools/test_vpatch_nroff_qemu.py (10 merged v_patch NR/sharpening boot-time, rec-lock, LV/panel, POWER_OFF & replay tests)
     - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
     - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
     - lumixlab : tools/test_lumixlab_qemu.py     (7 LUMIX Lab Route B USB-C + Route C TLS 1.2 Wi-Fi AP tests)
-    - galios   : tools/test_galios_qemu.py       (3 ABI v3 iOS High-Speed BUDP Gallery boot/AP/unload tests)
-    - geotag   : tools/test_geotag_qemu.py       (ABI v3 BLE Geotag boot/GPS/HUD/unload tests)
+    - pose     : tools/test_pose_qemu.py         (portrait pose line-art HUD, ZPP packs & lifecycle tests)
   L3 Full-Chain Hardware (-M pvc03v -smp 4):
     - pvc03v   : tools/test_pvc03v_fullchain.py  (loader1->program->RTOS->960x640 GUI + DRAM/NAND audit)
     - deploy   : tools/test_deploy_e2e.py        (offline SD + live pvc03v SVC EEPROM/unlock E2E)
@@ -75,6 +73,7 @@ SUITE_META = (
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
     ("timelapse", "L2", " ~4s", "Time Lapse Shot menu, native release and recording AE"),
     ("shutoff","L2", " ~8s", "6 Power-Off Shutter Curtain Close (Off/Once/Always KV, real stock MSHUT, guards, teardown) tests"),
+    ("qsleep", "L2", " ~5s", "6 One-Press DISP Quick Sleep (Core s5_pwr API, real stock 0x06844BEE/0x06844F66, EVF suppression) tests"),
     ("burst",  "L2", " ~5s", "7 E-Shutter burst unlock (0/1/2/stock VD) + telemetry + unified S5_DK.LOG + hot-unload/reload tests"),
     ("sdfix",  "L2", " ~3s", "6 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, playback UHS-II guard, Wi-Fi UHS-II, unload) tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
@@ -97,7 +96,7 @@ TIER_MAP = {
     "all": ALL_SUITES,
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-        "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
+        "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag", "pose",
     ),
     "l3": ("pvc03v", "deploy"),
@@ -173,6 +172,7 @@ def _save_failure_bundle(
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
+            "qsleep.s5p": _sha256_if_exists(mods_dir / "qsleep.s5p"),
             "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
@@ -212,6 +212,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_timelapse_qemu.py"), *common]
     if suite == "shutoff":
         return [sys.executable, str(TOOLS_DIR / "test_shutoff_qemu.py"), *common]
+    if suite == "qsleep":
+        return [sys.executable, str(TOOLS_DIR / "test_qsleep_qemu.py"), *common]
     if suite == "burst":
         return [sys.executable, str(TOOLS_DIR / "test_burst_qemu.py"), *common]
     if suite == "sdfix":
@@ -226,8 +228,6 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_cnlang_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
-    if suite == "pose":
-        return [sys.executable, str(TOOLS_DIR / "test_pose_qemu.py"), *common]
     if suite == "vpnroff":
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_nroff_qemu.py"), *common]
     if suite == "devlink":
@@ -242,6 +242,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_galios_qemu.py"), *common]
     if suite == "geotag":
         return [sys.executable, str(TOOLS_DIR / "test_geotag_qemu.py"), *common]
+    if suite == "pose":
+        return [sys.executable, str(TOOLS_DIR / "test_pose_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),

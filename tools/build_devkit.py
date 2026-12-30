@@ -487,8 +487,8 @@ def main() -> None:
     )
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-        "shutoff", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "pose", "devlink", "allplg", "netssh", "lumixlab",
+        "shutoff", "qsleep", "burst", "sdfix",
+        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pose",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -586,7 +586,6 @@ def main() -> None:
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_service.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c"),
-        str(DEVKIT_ROOT / "sdk" / "src" / "s5_ssh_core.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c"),
         str(DEVKIT_ROOT / "tests" / "host_mock_test.c"),
     ]
@@ -734,7 +733,6 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_ui_render.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_wifi_ui.c",
-                DEVKIT_ROOT / "sdk" / "src" / "s5_ssh_core.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
@@ -822,6 +820,8 @@ def main() -> None:
             "# sd_fix.s5p\n"
             "# lumixlab.s5p  # Official LUMIX Lab v3.1.0 USB-C & Wireless Wi-Fi AP compat\n"
             "# galios.s5p    # Luminol iOS high-speed BUDP photo gallery, EXIF+GPS & download server\n"
+            "# qsleep.s5p    # One-press DISP Quick Sleep / Standby (Core s5_pwr API)\n"
+            "# netssh.s5p    # Wireless Debug Server (S5Wire v2.0 + 3-core SMP hwwp; default OFF)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
@@ -868,7 +868,7 @@ def main() -> None:
                     "s5_ui_drain_injected_key", "s5_devlink_poll_heal", "s5_devlink_set_transport",
                     "s5_devlink_handle_msg", "s5_plugin_hot_load", "s5_plugin_unload",
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
-                    "s5_net_set_enabled", "s5_net_poll", "s5_ssh_core_set_enabled",
+                    "s5_net_set_enabled", "s5_net_poll",
                     "s5_log_is_enabled", "s5_log_set_enabled", "s5_log_flush_sd",
                     "s5_pwr_sleep", "s5_pwr_wake_standby", "s5_pwr_keep_awake", "s5_pwr_get_state",
                 )
@@ -1012,8 +1012,8 @@ def main() -> None:
     if args.all_tests:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-            "shutoff", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "pose", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "shutoff", "qsleep", "burst", "sdfix",
+            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pose", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:

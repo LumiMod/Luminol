@@ -1045,12 +1045,12 @@ def main() -> None:
                 c3_st_after = struct.unpack("<i", g.rmem(VA_C3_STATUS, 4))[0]
                 assert c3_st_after == 0, f"Round {round_idx}: expected s5ldr status=0 (IDLE), got {c3_st_after}"
                 # Verify 0 plugin bytes leaked on Luminol managed DRAM heap!
-                # (Core s5_kv lazily holds at most persistent entries [15,360 B] + pool [32,768 B] once KV is written.)
+                # Core baseline: s5_fs_dma_init() 16,384 B (f4ebc07) + s5_kv lazy 48,128 B = 64,512 B (3 allocs).
                 st_va = SCRATCH_VA + 64
                 vq.run_thumb(g, heap_stats_fn, 0x0A002FF0, {RET_TRAP}, h, r0=st_va, lr=RET_TRAP)
                 st = struct.unpack("<10I", g.rmem(st_va, 40))
                 used_bytes, alloc_count = st[3], st[6]
-                assert used_bytes <= 49152 and alloc_count <= 2, (
+                assert used_bytes <= 65536 and alloc_count <= 3, (
                     f"Round {round_idx} heap leak after lumixlab unload: used={used_bytes} allocs={alloc_count}"
                 )
                 if not baseline_heap:

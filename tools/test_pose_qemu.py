@@ -1067,15 +1067,59 @@ def main() -> None:
             vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
             assert pose_settings(sd).get(b"_ui.2") == 0, "Vanish fallback did not persist _ui.2=0"
 
-            # Out-of-range pack_idx in state 2 also syncs _ui.2=0
-            w32("s_pack_idx", 15)
-            run_job_step(2)
-            vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
-            assert r32("s_pack_idx") == 0 and pose_settings(sd).get(b"_ui.2") == 0, "OOB pack_idx fallback did not sync KV"
+            # Out-of-range pack_idx in state 2 also syncs _ui.2=0:
+            # (a) beyond POSE_MAX_PACKS (64) -> 70; (b) within POSE_MAX_PACKS but > current s_pack_cnt
+            for oob_idx in (70, int(r32("s_pack_cnt")) + 5):
+                w32("s_pack_idx", oob_idx)
+                run_job_step(2)
+                vq.run_thumb(g, kv_flush_va, SP, {RET_TRAP}, h, lr=RET_TRAP)
+                assert r32("s_pack_idx") == 0 and pose_settings(sd).get(b"_ui.2") == 0, \
+                    f"OOB pack_idx={oob_idx} fallback did not sync KV"
 
             # Cleanup temporary A/B packs and restore clean built-in state for Scenario 5/6
             for pth in (r"A:\POSES\AA0001.ZPP", r"A:\POSES\0000.ZPP", r"B:\POSES\BPACK01.ZPP"):
                 sd.pop(pth, None)
+
+            # Capacity expansion regression: POSE_MAX_PACKS = 64 (40 packs all found, 66 clamped to 64)
+            stashed_zpps = {
+                k: sd.pop(k) for k in list(sd)
+                if (k.upper().startswith("A:\\POSES\\") or k.upper().startswith("B:\\POSES\\"))
+                and k.upper().endswith(".ZPP")
+            }
+            try:
+                for i in range(66):
+                    sd[f"A:\\POSES\\CAP{i:04d}.ZPP"] = zpp_bytes
+                # Phase 1: only the first 40 on card -> all 40 scanned
+                saved_40_66 = {f"A:\\POSES\\CAP{i:04d}.ZPP": sd.pop(f"A:\\POSES\\CAP{i:04d}.ZPP") for i in range(40, 66)}
+                w32("s_pack_idx", 0)
+                run_job_step(1)
+                assert r32("s_pack_cnt") == 40, f"40-pack capacity: expected 40, got {r32('s_pack_cnt')}"
+                vq.run_thumb(g, ui_set_pack_va | 1, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=40)
+                run_job_step(2)
+                drain_jobs()
+                assert r32("s_pack_idx") == 40 and r32("s_loaded_pack") == 40, "slot 40 (1-based) not selectable"
+                # Phase 2: 66 on card -> capped safely at POSE_MAX_PACKS (64)
+                sd.update(saved_40_66)
+                w32("s_pack_idx", 0)
+                run_job_step(1)
+                assert r32("s_pack_cnt") == 64, f"66-pack cap: expected 64, got {r32('s_pack_cnt')}"
+                for pi in range(64):
+                    raw_p = bytes(g.rmem(sb + pi * 48, 32)).split(b"\x00")[0].decode()
+                    assert raw_p.startswith("A:\\POSES\\CAP") and raw_p.endswith(".ZPP"), f"bad slot {pi}: {raw_p}"
+                vq.run_thumb(g, ui_set_pack_va | 1, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=64)
+                run_job_step(2)
+                drain_jobs()
+                assert r32("s_pack_idx") == 64 and r32("s_loaded_pack") == 64, "slot 64 (max pack) not selectable"
+                vq.run_thumb(g, ui_set_pack_va | 1, SP, {RET_TRAP}, h, lr=RET_TRAP, r0=0, r1=65)
+                assert r32("s_pack_idx") == 0, "slot 65 must wrap to Built-in (0)"
+                print("[PASS] 4o-cap. 40 packs -> s_pack_cnt==40; 66 packs -> s_pack_cnt==64 (slots 40/64 OK, 65 wraps 0)")
+            finally:
+                for k in list(sd):
+                    if k.upper().startswith("A:\\POSES\\CAP"):
+                        sd.pop(k, None)
+                sd.update(stashed_zpps)
+                w32("s_pack_idx", 0)
+                run_job_step(1)
             for k_name, val in (("s_pack_idx", 0), ("s_pose_idx", 0), ("s_cat_filter", 0), ("s_color", 0),
                                 ("s_alpha", 2), ("s_outline", 1), ("s_mirror", 0), ("s_rot_mode", 0),
                                 ("s_frame_mode", 0), ("s_show_badge", 1), ("s_enabled", 1)):

@@ -962,9 +962,9 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
             s5_ui_rollback_owner((int32_t)slot);
             (void)s5_hook_remove_owner((int32_t)slot);
 
-            /* 2. Wait for any in-flight UI render pass, UI callback, translation reader, or s5_sched callback to finish */
+            /* 2. Wait for any in-flight UI render pass, UI callback, translation reader, or this slot's s5_sched callback to finish */
             for (uint32_t wait_ms = 0u;
-                 (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) && wait_ms < 2000u;
+                 (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_owner_busy((int32_t)slot)) && wait_ms < 2000u;
                  wait_ms += 2u) {
                 s5_yield_ms(2u);
             }
@@ -989,12 +989,12 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
         /* 3A. Final quiescence barrier: never reclaim/zero/reuse code if a UI/translation, sched, or BLE-Bus callback is still live! */
         for (uint32_t wait_ms = 0u;
              (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
-              s5_sched_is_busy() || s5_ble_bus_is_owner_busy((int32_t)slot)) && wait_ms < 500u;
+              s5_sched_is_owner_busy((int32_t)slot) || s5_ble_bus_is_owner_busy((int32_t)slot)) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
         if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
-            s5_sched_is_busy() || s5_ble_bus_is_owner_busy((int32_t)slot)) {
+            s5_sched_is_owner_busy((int32_t)slot) || s5_ble_bus_is_owner_busy((int32_t)slot)) {
             /* Keep m->active=1 and arena intact (QUIESCING) so late callbacks NEVER execute
              * zeroed or overwritten memory. Caller receives S5_ERR_BUSY and may retry later. */
             rec->status = S5_PLG_QUIESCING;
@@ -1231,13 +1231,13 @@ static int plg_hot_load_locked(const char *name, const uint8_t *s5p_buf, uint32_
         /* Wait for any concurrent EGL render, UI callback, translation table reader, or sched task
          * that may have observed plugin UI/translation pointers during partial on_register()! */
         for (uint32_t wait_ms = 0u;
-             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) && wait_ms < 500u;
+             (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_owner_busy((int32_t)slot)) && wait_ms < 500u;
              wait_ms += 2u) {
             s5_yield_ms(2u);
         }
         if (removed_hooks > 0u)
             s5_yield_ms(40u);
-        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) {
+        if (s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_owner_busy((int32_t)slot)) {
             /* Keep arena intact (QUIESCING) so concurrent readers never hit zeroed .rodata/code,
              * but clear desc so s5_plugin_deinit_all() never calls on_deinit() on a failed-init plugin. */
             s_slot_meta[slot].desc = 0;
@@ -1478,13 +1478,13 @@ int s5_plugin_hot_run(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
     if (removed_hooks > 0u)
         s5_yield_ms(40u);
     uint32_t q_waited = 0u;
-    while ((s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_busy()) &&
+    while ((s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() || s5_sched_is_owner_busy(S5_OWNER_HOTRUN)) &&
            q_waited < 500u) {
         s5_yield_ms(2u);
         q_waited += 2u;
     }
     int safe_reclaim = !(s5_ui_is_rendering() || s5_ui_is_cb_active() || s5_ui_is_tr_active() ||
-                         s5_sched_is_busy()) &&
+                         s5_sched_is_owner_busy(S5_OWNER_HOTRUN)) &&
                        (__atomic_load_n(&s_plg_shutting_down, __ATOMIC_ACQUIRE) == 0u);
     if (safe_reclaim) {
         s_hotrun_lo = 0u;

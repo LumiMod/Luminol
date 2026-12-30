@@ -242,6 +242,18 @@ static void cmd_handle_mod_list(const S5CoreApi *api, SshServer *srv, int from_s
 }
 
 __attribute__((noinline))
+static int hr_is_self_netssh(const char *name) {
+    static const char k_self[] = "netssh.s5p";
+    if (!name) return 0;
+    for (uint32_t i = 0u; ; ++i) {
+        char a = name[i];
+        char b = k_self[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (a != b) return 0;
+        if (b == '\0') return 1;
+    }
+}
+
 static void cmd_handle_mod_unload(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
     if (!api || !api->plugin_unload) {
         ssh_send_chan_str(srv, "ERR mod_unload requires newer S5_DK.BIN (S5SysSvc v3)\n", 1);
@@ -253,6 +265,11 @@ static void cmd_handle_mod_unload(const S5CoreApi *api, SshServer *srv, const ch
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_unload <plugin[.s5p]>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (hr_is_self_netssh(name)) {
+        ssh_send_chan_str(srv, "ERR cannot unload/reload active netssh.s5p over itself (use USB DevLink or push SD + reboot)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }
@@ -284,6 +301,11 @@ static void cmd_handle_mod_reload(const S5CoreApi *api, SshServer *srv, const ch
         cmd_finish(srv, from_shell, 1u);
         return;
     }
+    if (hr_is_self_netssh(name)) {
+        ssh_send_chan_str(srv, "ERR cannot unload/reload active netssh.s5p over itself (use USB DevLink or push SD + reboot)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     if (__atomic_load_n(&s_hr_poll_busy, __ATOMIC_ACQUIRE) != 0u) {
         ssh_send_chan_str(srv, "ERR deferred op busy\n", 1);
         cmd_finish(srv, from_shell, 1u);
@@ -309,6 +331,11 @@ static void cmd_handle_mod_push(const S5CoreApi *api, SshServer *srv, const char
     const char *ap = arg;
     if (!cmd_next_tok(&ap, raw, sizeof(raw)) || !hr_normalize_mod_name(raw, name, sizeof(name))) {
         ssh_send_chan_str(srv, "ERR usage: mod_push <plugin[.s5p]> (stream .s5p on stdin)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (hr_is_self_netssh(name)) {
+        ssh_send_chan_str(srv, "ERR cannot unload/reload active netssh.s5p over itself (use USB DevLink or push SD + reboot)\n", 1);
         cmd_finish(srv, from_shell, 1u);
         return;
     }

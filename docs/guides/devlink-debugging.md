@@ -240,7 +240,7 @@ python3 tools/s5_ssh_dev.py hotrun --compile-only -c 'hr_str(ctx, "ok\n"); retur
 
 ### 6.4 Layer 2C — 实时调用栈回溯与指针内存快照调试器（`trace`）
 
-在实机 μITRON RTOS 上，传统 ARM CP14 硬件断点/观察点（Prefetch/Data Abort）会抢占异常向量并触发看门狗或 Fault-PC 复位；因此 Core 无线调试服务（[`s5_ssh_debug.h`](../../sdk/src/s5_ssh_inc/s5_ssh_debug.h)）采用类似 Frida / DTrace 的**非暂停式 Hook 追踪器**，单次触发即可拉回完整调用链与内存现场：
+在实机 μITRON RTOS 上，传统暂停式单步 GDB 会打断帧同步 IRQ / 看门狗；因此无线调试插件 `netssh.s5p`（[`s5_ssh_debug.h`](../../plugins/netssh_inc/s5_ssh_debug.h)）默认提供类似 Frida / DTrace 的**非暂停式 Hook 追踪器**，单次触发即可拉回完整调用链与内存现场：
 
 - **Core 命令语法**：`trace_add <0xADDR> [bl|inline] [bt=0..8] [dump=<src>:<len>[,<src>:<len>]]`
   - 每次命中记录 `{tick_ms, r0..r3, ret, lr, cpu_id, sp}`；
@@ -263,9 +263,9 @@ python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace list
 python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace del all
 ```
 
-### 6.5 硬件数据写断点（`hwwp`，CP14 实机已验证 / 后续拆分规划）
+### 6.5 3 核 SMP 硬件数据写断点（`hwwp`，已内置于 `netssh.s5p`）
 
-虽然传统**暂停式单步 GDB** 会在 μITRON 上打断帧同步 IRQ / 看门狗，但**零售版 DC-S5 的 ARMv7.1 CP14 Monitor-Mode 硬件数据观察点已实机验证完全放行**（在 Data Abort 中用 ~2–5 µs 抓完写入 PC 和调用栈后立刻 `SUBS PC, LR, #8` 恢复，零停机、零重启）。
+虽然传统**暂停式单步 GDB** 会在 μITRON 上打断帧同步 IRQ / 看门狗，但**零售版 DC-S5 的 ARMv7.1 CP14 Monitor-Mode 硬件数据观察点已实机验证完全放行**，现已正式内置为独立插件 [`netssh.s5p`](../../plugins/netssh.c) 中的 [`s5_ssh_hwwp.h`](../../plugins/netssh_inc/s5_ssh_hwwp.h)（通过 `s5_smp_pool_run_per_core()` 同步覆盖 CPU0/1/2，零改红线，命中后 ~2–5 µs 抓完写入 PC、`DFAR`、旧/新值、`writer_sp`/`writer_lr` 与 88 字栈快照即 `SUBS PC, LR, #8` 恢复，零停机、零重启）。
 
 #### 四类内存/执行调试工具选型
 
@@ -274,21 +274,28 @@ python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace del all
 | 不知道哪块 RAM 变了 | `s5_ssh_dev.py diff <addr> <len>` | 最多 **16 KiB** 快照对比（`mem_snap`/`mem_diff`），秒找变动偏移 |
 | 已知地址，盯它何时变 | `watch_add <addr> [8\|16\|32]` | ~20 ms 轮询，捕捉 `{tick_ms, old -> new}`，无写入者 PC |
 | 已知函数/调用点，抓调用链与位差异 | `s5_ssh_dev.py trace add ...` | Hook 命中零延迟抓 **8 层 `bt` + 2×32 B 快照 + XOR bit diff** |
-| **已知地址，抓是谁改写了它** | **`hwwp`（规划中，见下方拆分）** | **CP14 硬件观察点精确命中写入 `STR` 指令 PC + `DFAR` + 调用栈** |
+| **已知地址，抓是谁改写了它** | **`s5_ssh_dev.py trace wp <addr>`** | **CP14 3 核观察点精确命中写入 `STR` 指令 PC + `DFAR` + 调用栈** |
 
-#### 零售 DC-S5 实机验证记录（`hotrun` 59 ms，零改红线）
+#### CLI 用法（自动符号化 `pc=` / `lr=` / `bt`）
 
-- `DBGDIDR = 0x3515F002`：**ARMv7.1 Debug（`ver=5`），`wrp=4` 个观察点 + `brp=6` 个断点**（原厂未启用）。
-- `SCTLR = 0x00C5187D`（`TE=0`, `V=0`）、`VBAR = 0x00000000`、`TTBCR = 0x00000000`；`DBGOSLAR = 0` 成功解除 OS Lock（`DBGOSLSR: 0x0A -> 0x08`）；`DBGDSCR.MDBGen`（bit 15）可写生效（`0x02000002 -> 0x02008002`）。
-- 切换 `VBAR` 至 32 B 对齐 RWX ARM32 影子向量表（仅拦截 `DFSR FS[4:0] == 0b00010` Debug Event，其余原样转发 `0x00000010`）+ One-Shot `DBGWCR0 = 0x000001F7`（4 B Store、PL0+PL1、S+NS）：
-  - `hits = 1`、`fault_pc == store_pc`、`DFAR == target_va`、`DFSR = 0x00000002`、`DBGDSCRint = 0x0200802A`（`MOE = 0b1010` 同步观察点）、`SPSR = 0x600001F3`（SVC Thumb-2）；
-  - Abort 态清 `DBGWCR0 = 0; ISB` 并 `SUBS PC, LR, #8` 放行后原 `STR` 正常写入 `0xCAFEBABE`，恢复 `VBAR = 0` 后整机健康无重启。
+```bash
+# 在目标 DRAM 变量挂 3 核 One-Shot 观察点（默认 4 B write，支持 --size 1|2|4 --mode w|r|rw）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp 0x08AA0D00 --size 1 --mode w
 
-#### 工程化实现 5 条约束与后续拆分规划
+# 查看各核武装状态 / 读取并符号化命中记录 / 自动重武装持续监听
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-status
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-read --clear
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-watch --interval 0.25 --rearm
 
-1. **零红线松动**：全程走 CP15 `VBAR` 影子向量表，**严禁放开或写入 `0x00000000..0x00021000` 红线区**。
-2. **One-Shot 优先**：命中后立即清 `DBGWCR.E=0` 放行防死循环；若需持续监控，需额外挂 ARM32 Address-Mismatch 断点（`BT=0b0100`）在下一条指令重武装观察点。
-3. **3 核 SMP 同步与关机还原**：`VBAR`/`DBGWVR`/`DBGWCR`/`DBGDSCR` 为每核私有，须借助 [`s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) 覆盖 CPU0/1/2，并在 `S5_DEINIT_UNLOAD` 及 `S5_DEINIT_POWER_OFF` / `dram_sleep` 前 100% 还原 `VBAR = 0`。
-4. **Low-VA / High-VA 双别名**：同一 DRAM 变量应同时挂 `DBGWVR0`（`0x0xxxxxxx`）与 `DBGWVR1`（`0x8xxxxxxx`）。
-5. **CPU-Only 与 Abort 安全**：CP14 仅拦截 CPU Load/Store（不拦截外设 DMA）；Abort 处理路径必须零锁、零 RTOS API、每核独立静态保存区，并禁止监视处理函数自身 RAM（防递归 Abort）。
-6. **下一步拆分规划**：当前 `s5_ssh_core.c` 编译后约 `46.3 KiB`，使 Core 仅剩 `2,368 B` 空余（`259,776 / 262,144 B`）。后续分支计划将 `s5_ssh_core.c` 拆回独立插件 `netssh.s5p`（为 Core 释放 ~46 KiB 空间，并通过轻量 Core 服务复用硬件配对密钥），同时把 3 核 `hwwp` 与后续重型调试能力统一内置进 `netssh.s5p`，对外仍通过 `s5_ssh_dev.py trace wp` 提供一体化体验。
+# 卸载观察点并在 CPU0/1/2 完整还原原厂 VBAR=0
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-del
+```
+
+#### 安全实现约束
+
+1. **零红线松动**：全程走每核 32 B 对齐 RWX ARM32 `VBAR` 影子向量表（非调试异常透传原厂 `0x00000010`），**严禁放开或写入 `0x00000000..0x00021000` 红线区**。
+2. **One-Shot 优先**：命中后立即清 `DBGWCR0=0; DBGWCR1=0; ISB` 放行防死循环；持续捕获通过 `trace wp-read --rearm` / `wp-watch --rearm` 显式控制。
+3. **3 核 SMP 同步与关机还原**：借助 [`s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) 的 `s5_smp_pool_run_per_core()` 覆盖 CPU0/1/2；在停用 `netssh`、`S5_DEINIT_UNLOAD` 及 `S5_DEINIT_POWER_OFF` / `dram_sleep` 前 100% 还原 `VBAR = 0`（正常未武装状态下 `dram_sleep` 零 CP14 写入）。
+4. **Low-VA / High-VA 双别名**：对 `0x0628..0x0FFF` / `0x8628..0x8FFF` 区间自动同时武装 `DBGWVR0`（`0x0xxxxxxx`）与 `DBGWVR1`（`0x8xxxxxxx`）。
+5. **CPU-Only 与 Abort 防火墙**：CP14 仅拦截 CPU Load/Store（不拦截外设 DMA）；`hwwp_add` 强检并拒绝红线区、MMIO、影子向量表、控制块及 `netssh.s5p` 自身已加载 RAM/BSS（防递归 Abort）。
+6. **Core 空间收益**：将 `s5_ssh_core.c`（~46.3 KiB）拆回独立插件 `netssh.s5p` 后，256 KiB Core Slot 重新释放 **~46 KiB** 余量，所有重型调试功能与 `hwwp` 全部托管于 `1,012 KiB` 插件竞技场。

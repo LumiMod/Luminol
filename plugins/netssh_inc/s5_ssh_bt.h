@@ -101,7 +101,7 @@ static void ssh_bt_on_event(void *ctx, uint32_t ev_type, const void *data, uint3
         SshBtHciEntry *e = &bb->hci_ring[seq % SSH_BT_HCI_RING];
         e->seq     = seq + 1u;
 #ifdef S5_HOST_TEST
-        e->tick_ms = s5_sys_tick_ms();
+        e->tick_ms = sshc_tick_ms();
 #else
         e->tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
 #endif

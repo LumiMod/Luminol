@@ -4,15 +4,21 @@
 #include <stdint.h>
 
 /* ============================================================================
- * Luminol Core Power / Sleep API (exposed via S5SysSvc v4)
+ * Luminol Core Power / Sleep API (exposed via S5SysSvc v4+)
  *
  * Modes:
- *   - S5_PWR_MODE_STANDBY : Soft LCD/EVF off + LiveView/CMOS standby.
- *                           Keeps RTOS, CPU3 Linux, Wi-Fi/BLE, and SD alive.
- *                           Half-press shutter (S1) or key wakes in ms.
+ *   - S5_PWR_MODE_STANDBY   : Soft LCD/EVF off + LiveView/CMOS standby.
+ *                             Keeps RTOS, CPU3 Linux, Wi-Fi/BLE, and SD alive.
+ *                             Half-press shutter (S1) or key wakes in ms.
+ *   - S5_PWR_MODE_SLEEP_IMM : Native Power-Save LVF immediate true sleep
+ *                             (0x06844BEE -> dram_sleep; S1 wakes in ~0.55s).
+ *   - S5_PWR_MODE_SLEEP_5S  : Native hidden sleep-key 5s cancellable countdown
+ *                             (0x06844F66 -> dram_sleep).
  * ============================================================================ */
 
 #define S5_PWR_MODE_STANDBY   0u
+#define S5_PWR_MODE_SLEEP_IMM 1u
+#define S5_PWR_MODE_SLEEP_5S  2u
 
 #define S5_PWR_F_CLOSE_UI     (1u << 0)
 #define S5_PWR_F_ALLOW_NON_LV (1u << 1)

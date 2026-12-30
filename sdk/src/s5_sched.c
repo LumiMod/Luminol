@@ -26,12 +26,15 @@ typedef struct {
     void           *ctx;
 } S5SchedJobSlot;
 
+#define S5_SCHED_ACTIVE_NONE (-2)
+
 static S5SchedTimerSlot s_timers[S5_SCHED_MAX_TIMERS];
 static S5SchedJobSlot   s_jobs[S5_SCHED_MAX_JOBS];
 static S5SchedStats     s_stats;
 static S5TaskMutex      s_sched_lock = S5_TASK_MUTEX_INIT;
 static S5TryLock        s_tick_busy  = S5_TRYLOCK_INIT;
 static volatile uint32_t s_cb_depth  = 0u;
+static volatile int32_t s_active_owner = S5_SCHED_ACTIVE_NONE;
 static int32_t          s_loading_owner = -1;
 static uint32_t         s_job_seq = 1u;
 
@@ -69,10 +72,19 @@ int s5_sched_is_busy(void) {
     return (s_tick_busy.busy != 0u || s_cb_depth != 0u) ? 1 : 0;
 }
 
+int s5_sched_is_owner_busy(int32_t owner_slot) {
+    s5_sync_dmb();
+    if (s_tick_busy.busy == 0u && s_cb_depth == 0u)
+        return 0;
+    int32_t active = __atomic_load_n(&s_active_owner, __ATOMIC_ACQUIRE);
+    return (active == S5_SCHED_ACTIVE_NONE || active == owner_slot) ? 1 : 0;
+}
+
 void s5_sched_init(void) {
     s5_mutex_init(&s_sched_lock);
     s5_trylock_init(&s_tick_busy);
     s_cb_depth = 0u;
+    __atomic_store_n(&s_active_owner, S5_SCHED_ACTIVE_NONE, __ATOMIC_RELEASE);
     s_loading_owner = -1;
     s_job_seq = 1u;
     for (uint32_t i = 0u; i < S5_SCHED_MAX_TIMERS; ++i) {
@@ -283,6 +295,7 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
     for (uint32_t i = 0u; i < S5_SCHED_MAX_TIMERS; ++i) {
         s5_sched_timer_cb cb = 0;
         void *ctx = 0;
+        int32_t cb_owner = S5_SCHED_ACTIVE_NONE;
         s5_mutex_lock(&s_sched_lock);
         S5SchedTimerSlot *t = &s_timers[i];
         if (t->used && t->enabled && t->cb) {
@@ -291,19 +304,22 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
                 t->last_fire_ms = now_ms;
             } else if ((uint32_t)(now_ms - t->last_fire_ms) >= t->interval_ms) {
                 t->last_fire_ms = now_ms;
-                cb  = t->cb;
-                ctx = t->ctx;
+                cb       = t->cb;
+                ctx      = t->ctx;
+                cb_owner = (int32_t)t->owner_slot;
                 s_stats.timers_fired++;
             }
         }
         s5_mutex_unlock(&s_sched_lock);
 
         if (cb) {
+            __atomic_store_n(&s_active_owner, cb_owner, __ATOMIC_RELEASE);
             (void)s5_atomic_fetch_add_u32(&s_cb_depth, 1u);
             s5_sync_dmb();
             cb(ctx, now_ms);
             s5_sync_dmb();
             (void)s5_atomic_fetch_add_u32(&s_cb_depth, 0xFFFFFFFFu);
+            __atomic_store_n(&s_active_owner, S5_SCHED_ACTIVE_NONE, __ATOMIC_RELEASE);
             dispatched++;
         }
     }
@@ -315,6 +331,7 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
         uint32_t best_seq = 0xFFFFFFFFu;
         s5_sched_job_cb cb = 0;
         void *ctx = 0;
+        int32_t cb_owner = S5_SCHED_ACTIVE_NONE;
 
         s5_mutex_lock(&s_sched_lock);
         for (uint32_t i = 0u; i < S5_SCHED_MAX_JOBS; ++i) {
@@ -329,8 +346,9 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
             }
         }
         if (best_idx >= 0) {
-            cb  = s_jobs[best_idx].cb;
-            ctx = s_jobs[best_idx].ctx;
+            cb       = s_jobs[best_idx].cb;
+            ctx      = s_jobs[best_idx].ctx;
+            cb_owner = (int32_t)s_jobs[best_idx].owner_slot;
             s_jobs[best_idx].used = 0u;
             s_jobs[best_idx].cb   = 0;
             if (s_stats.pending_jobs > 0u) s_stats.pending_jobs--;
@@ -341,11 +359,13 @@ uint32_t s5_sched_tick(uint32_t now_ms) {
         if (!cb)
             break;
 
+        __atomic_store_n(&s_active_owner, cb_owner, __ATOMIC_RELEASE);
         (void)s5_atomic_fetch_add_u32(&s_cb_depth, 1u);
         s5_sync_dmb();
         cb(ctx);
         s5_sync_dmb();
         (void)s5_atomic_fetch_add_u32(&s_cb_depth, 0xFFFFFFFFu);
+        __atomic_store_n(&s_active_owner, S5_SCHED_ACTIVE_NONE, __ATOMIC_RELEASE);
         dispatched++;
 
         /* Check hard per-heartbeat time slice budget (<= 4 ms) */
