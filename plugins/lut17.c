@@ -40,6 +40,14 @@ static const S5TrEntry k_lut_tr[] = {
     TRANSLATION("lut.item.dither",          S5_LANG_ZH, "Bayer防断层"),
     TRANSLATION("lut.item.enable",          S5_LANG_EN, "Enable SOOC LUT"),
     TRANSLATION("lut.item.enable",          S5_LANG_ZH, "启用直出LUT"),
+    TRANSLATION("lut.item.flat_noseries",   S5_LANG_EN, "Flatten No-Series"),
+    TRANSLATION("lut.item.flat_noseries",   S5_LANG_ZH, "无系列LUT平铺"),
+    TRANSLATION("lut.item.fold_default",    S5_LANG_EN, "Expand Series"),
+    TRANSLATION("lut.item.fold_default",    S5_LANG_ZH, "系列默认展开"),
+    TRANSLATION("lut.item.fold_exclusive",  S5_LANG_EN, "Single Series Open"),
+    TRANSLATION("lut.item.fold_exclusive",  S5_LANG_ZH, "单系列展开"),
+    TRANSLATION("lut.item.fold_remember",   S5_LANG_EN, "Remember Folding"),
+    TRANSLATION("lut.item.fold_remember",   S5_LANG_ZH, "记住折叠状态"),
     TRANSLATION("lut.item.lv",              S5_LANG_EN, "Live Preview"),
     TRANSLATION("lut.item.lv",              S5_LANG_ZH, "实时预览"),
     TRANSLATION("lut.item.mode",            S5_LANG_EN, "Active LUT"),
@@ -296,6 +304,13 @@ static uint16_t         s_beef_act[S5L_BEEF9_WORDS]   __attribute__((aligned(64)
 static uint32_t         s_w_stk[2][1024]              __attribute__((aligned(64)));
 static uint8_t          s_labidx_mask[(MAX_SD_LUTS + 7u) / 8u];
 static uint32_t         s_catalog_cnt = 0u;
+/* Picker series groups: built from the first word of each display title
+ * ("富士 PROVIA标" -> "富士"), see lut17_build_groups(). */
+static uint8_t          s_group_of_row[MAX_SD_LUTS];
+static uint8_t          s_group_first[MAX_SD_LUTS];   /* 0-based catalog index of group's first entry */
+static uint32_t         s_group_cnt = 0u;
+static uint32_t         s_folded_hash[MAX_SD_LUTS];   /* series-prefix hashes currently collapsed */
+static uint32_t         s_folded_cnt = 0u;
 
 enum {
     PICKER_KEY_AF_MODE  = 0, /* Default: Rear [•] AF Mode / Focus Point (b0 0x00020000) */
@@ -317,12 +332,17 @@ static int32_t          s_stamp_fmt   = 0;   /* 0=OFF, 1..6 = Retro Quartz Red D
 static int32_t          s_stamp_size  = 1;   /* 0=Small, 1=Medium(default), 2=Large */
 static int32_t          s_smp_en      = 1;   /* 3-Core SMP multi-threading (toggleable for A/B) */
 static int32_t          s_picker_key  = PICKER_KEY_AF_MODE; /* Live View LUT picker hotkey */
+static int32_t          s_fold_default_open = 1; /* 1 = series expanded by default in picker */
+static int32_t          s_fold_remember     = 1; /* 1 = remember fold state across picker opens */
+static int32_t          s_flat_noseries     = 0; /* 1 = LUT titles without a series prefix are listed flat */
+static int32_t          s_fold_exclusive    = 0; /* 1 = expanding a series folds all other series */
 
 static S5UiHandle       s_hud_h       = S5_UI_INVALID_HANDLE;
 static S5KeyHandle      s_key_h       = S5_KEY_INVALID_HANDLE;
 static S5KeyHandle      s_act_h       = S5_KEY_INVALID_HANDLE;
 static uint8_t          s_picker_open = 0u;
 static uint16_t         s_picker_scroll = 0u;
+static uint32_t         s_picker_cursor = 0u; /* 0=OFF, catalog row, or PICKER_ITEM_GROUP|group id */
 
 /* Runtime telemetry & shared Photo Pipeline SDK state (LV / SMP) */
 static uint8_t          s_lut_ready    = 0u;
@@ -1351,11 +1371,93 @@ static void __attribute__((noinline)) apply_labidx_titles(void) {
     }
 }
 
+/* Series = the first space-delimited word of the display title (the "<series> <short>"
+ * convention used by bake_s5l.py --batch / rebake_titles.py). Titles without a space are
+ * their own single-entry series. ASCII case is folded so "GR3"/"gr3" merge. */
+static uint32_t lut17_series_len(const char *t) {
+    uint32_t n = 0u;
+    while (t[n] != '\0' && t[n] != ' ') n++;
+    if (n == 0u) {
+        while (t[n] != '\0') n++;
+    }
+    return n;
+}
+
+static int lut17_same_series(const char *a, const char *b) {
+    uint32_t la = lut17_series_len(a);
+    if (la != lut17_series_len(b))
+        return 0;
+    for (uint32_t i = 0u; i < la; ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb)
+            return 0;
+    }
+    return 1;
+}
+
+/* A display title has a series when its first non-empty word is followed by a space. */
+static int lut17_title_has_series(const char *t) {
+    uint32_t i = 0u;
+    while (t[i] != '\0' && t[i] != ' ')
+        i++;
+    return (i > 0u && t[i] == ' ') ? 1 : 0;
+}
+
+static uint32_t lut17_series_hash(const char *t) {
+    uint32_t n = lut17_series_len(t);
+    uint32_t h = 2166136261u; /* FNV-1a, ASCII case-folded */
+    for (uint32_t i = 0u; i < n; ++i) {
+        char c = t[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        h ^= (uint8_t)c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void lut17_series_copy(char *dst, const char *title, uint32_t cap) {
+    uint32_t n = lut17_series_len(title);
+    if (n >= cap) n = cap - 1u;
+    for (uint32_t i = 0u; i < n; ++i)
+        dst[i] = title[i];
+    dst[n] = '\0';
+}
+
+/* Rebuild the series table after every catalog scan. Fold state is keyed by the series
+ * prefix hash (s_folded_hash), so it survives rescans for unchanged series while new
+ * series start expanded. */
+static void lut17_build_groups(void) {
+    s_group_cnt = 0u;
+    if (!s_catalog)
+        return;
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+        uint32_t g = s_group_cnt;
+        for (uint32_t k = 0u; k < s_group_cnt; ++k) {
+            if (lut17_same_series(s_catalog[i].title, s_catalog[s_group_first[k]].title)) {
+                g = k;
+                break;
+            }
+        }
+        if (g == s_group_cnt) {
+            s_group_first[s_group_cnt] = (uint8_t)i;
+            s_group_cnt++;
+        }
+        s_group_of_row[i] = (uint8_t)g;
+    }
+}
+
 static void scan_sd_luts(void) {
     s_catalog_cnt = 0u;
+    s_group_cnt = 0u;
     for (uint32_t i = 0u; i < (uint32_t)sizeof(s_labidx_mask); ++i)
         s_labidx_mask[i] = 0u;
-    if (!s_api) return;
+    if (!s_api) {
+        lut17_build_groups();
+        return;
+    }
 
     /* 1. Manifest files (explicit user priority ordering across A:/B:) */
     scan_manifest_file("A:\\LUT\\S5L.TXT", 0);
@@ -1366,6 +1468,7 @@ static void scan_sd_luts(void) {
     /* 2. Native directory enumeration via Core api->dir_list (discovers arbitrary *.S5L / *.VLT / *.CUB / *.CUBE) */
     if (scan_dir_luts()) {
         apply_labidx_titles();
+        lut17_build_groups();
         return;
     }
 
@@ -1396,6 +1499,7 @@ static void scan_sd_luts(void) {
         }
     }
     apply_labidx_titles();
+    lut17_build_groups();
 }
 
 static int lut_ensure_buf(void) {
@@ -4391,6 +4495,8 @@ static void lut17_on_deinit(s5_deinit_reason_t reason) {
     /* 5. Release managed DRAM heap buffers ONLY when both UI reconfig & SMP workers are 100% quiescent */
     s_lut_ready   = 0u;
     s_lut_is_mono = 0u;
+    s_group_cnt   = 0u;
+    s_folded_cnt  = 0u;
     s5_dmb_sy();
     if (s_reconfig_active == 0u && smp_rc == 0 && s_api &&
         s_api->struct_size >= (uint32_t)(offsetof(S5CoreApi, heap_free) + sizeof(s_api->heap_free)) &&
@@ -4483,7 +4589,8 @@ static void set_enabled(void *ctx, int32_t v) {
 }
 
 static uint32_t lut17_active_picker_row(void);
-static void     lut17_sync_picker_scroll(uint32_t active_row);
+static void     lut17_picker_anchor_sync(void);
+static void     lut17_picker_open_sync(void);
 
 static void lut17_schedule_rescan_on_open(void) {
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
@@ -4512,6 +4619,8 @@ static void rescan_sd_luts_live_locked(int show_toast, int force_reload) {
         lut17_restore_active_lut_kv();
         if (s_enabled)
             apply_current_mode();
+        if (s_picker_open)
+            lut17_picker_anchor_sync();
         if (!s_unloading && s_api && s_api->ui_invalidate &&
             ((s_api->ui_is_open && s_api->ui_is_open()) || s_picker_open))
             s_api->ui_invalidate();
@@ -4543,7 +4652,7 @@ static void rescan_sd_luts_live_locked(int show_toast, int force_reload) {
     }
     if (!s_unloading) {
         if (s_picker_open)
-            lut17_sync_picker_scroll(lut17_active_picker_row());
+            lut17_picker_anchor_sync();
         if (s_api && s_api->ui_invalidate)
             s_api->ui_invalidate();
         if (s_picker_open && s_api && s_api->fw_commit_ui)
@@ -4780,6 +4889,44 @@ static void set_dither(void *ctx, int32_t v) {
     lut17_sync_photo_state();
 }
 
+static void set_fold_default_open(void *ctx, int32_t v) {
+    (void)ctx;
+    v = v ? 1 : 0;
+    if (s_fold_default_open != v) {
+        s_fold_default_open = v;
+        s_folded_cnt = 0u; /* drop per-series overrides so the new default applies */
+        lut17_invalidate_hud();
+    }
+}
+
+static void set_fold_remember(void *ctx, int32_t v) {
+    (void)ctx;
+    v = v ? 1 : 0;
+    if (s_fold_remember != v) {
+        s_fold_remember = v;
+        if (!v)
+            s_folded_cnt = 0u;
+    }
+}
+
+static void set_flat_noseries(void *ctx, int32_t v) {
+    (void)ctx;
+    v = v ? 1 : 0;
+    if (s_flat_noseries != v) {
+        s_flat_noseries = v;
+        lut17_invalidate_hud();
+    }
+}
+
+static void set_fold_exclusive(void *ctx, int32_t v) {
+    (void)ctx;
+    v = v ? 1 : 0;
+    if (s_fold_exclusive != v) {
+        s_fold_exclusive = v;
+        lut17_invalidate_hud();
+    }
+}
+
 static void set_all_styles(void *ctx, int32_t v) {
     (void)ctx;
     s_all_styles = (v < LUT_APPLY_VLOG_CUSTOM || v > LUT_APPLY_MATCH) ? LUT_APPLY_ALL : v;
@@ -4947,7 +5094,7 @@ static uint32_t lut17_active_picker_row(void) {
  * does not classify, e.g. Custom 1..4) only untagged LUTs are listed, matching what
  * would actually be applied. Other 生效格调 values list the whole catalog as before.
  * Row indices are catalog rows (0 = off, n = s_catalog[n-1]);
- * s_picker_scroll is kept in visible-row space.
+ * s_picker_scroll is kept in virtual-item space (rows plus series headers).
  * ---------------------------------------------------------------------------- */
 
 static uint8_t lut17_style_now(void) {
@@ -4981,21 +5128,6 @@ static uint32_t lut17_vis_count(uint8_t ft) {
     return n;
 }
 
-/* Visible index -> catalog row (clamped to the last visible row) */
-static uint32_t lut17_vis_to_row(uint32_t v, uint8_t ft) {
-    uint32_t cat_cnt = s_catalog ? s_catalog_cnt : 0u;
-    uint32_t last = 0u;
-    for (uint32_t row = 0u; row <= cat_cnt; ++row) {
-        if (!lut17_row_visible(row, ft))
-            continue;
-        if (v == 0u)
-            return row;
-        v--;
-        last = row;
-    }
-    return last;
-}
-
 /* Catalog row -> visible index; *found = 0 when the row is filtered out */
 static uint32_t lut17_row_to_vis(uint32_t row, uint8_t ft, int *found) {
     uint32_t v = 0u;
@@ -5006,18 +5138,208 @@ static uint32_t lut17_row_to_vis(uint32_t row, uint8_t ft, int *found) {
     return v;
 }
 
-static void lut17_sync_picker_scroll(uint32_t row) {
-    uint8_t ft = lut17_picker_filter();
+/* ---- Series fold for the picker ----
+ * Virtual item order: OFF row, then for every series with >= 1 style-visible LUT its
+ * header row, then (when expanded) its visible LUT rows in catalog order.
+ * s_picker_cursor is the highlighted item and is independent from s_mode (the applied
+ * LUT): resting on a header row never changes the applied LUT. */
+#define PICKER_ITEM_GROUP      0x80000000u
+#define PICKER_ITEM_GROUP_MASK 0x7FFFFFFFu
+
+static int lut17_picker_item_is_group(uint32_t item) {
+    return (item & PICKER_ITEM_GROUP) != 0u;
+}
+
+static uint32_t lut17_picker_group_of_item(uint32_t item) {
+    return item & PICKER_ITEM_GROUP_MASK;
+}
+
+static int lut17_group_is_folded(uint32_t g) {
+    if (g >= s_group_cnt)
+        return 0;
+    uint32_t h = lut17_series_hash(s_catalog[s_group_first[g]].title) & 0x7FFFFFFFu;
+    for (uint32_t i = 0u; i < s_folded_cnt; ++i) {
+        if ((s_folded_hash[i] & 0x7FFFFFFFu) == h)
+            return (s_folded_hash[i] >> 31) ? 1 : 0;
+    }
+    return s_fold_default_open ? 0 : 1;
+}
+
+static void lut17_group_set_folded(uint32_t g, int folded) {
+    if (g >= s_group_cnt)
+        return;
+    uint32_t h = lut17_series_hash(s_catalog[s_group_first[g]].title) & 0x7FFFFFFFu;
+    int def = s_fold_default_open ? 0 : 1;
+    uint32_t pos = s_folded_cnt;
+    for (uint32_t i = 0u; i < s_folded_cnt; ++i) {
+        if ((s_folded_hash[i] & 0x7FFFFFFFu) == h) {
+            pos = i;
+            break;
+        }
+    }
+    if (folded == def) {
+        if (pos < s_folded_cnt) {
+            s_folded_cnt--;
+            s_folded_hash[pos] = s_folded_hash[s_folded_cnt];
+        }
+        return;
+    }
+    uint32_t entry = h | (folded ? 0x80000000u : 0u);
+    if (pos < s_folded_cnt)
+        s_folded_hash[pos] = entry;
+    else if (s_folded_cnt < MAX_SD_LUTS)
+        s_folded_hash[s_folded_cnt++] = entry;
+}
+
+static uint32_t lut17_group_vis_count(uint32_t g, uint8_t ft) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+        if ((uint32_t)s_group_of_row[i] == g && lut17_row_visible(i + 1u, ft))
+            n++;
+    }
+    return n;
+}
+
+static int lut17_group_is_flat(uint32_t g) {
+    if (!s_flat_noseries || g >= s_group_cnt || !s_catalog)
+        return 0;
+    return lut17_title_has_series(s_catalog[s_group_first[g]].title) ? 0 : 1;
+}
+
+static uint32_t lut17_picker_total(uint8_t ft) {
+    uint32_t total = 1u; /* row 0 = OFF */
+    for (uint32_t g = 0u; g < s_group_cnt; ++g) {
+        uint32_t n = lut17_group_vis_count(g, ft);
+        if (n == 0u)
+            continue;
+        if (lut17_group_is_flat(g)) {
+            total += n;
+            continue;
+        }
+        total += 1u;
+        if (!lut17_group_is_folded(g))
+            total += n;
+    }
+    return total;
+}
+
+/* Virtual index -> item encoding. Returns 0 when vi is past the end. */
+static int lut17_picker_item_at(uint32_t vi, uint8_t ft, uint32_t *out_item) {
+    if (vi == 0u) {
+        *out_item = 0u;
+        return 1;
+    }
+    vi--;
+    for (uint32_t g = 0u; g < s_group_cnt; ++g) {
+        uint32_t n = lut17_group_vis_count(g, ft);
+        if (n == 0u)
+            continue;
+        if (!lut17_group_is_flat(g)) {
+            if (vi == 0u) {
+                *out_item = PICKER_ITEM_GROUP | g;
+                return 1;
+            }
+            vi--;
+            if (lut17_group_is_folded(g))
+                continue;
+        }
+        for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+            if ((uint32_t)s_group_of_row[i] != g || !lut17_row_visible(i + 1u, ft))
+                continue;
+            if (vi == 0u) {
+                *out_item = i + 1u;
+                return 1;
+            }
+            vi--;
+        }
+    }
+    return 0;
+}
+
+/* Item encoding -> virtual index; *found = 0 when the item is not currently visible
+ * (filtered out, or a LUT row inside a collapsed series). */
+static uint32_t lut17_picker_item_vi(uint32_t item, uint8_t ft, int *found) {
+    if (found) *found = 0;
+    if (item == 0u) {
+        if (found) *found = 1;
+        return 0u;
+    }
+    uint32_t want_row = 0u;
+    uint32_t want_grp = 0u;
+    if (lut17_picker_item_is_group(item)) {
+        want_grp = lut17_picker_group_of_item(item);
+        if (want_grp >= s_group_cnt || lut17_group_is_flat(want_grp))
+            return 0u;
+    } else {
+        want_row = item;
+        if (!s_catalog || want_row > s_catalog_cnt || !lut17_row_visible(want_row, ft))
+            return 0u;
+        want_grp = (uint32_t)s_group_of_row[want_row - 1u];
+        if (!lut17_group_is_flat(want_grp) && lut17_group_is_folded(want_grp))
+            return 0u;
+    }
+    uint32_t vi = 1u; /* after OFF */
+    for (uint32_t g = 0u; g < s_group_cnt; ++g) {
+        uint32_t n = lut17_group_vis_count(g, ft);
+        if (n == 0u)
+            continue;
+        int flat = lut17_group_is_flat(g);
+        if (g == want_grp) {
+            if (want_row == 0u) {
+                if (found) *found = 1;
+                return vi;
+            }
+            if (!flat)
+                vi++; /* header */
+            for (uint32_t i = 0u; i < s_catalog_cnt; ++i) {
+                if ((uint32_t)s_group_of_row[i] != g || !lut17_row_visible(i + 1u, ft))
+                    continue;
+                if (i + 1u == want_row) {
+                    if (found) *found = 1;
+                    return vi;
+                }
+                vi++;
+            }
+            return 0u;
+        }
+        if (!flat)
+            vi += 1u;
+        if (flat || !lut17_group_is_folded(g))
+            vi += n;
+    }
+    return 0u;
+}
+
+/* Cursor item for the currently applied LUT: its LUT row when visible/expanded, else its
+ * series header (collapsed), else OFF (disabled or filtered out). */
+static uint32_t lut17_picker_active_item(uint8_t ft) {
+    uint32_t row = lut17_active_picker_row();
+    if (row == 0u || !s_catalog || row > s_catalog_cnt || !lut17_row_visible(row, ft))
+        return 0u;
+    uint32_t g = (uint32_t)s_group_of_row[row - 1u];
+    if (g >= s_group_cnt)
+        return 0u;
+    if (!lut17_group_is_flat(g) && lut17_group_is_folded(g))
+        return PICKER_ITEM_GROUP | g;
+    return row;
+}
+
+static void lut17_picker_anchor(uint8_t ft) {
+    s_picker_cursor = lut17_picker_active_item(ft);
+}
+
+static int lut17_picker_cursor_valid(uint32_t item, uint8_t ft) {
     int found = 0;
-    uint32_t sel = lut17_row_to_vis(row, ft, &found);
-    if (!found)
-        sel = 0u;
-    uint32_t total = lut17_vis_count(ft);
+    (void)lut17_picker_item_vi(item, ft, &found);
+    return found;
+}
+
+static void lut17_picker_scroll_to(uint32_t vi, uint32_t total) {
     uint32_t sc = (uint32_t)s_picker_scroll;
-    if (sel < sc)
-        sc = sel;
-    else if (sel >= sc + PICKER_VIS_ROWS)
-        sc = sel - PICKER_VIS_ROWS + 1u;
+    if (vi < sc)
+        sc = vi;
+    else if (vi >= sc + PICKER_VIS_ROWS)
+        sc = vi - PICKER_VIS_ROWS + 1u;
     if (total <= PICKER_VIS_ROWS)
         sc = 0u;
     else if (sc > total - PICKER_VIS_ROWS)
@@ -5025,7 +5347,31 @@ static void lut17_sync_picker_scroll(uint32_t row) {
     s_picker_scroll = (uint16_t)sc;
 }
 
-static void lut17_picker_select_row(uint32_t row) {
+static void lut17_picker_sync_cursor_scroll(uint8_t ft) {
+    int found = 0;
+    uint32_t vi = lut17_picker_item_vi(s_picker_cursor, ft, &found);
+    if (!found)
+        vi = 0u;
+    lut17_picker_scroll_to(vi, lut17_picker_total(ft));
+}
+
+/* Used when the picker opens or the catalog is rescanned: put the cursor on the applied LUT
+ * (or its collapsed series header) and scroll it into view. Remembered fold state is kept. */
+static void lut17_picker_anchor_sync(void) {
+    uint8_t ft = lut17_picker_filter();
+    lut17_picker_anchor(ft);
+    lut17_picker_sync_cursor_scroll(ft);
+}
+
+/* Opening the picker: when "remember fold state" is off, discard per-series overrides so
+ * every series starts in the default state (expanded or collapsed per s_fold_default_open). */
+static void lut17_picker_open_sync(void) {
+    if (!s_fold_remember)
+        s_folded_cnt = 0u;
+    lut17_picker_anchor_sync();
+}
+
+static void lut17_picker_apply_row(uint32_t row) {
     if (s_unloading) return;
     uint32_t cat_cnt = s_catalog ? s_catalog_cnt : 0u;
     if (row > cat_cnt) row = cat_cnt;
@@ -5035,9 +5381,55 @@ static void lut17_picker_select_row(uint32_t row) {
         s_enabled = 1;
         set_mode(0, (int32_t)row);
     }
-    lut17_sync_picker_scroll(row);
     if (s_api && s_api->ui_mark_cfg_dirty)
         s_api->ui_mark_cfg_dirty();
+    lut17_invalidate_hud();
+}
+
+static void lut17_picker_move(uint8_t ft, int dir) {
+    if (!lut17_picker_cursor_valid(s_picker_cursor, ft))
+        lut17_picker_anchor(ft);
+    uint32_t total = lut17_picker_total(ft);
+    if (total == 0u)
+        return;
+    int found = 0;
+    uint32_t vi = lut17_picker_item_vi(s_picker_cursor, ft, &found);
+    if (!found)
+        vi = 0u;
+    if (dir < 0)
+        vi = (vi == 0u) ? (total - 1u) : (vi - 1u);
+    else
+        vi = (vi + 1u >= total) ? 0u : (vi + 1u);
+    uint32_t item = 0u;
+    if (!lut17_picker_item_at(vi, ft, &item))
+        return;
+    s_picker_cursor = item;
+    if (!lut17_picker_item_is_group(item))
+        lut17_picker_apply_row(item); /* 0 = OFF, else catalog row */
+    else
+        lut17_invalidate_hud();
+    lut17_picker_scroll_to(vi, total);
+}
+
+static void lut17_picker_toggle_fold(uint32_t g) {
+    if (g >= s_group_cnt)
+        return;
+    int was_folded = lut17_group_is_folded(g);
+    lut17_group_set_folded(g, !was_folded);
+    if (was_folded && s_fold_exclusive) {
+        /* Accordion mode: expanding one series collapses every other series. */
+        for (uint32_t k = 0u; k < s_group_cnt; ++k) {
+            if (k != g && !lut17_group_is_flat(k))
+                lut17_group_set_folded(k, 1);
+        }
+    }
+    s_picker_cursor = PICKER_ITEM_GROUP | g;
+    uint8_t ft = lut17_picker_filter();
+    int found = 0;
+    uint32_t vi = lut17_picker_item_vi(s_picker_cursor, ft, &found);
+    if (!found)
+        vi = 0u;
+    lut17_picker_scroll_to(vi, lut17_picker_total(ft));
     lut17_invalidate_hud();
 }
 
@@ -5124,6 +5516,17 @@ static void lut17_draw_diamond(int32_t dcx, int32_t dcy, int32_t r, uint32_t rgb
     }
 }
 
+/* Small filled triangle: pointing down when expanded, right when collapsed. */
+static void lut17_draw_chevron(int32_t cx, int32_t cy, int expanded, uint32_t rgba) {
+    for (int32_t i = 0; i < 5; ++i) {
+        int32_t half = 4 - i;
+        if (expanded)
+            s_api->gfx_fill_rrect(cx - half, cy - 2 + i, half * 2 + 1, 1, 0, rgba);
+        else
+            s_api->gfx_fill_rrect(cx - 2 + i, cy - half, 1, half * 2 + 1, 0, rgba);
+    }
+}
+
 static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     int32_t cw = (surf_w >= 440) ? 376 : (surf_w - 32);
     int32_t ch = 432;
@@ -5137,8 +5540,9 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
 
     /* 2. Header bar with Lumix Amber accent, "LUT ◆ <STYLE>" & active slot counter */
     uint32_t sel = lut17_active_picker_row();
-    lut17_sync_picker_scroll(sel);
     uint8_t ft = lut17_picker_filter();
+    if (!lut17_picker_cursor_valid(s_picker_cursor, ft))
+        lut17_picker_anchor(ft);
     int sel_found = 0;
     uint32_t vsel = lut17_row_to_vis(sel, ft, &sel_found);
     uint32_t vtotal = lut17_vis_count(ft);
@@ -5181,18 +5585,56 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
     lut17_draw_text_trunc(cx + cw - 138, cy + 20, 1u, cnt_col, 118, 1, cnt);
     s_api->gfx_fill_rrect(cx + 16, cy + 54, cw - 32, 1, 0, 0xFFFFFF24u);
 
-    /* 3. Scrollable LUT catalog rows (6 visible rows) */
-    uint32_t total_rows = vtotal;
+    /* 3. Scrollable LUT catalog rows (6 visible rows), grouped by series */
+    lut17_picker_sync_cursor_scroll(ft);
+    uint32_t total_items = lut17_picker_total(ft);
+    uint32_t active_row = lut17_active_picker_row();
     int32_t list_y = cy + 62;
     int32_t row_h  = 48;
 
     for (uint32_t v = 0u; v < PICKER_VIS_ROWS; ++v) {
         uint32_t vi = (uint32_t)s_picker_scroll + v;
-        if (vi >= total_rows)
+        if (vi >= total_items)
             break;
-        uint32_t row = lut17_vis_to_row(vi, ft);
+        uint32_t item = 0u;
+        if (!lut17_picker_item_at(vi, ft, &item))
+            break;
         int32_t ry = list_y + (int32_t)v * row_h;
-        int is_sel = (row == sel);
+        int is_sel = (item == s_picker_cursor);
+
+        if (lut17_picker_item_is_group(item)) {
+            uint32_t g = lut17_picker_group_of_item(item);
+            uint32_t gcnt = lut17_group_vis_count(g, ft);
+            int g_folded = lut17_group_is_folded(g);
+            int g_active = (active_row > 0u && (uint32_t)s_group_of_row[active_row - 1u] == g);
+            char glabel[24];
+            lut17_series_copy(glabel, s_catalog[s_group_first[g]].title, sizeof(glabel));
+            char gcnt_buf[12];
+            uint32_t gp = 0u;
+            str_append_u32(gcnt_buf, &gp, sizeof(gcnt_buf), gcnt);
+
+            if (is_sel)
+                s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
+            lut17_draw_chevron(cx + 27, ry + 24, !g_folded,
+                               is_sel ? 0x14161AFFu : 0xA2A8B2FFu);
+            uint8_t glcol = is_sel ? S5_UI_COL_DARK
+                           : (g_active ? S5_UI_COL_AMBER : S5_UI_COL_WHITE);
+            lut17_draw_text_trunc(cx + 42, ry + 12, 1u, glcol, cw - 136, 0, glabel);
+
+            int32_t tag_w = 60;
+            int32_t tag_h = 28;
+            int32_t tag_x = cx + cw - 86;
+            int32_t tag_y = ry + 10;
+            s_api->gfx_fill_rrect(tag_x, tag_y, tag_w, tag_h, 6,
+                                  is_sel ? 0x14161A2Eu : 0xFFFFFF18u);
+            int32_t tgw = s_api->gfx_measure_text(1u, gcnt_buf);
+            int32_t tgx = tag_x + ((tgw < tag_w) ? ((tag_w - tgw) / 2) : 2);
+            s_api->gfx_draw_text(tgx, ry + 12, 1u,
+                                 is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, gcnt_buf);
+            continue;
+        }
+
+        uint32_t row = item; /* 0 = OFF, 1.. = catalog row */
 
         const char *rlabel = (row == 0u || !s_catalog)
             ? S5_API_TR(s_api, "lut.val.off_bypass")
@@ -5204,7 +5646,9 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
         if (is_sel)
             s_api->gfx_fill_rrect(cx + 14, ry + 3, cw - 34, row_h - 6, 8, 0xF0AD14F0u);
 
-        uint8_t lcol = is_sel ? S5_UI_COL_DARK : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE);
+        uint8_t lcol = is_sel ? S5_UI_COL_DARK
+                     : ((row != 0u && row == active_row) ? S5_UI_COL_AMBER
+                                                         : ((row == 0u) ? S5_UI_COL_MUTED : S5_UI_COL_WHITE));
         lut17_draw_text_trunc(cx + 26, ry + 12, 1u, lcol, cw - 122, 0, rlabel);
 
         int32_t tag_w = 60;
@@ -5219,14 +5663,14 @@ static void lut17_hud_render_picker(int32_t surf_w, int32_t surf_h) {
                              is_sel ? S5_UI_COL_DARK : S5_UI_COL_MUTED, rtag);
     }
 
-    if (total_rows > PICKER_VIS_ROWS) {
+    if (total_items > PICKER_VIS_ROWS) {
         int32_t trk_x = cx + cw - 10;
         int32_t trk_y = list_y + 4;
         int32_t trk_h = (int32_t)PICKER_VIS_ROWS * row_h - 8;
         s_api->gfx_fill_rrect(trk_x, trk_y, 3, trk_h, 1, 0xFFFFFF20u);
-        int32_t th = (trk_h * (int32_t)PICKER_VIS_ROWS) / (int32_t)total_rows;
+        int32_t th = (trk_h * (int32_t)PICKER_VIS_ROWS) / (int32_t)total_items;
         if (th < 28) th = 28;
-        uint32_t max_sc = total_rows - PICKER_VIS_ROWS;
+        uint32_t max_sc = total_items - PICKER_VIS_ROWS;
         int32_t ty = trk_y + ((trk_h - th) * (int32_t)s_picker_scroll) / (int32_t)max_sc;
         s_api->gfx_fill_rrect(trk_x, ty, 3, th, 1, 0xF0AD14CCu);
     }
@@ -5321,29 +5765,24 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
     if (!s_picker_open) {
         if (lut17_is_trigger_key(key)) {
             s_picker_open = 1u;
-            lut17_sync_picker_scroll(lut17_active_picker_row());
+            lut17_picker_open_sync();
             lut17_schedule_rescan_on_open();
             return 1;
         }
         return 0;
     }
 
-    /* Expanded picker state: handle navigation / live preview / strength / collapse */
-    /* Navigate in filtered (visible) index space; a filtered-out active LUT steps to the list edges */
+    /* Expanded picker state: navigate series headers / LUT rows, live preview, strength, fold, close */
     uint8_t ft = lut17_picker_filter();
-    int cur_found = 0;
-    uint32_t cur = lut17_row_to_vis(lut17_active_picker_row(), ft, &cur_found);
-    uint32_t total = lut17_vis_count(ft);
+    if (!lut17_picker_cursor_valid(s_picker_cursor, ft))
+        lut17_picker_anchor(ft);
 
     if (key == S5_UI_KEY_UP || key == S5_UI_KEY_DIAL_L) {
-        uint32_t next = (!cur_found || cur == 0u) ? (total - 1u) : (cur - 1u);
-        lut17_picker_select_row(lut17_vis_to_row(next, ft));
+        lut17_picker_move(ft, -1);
         return 1;
     }
     if (key == S5_UI_KEY_DOWN || key == S5_UI_KEY_DIAL_R) {
-        uint32_t next = !cur_found ? ((total > 1u) ? 1u : 0u)
-                                   : ((cur + 1u >= total) ? 0u : (cur + 1u));
-        lut17_picker_select_row(lut17_vis_to_row(next, ft));
+        lut17_picker_move(ft, 1);
         return 1;
     }
     if (key == S5_UI_KEY_LEFT) {
@@ -5358,7 +5797,15 @@ static int lut17_hud_on_key(void *ctx, uint32_t key) {
             s_api->ui_mark_cfg_dirty();
         return 1;
     }
-    if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET || lut17_is_trigger_key(key)) {
+    if (key == S5_UI_KEY_CENTER || key == S5_UI_KEY_SET) {
+        if (lut17_picker_item_is_group(s_picker_cursor)) {
+            lut17_picker_toggle_fold(lut17_picker_group_of_item(s_picker_cursor));
+            return 1;
+        }
+        s_picker_open = 0u;
+        return 1;
+    }
+    if (lut17_is_trigger_key(key)) {
         s_picker_open = 0u;
         return 1;
     }
@@ -5387,7 +5834,7 @@ static int lut17_on_picker_action(void *ctx, const S5KeyEvent *ev) {
             (void)s_api->key_set_active(s_key_h, 1);
         s_picker_open = s_picker_open ? 0u : 1u;
         if (s_picker_open) {
-            lut17_sync_picker_scroll(lut17_active_picker_row());
+            lut17_picker_open_sync();
             lut17_schedule_rescan_on_open();
         }
         if (s_api) {
@@ -5649,6 +6096,30 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
         .label = "lut.item.rescan",
         .on_action = on_rescan_luts,
     };
+    static const S5UiItemSpec it_fold_def = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 20u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "lut.item.fold_default",
+        .ctx = &s_fold_default_open, .get_val = get_i32, .set_val = set_fold_default_open,
+    };
+    static const S5UiItemSpec it_fold_mem = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 21u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "lut.item.fold_remember",
+        .ctx = &s_fold_remember, .get_val = get_i32, .set_val = set_fold_remember,
+    };
+    static const S5UiItemSpec it_flat_ns = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 22u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "lut.item.flat_noseries",
+        .ctx = &s_flat_noseries, .get_val = get_i32, .set_val = set_flat_noseries,
+    };
+    static const S5UiItemSpec it_fold_excl = {
+        .plugin_fourcc = FOURCC_LUT17, .item_id = 23u, .kind = S5_UI_TOGGLE,
+        .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
+        .label = "lut.item.fold_exclusive",
+        .ctx = &s_fold_exclusive, .get_val = get_i32, .set_val = set_fold_exclusive,
+    };
 
     /* Page 1 (rows 0..5): daily shooting workflow controls */
     if (api->ui_register_item(l1, &it_en)     < 0) return -10;
@@ -5664,6 +6135,11 @@ static int lut17_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(l1, &it_stat)   < 0) return -16;
     if (api->ui_register_item(l1, &it_picker) < 0) return -21;
     if (api->ui_register_item(l1, &it_rescan) < 0) return -22;
+    /* Page 3 (rows 12..15): series fold behavior */
+    if (api->ui_register_item(l1, &it_fold_def) < 0) return -23;
+    if (api->ui_register_item(l1, &it_fold_mem) < 0) return -24;
+    if (api->ui_register_item(l1, &it_flat_ns)  < 0) return -25;
+    if (api->ui_register_item(l1, &it_fold_excl) < 0) return -26;
 
     if (api->struct_size >= (uint32_t)(offsetof(S5CoreApi, key_register_action) + sizeof(api->key_register_action)) &&
         api->key_register_action) {
