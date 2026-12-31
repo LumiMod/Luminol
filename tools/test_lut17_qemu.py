@@ -1852,6 +1852,9 @@ def main() -> None:
             vq.run_thumb(g, 0x0663E3A6, 0x0A002FF0, {RET_TRAP}, h, r0=0x0A002FF0 + 0x48, lr=RET_TRAP)
             assert c["orig_phys"] == orig_before, "Dial event leaked past HUD into native camera 0x0663E3A6!"
             phys_tick(b0=0)
+            # First step lands on the next series header (does not apply); second reaches the LUT.
+            assert phys_tick(b1=0x02) == 1, "Second DIAL_R not consumed by expanded HUD picker!"
+            phys_tick(b0=0)
             for _ in range(4):
                 assert phys_tick(b0=0x01) == 1  # LEFT x4 -> 80%
             # Render updated expanded picker showing slot 2/8 (Cinema TealOrange) @ 80%
@@ -1995,28 +1998,42 @@ def main() -> None:
                 return parts[1].strip() if len(parts) > 1 else ""
 
             def picker_ring(style_byte: int, png: str | None = None) -> list[str]:
-                """Open the picker in style_byte and DIAL_R once around the visible ring."""
+                """Open the picker in style_byte and DIAL_R once around the visible ring.
+
+                DIAL_R also steps over the non-applying series header rows; only a change of
+                the active LUT title counts as a visited entry."""
                 g.wmem(0x08CC1864, bytes([style_byte]))
                 assert flt_tick(b0=0x00200000) == 1, "AF Mode did not open the LUT picker"
                 flt_tick(b0=0)
                 seen: list[str] = []
-                for _ in range(len(all_titles) + 2):
+                last = flt_active_title()
+                for _ in range(2 * len(all_titles) + 4):
                     assert flt_tick(b1=0x02) == 1, "DIAL_R not consumed by the LUT picker"
                     flt_tick(b0=0)
                     t = flt_active_title()
+                    if t == last:
+                        continue  # landed on a series header row (does not change the LUT)
                     if t == "Plain A" and seen:
                         break
                     seen.append(t)
+                    last = t
                 if png:
-                    # One DIAL_R step back onto the first tagged LUT, then render on a cleared frame
-                    assert flt_tick(b1=0x02) == 1
-                    flt_tick(b0=0)
+                    # Step forward onto the first tagged LUT (skipping series headers), render on
+                    # a cleared frame, then step back the same number of times to "Plain A".
+                    steps = 0
+                    for _ in range(2 * len(all_titles) + 4):
+                        assert flt_tick(b1=0x02) == 1
+                        flt_tick(b0=0)
+                        steps += 1
+                        if flt_active_title() != "Plain A":
+                            break
                     canvas.fb[:, :, :3] = 0.0
                     canvas.fb[:, :, 3] = 1.0
                     vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
                     canvas.save_png(DEVKIT_ROOT / "out" / png)
-                    assert flt_tick(b1=0x01) == 1  # DIAL_L: restore "Plain A" for the next ring
-                    flt_tick(b0=0)
+                    for _ in range(steps):
+                        assert flt_tick(b1=0x01) == 1  # DIAL_L: restore "Plain A" for the next ring
+                        flt_tick(b0=0)
                 assert flt_tick(b0=0x00000100) == 0, "Half-shutter did not collapse the LUT picker"
                 flt_tick(b0=0)
                 return seen
@@ -2065,7 +2082,9 @@ def main() -> None:
             g.wmem(0x08CC1864, b"\x00")
             assert flt_tick(b0=0x00200000) == 1
             flt_tick(b0=0)
-            assert flt_tick(b1=0x02) == 1  # Plain A -> Std Hdr
+            assert flt_tick(b1=0x02) == 1  # Plain A -> Std series header
+            flt_tick(b0=0)
+            assert flt_tick(b1=0x02) == 1  # Std series header -> Std Hdr
             flt_tick(b0=0)
             assert flt_tick(b0=0x00000100) == 0
             flt_tick(b0=0)
@@ -2090,7 +2109,9 @@ def main() -> None:
             assert flt_active_title() == "Std Hdr"
             assert flt_tick(b0=0x00200000) == 1
             flt_tick(b0=0)
-            assert flt_tick(b1=0x01) == 1  # Std Hdr -> Plain A
+            assert flt_tick(b1=0x01) == 1  # Std Hdr -> Std series header
+            flt_tick(b0=0)
+            assert flt_tick(b1=0x01) == 1  # Std series header -> Plain A
             flt_tick(b0=0)
             assert flt_tick(b0=0x00000100) == 0
             flt_tick(b0=0)
@@ -2313,6 +2334,238 @@ def main() -> None:
         finally:
             qb.__exit__(None, None, None)
 
+        # --- Scenario 18: Picker series headers & fold state (CENTER toggles, remembered per session) ---
+        sd_fold = {
+            "A:\\S5_DK.BIN": mod_bin.read_bytes(),
+            "A:\\MODS\\LIST.TXT": b"lut17.s5p\n",
+            "A:\\MODS\\lut17.s5p": lut17_bin.read_bytes(),
+            "A:\\LUT\\001.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_identity, "Fuji A"),
+            "A:\\LUT\\002.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_teal_orange, "Fuji B"),
+            "A:\\LUT\\003.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_fuji_nc, "Kodak C"),
+            "A:\\LUT\\004.S5L": bake_s5l.bake_s5l_bytes(bake_s5l.preset_bw_trix, "Solo"),
+        }
+        qb, g, h, c, canvas, key = boot_lut17(sd_fold)
+        try:
+            def fold_tick(b0: int = 0, b1: int = 0) -> int:
+                pkt = bytearray(0x58)
+                struct.pack_into("<I", pkt, 4, b0)
+                struct.pack_into("<I", pkt, 0x14, b1)
+                g.wmem(0x0A002FF0 + 0x48, bytes(pkt))
+                _, rv = vq.run_thumb(g, 0x06642F5C, 0x0A002FF0, {0x06642F60}, h)
+                return rv
+
+            def fold_active_title() -> str:
+                E_APP1, E_HDR, E_CUR, E_TAG = 0x0E010000, 0x0E011000, 0x0E011100, 0x0E011200
+                g.wmem(E_APP1, b"\x00" * 0x280)
+                g.wmem(E_HDR, struct.pack("<III", 0, E_APP1, 0))
+                g.wmem(E_CUR, struct.pack("<6I", 0, 0, 0, 0, 0, 0x200))
+                g.wmem(E_TAG, struct.pack("<HHIII", 0x0131, 2, 0, 0, 0x078B25D9))
+                _, rc_ex = vq.run_thumb(g, VA_PB3_EXIF_SW_FN, RET_TRAP, {RET_TRAP}, h,
+                                        r0=E_HDR, r1=0x20, r2=E_CUR, r3=E_TAG, lr=RET_TRAP)
+                assert rc_ex == 0
+                _, _, cnt_ex, _ = struct.unpack("<HHII", g.rmem(E_APP1 + 0x20, 12))
+                txt = g.rmem(E_APP1 + 0x200, cnt_ex).decode("ascii", errors="replace").rstrip("\x00")
+                parts = txt.split(" | ")
+                return parts[1].strip() if len(parts) > 1 else ""
+
+            def fold_dial(b1: int) -> None:
+                assert fold_tick(b1=b1) == 1, "Dial not consumed by the LUT picker"
+                fold_tick(b0=0)
+
+            # Leave the control panel and enter Live View shooting.
+            assert fold_tick(b0=0x00000100) == 0
+            fold_tick(b0=0)
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08AA1110, struct.pack("<I", 1))
+            g.wmem(0x08AA1120, struct.pack("<I", 0))
+            g.wmem(0x08A928B4, struct.pack("<I", 1))
+            g.wmem(0x08AA0F96, struct.pack("<B", 1))
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))
+            g.wmem(0x08AA0CA7, struct.pack("<B", 1))
+            g.wmem(0x08CC1864, b"\x00")
+            assert fold_active_title() == "Fuji A", f"Unexpected start LUT {fold_active_title()!r}"
+
+            # Open the picker: cursor anchors on the active LUT (Fuji A); series start expanded.
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x02)  # Fuji A -> Fuji B (same series, applies immediately)
+            assert fold_active_title() == "Fuji B", f"Fuji B not selected: {fold_active_title()!r}"
+            fold_dial(0x02)  # Fuji B -> "Kodak" series header (cursor only, no LUT change)
+            assert fold_active_title() == "Fuji B", "Resting on a series header changed the active LUT!"
+            assert fold_tick(b0=K_SET) == 1, "SET on series header was not consumed"
+            fold_tick(b0=0)
+            assert fold_active_title() == "Fuji B", "Folding a series changed the active LUT!"
+            # Kodak is collapsed: next stop is the "Solo" header, then the Solo LUT.
+            fold_dial(0x02)
+            assert fold_active_title() == "Fuji B", "Folded Kodak series leaked its LUT into navigation!"
+            fold_dial(0x02)
+            assert fold_active_title() == "Solo", f"Expected Solo after Kodak header, got {fold_active_title()!r}"
+
+            # Close + reopen: fold state is remembered for the session.
+            assert fold_tick(b0=0x00000100) == 0, "Half-shutter did not collapse the picker"
+            fold_tick(b0=0)
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            assert fold_active_title() == "Solo"
+            fold_dial(0x01)  # Solo -> Solo series header
+            assert fold_active_title() == "Solo"
+            fold_dial(0x01)  # Solo header -> Kodak header (still folded; Kodak C is skipped)
+            assert fold_active_title() == "Solo", "Fold state was lost when the picker reopened!"
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            assert fold_active_title() == "Solo"
+            fold_dial(0x02)  # expand Kodak -> Kodak C applies
+            assert fold_active_title() == "Kodak C", f"Expected Kodak C after expand, got {fold_active_title()!r}"
+            # SET on a LUT row still closes the picker (existing confirm/close behavior).
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            assert fold_active_title() == "Kodak C"
+
+            # --- Menu switches: item 20 "系列默认展开" / item 21 "记住折叠状态" ---
+            # Move the active LUT to Fuji A (not the last member of its series), so the next
+            # DIAL_R step distinguishes an expanded series from a collapsed one.
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x01)  # Kodak C -> Kodak series header
+            fold_dial(0x01)  # Kodak header -> Fuji B (applies)
+            fold_dial(0x01)  # Fuji B -> Fuji A (applies)
+            assert fold_active_title() == "Fuji A"
+            assert fold_tick(b0=0x00000100) == 0
+            fold_tick(b0=0)
+
+            def open_menu() -> None:
+                vq.run_thumb(g, 0x0685942A, 0x0A002FF0, {0x0685942E}, h, r0=0, r1=1)
+                fold_tick(b0=0)
+
+            def leave_menu_to_lv() -> None:
+                assert fold_tick(b0=0x00000100) == 0
+                fold_tick(b0=0)
+
+            # Switch "系列默认展开" OFF: every series starts collapsed on the next open.
+            open_menu()
+            for _ in range(12):
+                assert fold_tick(b0=K_DOWN) == 1
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            leave_menu_to_lv()
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x02)  # Fuji header -> Kodak header (not Fuji B: Fuji is collapsed)
+            assert fold_active_title() == "Fuji A", \
+                "系列默认展开=关 did not collapse every series on picker open!"
+            assert fold_tick(b0=0x00000100) == 0
+            fold_tick(b0=0)
+
+            # Turn "系列默认展开" back ON, then switch "记住折叠状态" OFF.
+            open_menu()
+            for _ in range(12):
+                assert fold_tick(b0=K_DOWN) == 1
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            assert fold_tick(b0=K_DOWN) == 1
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            leave_menu_to_lv()
+
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x02)  # Fuji A -> Fuji B (applies; expanded default restored)
+            assert fold_active_title() == "Fuji B"
+            fold_dial(0x02)  # Fuji B -> Kodak header
+            assert fold_tick(b0=K_SET) == 1  # fold Kodak
+            fold_tick(b0=0)
+            assert fold_active_title() == "Fuji B"
+            assert fold_tick(b0=0x00000100) == 0
+            fold_tick(b0=0)
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x02)  # anchor Fuji B -> Kodak header
+            assert fold_active_title() == "Fuji B"
+            fold_dial(0x02)  # Kodak header -> Kodak C applies (Kodak was reset to expanded)
+            assert fold_active_title() == "Kodak C", \
+                "记住折叠状态=关 did not reset fold state when the picker reopened!"
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+
+            # Switch "无系列LUT平铺" (item 22) ON: "Solo" (no space in its title) has no series
+            # header and is listed flat, so one DIAL_R from Kodak C now applies Solo directly.
+            open_menu()
+            for _ in range(14):
+                assert fold_tick(b0=K_DOWN) == 1
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            leave_menu_to_lv()
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x02)
+            assert fold_active_title() == "Solo", \
+                "无系列LUT平铺=开 did not flatten the no-series Solo LUT!"
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+
+            # Switch "单系列展开" (item 23) ON: expanding a series collapses the previously open one.
+            open_menu()
+            for _ in range(15):
+                assert fold_tick(b0=K_DOWN) == 1
+            assert fold_tick(b0=K_SET) == 1
+            fold_tick(b0=0)
+            leave_menu_to_lv()
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x01)  # Solo -> Kodak C (applies)
+            assert fold_active_title() == "Kodak C"
+            fold_dial(0x01)  # Kodak C -> Kodak header
+            assert fold_active_title() == "Kodak C"
+            assert fold_tick(b0=K_SET) == 1  # fold Kodak
+            fold_tick(b0=0)
+            fold_dial(0x01)  # Fuji B applies
+            assert fold_active_title() == "Fuji B"
+            fold_dial(0x01)  # Fuji A applies
+            assert fold_active_title() == "Fuji A"
+            fold_dial(0x01)  # G Fuji header
+            assert fold_tick(b0=K_SET) == 1  # fold Fuji
+            fold_tick(b0=0)
+            assert fold_tick(b0=K_SET) == 1  # expand Fuji
+            fold_tick(b0=0)
+            fold_dial(0x02)  # Fuji A applies
+            assert fold_active_title() == "Fuji A"
+            fold_dial(0x02)  # Fuji B applies
+            assert fold_active_title() == "Fuji B"
+            fold_dial(0x02)  # G Kodak header
+            assert fold_active_title() == "Fuji B"
+            assert fold_tick(b0=K_SET) == 1  # expand Kodak -> Fuji auto-collapses
+            fold_tick(b0=0)
+            fold_dial(0x02)  # Kodak C applies
+            assert fold_active_title() == "Kodak C"
+            fold_dial(0x01)  # G Kodak header
+            fold_dial(0x01)  # G Fuji header (Fuji collapsed)
+            assert fold_active_title() == "Kodak C"
+            fold_dial(0x02)  # G Fuji -> G Kodak (not Fuji A: Fuji was auto-collapsed)
+            assert fold_active_title() == "Kodak C", \
+                "单系列展开=开 did not auto-collapse the previously expanded series!"
+            assert fold_tick(b0=0x00000100) == 0
+            fold_tick(b0=0)
+
+            # Preview capture: Fuji expanded, Kodak collapsed, no-series Solo flat and selected.
+            assert fold_tick(b0=0x00200000) == 1
+            fold_tick(b0=0)
+            fold_dial(0x01)  # Kodak C -> G Kodak header
+            assert fold_tick(b0=K_SET) == 1  # fold Kodak
+            fold_tick(b0=0)
+            fold_dial(0x02)  # G Kodak -> Solo (flat LUT) applies
+            assert fold_active_title() == "Solo"
+            canvas.fb[:, :, :3] = 0.0
+            canvas.fb[:, :, 3] = 1.0
+            vq.run_thumb(g, 0x064C3CDA, 0x0A002FF0, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
+            canvas.save_png(DEVKIT_ROOT / "out" / "lut17_picker_fold.png")
+            assert fold_tick(b0=K_SET) == 1  # SET on a LUT row closes the picker
+            fold_tick(b0=0)
+            print("[PASS] QEMU Test 18 (LUT picker series headers: CENTER folds/expands, headers do not "
+                  "change the applied LUT, fold state remembered across reopen; menu switches "
+                  "系列默认展开 / 记住折叠状态 / 无系列LUT平铺 / 单系列展开) -> out/lut17_picker_fold.png")
+        finally:
+            qb.__exit__(None, None, None)
+
         # Save side-by-side comparison PNG (Original | 100% TealOrange 17^3+Bayer | 50% Strength)
         im_orig = nv16_to_pil(orig_y, orig_c, W, H, scale=2)
         im_100  = nv16_to_pil(to100_y, to100_c, W, H, scale=2)
@@ -2323,7 +2576,7 @@ def main() -> None:
         cmp.paste(im_50, (im_orig.width * 2 + 16, 0))
         cmp_path = DEVKIT_ROOT / "out" / "lut17_qemu_compare.png"
         cmp.save(cmp_path)
-        print(f"[DONE] All 17/17 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
+        print(f"[DONE] All 18/18 lut17.s5p Cortex-A7 QEMU tests PASSED in {time.perf_counter() - t0:.2f}s -> {cmp_path} & {st_sheet_path}")
 
 
 if __name__ == "__main__":
