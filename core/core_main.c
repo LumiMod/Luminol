@@ -9,6 +9,7 @@
  *   6. Core safety self-tests (hardware redline firewall & Thumb-2 PC-relative rejector)
  */
 #include "s5_sdk.h"
+#include "s5_range_service.h"
 #include "s5_plugin_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_devlink.h"
@@ -335,6 +336,7 @@ static void core_hook_power_off(void) {
         s5_sched_shutdown_poweroff();
         s5_devlink_shutdown_poweroff();
         s5_ui_shutdown_poweroff();
+        pair_close();
         s5_plugin_deinit_all(S5_DEINIT_POWER_OFF);
         s5_service_shutdown_poweroff();
         s5_ble_bus_shutdown_poweroff();
@@ -389,6 +391,7 @@ int core_shutdown(void) {
     s5_sched_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
+    pair_close();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_ble_bus_shutdown();
@@ -422,6 +425,7 @@ static void core_cold_reboot(void) {
     s5_sched_shutdown();
     s5_devlink_shutdown();
     s5_ui_shutdown();
+    pair_close();
     s5_plugin_deinit_all(S5_DEINIT_UNLOAD);
     s5_service_shutdown();
     s5_ble_bus_shutdown();
@@ -623,7 +627,11 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
 
     /* 1. Load plugins explicitly listed in LIST.TXT (Stage 1: on_register) */
     uint32_t t_plg0 = s5_sys_tick_ms();
+    /* Only a startup plugin may attach the resident playback hooks. */
+    if (s5_service_register(S5_RANGE_SERVICE_ID, 1u, &pair_service) == S5_OK)
+        pair_window(1);
     g_core_state.plugins_loaded = s5_plugin_mgr_load_list();
+    pair_window(0);
     uint32_t ms_plg = s5_sys_tick_ms() - t_plg0;
 
     /* 2. Finalize UI & batch-restore persisted KV config, then fire Stage 2 (on_config_ready) */

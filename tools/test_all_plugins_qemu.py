@@ -49,7 +49,7 @@ ALL_PLUGINS = [
     "hdrgm.s5p", "lut17.s5p", "v_patch.s5p", "sfx.s5p", "menu_bg.s5p", "spktr.s5p",
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p", "qsleep.s5p", "cn_lang.s5p",
     "burst.s5p", "sd_fix.s5p", "lumixlab.s5p", "lidareye.s5p",
-    "timelaps.s5p", "geotag.s5p", "galios.s5p", "netssh.s5p",
+    "timelaps.s5p", "geotag.s5p", "galios.s5p", "netssh.s5p", "flow20.s5p",
 ]
 
 
@@ -200,8 +200,8 @@ def main() -> None:
             assert vq.read_ui_state(g, ui_state_addr)["dialog_open"] == 0, \
                 "DISP must NOT trigger global reset dialog on non-truncated item!"
 
-            # Navigate L1 -> last tab "全局设置" (idx == len(plugins)) -> L2 "配置管理" (idx 1) -> L3 "恢复默认设置" (idx 1) -> SET!
-            for _ in range(len(plugins) - 8):
+            # Navigate L1 -> last tab "全局设置" (flow20 has a HUD but no menu tab) -> L2 "配置管理" (idx 1) -> L3 "恢复默认设置" (idx 1) -> SET!
+            for _ in range(len(plugins) - plugins.count("flow20.s5p") - 8):
                 press_gate(0x08)  # DOWN -> last tab ("全局设置")
             press_gate(0x02)  # RIGHT -> L2 ("插件管理")
             press_gate(0x08)  # DOWN  -> L2 ("配置管理")
@@ -242,6 +242,13 @@ def main() -> None:
 
             # Close UI cleanly before power-off check
             press_gate(0x2000)  # Q_MENU -> close
+
+            # An active range selection must not lose hooks during a live replacement.
+            g.wmem(TRIGGER, b"flow20.s5p\x00")
+            unload = int(syms["s5_plugin_unload"], 16) | 1
+            vq.run_thumb(g, unload, RET_TRAP, {RET_TRAP}, h, r0=TRIGGER, lr=RET_TRAP)
+            assert g.rreg(0) == 0xFFFFFFF9, "expected S5_ERR_BUSY for resident flow20"
+            assert vq.read_ledger(g, ledger_addr)["loaded_count"] == len(plugins)
 
             # Verify dualiso.s5p + shutoff.s5p chained S4/S6 power-off tail-calls reach stock 0x06839C02(8) cleanly
             vq.run_thumb(g, 0x066C0D9A, 0x0A002FE0, {0x066C0DA0}, h)

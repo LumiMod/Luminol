@@ -114,6 +114,8 @@ typedef struct S5PluginCtx {
 } S5PluginCtx;
 
 #define S5_PLG_FLAG_NONE          0u
+/* Resident plugins with boot-lifetime hooks cannot be replaced live. */
+#define S5_PLG_FLAG_REBOOT_ONLY   (1u << 1)
 #define S5_PLG_FLAG_ALLOW_NEON    (1u << 0) /* Legacy/informational: VFPv4-D32 + NEONv2 (softfp) is enabled by default for all plugins */
 
 typedef struct S5PluginDesc {

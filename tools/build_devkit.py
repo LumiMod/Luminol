@@ -736,6 +736,7 @@ def main() -> None:
                 DEVKIT_ROOT / "sdk" / "src" / "s5_plugin_mgr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_devlink.c",
                 DEVKIT_ROOT / "core" / "core_main.c",
+                DEVKIT_ROOT / "core" / "flowcore20.c",
             ],
             syms_obj, gen_dir / "s5_mod.ld", build_dir, "s5_devkit_core",
             extra_ld=[
@@ -807,6 +808,7 @@ def main() -> None:
             "lut17.s5p\n"
             "v_patch.s5p\n"
             "# Optional / custom suite plugins (uncomment to enable in Luminol):\n"
+            "# flow20.s5p\n"
             "# wfm.s5p\n"
             "# cinhud.s5p\n"
             "# dualiso.s5p\n"

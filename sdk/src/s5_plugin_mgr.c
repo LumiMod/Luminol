@@ -947,6 +947,9 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
     S5PluginRecord *rec = &g_plugin_ledger.records[slot];
 
     if (m->active) {
+        /* Shared by hot-unload and replacement. Refuse before detaching services. */
+        if (m->desc && (m->desc->flags & S5_PLG_FLAG_REBOOT_ONLY))
+            return S5_ERR_BUSY;
         if (rec->status != S5_PLG_QUIESCING) {
             /* 0. Atomically verify no other live plugin borrows our services & detach them
              *    under ONE s_svc_lock acquisition (zero TOCTOU vs concurrent query_service). */
