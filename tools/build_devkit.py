@@ -488,7 +488,7 @@ def main() -> None:
     plugin_test_suites = [
         "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "qsleep", "burst", "sdfix",
-        "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
+        "menubg", "cnlang", "wfm", "lumisens", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
     ap.add_argument(
         "--with-plugin-tests",
@@ -630,6 +630,12 @@ def main() -> None:
         timelapse_test_src, "-o", str(timelapse_exe),
     ], check=True)
     subprocess.run([str(timelapse_exe)], check=True)
+    lumisens_exe = build_dir / _exe("test_lumisens")
+    subprocess.run([
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+        str(DEVKIT_ROOT / "tests" / "test_lumisens.c"), "-o", str(lumisens_exe),
+    ], check=True)
+    subprocess.run([str(lumisens_exe)], check=True)
     nroff_test_src = str(DEVKIT_ROOT / "tests" / "test_nroff_core.c")
     nroff_exe = build_dir / _exe("test_nroff_core")
     subprocess.run([
@@ -824,6 +830,7 @@ def main() -> None:
             "# netssh.s5p    # Wireless Debug Server (S5Wire v2.0 + 3-core SMP hwwp; default OFF)\n"
             "# Beta plugins (opt-in; spktr.s5p is mutually exclusive with lut17.s5p and needs A:\\SPK\\):\n"
             "# spktr.s5p\n"
+            "# lumisens.s5p  # Rotated exposure HUD (DC-S5 V2.90 rear LCD)\n"
             "# Unstable test plugins (not yet real-hardware verified):\n"
             "# lidareye.s5p\n"
             "# Video NR/sharpening (0%) is a built-in v_patch.s5p menu switch; restart to apply.\n"
@@ -1012,7 +1019,7 @@ def main() -> None:
         extra_suites.extend([
             "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
             "shutoff", "qsleep", "burst", "sdfix",
-            "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
+            "menubg", "cnlang", "wfm", "lumisens", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
     else:
         if args.with_plugin_tests:
