@@ -10,6 +10,7 @@ Suites:
     - hdrgm    : tools/test_hdrgm_qemu.py        (3 ABI v3 ISO 21496-1 Gain Map HDR lifecycle + 2-pass tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
+    - filmroll: tools/test_filmroll_qemu.py (blind roll state, JPEG passes and PLAY)
     - timelapse: tools/test_timelapse_qemu.py    (native still exposure and release timing)
     - shutoff  : tools/test_shutoff_qemu.py      (6 power-off shutter curtain close tests)
     - sdfix    : tools/test_sdfix_qemu.py        (6 SD driver speed & playback UHS-II guard tests)
@@ -70,6 +71,7 @@ SUITE_META = (
     ("hdrgm",  "L2", " ~4s", "3 ABI v3 ISO 21496-1 Gain Map HDR (hdrgm.s5p) boot + V-Log 2-pass + unload/poweroff tests"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
+    ("filmroll", "L2", " ~2s", "Blind roll JPEG observer, PLAY guard, KV and teardown"),
     ("timelapse", "L2", " ~4s", "Time Lapse Shot menu, native release and recording AE"),
     ("shutoff","L2", " ~8s", "6 Power-Off Shutter Curtain Close (Off/Once/Always KV, real stock MSHUT, guards, teardown) tests"),
     ("qsleep", "L2", " ~5s", "6 One-Press DISP Quick Sleep (Core s5_pwr API, real stock 0x06844BEE/0x06844F66, EVF suppression) tests"),
@@ -96,6 +98,7 @@ TIER_MAP = {
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
         "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag",
+        "filmroll",
     ),
     "l3": ("pvc03v", "deploy"),
 
@@ -172,6 +175,7 @@ def _save_failure_bundle(
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
             "qsleep.s5p": _sha256_if_exists(mods_dir / "qsleep.s5p"),
             "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
+            "filmroll.s5p": _sha256_if_exists(mods_dir / "filmroll.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
@@ -205,6 +209,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "flash":
         return [sys.executable, str(TOOLS_DIR / "test_flash_qemu.py"), *common]
+    if suite == "filmroll":
+        return [sys.executable, str(TOOLS_DIR / "test_filmroll_qemu.py"), *common]
     if suite == "timelapse":
         return [sys.executable, str(TOOLS_DIR / "test_timelapse_qemu.py"), *common]
     if suite == "shutoff":

@@ -50,6 +50,7 @@ ALL_PLUGINS = [
     "flash.s5p", "wfm.s5p", "cinhud.s5p", "dualiso.s5p", "shutoff.s5p", "qsleep.s5p", "cn_lang.s5p",
     "burst.s5p", "sd_fix.s5p", "lumixlab.s5p", "lidareye.s5p",
     "timelaps.s5p", "geotag.s5p", "galios.s5p", "netssh.s5p",
+    "filmroll.s5p",
 ]
 
 
