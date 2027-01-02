@@ -69,7 +69,8 @@ struct S5SmpPool;
 
 typedef struct {
     struct S5SmpPool *pool;
-    uint32_t          idx; /* 0 or 1 */
+    uint32_t          idx;          /* 0 or 1 */
+    volatile uint32_t expected_gen; /* Dispatch generation guard for single-shot broadcast */
 } S5SmpWorkerCtx;
 
 typedef struct {
@@ -104,6 +105,8 @@ typedef struct S5SmpPool {
     void             *job_ctx;
     uint32_t          job_total;
     uint32_t          job_chunk;
+    volatile uint32_t job_gen;
+    volatile uint32_t last_timed_out;
     volatile uint32_t running;
     volatile uint32_t shutting_down;
     volatile uint32_t run_in_flight;
@@ -201,11 +204,12 @@ static void s5_smp_worker_entry(uint32_t arg) {
     pool->w_core[idx] = s5_prof_core_id();
 
     if (pool->running) {
-        s5_smp_chunk_fn fn    = pool->job_fn;
-        void           *ctx   = pool->job_ctx;
-        uint32_t        total = pool->job_total;
-        uint32_t        chunk = pool->job_chunk;
-        uint32_t        done  = 0u;
+        uint32_t        my_gen = wctx->expected_gen;
+        s5_smp_chunk_fn fn     = pool->job_fn;
+        void           *ctx    = pool->job_ctx;
+        uint32_t        total  = pool->job_total;
+        uint32_t        chunk  = pool->job_chunk;
+        uint32_t        done   = 0u;
         if (fn && chunk > 0u) {
             for (;;) {
                 if (!pool->running)
@@ -219,6 +223,11 @@ static void s5_smp_worker_entry(uint32_t arg) {
                 fn(ctx, u0, u1, idx + 1u);
                 done += (u1 - u0);
             }
+        } else if (fn && chunk == 0u && my_gen != 0u && pool->job_gen == my_gen) {
+            /* Single-shot per-core broadcast mode (e.g. CP14 VBAR/watchpoint arm/disarm).
+             * Generation check prevents a late-starting timed-out worker from executing a newer job_fn. */
+            fn(ctx, 0u, 1u, idx + 1u);
+            done = 1u;
         }
         pool->units_done[idx + 1u] = done;
         s5_dsb_sy();
@@ -576,6 +585,152 @@ static inline void s5_smp_pool_run(S5SmpPool *pool, int smp_en,
         s5_atomic_fetch_add_u32(&pool->run_in_flight, 0xFFFFFFFFu);
         s5_dsb_sy();
     }
+#endif
+}
+
+/* Execute fn(user_ctx, 0, 1, worker_idx) once on EACH live RTOS Cortex-A7 core
+ * (calling core + up to 2 affinity-pinned sibling workers).
+ * Returns bitmask of physical cores executed (bit k == core k).
+ * On single-core QEMU / S5_HOST_TEST / non-RTOS, runs once on current core only. */
+static inline uint32_t s5_smp_pool_run_per_core(S5SmpPool *pool,
+                                                s5_smp_chunk_fn fn,
+                                                void *user_ctx) {
+    if (!fn)
+        return 0u;
+#ifdef S5_HOST_TEST
+    (void)pool;
+    fn(user_ctx, 0u, 1u, 0u);
+    return 1u;
+#else
+    uint32_t cur_core = s5_prof_core_id();
+    uint32_t core_mask = (cur_core < 32u) ? (1u << cur_core) : 1u;
+    int      can_yield = s5_smp_rtos_is_live(cur_core);
+    s5_rtos_tslp_tsk_fn fn_tslp = (s5_rtos_tslp_tsk_fn)(uintptr_t)S5_FN_RTOS_TSLP_TSK;
+
+    if (pool) {
+        s5_atomic_fetch_add_u32(&pool->run_in_flight, 1u);
+        s5_dmb_sy();
+        if (pool->shutting_down) {
+            s5_atomic_fetch_add_u32(&pool->run_in_flight, 0xFFFFFFFFu);
+            s5_dsb_sy();
+            return 0u;
+        }
+    }
+
+    s5_dsb_sy();
+    if (pool && can_yield)
+        s5_smp_pool_ensure_init(pool, cur_core);
+
+    if (pool && can_yield && !pool->shutting_down && pool->state == 1u && pool->workers > 0u) {
+        /* Refuse to overwrite dispatch fields if a prior timed-out worker is still active */
+        uint32_t busy_worker = 0u;
+        for (uint32_t i = 0u; i < pool->workers; ++i) {
+            if (!s5_smp_tcb_is_dormant(pool->w_tcb[i], 1)) {
+                busy_worker = 1u;
+                break;
+            }
+        }
+        if (busy_worker) {
+            pool->last_timed_out = 1u;
+            fn(user_ctx, 0u, 1u, 0u);
+            s5_dsb_sy();
+            s5_atomic_fetch_add_u32(&pool->run_in_flight, 0xFFFFFFFFu);
+            s5_dsb_sy();
+            return core_mask;
+        }
+
+        uint32_t gen = pool->job_gen + 1u;
+        if (gen == 0u) gen = 1u;
+        pool->job_fn         = fn;
+        pool->job_ctx        = user_ctx;
+        pool->job_total      = 1u;
+        pool->job_chunk      = 0u; /* Per-core single-shot broadcast sentinel */
+        pool->job_gen        = gen;
+        pool->last_timed_out = 0u;
+        pool->next_unit      = 0u;
+        pool->active_mask    = 0u;
+        pool->units_done[0]  = 0u;
+        pool->units_done[1]  = 0u;
+        pool->units_done[2]  = 0u;
+        pool->w_core[0]      = 9u;
+        pool->w_core[1]      = 9u;
+        s5_dmb_sy();
+        pool->running        = 1u;
+        s5_dsb_sy();
+
+        s5_rtos_sta_tsk_fn fn_sta = (s5_rtos_sta_tsk_fn)(uintptr_t)S5_FN_RTOS_STA_TSK;
+        const volatile uint32_t *started_tcb[2] = { 0, 0 };
+        uint32_t started_cnt = 0u;
+        uint32_t started_slot[2] = { 0u, 1u };
+        for (uint32_t i = 0u; i < pool->workers; ++i) {
+            if (pool->shutting_down)
+                break;
+            if (s5_smp_tcb_is_dormant(pool->w_tcb[i], 1)) {
+                uint32_t sl  = pool->w_slot[i];
+                pool->w_ctx[sl].expected_gen = gen;
+                s5_dmb_sy();
+                uint32_t arg = (uint32_t)(uintptr_t)&pool->w_ctx[sl];
+                int32_t  rc  = fn_sta(pool->w_tid[i], arg);
+                pool->w_rc[sl * 3u + 2u] = rc;
+                if (rc == 0) {
+                    started_tcb[started_cnt]  = pool->w_tcb[i];
+                    started_slot[started_cnt] = sl;
+                    started_cnt++;
+                }
+            }
+        }
+
+        fn(user_ctx, 0u, 1u, 0u);
+        pool->units_done[0] = 1u;
+        s5_dsb_sy();
+
+        /* Wait until all started workers complete fn() and return to TTS_DMT (bounded ~1500 ms) */
+        uint32_t wait_ms = 0u;
+        uint32_t spins   = 0u;
+        int all_dormant  = 1;
+        while (started_cnt > 0u && wait_ms < 1500u) {
+            s5_dmb_sy();
+            all_dormant = (pool->active_mask == 0u);
+            if (all_dormant) {
+                for (uint32_t i = 0u; i < started_cnt; ++i) {
+                    if (!s5_smp_tcb_is_dormant(started_tcb[i], 0)) {
+                        all_dormant = 0;
+                        break;
+                    }
+                }
+            }
+            if (all_dormant)
+                break;
+            if (++spins < 1024u) {
+                s5_cpu_yield();
+            } else {
+                (void)fn_tslp(1);
+                wait_ms++;
+                spins = 0u;
+            }
+        }
+
+        pool->last_timed_out = (!all_dormant) ? 1u : 0u;
+        /* Advance generation before clearing running so late workers never run this or a future job_fn */
+        pool->job_gen = (gen + 1u == 0u) ? 1u : (gen + 1u);
+        pool->running = 0u;
+        s5_dsb_sy();
+        for (uint32_t i = 0u; i < started_cnt; ++i) {
+            uint32_t sl = started_slot[i];
+            if (pool->units_done[sl + 1u] != 0u && pool->w_core[sl] < 32u)
+                core_mask |= (1u << pool->w_core[sl]);
+        }
+    } else {
+        if (pool) pool->last_timed_out = 0u;
+        fn(user_ctx, 0u, 1u, 0u);
+    }
+
+    s5_dsb_sy();
+    if (pool) {
+        s5_atomic_fetch_add_u32(&pool->run_in_flight, 0xFFFFFFFFu);
+        s5_dsb_sy();
+    }
+    return core_mask;
 #endif
 }
 

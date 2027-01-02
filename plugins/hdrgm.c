@@ -45,6 +45,43 @@
 #define HDRGM_IO_CHUNK_BYTES    (16u * 1024u)                     /* 16 KiB (<1 ms fs_io_lock hold) */
 #define HDRGM_HDR_SCAN_BYTES    (64u * 1024u)                     /* 64 KiB header scan buf */
 
+static const S5TrEntry k_hdrgm_tr[] = {
+    TRANSLATION("hdr.auto_inj",  S5_LANG_EN, "Auto-Inject"),
+    TRANSLATION("hdr.auto_inj",  S5_LANG_ZH, "拍后自动注入"),
+    TRANSLATION("hdr.enable",    S5_LANG_EN, "Enable HDR Gain Map"),
+    TRANSLATION("hdr.enable",    S5_LANG_ZH, "启用 HDR 增益图"),
+    TRANSLATION("hdr.f_auto",    S5_LANG_EN, "Auto (V-Log/HLG)"),
+    TRANSLATION("hdr.f_auto",    S5_LANG_ZH, "自动(V-Log/HLG)"),
+    TRANSLATION("hdr.f_hlg",     S5_LANG_EN, "HLG Only"),
+    TRANSLATION("hdr.f_hlg",     S5_LANG_ZH, "仅 HLG"),
+    TRANSLATION("hdr.f_vlog",    S5_LANG_EN, "V-Log Only"),
+    TRANSLATION("hdr.f_vlog",    S5_LANG_ZH, "仅 V-Log"),
+    TRANSLATION("hdr.headroom",  S5_LANG_EN, "HDR Headroom"),
+    TRANSLATION("hdr.headroom",  S5_LANG_ZH, "HDR 峰值余量"),
+    TRANSLATION("hdr.inject",    S5_LANG_EN, "Inject Latest Photo"),
+    TRANSLATION("hdr.inject",    S5_LANG_ZH, "手动注入最新照片"),
+    TRANSLATION("hdr.saved_pfx", S5_LANG_EN, "Saved "),
+    TRANSLATION("hdr.saved_pfx", S5_LANG_ZH, "已生成 "),
+    TRANSLATION("hdr.st_inj",    S5_LANG_EN, " Inj:"),
+    TRANSLATION("hdr.st_inj",    S5_LANG_ZH, " 注:"),
+    TRANSLATION("hdr.st_q",      S5_LANG_EN, " Q:"),
+    TRANSLATION("hdr.st_q",      S5_LANG_ZH, " 队列:"),
+    TRANSLATION("hdr.st_shot",   S5_LANG_EN, "Shot:"),
+    TRANSLATION("hdr.st_shot",   S5_LANG_ZH, "拍:"),
+    TRANSLATION("hdr.status",    S5_LANG_EN, "Status"),
+    TRANSLATION("hdr.status",    S5_LANG_ZH, "运行状态"),
+    TRANSLATION("hdr.style",     S5_LANG_EN, "Source Style"),
+    TRANSLATION("hdr.style",     S5_LANG_ZH, "源照片格调"),
+    TRANSLATION("hdr.t_oom",     S5_LANG_EN, "HDR memory alloc failed"),
+    TRANSLATION("hdr.t_oom",     S5_LANG_ZH, "HDR 内存申请失败"),
+    TRANSLATION("hdr.t_queued",  S5_LANG_EN, "Queued latest photo for HDR inject"),
+    TRANSLATION("hdr.t_queued",  S5_LANG_ZH, "已提交后台注入最新照片"),
+    TRANSLATION("hdr.t_shoot",   S5_LANG_EN, "Shoot a V-Log/HLG photo first"),
+    TRANSLATION("hdr.t_shoot",   S5_LANG_ZH, "请先在 V-Log/HLG 下拍一张照片"),
+    TRANSLATION("hdr.tab",       S5_LANG_EN, "HDR Gain Map"),
+    TRANSLATION("hdr.tab",       S5_LANG_ZH, "HDR增益图"),
+};
+
 typedef struct {
     uint32_t gm_w;
     uint32_t gm_h;
@@ -76,7 +113,11 @@ enum {
 /* Peak headroom presets (index -> max_stops_q2) */
 static const uint8_t k_headroom_q2[3] = { 8u, 12u, 16u }; /* +2.0, +3.0, +4.0 EV */
 static const char *const k_headroom_lbl[3] = { "+2.0 EV", "+3.0 EV", "+4.0 EV" };
-static const char *const k_filter_lbl[3]   = { "自动(V-Log/HLG)", "仅 V-Log", "仅 HLG" };
+static const char *const k_filter_lbl[3]   = {
+    "hdr.f_auto",
+    "hdr.f_vlog",
+    "hdr.f_hlg",
+};
 
 /* ---- Static state (~18.5 KiB .bss including 16 KiB VFS-safe bg worker stack) ---- */
 static S5CoreApi        s_api_store;
@@ -822,7 +863,7 @@ static void hdrgm_bg_worker_entry(uint32_t stacd) {
             if (rc == 0 && s_api && s_api->ui_toast) {
                 uint32_t p = 0u;
                 s_toast_txt[0] = '\0';
-                str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), "已生成 ");
+                str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), S5_API_TR(s_api, "hdr.saved_pfx"));
                 str_app(s_toast_txt, &p, (uint32_t)sizeof(s_toast_txt), s_dst_name);
                 s_api->ui_toast(s_toast_txt, 1800u);
             }
@@ -1045,7 +1086,7 @@ static void ui_set_enabled(void *ctx, int32_t v) {
     if (en == s_enabled) return;
     if (en) {
         if (!hdrgm_ensure_slab()) {
-            if (s_api && s_api->ui_toast) s_api->ui_toast("HDR 内存申请失败", 1800u);
+            if (s_api && s_api->ui_toast) s_api->ui_toast("hdr.t_oom", 1800u);
             return;
         }
         s_bg_stop   = 0u;
@@ -1096,13 +1137,13 @@ static void ui_action_inject(void *ctx) {
     (void)ctx;
     if (!s_api) return;
     if (!s_has_slot) {
-        s_api->ui_toast("请先在 V-Log/HLG 下拍一张照片", 2000u);
+        s_api->ui_toast("hdr.t_shoot", 2000u);
         return;
     }
     s_manual_req = 1u;
     s5_dsb_sy();
     hdrgm_bg_kick();
-    s_api->ui_toast("已提交后台注入最新照片", 1500u);
+    s_api->ui_toast("hdr.t_queued", 1500u);
 }
 
 static void ui_format_status(void *ctx, char *buf, uint32_t max_len) {
@@ -1110,13 +1151,13 @@ static void ui_format_status(void *ctx, char *buf, uint32_t max_len) {
     uint32_t p = 0u;
     if (max_len == 0u) return;
     buf[0] = '\0';
-    str_app(buf, &p, max_len, "拍:");
+    str_app(buf, &p, max_len, S5_API_TR(s_api, "hdr.st_shot"));
     str_app_u32(buf, &p, max_len, s_shots_done);
-    str_app(buf, &p, max_len, " 注:");
+    str_app(buf, &p, max_len, S5_API_TR(s_api, "hdr.st_inj"));
     str_app_u32(buf, &p, max_len, s_inject_done);
     uint32_t pend = s_q_head - s_q_tail;
     if (pend > 0u || s_bg_active) {
-        str_app(buf, &p, max_len, " 队列:");
+        str_app(buf, &p, max_len, S5_API_TR(s_api, "hdr.st_q"));
         str_app_u32(buf, &p, max_len, pend);
     } else if (s_last_rc < 0) {
         str_app(buf, &p, max_len, " err=");
@@ -1167,6 +1208,7 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0) return -1;
     const S5CoreApi *api = &s_api_store;
     s_api         = api;
+    (void)S5_API_REG_TR(s_api, k_hdrgm_tr);
     s_fs_unlink   = 0;
     if (ctx && ctx->query_service) {
         const S5FsSvc *fs = (const S5FsSvc *)ctx->query_service(S5_SVC_FS, 1u);
@@ -1201,44 +1243,44 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     }
 
     int err = 0;
-    S5UiHandle tab = api->ui_add_l1_tab("HDR增益图", FOURCC_HDRGM);
+    S5UiHandle tab = api->ui_add_l1_tab("hdr.tab", FOURCC_HDRGM);
     if (tab < 0) { err = -3; goto fail; }
 
     static const S5UiItemSpec it_en = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 1u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "启用 HDR 增益图",
+        .label = "hdr.enable",
         .ctx = (void *)&s_enabled, .get_val = ui_get_i32, .set_val = ui_set_enabled,
     };
     static const S5UiItemSpec it_auto = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 6u, .kind = S5_UI_TOGGLE,
         .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-        .label = "拍后自动注入",
+        .label = "hdr.auto_inj",
         .ctx = (void *)&s_auto_inject, .get_val = ui_get_i32, .set_val = ui_set_auto_inject,
     };
     static const S5UiItemSpec it_hr = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 2u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST,
-        .label = "HDR 峰值余量",
+        .label = "hdr.headroom",
         .enum_count = 3u, .enum_labels = k_headroom_lbl,
         .ctx = (void *)&s_headroom_idx, .get_val = ui_get_i32, .set_val = ui_set_headroom,
     };
     static const S5UiItemSpec it_flt = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 3u, .kind = S5_UI_ENUM,
         .flags = S5_UI_FLAG_PERSIST,
-        .label = "源照片格调",
+        .label = "hdr.style",
         .enum_count = 3u, .enum_labels = k_filter_lbl,
         .ctx = (void *)&s_filter_mode, .get_val = ui_get_i32, .set_val = ui_set_filter,
     };
     static const S5UiItemSpec it_inj = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 4u, .kind = S5_UI_ACTION,
-        .label = "手动注入最新照片",
+        .label = "hdr.inject",
         .on_action = ui_action_inject,
     };
     static const S5UiItemSpec it_st = {
         .plugin_fourcc = FOURCC_HDRGM, .item_id = 5u, .kind = S5_UI_INFO,
         .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-        .label = "运行状态",
+        .label = "hdr.status",
         .format_val = ui_format_status,
     };
 
@@ -1249,8 +1291,7 @@ static int hdrgm_on_register(const S5PluginCtx *ctx) {
     if (api->ui_register_item(tab, &it_inj)  < 0) { err = -7; goto fail; }
     if (api->ui_register_item(tab, &it_st)   < 0) { err = -8; goto fail; }
 
-    if (api->log_str)
-        api->log_str("[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
+    S5_API_LOG(api, "[hdrgm] ABI v3 ISO 21496-1 Gain Map HDR plugin registered\n");
     return 0;
 
 fail:

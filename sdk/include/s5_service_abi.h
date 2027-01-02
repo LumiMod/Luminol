@@ -11,7 +11,9 @@
 #include "s5_fs_abi.h"
 #include "s5_net_abi.h"
 #include "s5_bt_abi.h"
+#include "s5_ble_bus_abi.h"
 #include "s5_sched_abi.h"
+#include "s5_pwr_abi.h"
 
 /* ============================================================================
  * Luminol ABI v3 Modular Service Registry (s5_service_abi.h)
@@ -34,8 +36,11 @@
 #define S5_SVC_PHOTO       0x334F4850u /* "PHO3" */
 #define S5_SVC_NET         0x3354454Eu /* "NET3" */
 #define S5_SVC_BT          0x20335442u /* "BT3 " */
+#define S5_SVC_BLEBUS      0x42454C42u /* "BLEB" */
 
-/* --- 1. System / Cache / Clock / Logging / Crypto --- */
+struct S5PluginLedger;
+
+/* --- 1. System / Cache / Clock / Logging / Crypto / Plugin Ops --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -48,6 +53,30 @@ typedef struct {
     void     (*trace_push)(char tag);
     void     (*fw_sha256)(const void *data, uint32_t len, uint8_t *out32);
     void     (*hw_cold_reboot)(void);
+    /* v2 extensions (backward-compatible via struct_size) */
+    int      (*log_is_enabled)(void);
+    /* Task-context ONLY (performs heap alloc & SD I/O): NEVER call from ISR or S5_DEINIT_POWER_OFF! */
+    int      (*log_flush)(void);
+    /* v3 extensions (runtime plugin hot-load / unload / one-shot RAM hot-run) */
+    int      (*plugin_hot_load)(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                                uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
+    int      (*plugin_unload)(const char *name);
+    int      (*plugin_hot_run)(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
+                               char *out_buf, uint32_t out_cap, int32_t *out_rc);
+    const struct S5PluginLedger *(*plugin_get_ledger)(void);
+    /* v4 extensions (Core power/sleep & standby keep-awake API)
+     * Task-context ONLY: NEVER call pwr_sleep / pwr_wake_standby / pwr_keep_awake
+     * from an ISR or S5_DEINIT_POWER_OFF! */
+    int      (*pwr_sleep)(uint32_t mode, uint32_t flags);
+    int      (*pwr_wake_standby)(void);
+    void     (*pwr_keep_awake)(int preserve_standby);
+    int      (*pwr_get_state)(S5PwrState *out_state);
+    /* v5 extensions (ring-log inspection + Core hardware pairing key auth verification) */
+    uint32_t (*log_read_linear)(char *dst, uint32_t cap, uint32_t *out_seq);
+    void     (*log_clear)(void);
+    int      (*auth_verify_secret)(const char *input, uint32_t len,
+                                   const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t (*auth_get_epoch)(void);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */
@@ -61,7 +90,7 @@ typedef struct {
     void          (*get_stats)(S5SchedStats *out_stats);
 } S5SchedSvc;
 
-/* --- 3. Chained Dynamic Hook Engine --- */
+/* --- 3. Chained Dynamic Hook Engine (v2 adds heal_stale_bl) --- */
 typedef struct {
     uint32_t version;
     uint32_t struct_size;
@@ -69,6 +98,8 @@ typedef struct {
     int      (*hook_inline)(uint32_t func_addr, void *replacement, S5HookId *out_id, void **next_fn_slot);
     int      (*hook_remove)(S5HookId id);
     uint32_t (*hook_active_count)(void);
+    /* v2: heal stale retained-DRAM Luminol BL back to exact stock instruction */
+    int      (*heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
 } S5HookSvc;
 
 /* --- 4. Managed Dynamic DRAM Heap --- */
@@ -122,7 +153,7 @@ typedef struct {
     int         (*flush)(void);
 } S5KvSvc;
 
-/* --- 7. Declarative UI Framework & OpenVG Primitives --- */
+/* --- 7. Declarative UI Framework & OpenVG Primitives (v2 adds i18n language API) --- */
 typedef struct {
     uint32_t   version;
     uint32_t   struct_size;
@@ -148,6 +179,12 @@ typedef struct {
     int        (*is_open)(void);
     void       (*open)(S5UiHandle page);
     void       (*close)(int save_cfg);
+    /* v2 extensions (i18n translation table — backward-compatible via struct_size) */
+    uint8_t     (*get_lang)(void);
+    uint8_t     (*get_lang_mode)(void);
+    int         (*set_lang_mode)(uint8_t mode);
+    int         (*register_translations)(const S5TrEntry *entries, uint32_t count);
+    const char *(*tr)(const char *key);
 } S5UiSvc;
 
 /* --- 8. Physical Key Interception & Rebindable Action Registry --- */
@@ -209,6 +246,18 @@ typedef struct {
     void     (*zc_rx_release)(int32_t slot_id);
     int      (*wifi_ctrl)(const S5NetWifiCtrlReq *req);
     int      (*send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
+    int      (*wifi_bench_set_enabled)(int enable); /* Reserved/NULL: :2224 bench moved to netssh.s5p */
+    int      (*wifi_bench_is_enabled)(void);        /* Reserved/NULL: ABI v3 slot preserved */
+    /* v2 extensions (CPU3 Linux instant shell exec over ICC) */
+    int      (*c3_exec)(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
+    void     (*c3_exec_abort)(uint32_t seq);
+    /* v3 extensions (symmetric Plan B RECV_PHYS + Reliable Bulk-UDP zero-copy transport) */
+    int      (*recv_phys)(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+    int      (*budp_open)(uint16_t local_port, uint16_t flags, s5_net_budp_cb on_event, void *ctx);
+    int      (*budp_send_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int      (*budp_recv_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int      (*budp_close)(int32_t budp_id);
+    uint16_t (*budp_get_port)(int32_t budp_id);
 } S5NetSvc;
 
 /* --- 11. Cross-CPU Bluetooth Layer (HCI / Scan / BLE Adv) --- */
@@ -227,6 +276,10 @@ typedef struct {
     int      (*adv_raw)(uint8_t connectable, uint16_t interval_ms,
                         const uint8_t *adv_data, uint8_t adv_len,
                         const uint8_t *scan_rsp, uint8_t scan_rsp_len);
+    /* v2 extensions: exclusive peripheral lease arbitration */
+    int      (*lease_acquire)(const char *tag);
+    int      (*lease_release)(void);
+    int      (*lease_get_owner)(uint8_t *out_active, char *out_tag, uint32_t tag_cap);
 } S5BtSvc;
 
 /* Core-internal Service Registry API */
@@ -241,6 +294,8 @@ void        s5_service_release_consumer(int32_t consumer_slot);
 int         s5_service_register(uint32_t fourcc, uint32_t version, const void *vtable);
 int         s5_service_unregister(uint32_t fourcc);
 const void *s5_service_query(uint32_t fourcc, uint32_t min_version);
+const void *s5_service_acquire(uint32_t fourcc, uint32_t min_version);
+void        s5_service_release(uint32_t fourcc);
 uint32_t    s5_service_count(void);
 
 #endif /* S5_SERVICE_ABI_H */

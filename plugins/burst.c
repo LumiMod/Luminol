@@ -1,5 +1,5 @@
 /* Electronic Shutter Burst Speed Unlocker & Precision Telemetry Plugin: burst.s5p (ABI v3)
- * Strict FAT32 8.3 Filename: burst.s5p | Log Output: A:\BURST.LOG (fallback B:\BURST.LOG)
+ * Strict FAT32 8.3 Filename: burst.s5p | Unified Log Output: A:\S5_DK.LOG (when Debug Log ON)
  *
  * Root Cause & Mechanism (verified on Panasonic Lumix DC-S5 MC801 V2.90 03_program.bin + 14_eep_fix):
  *   - Stock DC-S5 V2.90 computes inter-frame extra wait VDs (`wait_vds`, in 59.94 Hz VD units,
@@ -13,7 +13,7 @@
  *     passing through mechanical shutter, EFC, AFC, Burst-M/L, and preserving the 1000-shot thermal
  *     guard at 0x064A8498.
  *   - Hooks 0x064A7428 (BL 0x064A83F2, shot start) and 0x064A64D6 (BL 0x064A6356, shot end / VD reload)
- *     to measure stock vs unlocked per-frame cadence (us/ms/fps, busy vs wait split) and export A:\BURST.LOG.
+ *     to measure stock vs unlocked per-frame cadence (us/ms/fps, busy vs wait split) into unified A:\S5_DK.LOG.
  *
  * ABI v3 Safety Design:
  *   - Runtime 11-point MC801 V2.90 fingerprint check BEFORE UI/Hook registration (fail-closed -3).
@@ -70,6 +70,37 @@
 #define FP_TIMER_FN_HW0          0x2001u
 #define FP_TIMER_FN_HW1          0xF045u
 
+static const S5TrEntry k_br_tr[] = {
+    TRANSLATION("br.clear",         S5_LANG_EN, "Clear Burst Log"),
+    TRANSLATION("br.clear",         S5_LANG_ZH, "清空测速记录"),
+    TRANSLATION("br.eshut",         S5_LANG_EN, "E-Shutter Burst"),
+    TRANSLATION("br.eshut",         S5_LANG_ZH, "电子快门连拍"),
+    TRANSLATION("br.idle",          S5_LANG_EN, "Idle"),
+    TRANSLATION("br.idle",          S5_LANG_ZH, "待机"),
+    TRANSLATION("br.latest",        S5_LANG_EN, "Latest Burst"),
+    TRANSLATION("br.latest",        S5_LANG_ZH, "最近连拍实测"),
+    TRANSLATION("br.mode_0vd",      S5_LANG_EN, "Max Unlock (0VD)"),
+    TRANSLATION("br.mode_0vd",      S5_LANG_ZH, "极速解锁 (0VD)"),
+    TRANSLATION("br.mode_1vd",      S5_LANG_EN, "Stable (1VD)"),
+    TRANSLATION("br.mode_1vd",      S5_LANG_ZH, "高稳模式 (1VD)"),
+    TRANSLATION("br.mode_2vd",      S5_LANG_EN, "Safe (2VD)"),
+    TRANSLATION("br.mode_2vd",      S5_LANG_ZH, "保守模式 (2VD)"),
+    TRANSLATION("br.mode_stock",    S5_LANG_EN, "Stock (4VD)"),
+    TRANSLATION("br.mode_stock",    S5_LANG_ZH, "原厂默认 (4VD)"),
+    TRANSLATION("br.recorded",      S5_LANG_EN, "Recorded Data"),
+    TRANSLATION("br.recorded",      S5_LANG_ZH, "已记录数据"),
+    TRANSLATION("br.sets_sp",       S5_LANG_EN, " sets "),
+    TRANSLATION("br.sets_sp",       S5_LANG_ZH, "组 "),
+    TRANSLATION("br.shots_lp",      S5_LANG_EN, " shots ("),
+    TRANSLATION("br.shots_lp",      S5_LANG_ZH, "帧 ("),
+    TRANSLATION("br.tab",           S5_LANG_EN, "Burst Speed"),
+    TRANSLATION("br.tab",           S5_LANG_ZH, "连拍速度"),
+    TRANSLATION("br.toast_cleared", S5_LANG_EN, "Burst log cleared"),
+    TRANSLATION("br.toast_cleared", S5_LANG_ZH, "已清空测速记录"),
+    TRANSLATION("br.zero_counts",   S5_LANG_EN, "0 sets 0 shots"),
+    TRANSLATION("br.zero_counts",   S5_LANG_ZH, "0组 0帧"),
+};
+
 typedef uint32_t (*burst_wait_vd_fn)(void *shot_mode_info, uint32_t is_eshut, uint32_t is_afc_lv, uint32_t flag_r7);
 typedef void     (*shot_start_fn)(uint32_t arg0);
 typedef uint32_t (*shot_end_fn)(uint32_t arg0, uint32_t arg1);
@@ -78,7 +109,6 @@ typedef uint32_t (*hw_timer_raw_fn)(void);
 
 static const S5SysSvc  *s_sys  = NULL;
 static const S5HookSvc *s_hook = NULL;
-static const S5FsSvc   *s_fs   = NULL;
 static const S5UiSvc   *s_ui   = NULL;
 
 static S5HookId         s_id_wait_vd    = S5_HOOK_INVALID_ID;
@@ -93,19 +123,16 @@ static volatile int32_t  s_mode     = BURST_MODE_0VD;
 static volatile uint8_t  s_deinited = 0u;
 static volatile uint32_t s_in_hook  = 0u;
 
-static S5IrqSpinlock     s_lock        = S5_IRQ_SPINLOCK_INIT;
-static S5TryLock         s_export_lock = S5_TRYLOCK_INIT;
+static S5IrqSpinlock     s_lock = S5_IRQ_SPINLOCK_INIT;
 
-/* Telemetry state in static .bss (total ~16.5 KiB << 64 KiB; individual buffers < 16 KiB) */
+/* Telemetry state in static .bss (all logs unified via S5_SYS_LOG into A:\S5_DK.LOG) */
 static BurstState s_state;
-static BurstState s_snap_state;
-static char       s_log_buf[BURST_LOG_CAP] __attribute__((aligned(64)));
 
 static const char *const MODE_LABELS[BURST_MODE_COUNT] = {
-    "原厂默认 (4VD)",
-    "极速解锁 (0VD)",
-    "高稳模式 (1VD)",
-    "保守模式 (2VD)",
+    "br.mode_stock",
+    "br.mode_0vd",
+    "br.mode_1vd",
+    "br.mode_2vd",
 };
 
 static inline uint16_t rd_u16(uint32_t va) {
@@ -257,9 +284,44 @@ static uint32_t hook_shot_end(uint32_t arg0, uint32_t arg1) {
         uint8_t ram_vd    = (uint8_t)(rd_u32(ADDR_RAM_WAIT_VD_U32) & 0xFFu);
         uint8_t loaded_vd = (uint8_t)(rd_u32(ADDR_REMAIN_VD_U32) & 0xFFu);
 
+        BurstSession snap;
+        int log_sess = 0;
+        int dbg_on = S5_SYS_LOG_ENABLED(s_sys);
+
         uint32_t cpsr = s5_irq_lock_acquire(&s_lock);
+        uint8_t had_pending = s_state.pending_frame;
         burst_record_shot_end(&s_state, end_ms, end_raw, end_hw, ram_vd, loaded_vd);
+        if (had_pending && dbg_on && s_state.has_active_sess && s_state.cur_sess_slot < BURST_MAX_SESSIONS) {
+            const BurstSession *cur = &s_state.sessions[s_state.cur_sess_slot];
+            uint32_t ic = cur->interval_cnt;
+            /* Log current session at power-of-two milestones (1,2,4,8,16,...) to bound 4 KiB ring usage */
+            if (cur->valid && ic > 0u && (ic & (ic - 1u)) == 0u) {
+                s5_memcpy(&snap, cur, (uint32_t)sizeof(snap));
+                log_sess = 1;
+            }
+        }
         s5_irq_lock_release(&s_lock, cpsr);
+
+        if (log_sess) {
+            S5_SYS_LOG_BLOCK(s_sys, {
+                char line[96];
+                uint32_t lp = 0u;
+                uint32_t avg_us = snap.sum_dt_us / snap.interval_cnt;
+                line[0] = '\0';
+                s5_str_append(line, &lp, sizeof(line), "[burst] S");
+                s5_str_append_u32(line, &lp, sizeof(line), snap.session_id);
+                s5_str_append(line, &lp, sizeof(line), " vd=");
+                s5_str_append_u32(line, &lp, sizeof(line), snap.orig_vd);
+                s5_str_append(line, &lp, sizeof(line), "->");
+                s5_str_append_u32(line, &lp, sizeof(line), snap.used_vd);
+                s5_str_append(line, &lp, sizeof(line), " avg=");
+                burst_append_ms_1dec(line, &lp, sizeof(line), avg_us);
+                s5_str_append(line, &lp, sizeof(line), "ms ");
+                burst_append_fps_2dec(line, &lp, sizeof(line), avg_us);
+                s5_str_append(line, &lp, sizeof(line), "fps\n");
+                s_sys->log_str(line);
+            });
+        }
     }
 
     (void)__sync_sub_and_fetch(&s_in_hook, 1u);
@@ -351,7 +413,7 @@ static void burst_fmt_latest(void *ctx, char *buf, uint32_t max_len) {
     }
     s5_irq_lock_release(&s_lock, cpsr);
 
-    burst_format_session_summary(found ? &snap : NULL, buf, max_len);
+    burst_format_session_summary_lang(found ? &snap : NULL, buf, max_len, s5_ui_svc_lang(s_ui));
 }
 
 static void burst_fmt_counts(void *ctx, char *buf, uint32_t max_len) {
@@ -373,76 +435,16 @@ static void burst_fmt_counts(void *ctx, char *buf, uint32_t max_len) {
     s5_irq_lock_release(&s_lock, cpsr);
 
     if (scount == 0u && tframes == 0u) {
-        (void)s5_strcpy_lim(buf, "0组 0帧", max_len);
+        (void)s5_strcpy_lim(buf, S5_UI_TR(s_ui, "br.zero_counts"), max_len);
         return;
     }
     uint32_t pos = 0u;
     s5_str_append_u32(buf, &pos, max_len, scount);
-    s5_str_append(buf, &pos, max_len, "组 ");
+    s5_str_append(buf, &pos, max_len, S5_UI_TR(s_ui, "br.sets_sp"));
     s5_str_append_u32(buf, &pos, max_len, tframes);
-    s5_str_append(buf, &pos, max_len, "帧 (");
-    s5_str_append(buf, &pos, max_len, has_active ? burst_shutter_tag(st, afc) : "待机");
+    s5_str_append(buf, &pos, max_len, S5_UI_TR(s_ui, "br.shots_lp"));
+    s5_str_append(buf, &pos, max_len, has_active ? burst_shutter_tag(st, afc) : S5_UI_TR(s_ui, "br.idle"));
     s5_str_append_ch(buf, &pos, max_len, ')');
-}
-
-static int burst_try_write_log(const char *path, uint32_t len) {
-    if (!s_fs || !s_fs->validate_83 || !s_fs->write_all) return -1;
-    if (s_fs->validate_83(path) != 0) return -1;
-    return s_fs->write_all(path, s_log_buf, len);
-}
-
-static void burst_act_export_log(void *ctx) {
-    (void)ctx;
-    if (!s_ui || !s_fs || __atomic_load_n(&s_deinited, __ATOMIC_ACQUIRE) != 0u) return;
-    if (!s5_trylock_acquire(&s_export_lock)) return;
-
-    BurstSession latest_snap;
-    int has_latest = 0;
-
-    uint32_t cpsr = s5_irq_lock_acquire(&s_lock);
-    s5_memcpy(&s_snap_state, &s_state, (uint32_t)sizeof(s_snap_state));
-    const BurstSession *latest = burst_find_latest_measured_session(&s_state);
-    if (latest) {
-        s5_memcpy(&latest_snap, latest, (uint32_t)sizeof(latest_snap));
-        has_latest = 1;
-    }
-    s5_irq_lock_release(&s_lock, cpsr);
-
-    int32_t cur_mode = __atomic_load_n(&s_mode, __ATOMIC_RELAXED);
-    uint32_t len = burst_format_log(&s_snap_state, cur_mode, s_log_buf, BURST_LOG_CAP);
-
-    int written_slot = 0;
-    if (burst_try_write_log("A:\\BURST.LOG", len) == 0)
-        written_slot = 1;
-    else if (burst_try_write_log("B:\\BURST.LOG", len) == 0)
-        written_slot = 2;
-
-    if (has_latest && s_sys && s_sys->log_str) {
-        char line[96];
-        uint32_t lp = 0u;
-        uint32_t avg_us = latest_snap.sum_dt_us / latest_snap.interval_cnt;
-        s5_str_append(line, &lp, sizeof(line), "[burst] S");
-        s5_str_append_u32(line, &lp, sizeof(line), latest_snap.session_id);
-        s5_str_append(line, &lp, sizeof(line), " vd=");
-        s5_str_append_u32(line, &lp, sizeof(line), latest_snap.orig_vd);
-        s5_str_append(line, &lp, sizeof(line), "->");
-        s5_str_append_u32(line, &lp, sizeof(line), latest_snap.used_vd);
-        s5_str_append(line, &lp, sizeof(line), " avg=");
-        burst_append_ms_1dec(line, &lp, sizeof(line), avg_us);
-        s5_str_append(line, &lp, sizeof(line), "ms ");
-        burst_append_fps_2dec(line, &lp, sizeof(line), avg_us);
-        s5_str_append(line, &lp, sizeof(line), "fps\n");
-        s_sys->log_str(line);
-    }
-
-    s5_trylock_release(&s_export_lock);
-
-    if (written_slot == 1)
-        s_ui->toast("已导出 A:\\BURST.LOG", 1500u);
-    else if (written_slot == 2)
-        s_ui->toast("已导出 B:\\BURST.LOG", 1500u);
-    else
-        s_ui->toast("导出失败(未插卡)", 1500u);
 }
 
 static void burst_act_clear(void *ctx) {
@@ -455,7 +457,7 @@ static void burst_act_clear(void *ctx) {
     if (s_ui) {
         if (s_ui->is_open && s_ui->is_open())
             s_ui->invalidate();
-        s_ui->toast("已清空测速记录", 1200u);
+        s_ui->toast("br.toast_cleared", 1200u);
     }
 }
 
@@ -469,12 +471,10 @@ static int burst_on_register(const S5PluginCtx *ctx) {
 
     s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
     s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
-    s_fs   = (const S5FsSvc   *)ctx->query_service(S5_SVC_FS,   1u);
     s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
-    if (!s_sys  || s_sys->struct_size  < (uint32_t)sizeof(S5SysSvc)  ||
+    if (!s_sys  || s_sys->struct_size  < (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(s_sys->hw_cold_reboot)) ||
         !s_hook || s_hook->struct_size < (uint32_t)sizeof(S5HookSvc) ||
-        !s_fs   || s_fs->struct_size   < offsetof(S5FsSvc, validate_83) + sizeof(s_fs->validate_83) ||
-        !s_ui   || s_ui->struct_size   < (uint32_t)sizeof(S5UiSvc)) {
+        !s_ui   || s_ui->struct_size   < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close))) {
         return -2;
     }
 
@@ -492,19 +492,19 @@ static int burst_on_register(const S5PluginCtx *ctx) {
     __atomic_store_n(&s_in_hook,  0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_mode,     BURST_MODE_0VD, __ATOMIC_RELEASE);
     s5_irq_lock_init(&s_lock);
-    s5_trylock_init(&s_export_lock);
     burst_state_reset(&s_state);
-    burst_state_reset(&s_snap_state);
 
     /* Register Luminol UI BEFORE hooks so UI failure never publishes live firmware hooks */
-    S5UiHandle l1 = s_ui->add_l1_tab("连拍速度", FOURCC_BRST);
+    (void)S5_UI_REG_TR(s_ui, k_br_tr);
+
+    S5UiHandle l1 = s_ui->add_l1_tab("br.tab", FOURCC_BRST);
     if (l1 < 0) return -10;
 
-    static const S5UiItemSpec items[5] = {
+    static const S5UiItemSpec items[4] = {
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "电子快门连拍",
+            .label = "br.eshut",
             .enum_labels = MODE_LABELS, .enum_count = BURST_MODE_COUNT,
             .get_val = burst_get_mode, .set_val = burst_set_mode,
         },
@@ -512,53 +512,48 @@ static int burst_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_BRST, .item_id = 2u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "最近连拍实测",
+            .label = "br.latest",
             .format_val = burst_fmt_latest,
         },
         {
             .plugin_fourcc = FOURCC_BRST, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "已记录数据",
+            .label = "br.recorded",
             .format_val = burst_fmt_counts,
         },
         {
-            .plugin_fourcc = FOURCC_BRST, .item_id = 4u, .kind = S5_UI_ACTION,
-            .label = "导出测速日志",
-            .on_action = burst_act_export_log,
-        },
-        {
             .plugin_fourcc = FOURCC_BRST, .item_id = 5u, .kind = S5_UI_ACTION,
-            .label = "清空测速记录",
+            .label = "br.clear",
             .on_action = burst_act_clear,
         },
     };
 
-    for (uint32_t i = 0u; i < 5u; ++i) {
+    for (uint32_t i = 0u; i < 4u; ++i) {
         if (s_ui->register_item(l1, &items[i]) < 0)
             return -11 - (int)i;
     }
 
     if (s_hook->hook_bl(VA_BURST_WAIT_VD_CALL, (void *)hook_burst_wait_vd,
                         &s_id_wait_vd, (void **)&s_next_wait_vd) != S5_HOOK_OK) {
-        s_sys->log_str("[burst] FAIL: hook 0x064A847C\n");
+        S5_SYS_LOG(s_sys, "[burst] FAIL: hook 0x064A847C\n");
         return -4;
     }
     if (s_hook->hook_bl(VA_SHOT_START_CALL, (void *)hook_shot_start,
                         &s_id_shot_start, (void **)&s_next_shot_start) != S5_HOOK_OK) {
         burst_rollback_init_hooks();
-        s_sys->log_str("[burst] FAIL: hook 0x064A7428\n");
+        S5_SYS_LOG(s_sys, "[burst] FAIL: hook 0x064A7428\n");
         return -5;
     }
     if (s_hook->hook_bl(VA_SHOT_END_CALL, (void *)hook_shot_end,
                         &s_id_shot_end, (void **)&s_next_shot_end) != S5_HOOK_OK) {
         burst_rollback_init_hooks();
-        s_sys->log_str("[burst] FAIL: hook 0x064A64D6\n");
+        S5_SYS_LOG(s_sys, "[burst] FAIL: hook 0x064A64D6\n");
         return -6;
     }
 
     s_sys->trace_push('B');
-    s_sys->log_str("[burst] E-Shutter burst unlock + telemetry ready (0x064A847C/7428/64D6)\n");
+    S5_SYS_LOG(s_sys, "[burst] E-Shutter burst unlock + telemetry ready (0x064A847C/7428/64D6)\n");
     return 0;
 }
 

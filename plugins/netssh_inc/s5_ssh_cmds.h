@@ -18,7 +18,8 @@
 #include "s5_plugin_abi.h"
 #include "generated/s5_redlines.h"
 #include "generated/s5_fw_api.h"
-#include "../../loader/s5_devkit_abi.h"
+#include "s5_devkit_abi.h"
+#include "s5_memmap.h"
 #include "s5_ssh_proto.h"
 
 #define SSH_PATCH_MAX_RECORDS 32u
@@ -48,9 +49,20 @@ typedef struct {
     uint8_t  patched[SSH_PATCH_MAX_BYTES];
 } SshPatchRec;
 
-static SshPatchRec s_ssh_patches[SSH_PATCH_MAX_RECORDS];
-static uint32_t    s_ssh_next_patch_id = 1u;
-static char        s_cmd_out[1024];
+typedef struct {
+    SshPatchRec items[SSH_PATCH_MAX_RECORDS];
+} SshPatchesBox;
+
+typedef struct {
+    char buf[1024];
+} SshCmdOutBox;
+
+static SshPatchesBox *s_ssh_patches_box   = 0;
+static uint32_t       s_ssh_next_patch_id = 1u;
+static SshCmdOutBox  *s_cmd_out_box       = 0;
+
+#define s_ssh_patches (s_ssh_patches_box->items)
+#define s_cmd_out     (s_cmd_out_box->buf)
 
 /* ========================= TINY PARSING & FORMAT HELPERS ================= */
 
@@ -143,10 +155,12 @@ static void sb_u32(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
     if (cap > 0u) buf[*pos] = '\0';
 }
 
+#ifndef S5_HOST_TEST
 static void sb_u32_pad2(char *buf, uint32_t *pos, uint32_t cap, uint32_t v) {
     if (v < 10u) sb_ch(buf, pos, cap, '0');
     sb_u32(buf, pos, cap, v);
 }
+#endif
 
 static void sb_hex2(char *buf, uint32_t *pos, uint32_t cap, uint8_t v) {
     static const char H[] = "0123456789ABCDEF";
@@ -208,7 +222,7 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked by Safe-Updater / Ch4 hardware redline firewall";
         return 0;
     }
-    if (cmd_ranges_overlap(low_addr, low_end, 0x070DD000u, 0x07267000u)) {
+    if (cmd_ranges_overlap(low_addr, low_end, S5_MM_PROG_CAVE_LO, S5_MM_PROG_CAVE_HI)) {
         *out_reason = "blocked: Luminol Core & plugin arena (0x070DD000..0x07266FFF)";
         return 0;
     }
@@ -220,9 +234,8 @@ static int cmd_mem_check_writable(uint32_t addr, uint32_t len, const char **out_
         *out_reason = "blocked: BootGuard / persistent ring log (0x07202000..0x07203FFF)";
         return 0;
     }
-    if (cmd_ranges_overlap(low_addr, low_end, S5_NET_SHM_PHYS_ADDR - 0x80000000u,
-                           (S5_NET_SHM_PHYS_ADDR - 0x80000000u) + S5_NET_SHM_SIZE)) {
-        *out_reason = "blocked: live s5_net shared-memory ring (0x87A00000 / 0x07A00000)";
+    if (cmd_ranges_overlap(low_addr, low_end, S5_MM_PB3_CAVE_LO, S5_MM_PB3_CAVE_HI)) {
+        *out_reason = "blocked: Luminol PB3 trampolines / CPU3 loader / s5_net shared-memory / PB3 heap (0x079F7900..0x07EE6FFF)";
         return 0;
     }
     if (cmd_ranges_overlap(low_addr, low_end, 0x0F000000u, 0x0FA00000u)) {
@@ -277,6 +290,9 @@ static void cmd_write_with_cache(const S5CoreApi *api, uint32_t addr, const uint
 #endif
     if (!is_high) {
         api->dcache_clean(addr, len);
+    } else {
+        /* Evict any speculative/concurrent Low-VA L1/L2 cache line after High-VA store */
+        api->dcache_clean_inv(low, len);
     }
     if (is_code) {
         api->icache_sync_smp(addr, len);
@@ -306,29 +322,39 @@ static void cmd_handle_help(SshServer *srv, int from_shell) {
         "  cam_set <param> <val>        - Set photo_style|lut_slot|va_lcd|va_hdmi|sys_freq\n"
         "  toast <msg>                  - Display golden toast banner on camera LCD\n"
         "  ui <open|close|status>       - Inspect or toggle Luminol Control Center UI\n"
+        "  bench <on|off|status>        - Start/stop Wi-Fi throughput benchmark server (:2224)\n"
         "  beep [0..27]                 - Play native camera sound ID (default 1)\n"
         "  kv_flush                     - Flush DevKit A/B KV store to SD card\n"
         " [Memory Inspection & Firewall-Guarded Live Patching]\n"
         "  mem_read <addr> [len]        - Hex+ASCII dump (1..4096 B, alias: hexdump)\n"
         "  peek <addr> [8|16|32]        - Read single 8/16/32-bit value\n"
         "  mem_dump <addr> <len>        - Stream raw memory (1..1MiB) to stdout (exec)\n"
-        "  patch <addr> <hex> [--code]  - Patch RTOS RAM (49-redline guarded + undo)\n"
+        "  patch <addr> <hex> [--code]  - Patch RTOS RAM (68-redline guarded + undo)\n"
         "  poke <addr> <8|16|32> <v>    - Write LE integer (same guard + undo)\n"
         "  patch_list                   - List active SSH memory patches\n"
         "  patch_undo <id|all>          - Restore original bytes for patch #id or all\n"
-        " [Logs]\n"
+        " [Logs (gated by Global Settings -> Debug Log)]\n"
         "  log [tail_bytes]             - Dump 4KB persistent DevKit ring log (alias: dmesg)\n"
         "  log_clear                    - Clear persistent DevKit ring log\n"
-        "  log_file [dk|ui|lut|neon]    - View A:\\/B:\\ S5_DK/S5_UI/LUT17/NEON.LOG\n"
+        "  log_file [dk]                - View unified A:\\/B:\\ S5_DK.LOG\n"
         " [Fast Remote Debug (Zero-Recompile)]\n"
-        "  trace_add <0xADDR> [bl|inline]- Live dynamic hook capturing r0..r3, lr, ret\n"
+        "  trace_add <0xADDR> [bl|inline] [bt=0..8] [dump=r0:24,r1:24] - Hook+BT+mem\n"
         "  trace_list / trace_read [--clear] / trace_del <id|all>\n"
+        "  hwwp_add <0xADDR> [1|2|4] [w|r|rw] - 3-core SMP CP14 hardware watchpoint\n"
+        "  hwwp_status / hwwp_read [--clear|--rearm] / hwwp_del\n"
         "  mem_find <0xADDR> <len> <hex|str:TXT> - On-camera scanner (up to 4 MiB)\n"
         "  mem_snap <0xADDR> [len] / mem_diff [--update] - 16KB Cheat-Engine RAM diff\n"
         "  watch_add <0xADDR> [8|16|32] / watch_list / watch_read / watch_del <id|all>\n"
         "  call <0xTHUMB> [r0..r3]      - Live firmware Thumb-2 RPC\n"
         "  udp_echo <port|off|status>   - Live UDP echo server (RTT/MTU/KCP test)\n"
         "  bootguard [status|reset] / mem_map - BootGuard & DC-S5 address cheat sheet\n"
+        " [Zero-Reboot Hot-Run & Live Modules]\n"
+        "  c3_sh <cmd>                  - Run /bin/bash -c on CPU3 Linux (alias: c3)\n"
+        "  mod_list                     - List loaded RTOS plugins & RWX arena usage\n"
+        "  mod_unload <name>            - Hot-unload RTOS plugin\n"
+        "  mod_reload <name>            - Hot-reload RTOS plugin from A:\\MODS\\\n"
+        "  mod_push <name>              - Stream .s5p on stdin & hot-load in RAM\n"
+        "  hotrun [arg]                 - Run one-shot S5P3 snippet in RAM (0 SD write)\n"
         " [Bluetooth (MT6630 Direct HCI & Discovery)]\n"
         "  bt_on [wmt] / bt_off / bt_status - Power on/off /dev/stpbt & inspect BD_ADDR\n"
         "  bt_scan <start|stop|list|clear> [ble|classic|dual] - BLE/Classic discovery\n"
@@ -341,10 +367,19 @@ __attribute__((noinline))
 static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_shell) {
     S5NetStatus ns;
     (void)api->net_get_status(&ns);
+    uint32_t tick_ms = api->tick_ms ? api->tick_ms() : 0u;
+#ifdef S5_HOST_TEST
+    static const S5BootstrapEnv s_mock_env = { 0 };
+    static const S5BootGuard    s_mock_bg  = { 0 };
+    static const S5NetShmHdr    s_mock_shm = { 0 };
+    const volatile S5BootstrapEnv *env = &s_mock_env;
+    const volatile S5BootGuard    *bg  = &s_mock_bg;
+    const volatile S5NetShmHdr    *shm = &s_mock_shm;
+#else
     const volatile S5BootstrapEnv *env = (const volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
     const volatile S5BootGuard    *bg  = (const volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
     const volatile S5NetShmHdr    *shm = (const volatile S5NetShmHdr *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
-    uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
+#endif
 
     uint32_t active_patches = 0u;
     for (uint32_t i = 0u; i < SSH_PATCH_MAX_RECORDS; ++i)
@@ -400,6 +435,7 @@ static void cmd_handle_status(const S5CoreApi *api, SshServer *srv, int from_she
     cmd_finish(srv, from_shell, 0u);
 }
 
+#ifndef S5_HOST_TEST
 /* Binary-verified DC-S5 V2.90 PhotoStyle ID table (0x0708B90C, 28 entries) */
 static const char *cmd_photo_style_name(uint8_t ps) {
     switch (ps) {
@@ -435,10 +471,16 @@ static const char *cmd_photo_style_name(uint8_t ps) {
         default: return "Other";
     }
 }
+#endif
 
 __attribute__((noinline))
 static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_shell) {
     (void)api;
+#ifdef S5_HOST_TEST
+    ssh_send_chan_str(srv, "model       : Panasonic Lumix DC-S5 (host-mock)\n", 0);
+    cmd_finish(srv, from_shell, 0u);
+    return;
+#else
     uint16_t fw_bcd  = *(const volatile uint16_t *)(uintptr_t)0x063B0000u;
     uint32_t tick_ms = *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
     const volatile uint8_t *rtc = (const volatile uint8_t *)(uintptr_t)0x08AA047Au;
@@ -529,6 +571,7 @@ static void cmd_handle_cam_info(const S5CoreApi *api, SshServer *srv, int from_s
     sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
     ssh_send_chan_str(srv, s_cmd_out, 0);
     cmd_finish(srv, from_shell, 0u);
+#endif
 }
 
 __attribute__((noinline))
@@ -626,12 +669,17 @@ static void cmd_handle_cam_set(const S5CoreApi *api, SshServer *srv, const char 
         return;
     }
 
+#ifdef S5_HOST_TEST
+    uint8_t old_v = 0u;
+    (void)api;
+#else
     volatile uint8_t *ptr = (volatile uint8_t *)(uintptr_t)addr;
     uint8_t old_v = *ptr;
     *ptr = (uint8_t)val;
     api->dcache_clean(addr, 1u);
     if (cmd_streq(key, "photo_style") && api->fw_commit_ui)
         api->fw_commit_ui();
+#endif
 
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK ");
@@ -913,7 +961,7 @@ static void cmd_handle_patch_list(SshServer *srv, int from_shell) {
 
 static uint32_t cmd_undo_all_patches(const S5CoreApi *api) {
     uint32_t undone = 0u;
-    if (!api) return 0u;
+    if (!api || !s_ssh_patches_box) return 0u;
     /* Restore in strictly reverse chronological order (highest id first) */
     for (;;) {
         int best = -1;
@@ -976,7 +1024,12 @@ static void cmd_handle_patch_undo(const S5CoreApi *api, SshServer *srv, const ch
 }
 
 __attribute__((noinline))
-static void cmd_handle_log(SshServer *srv, const char *arg, int from_shell) {
+static void cmd_handle_log(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     char tok[24];
     const char *ap = arg;
     uint32_t want_tail = SSH_RING_LOG_CAP;
@@ -989,66 +1042,62 @@ static void cmd_handle_log(SshServer *srv, const char *arg, int from_shell) {
         if (want_tail > SSH_RING_LOG_CAP) want_tail = SSH_RING_LOG_CAP;
     }
 
-    const volatile SshRingLogHdr *hdr = (const volatile SshRingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
-    const volatile uint8_t *body = (const volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(SshRingLogHdr));
-    if (hdr->magic != SSH_RING_LOG_MAGIC || hdr->capacity != SSH_RING_LOG_CAP || hdr->seq == 0u) {
+    uint32_t seq = 0u;
+    if (!api || !api->log_read_linear) {
+        ssh_send_chan_str(srv, "ERR log_read requires newer S5_DK.BIN (S5SysSvc v5)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    char *lbuf = (api->heap_alloc && want_tail > sizeof(s_cmd_out))
+                 ? (char *)api->heap_alloc(want_tail, 16u) : 0;
+    char *dst  = lbuf ? lbuf : s_cmd_out;
+    uint32_t cap = lbuf ? want_tail : ((want_tail < sizeof(s_cmd_out)) ? want_tail : (uint32_t)sizeof(s_cmd_out));
+    uint32_t total = api->log_read_linear(dst, cap, &seq);
+    if (total == 0u || seq == 0u) {
+        if (lbuf && api && api->heap_free) api->heap_free(lbuf);
         ssh_send_chan_str(srv, "(ring log empty)\n", 0);
         cmd_finish(srv, from_shell, 0u);
         return;
     }
-
-    uint32_t head = hdr->head % SSH_RING_LOG_CAP;
-    /* hdr->seq counts log calls (not bytes). Because s5_log_str writes non-zero ASCII
-     * into zero-initialized memory, body[head] != 0 indicates the ring has wrapped. */
-    uint32_t total = (body[head] != 0u) ? SSH_RING_LOG_CAP : head;
-    if (total == 0u) {
-        ssh_send_chan_str(srv, "(ring log empty)\n", 0);
-        cmd_finish(srv, from_shell, 0u);
-        return;
+    for (uint32_t i = 0u; i < total; ++i) {
+        uint8_t c = (uint8_t)dst[i];
+        dst[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
     }
-    uint32_t show  = (want_tail < total) ? want_tail : total;
-    uint32_t start = (head + SSH_RING_LOG_CAP - show) % SSH_RING_LOG_CAP;
-
-    uint32_t sent = 0u;
-    while (sent < show) {
-        uint32_t chunk = show - sent;
-        if (chunk > sizeof(s_cmd_out) - 1u) chunk = (uint32_t)sizeof(s_cmd_out) - 1u;
-        for (uint32_t i = 0u; i < chunk; ++i) {
-            uint8_t c = body[(start + sent + i) % SSH_RING_LOG_CAP];
-            s_cmd_out[i] = (c == '\n' || c == '\r' || c == '\t' || (c >= 32u && c < 127u)) ? (char)c : '.';
-        }
-        (void)ssh_send_chan_data(srv, s_cmd_out, chunk, 0);
-        sent += chunk;
-    }
+    (void)ssh_send_chan_data(srv, dst, total, 0);
+    if (lbuf && api && api->heap_free) api->heap_free(lbuf);
     cmd_finish(srv, from_shell, 0u);
 }
 
 __attribute__((noinline))
 static void cmd_handle_log_clear(const S5CoreApi *api, SshServer *srv, int from_shell) {
-    volatile SshRingLogHdr *hdr = (volatile SshRingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
-    volatile uint8_t *body = (volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(SshRingLogHdr));
-    for (uint32_t i = 0u; i < SSH_RING_LOG_CAP; ++i) body[i] = 0u;
-    hdr->head     = 0u;
-    hdr->capacity = SSH_RING_LOG_CAP;
-    hdr->seq      = 0u;
-    hdr->magic    = SSH_RING_LOG_MAGIC;
-    api->dcache_clean(S5_PERSIST_LOG_ADDR, (uint32_t)(sizeof(SshRingLogHdr) + SSH_RING_LOG_CAP));
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    if (!api || !api->log_clear) {
+        ssh_send_chan_str(srv, "ERR log_clear requires newer S5_DK.BIN (S5SysSvc v5)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    api->log_clear();
     ssh_send_chan_str(srv, "OK ring log cleared\n", 0);
     cmd_finish(srv, from_shell, 0u);
 }
 
 __attribute__((noinline))
 static void cmd_handle_log_file(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!S5_API_LOG_ENABLED(api)) {
+        ssh_send_chan_str(srv, "ERR debug log disabled (enable in Global Settings)\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
     char which[16];
     const char *ap = arg;
     const char *fname = "S5_DK.LOG";
     if (cmd_next_tok(&ap, which, sizeof(which))) {
-        if (cmd_streq(which, "dk"))        fname = "S5_DK.LOG";
-        else if (cmd_streq(which, "ui"))   fname = "S5_UI.LOG";
-        else if (cmd_streq(which, "lut"))  fname = "LUT17.LOG";
-        else if (cmd_streq(which, "neon")) fname = "NEON.LOG";
-        else {
-            ssh_send_chan_str(srv, "ERR usage: log_file [dk|ui|lut|neon]\n", 1);
+        if (!cmd_streq(which, "dk")) {
+            ssh_send_chan_str(srv, "ERR usage: log_file [dk] (all logs unified in S5_DK.LOG)\n", 1);
             cmd_finish(srv, from_shell, 1u);
             return;
         }
@@ -1168,6 +1217,64 @@ static void cmd_handle_ui(const S5CoreApi *api, SshServer *srv, const char *arg,
     }
 }
 
+#include "s5_ssh_bench.h"
+
+__attribute__((noinline))
+static void cmd_handle_bench(const S5CoreApi *api, SshServer *srv, const char *arg, int from_shell) {
+    if (!api) {
+        ssh_send_chan_str(srv, "ERR bench unavailable\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+        return;
+    }
+    char sub[16];
+    const char *ap = arg;
+    if (!cmd_next_tok(&ap, sub, sizeof(sub)) || cmd_streq(sub, "status")) {
+        if (s5_ssh_bench_is_enabled()) {
+            ssh_bench_lock(api);
+            uint32_t rx_k = s_bench.last_rx_kibs;
+            uint32_t tx_k = s_bench.last_tx_kibs;
+            ssh_bench_unlock();
+            uint32_t p = 0u;
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "bench: on (port 2224)");
+            if (rx_k > 0u || tx_k > 0u) {
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " rx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), rx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " tx=");
+                sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), tx_k);
+                sb_str(s_cmd_out, &p, sizeof(s_cmd_out), " KiB/s");
+            }
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 0);
+        } else {
+            ssh_send_chan_str(srv, "bench: off\n", 0);
+        }
+        cmd_finish(srv, from_shell, 0u);
+        return;
+    }
+    if (cmd_streq(sub, "on") || cmd_streq(sub, "1")) {
+        int rc = s5_ssh_bench_set_enabled(api, 1);
+        if (rc == 0) {
+            ssh_send_chan_str(srv, "OK bench enabled (port 2224)\n", 0);
+            cmd_finish(srv, from_shell, 0u);
+        } else {
+            uint32_t p = 0u;
+            sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "ERR bench enable failed rc=");
+            if (rc < 0) { sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '-'); rc = -rc; }
+            sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), (uint32_t)rc);
+            sb_ch(s_cmd_out, &p, sizeof(s_cmd_out), '\n');
+            ssh_send_chan_str(srv, s_cmd_out, 1);
+            cmd_finish(srv, from_shell, 1u);
+        }
+    } else if (cmd_streq(sub, "off") || cmd_streq(sub, "0")) {
+        (void)s5_ssh_bench_set_enabled(api, 0);
+        ssh_send_chan_str(srv, "OK bench disabled\n", 0);
+        cmd_finish(srv, from_shell, 0u);
+    } else {
+        ssh_send_chan_str(srv, "ERR usage: bench <on|off|status>\n", 1);
+        cmd_finish(srv, from_shell, 1u);
+    }
+}
+
 __attribute__((noinline))
 static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
     char tok[16];
@@ -1180,9 +1287,11 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
             return;
         }
     }
+#ifndef S5_HOST_TEST
     typedef void (*audio_play_ex_fn)(uint32_t id, uint32_t arg);
     audio_play_ex_fn fn = (audio_play_ex_fn)(uintptr_t)(0x0647994Cu | 1u);
     fn(sid, 0u);
+#endif
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK beep id=");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), sid);
@@ -1194,7 +1303,9 @@ static void cmd_handle_beep(SshServer *srv, const char *arg, int from_shell) {
 /* ========================= MAIN EXTENDED DISPATCHER ====================== */
 
 #include "s5_ssh_debug.h"
+#include "s5_ssh_hwwp.h"
 #include "s5_ssh_bt.h"
+#include "s5_ssh_hotrun.h"
 
 __attribute__((noinline))
 static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
@@ -1213,7 +1324,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "patch_list")) { cmd_handle_patch_list(srv, from_shell); return 1; }
     if (cmd_streq(verb, "patch_undo")) { cmd_handle_patch_undo(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "log") || cmd_streq(verb, "dmesg")) {
-        cmd_handle_log(srv, arg, from_shell); return 1;
+        cmd_handle_log(api, srv, arg, from_shell); return 1;
     }
     if (cmd_streq(verb, "log_clear"))  { cmd_handle_log_clear(api, srv, from_shell); return 1; }
     if (cmd_streq(verb, "log_file"))   { cmd_handle_log_file(api, srv, arg, from_shell); return 1; }
@@ -1222,6 +1333,7 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     if (cmd_streq(verb, "stat"))       { cmd_handle_stat(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "toast"))      { cmd_handle_toast(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "ui"))         { cmd_handle_ui(api, srv, arg, from_shell); return 1; }
+    if (cmd_streq(verb, "bench"))      { cmd_handle_bench(api, srv, arg, from_shell); return 1; }
     if (cmd_streq(verb, "kv_flush"))   {
         int rc = api->kv_flush();
         ssh_send_chan_str(srv, (rc == 0) ? "OK kv flushed\n" : "ERR kv_flush failed\n", rc != 0);
@@ -1230,7 +1342,9 @@ static int s5_ssh_exec_ext(const S5CoreApi *api, SshServer *srv,
     }
     if (cmd_streq(verb, "beep"))       { cmd_handle_beep(srv, arg, from_shell); return 1; }
     if (s5_ssh_exec_debug(api, srv, verb, arg, from_shell)) return 1;
+    if (s5_ssh_exec_hwwp(api, srv, verb, arg, from_shell)) return 1;
     if (s5_ssh_exec_bt(api, srv, verb, arg, from_shell)) return 1;
+    if (s5_ssh_exec_hotrun(api, srv, verb, arg, from_shell)) return 1;
     return 0;
 }
 

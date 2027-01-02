@@ -22,7 +22,6 @@
 #define S5_WIRE_RX_BUF_CAP   (S5_WIRE_HDR_SIZE + S5_WIRE_MAX_PAYLOAD + 64u)
 #define S5_WIRE_TX_BUF_CAP   (S5_WIRE_HDR_SIZE + S5_WIRE_MAX_PAYLOAD)
 #define S5_WIRE_IO_CHUNK     4088u
-#define S5_WIRE_MAX_FAILS    5u
 #define S5_WIRE_AUTH_TIMEOUT 250u    /* ~5s @ 50Hz */
 #define S5_WIRE_IDLE_TIMEOUT 15000u  /* ~300s @ 50Hz */
 
@@ -40,7 +39,8 @@ typedef enum {
     SSH_CMD_GET_FILE,
     SSH_CMD_SEND_FILE,
     SSH_CMD_MEM_DUMP,
-    SSH_CMD_REBOOT_PENDING
+    SSH_CMD_REBOOT_PENDING,
+    SSH_CMD_EXT_STREAM
 } SshCmdMode;
 
 struct SshServer;
@@ -56,6 +56,13 @@ typedef struct {
     void   (*on_reboot)(void *ctx);
     void   (*log_str)(void *ctx, const char *msg);
     int    (*exec_ext)(void *ctx, struct SshServer *srv, const char *verb, const char *arg, int from_shell);
+    void   (*ext_on_data)(void *ctx, struct SshServer *srv, const uint8_t *data, uint32_t len);
+    void   (*ext_on_eof)(void *ctx, struct SshServer *srv);
+    void   (*ext_on_abort)(void *ctx, struct SshServer *srv);
+    void   (*yield_ms)(void *ctx, uint32_t ms);
+    int    (*auth_verify)(void *ctx, const char *input, uint32_t len,
+                          const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t (*auth_get_epoch)(void *ctx);
 } SshBackend;
 
 typedef struct {
@@ -68,6 +75,7 @@ typedef struct {
     uint8_t    pad[2];
 
     int32_t    conn_id;
+    uint32_t   auth_epoch;
     uint32_t   idle_ticks;
     uint32_t   pending_exit_code;
 
@@ -92,22 +100,10 @@ typedef struct SshServer {
     SshSession sess;
     uint32_t   total_sessions;
     uint32_t   cmd_count;
-    uint32_t   auth_fails;
-    uint32_t   auth_lockout_until_ms;
-    uint8_t    auth_lockout_active;
-    uint8_t    pad_lock[3];
     uint8_t    wire_io_chunk[S5_WIRE_IO_CHUNK];
     uint8_t    rx_pay[S5_WIRE_MAX_PAYLOAD];
+    char       exec_cmd_buf[1024];
 } SshServer;
-
-static inline uint32_t ssh_now_ms(void) {
-#ifdef S5_HOST_TEST
-    static uint32_t s_host_ms = 1000u;
-    return s_host_ms++;
-#else
-    return *(const volatile uint32_t *)(uintptr_t)0x08AB6394u;
-#endif
-}
 
 /* ========================= TINY HELPERS (ZERO-LIBC) ====================== */
 
@@ -137,12 +133,6 @@ static void ssh_memmove(void *dst, const void *src, uint32_t n) {
 static void ssh_memset(void *dst, uint8_t v, uint32_t n) {
     uint8_t *d = (uint8_t *)dst;
     while (n--) *d++ = v;
-}
-
-static int ssh_ct_eq(const uint8_t *a, const uint8_t *b, uint32_t n) {
-    uint8_t diff = 0u;
-    for (uint32_t i = 0u; i < n; ++i) diff |= (uint8_t)(a[i] ^ b[i]);
-    return diff == 0u;
 }
 
 static int ssh_streq_buf(const uint8_t *buf, uint32_t len, const char *lit) {
@@ -198,7 +188,8 @@ static void ssh_abort_session(SshServer *srv) {
     if (!s->active) return;
     int32_t cid = s->conn_id;
     /* Never trigger deferred reboot on forced abort / disable / plugin unload */
-    s->cmd_mode = SSH_CMD_NONE;
+    if (s->cmd_mode == SSH_CMD_REBOOT_PENDING)
+        s->cmd_mode = SSH_CMD_NONE;
     s->pending_exit_valid = 0u;
     srv->backend.tcp_close(srv->backend.ctx, cid);
     ssh_server_on_close(srv, cid);
@@ -230,12 +221,21 @@ static int ssh_send_chan_data(SshServer *srv, const void *data, uint32_t len, in
         uint32_t chunk = (len > S5_WIRE_MAX_PAYLOAD) ? S5_WIRE_MAX_PAYLOAD : len;
         int rc = wire_send_frame(srv, ftype, p, chunk);
         if (rc == -3) {
-            /* Brief bounded yield retry when TX ring is momentarily full */
-            for (uint32_t tries = 0u; tries < 20u && rc == -3; ++tries) {
+            /* Bounded sleep backoff so CPU3 s5netd can drain the 56 KiB SHM TX ring over Wi-Fi */
+            for (uint32_t tries = 0u; tries < 250u && rc == -3 && srv->sess.active; ++tries) {
+                if (srv->backend.yield_ms) {
+                    srv->backend.yield_ms(srv->backend.ctx, 2u);
+                } else {
 #ifndef S5_HOST_TEST
-                __asm__ volatile("yield" ::: "memory");
+                    __asm__ volatile("yield" ::: "memory");
 #endif
+                }
                 rc = wire_send_frame(srv, ftype, p, chunk);
+            }
+            if (rc == -3 && srv->sess.active) {
+                /* Never silently drop output and later emit EXIT(0) */
+                ssh_abort_session(srv);
+                return -1;
             }
         }
         if (rc != 0) return rc;
@@ -255,6 +255,11 @@ static void ssh_finish_channel(SshServer *srv, uint32_t exit_code) {
     if (s->file_open_flag) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
+    }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
     }
     if (s->cmd_mode != SSH_CMD_REBOOT_PENDING)
         s->cmd_mode = SSH_CMD_NONE;
@@ -299,10 +304,15 @@ static void ssh_exec_command(SshServer *srv, const char *cmdline) {
     const char *arg = cmdline + vn;
     while (*arg == ' ' || *arg == '\t') arg++;
 
-    /* Clean any previous file handle */
+    /* Clean any previous file handle or external stream */
     if (s->file_open_flag) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
+    }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
     }
     s->pending_len = 0u;
     s->pending_eof = 0u;
@@ -383,13 +393,11 @@ static void ssh_server_tick(SshServer *srv) {
     SshSession *s = &srv->sess;
     if (!s->active) return;
 
-    if (s->pending_exit_valid) {
-        uint8_t eb[4];
-        ssh_wr32le(eb, s->pending_exit_code);
-        int erc = wire_send_frame(srv, S5_FRM_EXIT, eb, 4u);
-        if (erc == -3) return;
-        s->pending_exit_valid = 0u;
-        if (erc != 0) return;
+    if (s->authed && srv->password[0] == '\0' &&
+        srv->backend.auth_get_epoch &&
+        srv->backend.auth_get_epoch(srv->backend.ctx) != s->auth_epoch) {
+        ssh_abort_session(srv);
+        return;
     }
 
     s->idle_ticks++;
@@ -397,6 +405,16 @@ static void ssh_server_tick(SshServer *srv) {
     if (s->cmd_mode != SSH_CMD_REBOOT_PENDING && s->idle_ticks > limit) {
         ssh_abort_session(srv);
         return;
+    }
+
+    if (s->pending_exit_valid) {
+        uint8_t eb[4];
+        ssh_wr32le(eb, s->pending_exit_code);
+        int erc = wire_send_frame(srv, S5_FRM_EXIT, eb, 4u);
+        if (erc == -3) return;
+        s->pending_exit_valid = 0u;
+        if (erc != 0) return;
+        s->idle_ticks = 0u;
     }
 
     if (s->cmd_mode == SSH_CMD_GET_FILE && s->file_open_flag) {
@@ -495,45 +513,30 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     SshSession *s = &srv->sess;
 
     if (type == S5_FRM_AUTH) {
-        uint32_t raw_ms = ssh_now_ms();
-        uint32_t now_ms = (raw_ms != 0u) ? raw_ms : 1u;
-        if (srv->auth_lockout_active) {
-            if ((int32_t)(now_ms - srv->auth_lockout_until_ms) < 0) {
-                const char *m = "ERR auth locked out, retry later\n";
-                (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-                ssh_abort_session(srv);
-                return;
-            }
-            srv->auth_lockout_active = 0u;
-        }
-        uint32_t exp_len = ssh_strlen(srv->password);
-        uint8_t pad_in[32], pad_exp[32];
-        ssh_memset(pad_in, 0u, sizeof(pad_in));
-        ssh_memset(pad_exp, 0u, sizeof(pad_exp));
-        uint32_t cpy = (len < sizeof(pad_in)) ? len : (uint32_t)sizeof(pad_in);
-        ssh_memcpy(pad_in, pay, cpy);
-        ssh_memcpy(pad_exp, srv->password, exp_len);
-        int ok = ssh_ct_eq(pad_in, pad_exp, sizeof(pad_exp)) && (len == exp_len) && (exp_len > 0u);
-        ssh_memset(pad_in, 0u, sizeof(pad_in));
-        ssh_memset(pad_exp, 0u, sizeof(pad_exp));
-        if (ok) {
-            s->authed = 1u;
-            srv->auth_fails = 0u;
-            srv->auth_lockout_active = 0u;
+        uint32_t retry_sec = 0u;
+        int arc = srv->backend.auth_verify
+            ? srv->backend.auth_verify(srv->backend.ctx, (const char *)pay, len, srv->password, &retry_sec)
+            : -1;
+        if (arc == 0) {
+            s->authed     = 1u;
+            s->auth_epoch = srv->backend.auth_get_epoch ? srv->backend.auth_get_epoch(srv->backend.ctx) : 0u;
             (void)wire_send_frame(srv, S5_FRM_AUTH, 0, 0u);
             if (srv->backend.log_str) srv->backend.log_str(srv->backend.ctx, "[net] auth ok\n");
         } else {
-            srv->auth_fails++;
-            const char *m = "ERR bad token\n";
+            const char *m = (arc == -2)
+                ? "ERR auth locked out, retry later\n"
+                : "ERR bad token\n";
             (void)wire_send_frame(srv, S5_FRM_ERR, m, ssh_strlen(m));
-            if (srv->auth_fails >= S5_WIRE_MAX_FAILS) {
-                /* Global cross-session wall-clock lockout: 30s after 5 fails, 120s after 10+ fails */
-                uint32_t dur_ms = (srv->auth_fails >= (S5_WIRE_MAX_FAILS * 2u)) ? 120000u : 30000u;
-                srv->auth_lockout_until_ms = now_ms + dur_ms;
-                srv->auth_lockout_active = 1u;
+            if (arc == -2)
                 ssh_abort_session(srv);
-            }
         }
+        return;
+    }
+
+    if (s->authed && srv->password[0] == '\0' &&
+        srv->backend.auth_get_epoch &&
+        srv->backend.auth_get_epoch(srv->backend.ctx) != s->auth_epoch) {
+        ssh_abort_session(srv);
         return;
     }
 
@@ -545,15 +548,14 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
     }
 
     if (type == S5_FRM_EXEC) {
-        char cbuf[256];
-        if (len >= sizeof(cbuf)) {
+        if (len >= sizeof(srv->exec_cmd_buf)) {
             ssh_send_chan_str(srv, "ERR command too long\n", 1);
             ssh_finish_channel(srv, 1u);
             return;
         }
-        ssh_memcpy(cbuf, pay, len);
-        cbuf[len] = '\0';
-        ssh_exec_command(srv, cbuf);
+        ssh_memcpy(srv->exec_cmd_buf, pay, len);
+        srv->exec_cmd_buf[len] = '\0';
+        ssh_exec_command(srv, srv->exec_cmd_buf);
         ssh_server_tick(srv);
     } else if (type == S5_FRM_DATA && s->cmd_mode == SSH_CMD_SEND_FILE && s->file_open_flag) {
         uint32_t wn = 0u;
@@ -576,6 +578,10 @@ static void wire_handle_frame(SshServer *srv, uint8_t type, const uint8_t *pay, 
         okm[p++] = '\n'; okm[p] = '\0';
         ssh_send_chan_str(srv, okm, 0);
         ssh_finish_channel(srv, 0u);
+    } else if (type == S5_FRM_DATA && s->cmd_mode == SSH_CMD_EXT_STREAM && srv->backend.ext_on_data) {
+        srv->backend.ext_on_data(srv->backend.ctx, srv, pay, len);
+    } else if (type == S5_FRM_EOF && s->cmd_mode == SSH_CMD_EXT_STREAM && srv->backend.ext_on_eof) {
+        srv->backend.ext_on_eof(srv->backend.ctx, srv);
     }
 }
 
@@ -608,6 +614,11 @@ static void ssh_server_on_close(SshServer *srv, int32_t conn_id) {
     if (s->file_open_flag) {
         (void)srv->backend.file_close(srv->backend.ctx, s->file_fd);
         s->file_open_flag = 0u;
+    }
+    if (s->cmd_mode == SSH_CMD_EXT_STREAM) {
+        s->cmd_mode = SSH_CMD_NONE;
+        if (srv->backend.ext_on_abort)
+            srv->backend.ext_on_abort(srv->backend.ctx, srv);
     }
     if (s->cmd_mode == SSH_CMD_REBOOT_PENDING && srv->backend.on_reboot) {
         s->cmd_mode = SSH_CMD_NONE;

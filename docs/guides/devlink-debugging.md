@@ -135,10 +135,10 @@ python3 tools/s5_dev.py press fdial_r fdial_r fdial_l --no-wait --wait-idle
 python3 tools/s5_dev.py press --pending        # 查询队列待处理数
 python3 tools/s5_dev.py press --flush          # 安全中止并释放当前按住的实体键
 
-# 读取 4 KiB 持久环形日志或 SD 诊断日志（--src ring|dk|ui|cave）
+# 读取 4 KiB 持久环形日志或统一 SD 诊断日志（--src ring|dk；需先在机身「全局设置 → 配置管理 → 调试日志」开启，否则返回 0x200F）
 python3 tools/s5_dev.py log --src ring
 python3 tools/s5_dev.py log --follow        # 持续实时追踪环形日志
-python3 tools/s5_dev.py log --src ui
+python3 tools/s5_dev.py log --src dk        # 读取单一统一 A:\S5_DK.LOG（含 Core + UI + 全部插件日志）
 
 # 只读安全 DRAM 审计（支持 0xFF 尾洞空置率审计或导出原始二进制）
 python3 tools/s5_dev.py mem 0x079FC000 0x4EB000 --audit-ff
@@ -156,7 +156,7 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | :--- | :--- | :--- | :--- | :--- |
 | `0x9D01` | `PING` | Data-IN | 无 | 64 B `S5DevLinkInfo`（魔数 `"DLNK"`、ABI、插件/Hook/竞技场统计、FB0 信息） |
 | `0x9D02` | `LEDGER` | Data-IN | 无 | 完整 `S5PluginLedger` 台账结构体 |
-| `0x9D03` | `LOG_READ` | Data-IN | `p0`: `0`=Ring, `1`=`S5_DK.LOG`, `2`=`S5_UI.LOG`, `3`=`CAVE.LOG` | 日志字节；响应 `p0=len`, (`p1=seq` 仅 Ring) |
+| `0x9D03` | `LOG_READ` | Data-IN | `p0`: `0`=Ring, `1`=统一 `S5_DK.LOG`（`2` 兼容别名） | 受全局「调试日志」开关门控：关闭时返回 `0x200F` (`AccessDenied`)；开启时返回日志字节与 `p0=len` (`p1=seq` 仅 Ring) |
 | `0x9D04` | `MEM_READ` | Data-IN | `p0=addr`, `p1=len` (`<= 256 KiB`) | 原始 DRAM 字节；仅放行 `0x06280000..0x0FFFFFFF` 与 `0x86280000..0x8FFFFFFF` |
 | `0x9D05` | `PUSH_PLUGIN` | Data-OUT | `p0=flags` (bit0=persist), `p1=total_len` | `[name[32] \| s5p_bytes]`；响应 `p0=status, p1=load_base, p2=slot, p3=init_rc, p4=persisted` |
 | `0x9D06` | `UNLOAD_PLUGIN` | Data-OUT | 无 | `[name[32]]`；响应 `p0=0(OK)/1(ERR)` |
@@ -167,7 +167,9 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 | `0x9D0B` | `FILE_READ` | Data-IN | `p0=offset`, `p1=len` (`<= 256 KiB`) | 基于 `FS_SEEK(fd, offset, 0)` 分块读取；响应 `p0=got_bytes, p1=eof(0/1)` |
 | `0x9D0C` | `PHYS_KEY` | 无数据 | `p0=bank(0..2)`, `p1=mask`, `p2=hold_ms`（或控制帧 `p0=0xFF, p1=0, p2=0/1` 查询/安全中止） | 写入 16 项无锁 SPSC 队列，由 `uiTSK` 心跳按实机 1 ms `SYSTIM` 精确计时（20 ms 最小步进、60 ms 按键间隔），基于锁存包 `0x08CA967C` 调用原厂 `0x06642D22(0, pkt)`（拨轮位附带硬件有符号 `int8_t` 步数 `+1/-1`）；响应 `p0=待处理数`；队列满返回 `0x2019` (`DeviceBusy`)，参数非法返回 `0x201D` |
 
-常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
+常用 PTP 响应码：`0x2001` (`OK`)、`0x2002` (`GeneralError`)、`0x2005` (`OperationNotSupported`)、`0x2009` (`InvalidObjectHandle / NotFound`)、`0x200C` (`StoreFull / StagingOverflow`)、`0x200F` (`AccessDenied`，调试日志关闭时拦截 `LOG_READ`)、`0x2019` (`DeviceBusy`)、`0x201D` (`InvalidParameter`)。
+
+> **TODO（CPU3 Linux `s5_sae.ko`）**：`linux/s5_sae.c` 的内核 `printk`（仅入 CPU3 Linux `dmesg`，不落 SD 卡）因改动需重刷 `DEVKIT_NET` 底座暂未接入全局开关，计划在下次底座升级时通过 `0x87A00000` SHM 标志位联控。
 
 ---
 
@@ -180,3 +182,120 @@ python3 tools/s5_dev.py mem 0x07100000 0x10000 --out core_dump.bin
 5. **自动验证门禁**：
    - **Tier 1 主机单测**：`tests/host_mock_test.c`（随 `build_devkit.py` 强制执行），覆盖 Hook 归属隔离、流式多分块 `FILE_WRITE`/`FILE_READ`、MMIO/UPD 防火墙与 `SCREEN_GRAB` 全步幅校验。
    - **Tier 2 Cortex-A7 QEMU 端到端**：`python3 tools/run_qemu_suite.py --tier l2`（包含 [`tools/test_devlink_qemu.py`](../../tools/test_devlink_qemu.py)），在真实编译的 ARMv7 Thumb-2 `S5_DK.BIN` 上验证 `09_postboot5` 自愈 Hook、3 分块热加载/热重载/热卸载 `v_patch.s5p`、心跳线程安全 `KEY_INJECT`、`> 256 KiB` 流式 SD 读写、`1024×640×4` `SCREEN_GRAB` 及 `core_shutdown()` 100% 原厂还原。
+
+---
+
+## 6. Wi-Fi 零重启热运行与实时模块调试（`tools/s5_ssh_dev.py`）
+
+当相机已接入局域网或开启热点并在 Luminol 控制中心 **「网络 → 无线调试」** 中开启 **「调试服务(明文)」**（默认关闭，端口 `2222`，协议详见 [`docs/reference/net-and-bt.md`](../reference/net-and-bt.md)）时，无需 USB 线、无需单独插件也无需反复冷重启相机，可直接通过 [`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py) 完成四类零重启调试（支持环境变量 `S5_SSH_HOST` / `S5_SSH_PASS`）：
+
+### 6.1 Layer 1 — CPU3 Linux 即时 Shell（`c3` / `c3_sh`）
+
+通过 `s5_net` 跨核 ICC 通道在 CPU3 Linux 侧即时执行 `/bin/bash -c`（复用已认证的 `:2222` 会话，不新增端口，15 秒超时自动 `SIGKILL` 返回退出码 `124`）：
+
+```bash
+# 查看 CPU3 内核、中断、Wi-Fi 驱动状态与实时统计（0 重启）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 c3 "cat /proc/version; cat /proc/uptime"
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 c3 "iwpriv wlan0 get_sta_statistics; dmesg | tail -n 20"
+```
+
+### 6.2 Layer 2A — RTOS 插件零重启热推/热重载/热卸载（`mod`）
+
+复用 Core `S5SysSvc` v3 的 `plugin_hot_load()` / `plugin_unload()` / `plugin_get_ledger()`，直接把 `.s5p` 流式推入 RTOS 内存原地热重载（**0 次 SD 卡写入、0 次重启**；因调试服务已内置于 Core，可热重载任意 `.s5p` 插件）：
+
+```bash
+# 查看全部已加载插件槽位、基址与 RWX 竞技场占用
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod list
+
+# 单文件极速编译 (~0.3s) 并直接热推到相机 RAM 生效（不写 SD、不重启）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod push lut17 --build
+
+# 从 SD 卡 A:\MODS\ 热重载或安全热卸载插件
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod reload lut17
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 mod unload lut17
+```
+
+### 6.3 Layer 2B — RTOS 一次性 C 代码段内存热跑（`hotrun`）
+
+无需写完整插件脚手架，本地 `arm-none-eabi-gcc` 在 ~0.2 秒内将一段 C 代码编译并执行完整 **Gate 3 静态门禁审计**（`max_stack <= 1024 B`、Zero-ARM-BLX、SoftFP、合法 `R_ARM_ABS32` 重定位、CRC32 + `S5_PLG_HDR_FLAG_HOTRUN` 标志），随后通过 Wi-Fi 在相机 RTOS 插件 RWX 竞技场内一次性执行，回传输出文本与退出码，**执行结束立即清零、同步四核 I-Cache 并释放竞技场（0 SD 写入、0 台账残留、0 重启）**：
+
+```bash
+# 方式 1：内联 C 代码段（自动注入 ctx, api, hr_str/hr_u32/hr_hex）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 hotrun -c '
+    hr_str(ctx, "tick="); hr_u32(ctx, api->tick_ms());
+    hr_str(ctx, " arg="); hr_str(ctx, ctx->arg);
+    hr_str(ctx, "\n"); return 0;
+' --arg "probe1"
+
+# 方式 2：独立 C 文件（导出 int32_t s5_hotrun_main(S5HotRunCtx *ctx)）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 hotrun my_probe.c --arg "test"
+
+# 仅本地编译与 Gate 3 审计（不连接相机）
+python3 tools/s5_ssh_dev.py hotrun --compile-only -c 'hr_str(ctx, "ok\n"); return 0;'
+```
+
+> **安全边界**：
+> - `S5_PLG_HDR_FLAG_HOTRUN` 与常规 `.s5p` 严格互斥：`s5_plugin_hot_load()` / 开机 `LIST.TXT` 拒绝加载带 `FLAG_HOTRUN` 的二进制，`s5_plugin_hot_run()` 亦拒绝执行常规持久化插件。
+> - `hotrun` 与 `c3_sh` 均完全受限于已认证的 `netssh` 会话（默认关闭，跨会话失败熔断）；切勿在 `hotrun` 中触碰 `s5_redlines.h` 保护区或 `20_osdover`。
+
+### 6.4 Layer 2C — 实时调用栈回溯与指针内存快照调试器（`trace`）
+
+在实机 μITRON RTOS 上，传统暂停式单步 GDB 会打断帧同步 IRQ / 看门狗；因此无线调试插件 `netssh.s5p`（[`s5_ssh_debug.h`](../../plugins/netssh_inc/s5_ssh_debug.h)）默认提供类似 Frida / DTrace 的**非暂停式 Hook 追踪器**，单次触发即可拉回完整调用链与内存现场：
+
+- **Core 命令语法**：`trace_add <0xADDR> [bl|inline] [bt=0..8] [dump=<src>:<len>[,<src>:<len>]]`
+  - 每次命中记录 `{tick_ms, r0..r3, ret, lr, cpu_id, sp}`；
+  - 默认开启 **8 层 Thumb-2 `BL`/`BLX` 校验式调用栈回溯**（从 `sp` 向上扫描 512 B，仅保留指向固件代码段且前序指令为 32-bit `BL`/`BLX` 或 16-bit `BLX Rm` 的返回 PC）；
+  - 支持最多 **2 路 × 1..32 B** 内存快照（`r0`/`r1`/`r2`/`r3`/`sp`/`0xADDR` 在目标函数执行**前**采集，`ret` 在返回**后**采集，全部经过 `cmd_mem_is_readable()` 白名单校验）。
+- **PC 端符号化调试 CLI（[`tools/s5_ssh_dev.py`](../../tools/s5_ssh_dev.py)）**：
+  - 自动加载 `registry/s5_v29.json`（及可选 `build/s5_devkit_core.elf` 经 `arm-none-eabi-nm` 导出的符号表）对 `addr`、`lr` 与 `bt` 返回地址进行符号化还原；
+  - 当同一事件的 `d0` 与 `d1` 快照等长时，自动计算并打印 `diff:` 行（逐字节偏移、新旧值、XOR 掩码与变更 bit 位）。
+
+```bash
+# 在 BL 调用点挂探针：8 层调用栈回溯 + r0/r1 各抓 24 字节快照（如定位 EVF 眼感位）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace add 0x06640468 bl --bt 8 --dump r0:24,r1:24
+
+# 读取并符号化（自动输出 bt 符号与 d0/d1 diff），或持续流式监听（单 TCP 长连接）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace read --clear
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace watch --interval 0.25
+
+# 查看当前探针 / 原子卸载全部探针并还原原厂指令
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace list
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace del all
+```
+
+### 6.5 3 核 SMP 硬件数据写断点（`hwwp`，已内置于 `netssh.s5p`）
+
+虽然传统**暂停式单步 GDB** 会在 μITRON 上打断帧同步 IRQ / 看门狗，但**零售版 DC-S5 的 ARMv7.1 CP14 Monitor-Mode 硬件数据观察点已实机验证完全放行**，现已正式内置为独立插件 [`netssh.s5p`](../../plugins/netssh.c) 中的 [`s5_ssh_hwwp.h`](../../plugins/netssh_inc/s5_ssh_hwwp.h)（通过 `s5_smp_pool_run_per_core()` 同步覆盖 CPU0/1/2，零改红线，命中后 ~2–5 µs 抓完写入 PC、`DFAR`、旧/新值、`writer_sp`/`writer_lr` 与 88 字栈快照即 `SUBS PC, LR, #8` 恢复，零停机、零重启）。
+
+#### 四类内存/执行调试工具选型
+
+| 调试场景 | 工具 | 原理与优缺点 |
+| :--- | :--- | :--- |
+| 不知道哪块 RAM 变了 | `s5_ssh_dev.py diff <addr> <len>` | 最多 **16 KiB** 快照对比（`mem_snap`/`mem_diff`），秒找变动偏移 |
+| 已知地址，盯它何时变 | `watch_add <addr> [8\|16\|32]` | ~20 ms 轮询，捕捉 `{tick_ms, old -> new}`，无写入者 PC |
+| 已知函数/调用点，抓调用链与位差异 | `s5_ssh_dev.py trace add ...` | Hook 命中零延迟抓 **8 层 `bt` + 2×32 B 快照 + XOR bit diff** |
+| **已知地址，抓是谁改写了它** | **`s5_ssh_dev.py trace wp <addr>`** | **CP14 3 核观察点精确命中写入 `STR` 指令 PC + `DFAR` + 调用栈** |
+
+#### CLI 用法（自动符号化 `pc=` / `lr=` / `bt`）
+
+```bash
+# 在目标 DRAM 变量挂 3 核 One-Shot 观察点（默认 4 B write，支持 --size 1|2|4 --mode w|r|rw）
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp 0x08AA0D00 --size 1 --mode w
+
+# 查看各核武装状态 / 读取并符号化命中记录 / 自动重武装持续监听
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-status
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-read --clear
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-watch --interval 0.25 --rearm
+
+# 卸载观察点并在 CPU0/1/2 完整还原原厂 VBAR=0
+python3 tools/s5_ssh_dev.py --host 192.168.1.45 trace wp-del
+```
+
+#### 安全实现约束
+
+1. **零红线松动**：全程走每核 32 B 对齐 RWX ARM32 `VBAR` 影子向量表（非调试异常透传原厂 `0x00000010`），**严禁放开或写入 `0x00000000..0x00021000` 红线区**。
+2. **One-Shot 优先**：命中后立即清 `DBGWCR0=0; DBGWCR1=0; ISB` 放行防死循环；持续捕获通过 `trace wp-read --rearm` / `wp-watch --rearm` 显式控制。
+3. **3 核 SMP 同步与关机还原**：借助 [`s5_smp_pool.h`](../../sdk/include/common/s5_smp_pool.h) 的 `s5_smp_pool_run_per_core()` 覆盖 CPU0/1/2；在停用 `netssh`、`S5_DEINIT_UNLOAD` 及 `S5_DEINIT_POWER_OFF` / `dram_sleep` 前 100% 还原 `VBAR = 0`（正常未武装状态下 `dram_sleep` 零 CP14 写入）。
+4. **Low-VA / High-VA 双别名**：对 `0x0628..0x0FFF` / `0x8628..0x8FFF` 区间自动同时武装 `DBGWVR0`（`0x0xxxxxxx`）与 `DBGWVR1`（`0x8xxxxxxx`）。
+5. **CPU-Only 与 Abort 防火墙**：CP14 仅拦截 CPU Load/Store（不拦截外设 DMA）；`hwwp_add` 强检并拒绝红线区、MMIO、影子向量表、控制块及 `netssh.s5p` 自身已加载 RAM/BSS（防递归 Abort）。
+6. **Core 空间收益**：将 `s5_ssh_core.c`（~46.3 KiB）拆回独立插件 `netssh.s5p` 后，256 KiB Core Slot 重新释放 **~46 KiB** 余量，所有重型调试功能与 `hwwp` 全部托管于 `1,012 KiB` 插件竞技场。

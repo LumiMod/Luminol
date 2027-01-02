@@ -1,9 +1,40 @@
 #include "s5_sdk.h"
+#include "s5_heap_abi.h"
+#include "s5_kv_abi.h"
 
-/* 64-byte aligned (Cortex-A7 L1 D-Cache line) 16 KiB DMA bounce buffer for fast FAT32/exFAT hardware DMA */
-static uint8_t       s_dma_buf[16384] __attribute__((aligned(64)));
+/* 64-byte aligned (Cortex-A7 L1 D-Cache line) DMA bounce buffer for fast FAT32/exFAT hardware DMA.
+ * Allocated lazily on s5_heap (16 KiB) after s5_heap_init() to keep Core .bss small;
+ * falls back to a 512 B static buffer before heap init or after shutdown. */
+static uint8_t       s_dma_fallback[512] __attribute__((aligned(64)));
+static uint8_t      *s_dma_heap_buf = 0;
+
+static uint8_t *fs_dma_buf_get(uint32_t *out_sz) {
+    uint8_t *p = __atomic_load_n(&s_dma_heap_buf, __ATOMIC_ACQUIRE);
+    if (p) {
+        *out_sz = 16384u;
+        return p;
+    }
+    *out_sz = (uint32_t)sizeof(s_dma_fallback);
+    return s_dma_fallback;
+}
+
+void s5_fs_dma_init(void) {
+    if (__atomic_load_n(&s_dma_heap_buf, __ATOMIC_ACQUIRE)) return;
+    void *p = s5_heap_alloc_for_owner(16384u, 64u, -1);
+    if (p) __atomic_store_n(&s_dma_heap_buf, (uint8_t *)p, __ATOMIC_RELEASE);
+}
+
+void s5_fs_dma_shutdown(void) {
+    __atomic_store_n(&s_dma_heap_buf, (uint8_t *)0, __ATOMIC_RELEASE);
+}
 static S5TaskMutex   s_fs_io_lock = S5_TASK_MUTEX_INIT;
 static S5IrqSpinlock s_log_lock   = S5_IRQ_SPINLOCK_INIT;
+static S5TryLock     s_log_flush_lock = S5_TRYLOCK_INIT;
+static volatile uint32_t s_log_enabled    = 0u; /* Default OFF: 0 RAM/SD/USB/Net log writes until enabled */
+static volatile uint32_t s_log_sd_disabled = 0u; /* Set to 1 on shutdown / dram_sleep poweroff to block SD flushes */
+static volatile uint32_t s_log_boot_drive = 0u; /* 0 = A:\, 1 = B:\ */
+static s5_log_section_fn s_log_hdr_cb     = 0;
+static s5_log_section_fn s_log_ui_cb      = 0;
 
 /* Fast 16-entry nibble IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-loop) */
 static const uint32_t s_crc32_nib[16] = {
@@ -205,9 +236,60 @@ void s5_file_mkdir_parents(const char *path) {
     fs_io_unlock();
 }
 
+/* Red Line #2 hardware guard: NEVER allow creating MC801E.UPD (factory mode skips
+ * Phase C calibration preservation). Rejects drive-relative "A:MC801E.UPD", leading/trailing
+ * spaces or dots, and FAT32 space-padded "MC801E .UPD". Allows A:\S5_DK.BIN and A:\MC801.UPD. */
+static int s5_file_is_mc801e_upd(const char *path) {
+    if (!path) return 0;
+    const char *p = path;
+    if (p[0] && p[1] == ':') {
+        p += 2;
+        while (*p == '\\' || *p == '/') p++;
+    }
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '\\' && *p != '/') p++;
+        uint32_t s = 0u;
+        uint32_t e = (uint32_t)(p - seg);
+        while (s < e && seg[s] == ' ') s++;
+        while (e > s && (seg[e - 1u] == ' ' || seg[e - 1u] == '.')) e--;
+        /* Locate dot separating stem and extension (if any) */
+        uint32_t dot = e;
+        for (uint32_t k = s; k < e; ++k) {
+            if (seg[k] == '.') { dot = k; break; }
+        }
+        if (dot > s && dot + 1u < e) {
+            uint32_t stem_end = dot;
+            while (stem_end > s && seg[stem_end - 1u] == ' ') stem_end--;
+            uint32_t ext_start = dot + 1u;
+            while (ext_start < e && seg[ext_start] == ' ') ext_start++;
+            if (stem_end - s == 6u && e - ext_start == 3u) {
+                static const char k_stem[6] = { 'M','C','8','0','1','E' };
+                static const char k_ext[3]  = { 'U','P','D' };
+                int eq = 1;
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    char c = seg[s + i];
+                    if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                    if (c != k_stem[i]) { eq = 0; break; }
+                }
+                for (uint32_t i = 0u; eq && i < 3u; ++i) {
+                    char c = seg[ext_start + i];
+                    if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+                    if (c != k_ext[i]) { eq = 0; break; }
+                }
+                if (eq) return 1;
+            }
+        }
+        while (*p == '\\' || *p == '/') p++;
+    }
+    return 0;
+}
+
 int s5_file_stream_open(const char *path, int create_dirs, uint32_t *out_fd) {
     if (!path || !out_fd) return S5_ERR_INVAL;
     *out_fd = 0u;
+    if (s5_file_is_mc801e_upd(path))
+        return S5_ERR_INVAL;
     if (create_dirs)
         s5_file_mkdir_parents(path);
     uint32_t drv = 0u, fd = 0u;
@@ -236,12 +318,14 @@ int s5_file_stream_write(uint32_t fd, const void *data, uint32_t len) {
     const uint8_t *src = (const uint8_t *)data;
     uint32_t off = 0u;
     fs_io_lock();
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (off < len) {
-        uint32_t chunk = (len - off > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : (len - off);
-        __builtin_memcpy(s_dma_buf, src + off, chunk);
-        s5_dcache_clean((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (len - off > dma_sz) ? dma_sz : (len - off);
+        __builtin_memcpy(dma_buf, src + off, chunk);
+        s5_dcache_clean((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_write(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
+        if (s5_fw_fs_write(fd, dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] != chunk) {
             fs_io_unlock();
             return S5_ERR_IO;
         }
@@ -299,11 +383,16 @@ void s5_file_stream_close(uint32_t fd) {
     fs_io_unlock();
 }
 
-uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
-    if (!dst || len == 0u) return 0u;
+int s5_file_stream_read_ex(uint32_t fd, void *dst, uint32_t len, uint32_t *out_read) {
+    if (out_read) *out_read = 0u;
+    if (!dst && len > 0u) return S5_ERR_INVAL;
+    if (len == 0u) return S5_OK;
     uint8_t *out = (uint8_t *)dst;
     uint32_t off = 0u;
+    int rc = S5_OK;
     fs_io_lock();
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (off < len) {
         uint32_t rem = len - off;
 #ifndef S5_HOST_TEST
@@ -318,8 +407,9 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
             if (chunk >= 64u) {
                 s5_dcache_clean_inv((uint32_t)cur, chunk);
                 uint32_t stat[2] = { 0u, 0u };
-                if (s5_fw_fs_read(fd, out + off, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-                    break;
+                uint32_t frc = s5_fw_fs_read(fd, out + off, 0u, chunk, 0u, stat);
+                if (frc != 0u) { rc = S5_ERR_IO; break; }
+                if (stat[1] == 0u) break;
                 uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
                 s5_dcache_clean_inv((uint32_t)cur, chunk);
                 off += got;
@@ -328,18 +418,27 @@ uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
             }
         }
 #endif
-        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (rem > dma_sz) ? dma_sz : rem;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u)
-            break;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, stat[1]);
-        __builtin_memcpy(out + off, s_dma_buf, stat[1]);
-        off += stat[1];
-        if (stat[1] < chunk) break;
+        uint32_t frc = s5_fw_fs_read(fd, dma_buf, 0u, chunk, 0u, stat);
+        if (frc != 0u) { rc = S5_ERR_IO; break; }
+        if (stat[1] == 0u) break;
+        uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, got);
+        __builtin_memcpy(out + off, dma_buf, got);
+        off += got;
+        if (got < chunk) break;
     }
     fs_io_unlock();
-    return off;
+    if (out_read) *out_read = off;
+    return rc;
+}
+
+uint32_t s5_file_stream_read(uint32_t fd, void *dst, uint32_t len) {
+    uint32_t got = 0u;
+    (void)s5_file_stream_read_ex(fd, dst, len, &got);
+    return got;
 }
 
 int s5_file_write_all(const char *path, const void *data, uint32_t len) {
@@ -377,6 +476,8 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
     uint8_t *out = (uint8_t *)dst;
     uint32_t total = 0u;
     uint32_t eof = 0u;
+    uint32_t dma_sz = 0u;
+    uint8_t *dma_buf = fs_dma_buf_get(&dma_sz);
     while (total < max_len) {
         uint32_t rem = max_len - total;
 #ifndef S5_HOST_TEST
@@ -404,17 +505,18 @@ int s5_file_read_chunk(const char *path, uint32_t offset, void *dst, uint32_t ma
             }
         }
 #endif
-        uint32_t chunk = (rem > sizeof(s_dma_buf)) ? (uint32_t)sizeof(s_dma_buf) : rem;
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, chunk);
+        uint32_t chunk = (rem > dma_sz) ? dma_sz : rem;
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, chunk);
         uint32_t stat[2] = { 0u, 0u };
-        if (s5_fw_fs_read(fd, s_dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
+        if (s5_fw_fs_read(fd, dma_buf, 0u, chunk, 0u, stat) != 0u || stat[1] == 0u) {
             eof = 1u;
             break;
         }
-        s5_dcache_clean_inv((uint32_t)(uintptr_t)s_dma_buf, stat[1]);
-        __builtin_memcpy(out + total, s_dma_buf, stat[1]);
-        total += stat[1];
-        if (stat[1] < chunk) {
+        uint32_t got = (stat[1] > chunk) ? chunk : stat[1];
+        s5_dcache_clean_inv((uint32_t)(uintptr_t)dma_buf, got);
+        __builtin_memcpy(out + total, dma_buf, got);
+        total += got;
+        if (got < chunk) {
             eof = 1u;
             break;
         }
@@ -739,13 +841,52 @@ typedef struct {
 #define S5_RING_LOG_MAGIC   0x474C3553u /* "S5LG" */
 #define S5_RING_LOG_CAP     4096u
 #define S5_RING_LOG_MAX_MSG 256u        /* Bound IRQ spinlock hold time (< 20 us) */
+#define S5_LOG_SD_BUF_CAP   8192u       /* Unified A:\S5_DK.LOG scratch buffer (Core + UI + 4K Ring) */
 
 #ifdef S5_HOST_TEST
 static uint8_t s_host_ring[sizeof(S5RingLogHdr) + S5_RING_LOG_CAP];
 #endif
 
+int s5_log_is_enabled(void) {
+    return (__atomic_load_n(&s_log_enabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+void s5_log_set_enabled(int enabled) {
+    __atomic_store_n(&s_log_enabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void s5_log_load_cfg(void) {
+    if (g_kv_state.entry_count == 0u) {
+        s5_log_set_enabled(0);
+        return;
+    }
+    int32_t v = 0;
+    S5KvHandle h = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (h != S5_KV_INVALID_HANDLE && s5_kv_get_i32(h, S5_KV_KEY_DEBUG_LOG, &v) == S5_KV_OK)
+        s5_log_set_enabled(v ? 1 : 0);
+    else
+        s5_log_set_enabled(0);
+}
+
+void s5_log_set_boot_drive(uint32_t drive_idx) {
+    __atomic_store_n(&s_log_sd_disabled, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_log_boot_drive, (drive_idx != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint32_t s5_log_get_boot_drive(void) {
+    return __atomic_load_n(&s_log_boot_drive, __ATOMIC_ACQUIRE);
+}
+
+void s5_log_register_header_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_hdr_cb, fn, __ATOMIC_RELEASE);
+}
+
+void s5_log_register_ui_cb(s5_log_section_fn fn) {
+    __atomic_store_n(&s_log_ui_cb, fn, __ATOMIC_RELEASE);
+}
+
 void s5_log_str(const char *msg) {
-    if (!msg) return;
+    if (!msg || !s5_log_is_enabled()) return;
     uint32_t irq_flags = log_lock_acquire();
 #ifdef S5_HOST_TEST
     volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
@@ -821,4 +962,121 @@ uint32_t s5_log_read_linear(char *dst, uint32_t cap, uint32_t *out_seq) {
     }
     log_lock_release(irq_flags);
     return n;
+}
+
+void s5_log_clear(void) {
+    uint32_t irq_flags = log_lock_acquire();
+#ifdef S5_HOST_TEST
+    volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)s_host_ring;
+    volatile uint8_t *body = (volatile uint8_t *)(s_host_ring + sizeof(S5RingLogHdr));
+#else
+    volatile S5RingLogHdr *hdr = (volatile S5RingLogHdr *)(uintptr_t)S5_PERSIST_LOG_ADDR;
+    volatile uint8_t *body = (volatile uint8_t *)(uintptr_t)(S5_PERSIST_LOG_ADDR + sizeof(S5RingLogHdr));
+#endif
+    for (uint32_t i = 0u; i < S5_RING_LOG_CAP; ++i)
+        body[i] = 0u;
+    hdr->head = 0u;
+    hdr->capacity = S5_RING_LOG_CAP;
+    hdr->seq = 0u;
+    hdr->magic = S5_RING_LOG_MAGIC;
+#ifndef S5_HOST_TEST
+    s5_dcache_clean(S5_PERSIST_LOG_ADDR, (uint32_t)sizeof(S5RingLogHdr) + S5_RING_LOG_CAP);
+#endif
+    log_lock_release(irq_flags);
+}
+
+int s5_log_flush_sd(void) {
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u)
+        return S5_OK;
+    if (!s5_trylock_acquire(&s_log_flush_lock))
+        return S5_ERR_BUSY;
+    /* Post-lock Dekker re-check: pairs with s5_log_disable_sd()/s5_log_shutdown() + s5_sync_dmb() */
+    if (!s5_log_is_enabled() || __atomic_load_n(&s_log_sd_disabled, __ATOMIC_ACQUIRE) != 0u) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_OK;
+    }
+
+    char *buf = (char *)s5_heap_alloc_for_owner(S5_LOG_SD_BUF_CAP, 64u, -1);
+    if (!buf) {
+        s5_trylock_release(&s_log_flush_lock);
+        return S5_ERR_IO;
+    }
+
+    uint32_t pos = 0u;
+    const uint32_t cap = S5_LOG_SD_BUF_CAP;
+    buf[0] = '\0';
+
+    s5_log_section_fn hdr_cb = __atomic_load_n(&s_log_hdr_cb, __ATOMIC_ACQUIRE);
+    if (hdr_cb) {
+        hdr_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    s5_log_section_fn ui_cb = __atomic_load_n(&s_log_ui_cb, __ATOMIC_ACQUIRE);
+    if (ui_cb && pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        ui_cb(buf, &pos, cap);
+        if (pos >= cap) pos = cap - 1u;
+        buf[pos] = '\0';
+    }
+
+    if (pos < cap && (cap - pos) > 32u) {
+        if (pos > 0u && buf[pos - 1u] != '\n')
+            s5_fmt_str(buf, &pos, cap, "\n");
+        s5_fmt_str(buf, &pos, cap, "=== S5_RING_LOG ===\n");
+        uint32_t avail = (pos < cap && (cap - pos) > 2u) ? (cap - pos - 2u) : 0u;
+        if (avail > 0u) {
+            uint32_t seq = 0u;
+            uint32_t got = s5_log_read_linear(buf + pos, avail, &seq);
+            pos += got;
+            if (pos >= cap) pos = cap - 1u;
+            buf[pos] = '\0';
+            if (got > 0u && buf[pos - 1u] != '\n' && (cap - pos) > 1u) {
+                buf[pos++] = '\n';
+                buf[pos] = '\0';
+            }
+        }
+    }
+
+    uint32_t drv = s5_log_get_boot_drive();
+    const char *primary  = (drv != 0u) ? "B:\\S5_DK.LOG" : "A:\\S5_DK.LOG";
+    const char *fallback = (drv != 0u) ? "A:\\S5_DK.LOG" : "B:\\S5_DK.LOG";
+    int rc = s5_file_write_all(primary, buf, pos);
+    if (rc != S5_OK)
+        rc = s5_file_write_all(fallback, buf, pos);
+
+    s5_heap_free(buf);
+    s5_trylock_release(&s_log_flush_lock);
+    return rc;
+}
+
+void s5_log_disable_sd(void) {
+    __atomic_store_n(&s_log_sd_disabled, 1u, __ATOMIC_RELEASE);
+    s5_sync_dmb();
+}
+
+void s5_log_drain_flushes(void) {
+    /* Full StoreLoad barrier pairs with s5_trylock_acquire(&s_log_flush_lock) + post-lock re-check */
+    s5_sync_dmb();
+    for (uint32_t w = 0u; __atomic_load_n(&s_log_flush_lock.busy, __ATOMIC_ACQUIRE) != 0u && w < 250u; ++w)
+        s5_yield_ms(2u);
+}
+
+void s5_log_shutdown(void) {
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
+    /* Drain any active s5_log_flush_sd() BEFORE s5_heap_shutdown() frees the Bank-0 slab */
+    s5_log_drain_flushes();
+}
+
+void s5_log_shutdown_poweroff(void) {
+    /* Pure-RAM dram_sleep teardown: 0 sleeps, 0 locks */
+    s5_log_disable_sd();
+    s5_log_set_enabled(0);
+    s5_log_register_header_cb(0);
+    s5_log_register_ui_cb(0);
 }

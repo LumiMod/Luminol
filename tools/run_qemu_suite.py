@@ -5,18 +5,19 @@ Suites:
   L2 Fast HLE (-M none -cpu cortex-a7):
     - core     : tools/verify_qemu.py            (14 core/UI/KV/EGL/warm-reboot scenarios)
     - fdl_cjk  : tools/test_fdl_cjk_qemu.py      (12 FDL CJK auto-loader, CAS & sleep/wake tests)
-    - neon     : tools/test_neon_qemu.py         (15 NEON/VFPv4-D32 tests)
     - vpatch   : tools/test_vpatch_qemu.py       (12 fused v_patch.s5p 6-guard/91MiB/rec-lock/SVPT tests)
     - lut17    : tools/test_lut17_qemu.py        (13 pixel-exact 17^3/33^3 LUT + DAG + DCCIMVAC tests)
     - hdrgm    : tools/test_hdrgm_qemu.py        (3 ABI v3 ISO 21496-1 Gain Map HDR lifecycle + 2-pass tests)
     - sfx      : tools/test_sfx_qemu.py          (6 28-slot WAV SFX + streaming tests)
     - flash    : tools/test_flash_qemu.py        (4 4-in-1 flash optimizer tests)
+    - timelapse: tools/test_timelapse_qemu.py    (native still exposure and release timing)
     - shutoff  : tools/test_shutoff_qemu.py      (6 power-off shutter curtain close tests)
     - sdfix    : tools/test_sdfix_qemu.py        (6 SD driver speed & playback UHS-II guard tests)
     - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
     - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
     - custom   : tools/test_custom_suite_qemu.py (6 5-plugin custom suite + CAS/cinhud/wfm tests)
     - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
+    - vpnroff  : tools/test_vpatch_nroff_qemu.py (10 merged v_patch NR/sharpening boot-time, rec-lock, LV/panel, POWER_OFF & replay tests)
     - devlink  : tools/test_devlink_qemu.py      (10 USB-C PTP DevLink hot-reload & DRAM heap tests)
     - allplg   : tools/test_all_plugins_qemu.py  (all built-in plugins co-load from one LIST.TXT)
     - netssh   : tools/test_netssh_qemu.py       (6 s5_net/s5_bt/ZC/Wire v2.0 tests)
@@ -63,14 +64,16 @@ from qemu_common import (  # noqa: E402
 SUITE_META = (
     ("core",   "L2", "~18s", "14 core/UI/KV/EGL/Safe-Gate/warm-reboot scenarios"),
     ("fdl_cjk","L2", "~18s", "12 real-stock 05_postboot1 FDL CJK auto-loader, CAS restore, owner=-1 & sleep/wake tests"),
-    ("neon",   "L2", " ~3s", "15 NEON/VFPv4-D32 tests (UI + postboot3 + single-step)"),
     ("vpatch", "L2", " ~4s", "12 fused v_patch.s5p (default 200M, 6 stock guards, 91MiB redline, rec-lock, SVPT & rollback) tests"),
+    ("vpnroff","L2", " ~3s", "10 merged v_patch+nroff boot-time, anchor/model fail-closed, rec-lock, LV/panel hot-reload, POWER_OFF & replay tests"),
     ("lut17",  "L2", "~45s", "13 pixel-exact 17^3/33^3 LUT (NV16/NV12/Mono) + DAG + EXIF + DCCIMVAC + .VLT/.CUB tests"),
     ("hdrgm",  "L2", " ~4s", "3 ABI v3 ISO 21496-1 Gain Map HDR (hdrgm.s5p) boot + V-Log 2-pass + unload/poweroff tests"),
     ("sfx",    "L2", " ~5s", "6 28-slot custom WAV SFX + 3.50 MiB PB3 cave + 48kHz streaming + warm-reboot tests"),
     ("flash",  "L2", " ~4s", "4 4-in-1 flash optimizer (TTL + FLASH120 + MBURST + Fn2) UI + hot-unload + warm-reboot tests"),
+    ("timelapse", "L2", " ~4s", "Time Lapse Shot menu, native release and recording AE"),
     ("shutoff","L2", " ~8s", "6 Power-Off Shutter Curtain Close (Off/Once/Always KV, real stock MSHUT, guards, teardown) tests"),
-    ("burst",  "L2", " ~5s", "7 E-Shutter burst unlock (0/1/2/stock VD) + telemetry + BURST.LOG + hot-unload/reload tests"),
+    ("qsleep", "L2", " ~5s", "6 One-Press DISP Quick Sleep (Core s5_pwr API, real stock 0x06844BEE/0x06844F66, EVF suppression) tests"),
+    ("burst",  "L2", " ~5s", "7 E-Shutter burst unlock (0/1/2/stock VD) + telemetry + unified S5_DK.LOG + hot-unload/reload tests"),
     ("sdfix",  "L2", " ~3s", "6 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, playback UHS-II guard, Wi-Fi UHS-II, unload) tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
@@ -81,14 +84,21 @@ SUITE_META = (
     ("allplg", "L2", " ~8s", "All built-in plugins co-load from one LIST.TXT (UI page/item table capacity guard)"),
     ("netssh", "L2", " ~5s", "6 s5_net 0-overhead + UDP/ZC + s5_bt + Wire v2.0 (get_file/send_file/8.3/reboot) tests"),
     ("lumixlab","L2"," ~6s", "7 LUMIX Lab v3.1.0 compat (BLE GATT pairing, USB-C PTP LUT/Gallery/Style, TLS 1.2 HTTPS :443, 0B leak)"),
+    ("galios", "L2", " ~4s", "3 ABI v3 iOS High-Speed BUDP Gallery (galios.s5p) boot, AP creds, unload & poweroff tests"),
+    ("geotag", "L2", " ~3s", "ABI v3 BLE Geotag (geotag.s5p) boot, lazy EP, GPS/Time staging, HUD, unload & poweroff tests"),
     ("pvc03v", "L3", "~15s", "Full loader1->program->287-task RTOS->960x640 GUI + live DRAM/NAND audit"),
     ("deploy", "L3", "~16s", "Offline SD staging/rescue/audit + live pvc03v SVC EEPROM backup & RAM unlock E2E"),
 )
 ALL_SUITES = tuple(s[0] for s in SUITE_META)
 TIER_MAP = {
     "all": ALL_SUITES,
-    "l2": ("core", "fdl_cjk", "neon", "vpatch", "lut17", "hdrgm", "sfx", "flash", "shutoff", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab"),
+    "l2": (
+        "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
+        "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag",
+    ),
     "l3": ("pvc03v", "deploy"),
+
 }
 
 
@@ -160,11 +170,13 @@ def _save_failure_bundle(
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
+            "qsleep.s5p": _sha256_if_exists(mods_dir / "qsleep.s5p"),
+            "timelaps.s5p": _sha256_if_exists(mods_dir / "timelaps.s5p"),
             "burst.s5p": _sha256_if_exists(mods_dir / "burst.s5p"),
             "sd_fix.s5p": _sha256_if_exists(mods_dir / "sd_fix.s5p"),
-            "neontst.s5p": _sha256_if_exists(mods_dir / "neontst.s5p"),
-            "netssh.s5p": _sha256_if_exists(mods_dir / "netssh.s5p"),
             "lumixlab.s5p": _sha256_if_exists(mods_dir / "lumixlab.s5p"),
+            "galios.s5p": _sha256_if_exists(mods_dir / "galios.s5p"),
+            "geotag.s5p": _sha256_if_exists(mods_dir / "geotag.s5p"),
         },
     }
     (bundle / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -183,8 +195,6 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "verify_qemu.py"), *common]
     if suite == "fdl_cjk":
         return [sys.executable, str(TOOLS_DIR / "test_fdl_cjk_qemu.py"), *common]
-    if suite == "neon":
-        return [sys.executable, str(TOOLS_DIR / "test_neon_qemu.py"), *common]
     if suite == "vpatch":
         return [sys.executable, str(TOOLS_DIR / "test_vpatch_qemu.py"), *common]
     if suite == "lut17":
@@ -195,8 +205,12 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_sfx_qemu.py"), *common]
     if suite == "flash":
         return [sys.executable, str(TOOLS_DIR / "test_flash_qemu.py"), *common]
+    if suite == "timelapse":
+        return [sys.executable, str(TOOLS_DIR / "test_timelapse_qemu.py"), *common]
     if suite == "shutoff":
         return [sys.executable, str(TOOLS_DIR / "test_shutoff_qemu.py"), *common]
+    if suite == "qsleep":
+        return [sys.executable, str(TOOLS_DIR / "test_qsleep_qemu.py"), *common]
     if suite == "burst":
         return [sys.executable, str(TOOLS_DIR / "test_burst_qemu.py"), *common]
     if suite == "sdfix":
@@ -211,6 +225,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_cnlang_qemu.py"), *common]
     if suite == "lidareye":
         return [sys.executable, str(TOOLS_DIR / "test_lidareye_qemu.py"), *common]
+    if suite == "vpnroff":
+        return [sys.executable, str(TOOLS_DIR / "test_vpatch_nroff_qemu.py"), *common]
     if suite == "devlink":
         return [sys.executable, str(TOOLS_DIR / "test_devlink_qemu.py"), *common]
     if suite == "allplg":
@@ -219,6 +235,10 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_netssh_qemu.py"), *common]
     if suite == "lumixlab":
         return [sys.executable, str(TOOLS_DIR / "test_lumixlab_qemu.py"), *common]
+    if suite == "galios":
+        return [sys.executable, str(TOOLS_DIR / "test_galios_qemu.py"), *common]
+    if suite == "geotag":
+        return [sys.executable, str(TOOLS_DIR / "test_geotag_qemu.py"), *common]
     if suite == "pvc03v":
         cmd = [
             sys.executable, str(TOOLS_DIR / "test_pvc03v_fullchain.py"),

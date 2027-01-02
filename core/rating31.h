@@ -46,7 +46,7 @@ static int xmp_is_unrated(const uint8_t *data, uint32_t size) {
     return declarations == 1u && ratings == 2u && zero_elements == 1u;
 }
 
-static int rw2_is_unrated(const uint8_t *data, uint32_t len) {
+static inline int rw2_is_unrated(const uint8_t *data, uint32_t len) {
     if (len < 26u || data[0] != 'I' || data[1] != 'I' || exif_u16(data + 2, 1) != 0x55u)
         return 0;
     uint32_t offset = exif_u32(data + 4, 1);

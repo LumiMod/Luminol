@@ -40,6 +40,7 @@ PTP_TYPE_RESP = 3
 
 PTP_OP_OPEN_SESSION = 0x1002
 PTP_RC_OK = 0x2001
+PTP_RC_ACCESS_DENIED = 0x200F
 PTP_RC_DEVICE_BUSY = 0x2019
 PTP_RC_INVALID_PARAM = 0x201D
 PTP_RC_SESSION_ALREADY_OPEN = 0x201E
@@ -130,8 +131,6 @@ UI_KEY_MAP = {
 LOG_SRC_MAP = {
     "ring": 0,
     "dk": 1,
-    "ui": 2,
-    "cave": 3,
 }
 
 
@@ -589,7 +588,14 @@ def cmd_unload(ptp: S5PtpClient, args: argparse.Namespace) -> None:
 def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     src_id = LOG_SRC_MAP[args.src]
     if not args.follow:
-        _, _, data = ptp.transact(OP_LOG_READ, (src_id,), expect_data_in=True)
+        try:
+            _, _, data = ptp.transact(OP_LOG_READ, (src_id,), expect_data_in=True)
+        except PtpError as exc:
+            if exc.rc == PTP_RC_ACCESS_DENIED:
+                raise SystemExit(
+                    "[BLOCKED] Camera debug log is OFF. Enable '全局设置 -> 配置管理 -> 调试日志' first."
+                ) from exc
+            raise
         sys.stdout.write(data.decode("utf-8", "replace"))
         if data and not data.endswith(b"\n"):
             sys.stdout.write("\n")
@@ -601,7 +607,14 @@ def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     print("[devlink] Following live camera ring log (Ctrl-C to stop)...", file=sys.stderr)
     try:
         while True:
-            _, _, data = ptp.transact(OP_LOG_READ, (0,), expect_data_in=True)
+            try:
+                _, _, data = ptp.transact(OP_LOG_READ, (0,), expect_data_in=True)
+            except PtpError as exc:
+                if exc.rc == PTP_RC_ACCESS_DENIED:
+                    raise SystemExit(
+                        "[BLOCKED] Camera debug log is OFF. Enable '全局设置 -> 配置管理 -> 调试日志' first."
+                    ) from exc
+                raise
             text = data.decode("utf-8", "replace")
             if text != last_text:
                 if last_text and text.startswith(last_text):
@@ -615,7 +628,7 @@ def cmd_log(ptp: S5PtpClient, args: argparse.Namespace) -> None:
         pass
 
 
-def _validate_fat83_path(remote: str) -> bytes:
+def _validate_fat83_path(remote: str, *, for_write: bool = False) -> bytes:
     """Validate strict FAT32 8.3 SD path (e.g. A:\\MODS\\LUT17.S5P) before PTP transfer."""
     try:
         raw = remote.encode("ascii")
@@ -623,21 +636,30 @@ def _validate_fat83_path(remote: str) -> bytes:
         raise SystemExit(f"Remote SD path must be ASCII: {remote!r}") from exc
     if len(raw) == 0 or len(raw) >= 64:
         raise SystemExit(f"Remote SD path must be 1..63 ASCII chars: {remote!r}")
-    if len(remote) < 4 or remote[0].upper() not in ("A", "B") or remote[1:3] != ":\\":
-        raise SystemExit(f"Remote SD path must start with A:\\ or B:\\ : {remote!r}")
+    if len(remote) < 4 or remote[0] not in ("A", "B") or remote[1:3] != ":\\":
+        raise SystemExit(f"Remote SD path must start with uppercase A:\\ or B:\\ : {remote!r}")
     parts = remote[3:].split("\\")
-    for seg in parts:
+    for idx, seg in enumerate(parts):
         if not seg or seg in (".", ".."):
             raise SystemExit(f"Illegal empty or relative segment in SD path: {remote!r}")
+        is_last = idx == len(parts) - 1
         if "." in seg:
+            if not is_last:
+                raise SystemExit(f"FAT32 8.3 violation (directory segment cannot contain '.'): {remote!r}")
             if seg.count(".") > 1:
                 raise SystemExit(f"FAT32 8.3 violation (multiple dots) in {remote!r}")
             stem, ext = seg.split(".", 1)
             if not (1 <= len(stem) <= 8) or not (1 <= len(ext) <= 3):
                 raise SystemExit(f"FAT32 8.3 violation (stem<=8, ext<=3) in {remote!r}")
+            if not all(c.isalnum() or c in "_-" for c in stem + ext):
+                raise SystemExit(f"FAT32 8.3 violation (illegal character) in {remote!r}")
         else:
             if not (1 <= len(seg) <= 8):
                 raise SystemExit(f"FAT32 8.3 violation (segment>8) in {remote!r}")
+            if not all(c.isalnum() or c in "_-" for c in seg):
+                raise SystemExit(f"FAT32 8.3 violation (illegal character) in {remote!r}")
+    if for_write and remote.upper().endswith(".UPD"):
+        raise SystemExit(f"Refusing to write firmware .UPD file via DevLink: {remote!r}")
     return raw
 
 
@@ -829,9 +851,19 @@ def cmd_put(ptp: S5PtpClient, args: argparse.Namespace) -> None:
     fsize = src.stat().st_size
     if fsize >= 0x80000000:
         raise SystemExit(f"File too large for 32-bit DevLink upload ({fsize:,} B >= 2 GiB): {src}")
-    remote_raw = _validate_fat83_path(args.remote)
+    remote_raw = _validate_fat83_path(args.remote, for_write=True)
     data = src.read_bytes()
     path_hdr = remote_raw.ljust(64, b"\x00")
+
+    if len(data) > MAX_TX_CHUNK - 64:
+        _, _, ping_data = ptp.transact(OP_PING, expect_data_in=True)
+        info = parse_devlink_info(ping_data)
+        if info["version"] < 2:
+            raise SystemExit(
+                f"[FAIL] Camera runs DevLink v{info['version']} (< v2 streaming); cannot safely upload "
+                f"{len(data):,} B > {MAX_TX_CHUNK - 64:,} B without truncating {args.remote}. "
+                "Update A:\\S5_DK.BIN via SD card or SSH first."
+            )
 
     t0 = time.perf_counter()
     chunks_sent = 0

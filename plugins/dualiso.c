@@ -71,6 +71,25 @@
 #define RGBA_CYAN              0x33E6F2FFu
 #define RGBA_RED               0xE83A3AFFu
 
+static const S5TrEntry k_di_tr[] = {
+    TRANSLATION("di.badge",       S5_LANG_EN, "LV Gain Badge"),
+    TRANSLATION("di.badge",       S5_LANG_ZH, "取景器增益角标"),
+    TRANSLATION("di.circuit",     S5_LANG_EN, "Circuit (LV/Rec)"),
+    TRANSLATION("di.circuit",     S5_LANG_ZH, "实时电路(LV/Rec)"),
+    TRANSLATION("di.lock",        S5_LANG_EN, "Dual ISO Lock"),
+    TRANSLATION("di.lock",        S5_LANG_ZH, "双原生ISO锁定"),
+    TRANSLATION("di.mode_auto",   S5_LANG_EN, "Auto (Stock)"),
+    TRANSLATION("di.mode_auto",   S5_LANG_ZH, "自动 (原厂)"),
+    TRANSLATION("di.mode_high",   S5_LANG_EN, "Force High (HIGH)"),
+    TRANSLATION("di.mode_high",   S5_LANG_ZH, "强制高原生 (HIGH)"),
+    TRANSLATION("di.mode_low",    S5_LANG_EN, "Force Low (LOW)"),
+    TRANSLATION("di.mode_low",    S5_LANG_ZH, "强制低原生 (LOW)"),
+    TRANSLATION("di.tab",         S5_LANG_EN, "Dual ISO"),
+    TRANSLATION("di.tab",         S5_LANG_ZH, "双原生ISO"),
+    TRANSLATION("di.toast_guard", S5_LANG_EN, "NAND guard unready; lock blocked"),
+    TRANSLATION("di.toast_guard", S5_LANG_ZH, "NAND守卫未就绪，已拒绝锁定"),
+};
+
 /* ========================= Compact Plugin State (< 64 B .bss, Zero-Shim ABI v3) ========================= */
 static const S5SysSvc  *s_sys            = 0;
 static const S5HookSvc *s_hook           = 0;
@@ -99,28 +118,53 @@ static int32_t          s_diso_mode      = DISO_MODE_AUTO;
 static int32_t          s_hud_badge      = 1;
 
 /* Saved original [7:4] & [15:12] nibbles only (restored atomically on AUTO / unload / dram_sleep).
- * s_diso_lock serializes the tiny (~15-insn) state/word transitions across uiTSK and the async
- * EEPROM flush task without ever being held across s_next_eep_async()! */
-static volatile uint8_t  s_diso_locked    = 0u;
-static volatile uint32_t s_orig_nibbles   = 0u;
-static volatile uint32_t s_eep_flushing   = 0u;
-static volatile uint32_t s_diso_lock      = 0u;
+ * s_diso_lock uses local IRQ-disable spinlock (< 2 us critical section, zero sleeps) so a
+ * higher-priority async EEPROM task on the same core can NEVER preempt a lock-holder and time out. */
+static volatile uint8_t  s_diso_locked       = 0u;
+static volatile uint32_t s_orig_nibbles      = 0u;
+static volatile uint32_t s_eep_flushing      = 0u;
+static volatile uint32_t s_eep_hook_inflight = 0u;
+static volatile uint32_t s_diso_lock         = 0u;
 
-static inline int diso_lock_try_bounded(uint32_t max_spins) {
+static inline int diso_lock_try_bounded(uint32_t max_spins, uint32_t *out_cpsr) {
+    uint32_t cpsr = 0u;
+#ifndef S5_HOST_TEST
+    __asm__ volatile(
+        "mrs %0, cpsr\n\t"
+        "cpsid i"
+        : "=r"(cpsr) :: "memory");
+#endif
     for (uint32_t i = 0u; i < max_spins; ++i) {
-        if (__sync_lock_test_and_set(&s_diso_lock, 1u) == 0u)
+        if (__sync_lock_test_and_set(&s_diso_lock, 1u) == 0u) {
+            __asm__ volatile("dmb sy" ::: "memory");
+            if (out_cpsr) *out_cpsr = cpsr;
             return 1;
+        }
         s5_cpu_yield();
     }
+#ifndef S5_HOST_TEST
+    if ((cpsr & 0x80u) == 0u)
+        __asm__ volatile("cpsie i" ::: "memory");
+#endif
+    if (out_cpsr) *out_cpsr = cpsr;
     return 0;
 }
 
-static inline void diso_lock_release(void) {
+static inline void diso_lock_release(uint32_t saved_cpsr) {
+    __asm__ volatile("dmb sy" ::: "memory");
     __sync_lock_release(&s_diso_lock);
+#ifndef S5_HOST_TEST
+    if ((saved_cpsr & 0x80u) == 0u)
+        __asm__ volatile("cpsie i" ::: "memory");
+#else
+    (void)saved_cpsr;
+#endif
 }
 
 static const char *const DISO_LABELS[DISO_MODE_COUNT] = {
-    "自动 (原厂)", "强制低原生 (LOW)", "强制高原生 (HIGH)",
+    "di.mode_auto",
+    "di.mode_low",
+    "di.mode_high",
 };
 
 /* ========================= Atomic 32-bit LDREX/STREX CAS & Accessors ========================= */
@@ -170,11 +214,12 @@ static void diso_apply_mode(int32_t req_mode) {
     if (mode != DISO_MODE_AUTO && !s_eep_guard_ok) {
         s_diso_mode = DISO_MODE_AUTO;
         if (s_ui && s_ui->toast && s_ui->is_open && s_ui->is_open())
-            s_ui->toast("NAND守卫未就绪，已拒绝锁定", 1600u);
+            s_ui->toast("di.toast_guard", 1600u);
         return;
     }
     volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
-    int got_lock = diso_lock_try_bounded(65536u);
+    uint32_t irq_flags = 0u;
+    int got_lock = diso_lock_try_bounded(65536u, &irq_flags);
 
     if (mode == DISO_MODE_AUTO) {
         /* Never touch 0x063029D0 if AUTO was never locked away from stock! */
@@ -186,7 +231,7 @@ static void diso_apply_mode(int32_t req_mode) {
             s_diso_locked = 0u;
         }
         s_diso_mode = DISO_MODE_AUTO;
-        if (got_lock) diso_lock_release();
+        if (got_lock) diso_lock_release(irq_flags);
         return;
     }
 
@@ -209,13 +254,14 @@ static void diso_apply_mode(int32_t req_mode) {
         if (s_sys && s_sys->dcache_clean)
             s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     }
-    diso_lock_release();
+    diso_lock_release(irq_flags);
 }
 
 static void diso_restore_stock(void) {
     /* Guaranteed pure-RAM unbounded CAS restore on pre-EEPROM power-off / dram_sleep / unload
      * (never gives up on timeout, never touches 0x063029D0 if never locked, preserves live low nibbles!). */
-    int got_lock = diso_lock_try_bounded(4096u);
+    uint32_t irq_flags = 0u;
+    int got_lock = diso_lock_try_bounded(4096u, &irq_flags);
     if (s_diso_locked) {
         __asm__ volatile("dmb ish" ::: "memory");
         volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
@@ -225,7 +271,7 @@ static void diso_restore_stock(void) {
         s_diso_locked = 0u;
     }
     s_diso_mode = DISO_MODE_AUTO;
-    if (got_lock) diso_lock_release();
+    if (got_lock) diso_lock_release(irq_flags);
 }
 
 /* Pre-EEPROM-flush power-off tail-call hooks (run BEFORE 0x066BFE9A -> 0x068323E6 eep_fix flush!) */
@@ -271,34 +317,39 @@ static uint32_t diso_hook_poff_ns46(uint32_t r0, uint32_t r1, uint32_t r2, uint3
 }
 
 /* Runtime async EEPROM flush task (0x06475632: BL 0x068323E6):
- * Restore stock nibbles BEFORE 0x068323E6 copies 0x06300000..0x0631FFFF to NAND,
- * hold s_eep_flushing > 0 across the flush so diso_apply_mode() cannot write RAM mid-flush,
- * then re-apply the latest active LOW/HIGH lock after NAND commit completes! */
+ * s_eep_hook_inflight stays > 0 until AFTER post-flush unlock so diso_on_deinit() never
+ * returns while this hook is still executing; s_eep_flushing blocks diso_apply_mode(). */
 static uint32_t diso_hook_eep_async(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-    int got_pre = diso_lock_try_bounded(65536u);
-    s_eep_flushing++;
+    (void)__sync_fetch_and_add(&s_eep_hook_inflight, 1u);
+    (void)__sync_fetch_and_add(&s_eep_flushing, 1u);
+    __asm__ volatile("dmb sy" ::: "memory");
+
+    uint32_t irq_pre = 0u;
+    int got_pre = diso_lock_try_bounded(65536u, &irq_pre);
     if (s_diso_locked != 0u) {
-        __asm__ volatile("dmb ish" ::: "memory");
         volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
         (void)diso_cas_nibbles(p_word, s_orig_nibbles);
         if (s_sys && s_sys->dcache_clean)
             s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
         __asm__ volatile("dmb sy" ::: "memory");
     }
-    if (got_pre) diso_lock_release();
+    if (got_pre) diso_lock_release(irq_pre);
 
     uint32_t rc = s_next_eep_async ? s_next_eep_async(r0, r1, r2, r3) : 0u;
 
-    int got_post = diso_lock_try_bounded(65536u);
-    if (s_eep_flushing > 0u) s_eep_flushing--;
-    if (s_eep_flushing == 0u && !s_deinited && s_diso_locked != 0u && s_diso_mode != DISO_MODE_AUTO) {
+    uint32_t irq_post = 0u;
+    int got_post = diso_lock_try_bounded(65536u, &irq_post);
+    uint32_t rem = __sync_sub_and_fetch(&s_eep_flushing, 1u);
+    if (got_post && rem == 0u && !s_deinited && s_diso_locked != 0u && s_diso_mode != DISO_MODE_AUTO) {
         uint32_t nib = ((uint32_t)(s_diso_mode & 0x03u) << 4) | ((uint32_t)(s_diso_mode & 0x03u) << 12);
         volatile uint32_t *p_word = (volatile uint32_t *)(uintptr_t)DISO_ADDR_MODE_WORD;
         (void)diso_cas_nibbles(p_word, nib);
         if (s_sys && s_sys->dcache_clean)
             s_sys->dcache_clean(DISO_ADDR_MODE_WORD, 4u);
     }
-    if (got_post) diso_lock_release();
+    if (got_post) diso_lock_release(irq_post);
+    __asm__ volatile("dmb sy" ::: "memory");
+    (void)__sync_sub_and_fetch(&s_eep_hook_inflight, 1u);
     return rc;
 }
 
@@ -406,15 +457,30 @@ static void diso_sync_hud(void) {
     (void)s_ui->set_hud_visible(s_hud_handle, vis);
 }
 
-static void diso_on_deinit(void) {
+static void diso_on_deinit(s5_deinit_reason_t reason) {
     s_deinited     = 1u;
     s_eep_guard_ok = 0u;
     s_hk_poff_s4   = S5_HOOK_INVALID_ID;
     s_hk_poff_s6   = S5_HOOK_INVALID_ID;
     s_hk_poff_ns46 = S5_HOOK_INVALID_ID;
     s_hk_eep_async = S5_HOOK_INVALID_ID;
-    __asm__ volatile("dmb ish" ::: "memory");
+    __asm__ volatile("dmb sy" ::: "memory");
     diso_restore_stock();
+    /* Drain any in-flight async EEPROM NAND flush hook (until post-unlock exit) before unload */
+    if (reason == S5_DEINIT_UNLOAD) {
+        for (uint32_t waited = 0u; s_eep_hook_inflight != 0u && waited < 2000u; waited += 2u) {
+            if (s_sys && s_sys->yield_ms)
+                s_sys->yield_ms(2u);
+            else
+                __asm__ volatile("yield" ::: "memory");
+            __asm__ volatile("dmb sy" ::: "memory");
+        }
+    } else {
+        for (uint32_t spin = 0u; s_eep_hook_inflight != 0u && spin < 65536u; ++spin) {
+            __asm__ volatile("yield" ::: "memory");
+            __asm__ volatile("dmb sy" ::: "memory");
+        }
+    }
 }
 
 static int32_t diso_get_i32(void *ctx) {
@@ -467,7 +533,8 @@ static int diso_on_register(const S5PluginCtx *ctx) {
     s_sys  = (const S5SysSvc  *)ctx->query_service(S5_SVC_SYS,  1u);
     s_hook = (const S5HookSvc *)ctx->query_service(S5_SVC_HOOK, 1u);
     s_ui   = (const S5UiSvc   *)ctx->query_service(S5_SVC_UI,   1u);
-    if (!s_sys || !s_ui)
+    if (!s_sys || !s_ui ||
+        s_ui->struct_size < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close)))
         return -1;
     s_deinited       = 0u;
     s_diso_mode      = DISO_MODE_AUTO;
@@ -487,6 +554,8 @@ static int diso_on_register(const S5PluginCtx *ctx) {
     s_next_eep_async = 0;
     s_eep_guard_ok   = 0u;
 
+    (void)S5_UI_REG_TR(s_ui, k_di_tr);
+
     static const S5UiHudSpec hud_spec = {
         .plugin_fourcc = FOURCC_DISO,
         .name          = "Dual ISO Badge",
@@ -498,14 +567,14 @@ static int diso_on_register(const S5PluginCtx *ctx) {
     s_hud_handle = s_ui->register_hud(&hud_spec);
     diso_sync_hud();
 
-    S5UiHandle l1 = s_ui->add_l1_tab("双原生ISO", FOURCC_DISO);
+    S5UiHandle l1 = s_ui->add_l1_tab("di.tab", FOURCC_DISO);
     if (l1 < 0) return -10;
 
     static const S5UiItemSpec items[3] = {
         {
             .plugin_fourcc = FOURCC_DISO, .item_id = 1u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "双原生ISO锁定",
+            .label = "di.lock",
             .enum_labels = DISO_LABELS, .enum_count = DISO_MODE_COUNT,
             .ctx = &s_diso_mode, .get_val = diso_get_i32, .set_val = diso_set_mode,
         },
@@ -513,13 +582,13 @@ static int diso_on_register(const S5PluginCtx *ctx) {
             .plugin_fourcc = FOURCC_DISO, .item_id = 2u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON | S5_UI_FLAG_LIVE,
             .refresh_ms = 250u,
-            .label = "实时电路(LV/Rec)",
+            .label = "di.circuit",
             .format_val = diso_fmt_live_telemetry,
         },
         {
             .plugin_fourcc = FOURCC_DISO, .item_id = 3u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "取景器增益角标",
+            .label = "di.badge",
             .ctx = &s_hud_badge, .get_val = diso_get_i32, .set_val = diso_set_badge,
         },
     };
@@ -547,18 +616,18 @@ static int diso_on_register(const S5PluginCtx *ctx) {
             if (s_hk_poff_s6   != S5_HOOK_INVALID_ID) { (void)s_hook->hook_remove(s_hk_poff_s6);   s_hk_poff_s6   = S5_HOOK_INVALID_ID; }
             if (s_hk_poff_s4   != S5_HOOK_INVALID_ID) { (void)s_hook->hook_remove(s_hk_poff_s4);   s_hk_poff_s4   = S5_HOOK_INVALID_ID; }
             s_eep_guard_ok = 0u;
-            s_sys->log_str("[dualiso] WARN: eep_fix NAND guard hook failed -> fail-closed AUTO only\n");
+            S5_SYS_LOG(s_sys, "[dualiso] WARN: eep_fix NAND guard hook failed -> fail-closed AUTO only\n");
         }
     }
 
     s_sys->trace_push('D');
-    s_sys->log_str("[dualiso] Manual Dual Native ISO ready (4-site pre-EEPROM flush guarded)\n");
+    S5_SYS_LOG(s_sys, "[dualiso] Manual Dual Native ISO ready (4-site pre-EEPROM flush guarded)\n");
     return 0;
 }
 
 static void diso_deinit_v3(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
-    (void)ctx; (void)reason;
-    diso_on_deinit();
+    (void)ctx;
+    diso_on_deinit(reason);
 }
 
 static const S5PluginDesc g_diso_desc = {

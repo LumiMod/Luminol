@@ -970,6 +970,9 @@ void s5_ui_ensure_cjk_font(void) {
             if (ok) {
                 ui_fdl_reset_reopen_backoff();
                 s5_ui_diag_event("FDLO", live_eng, opened_ctx, live_bank);
+                /* Trigger an immediate repaint if UI/dialog/HUD is open (e.g. Force-ZH after EN switch) */
+                g_ui_state.dirty = 1u;
+                s5_dmb_sy();
             } else if (live_eng != 0u && live_bank != S5_FDL_BANK_SC) {
                 if (newly_alloc) {
                     /* Initial Step 2 open failed after allocating 1 MiB font buffer: free it immediately! */
@@ -993,6 +996,10 @@ void s5_ui_ensure_cjk_font(void) {
     __sync_lock_release(&s_sc_init_busy);
 #endif
 }
+
+static S5UiDialogView s_render_dlg_snap;
+static S5UiOskView    s_render_osk_snap;
+static char           s_render_toast_snap[S5_UI_TOAST_MAX];
 
 void s5_ui_render_reset(void) {
     s_render_closed = 0u;
@@ -1024,6 +1031,9 @@ void s5_ui_render_shutdown(void) {
     s_sc_reopen_skip_calls       = 0u;
     s5_dmb_sy();
 #endif
+    /* Wipe any cached plaintext OSK input on shutdown/power-off */
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+        ((volatile char *)s_render_osk_snap.text)[i] = '\0';
 }
 
 /* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units */
@@ -1045,12 +1055,11 @@ static int32_t ui_char_width_px(uint32_t style, uint32_t cp) {
     return (sz * 18 + 16) >> 5;
 }
 
-static int32_t ui_measure_text_span(uint8_t style, const char *s, const char *end) {
+static int32_t ui_measure_text(uint8_t style, const char *s) {
     if (!s) return 0;
     const uint8_t *p = (const uint8_t *)s;
-    const uint8_t *e = (const uint8_t *)end;
     int32_t cx = 0;
-    while (*p && (!e || p < e)) {
+    while (*p) {
         uint32_t cp = ui_next_utf8(&p);
         cx += ui_char_width_px((uint32_t)style, cp);
     }
@@ -1058,7 +1067,7 @@ static int32_t ui_measure_text_span(uint8_t style, const char *s, const char *en
 }
 
 int32_t s5_ui_gfx_measure_text(uint8_t style, const char *s) {
-    return ui_measure_text_span(style, s, 0);
+    return ui_measure_text(style, s5_ui_tr(s));
 }
 
 static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
@@ -1242,24 +1251,20 @@ static void ui_draw_fdl_str(int32_t surf_h, uint32_t color_id, uint32_t style,
     s5_fw_vg_set_paint(g_ui_state.paint_stroke, VG_STROKE_PATH);
 }
 
-static void ui_draw_text_col(int32_t surf_h, uint32_t color_id, uint32_t style,
-                             int32_t x, int32_t y_top, const char *s) {
-    ui_draw_fdl_str(surf_h, color_id, style, x, y_top, s);
-}
-
-/* Overflow-safe UTF-8 text drawer: guarantees text stays inside [x, x + max_w].
+/* Overflow-safe UTF-8 text drawer (already-resolved UTF-8 string): guarantees text stays inside [x, x + max_w].
  * Automatically truncates at a valid UTF-8 codepoint boundary with "..." in a single FDL draw! */
 static void ui_draw_text_fit(int32_t surf_h, uint32_t color_id, uint32_t style,
                              int32_t x, int32_t y_top, int32_t max_w, int align_right, const char *s) {
     if (!s || !s[0] || max_w <= 0) return;
-    int32_t full_w = ui_measure_text_span((uint8_t)style, s, 0);
+
+    int32_t full_w = ui_measure_text((uint8_t)style, s);
     if (full_w <= max_w) {
         int32_t draw_x = align_right ? (x + max_w - full_w) : x;
         ui_draw_fdl_str(surf_h, color_id, style, draw_x, y_top, s);
         return;
     }
 
-    int32_t ell_w = ui_measure_text_span((uint8_t)style, "...", 0);
+    int32_t ell_w = ui_measure_text((uint8_t)style, "...");
     if (ell_w > max_w) return;
 
     int32_t budget = max_w - ell_w;
@@ -1314,7 +1319,7 @@ void s5_ui_gfx_fill_rrect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
 void s5_ui_gfx_draw_text(int32_t x, int32_t y, uint8_t style, uint8_t color_id, const char *utf8) {
     if (!g_ui_state.gpu_ready)
         return;
-    ui_draw_text_col(s_cur_surf_h, (uint32_t)color_id, (uint32_t)style, x, y, utf8);
+    ui_draw_fdl_str(s_cur_surf_h, (uint32_t)color_id, (uint32_t)style, x, y, s5_ui_tr(utf8));
 }
 
 static void ui_fmt_page_counter(char *dst, uint32_t max_len, uint32_t cur_p, uint32_t tot_p) {
@@ -1382,11 +1387,11 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
     ui_fill_solid_rect(surf_h, dx, dy, dw, hdr_h, C_SURF_RAISED);
     ui_fill_solid_rect(surf_h, dx, dy + hdr_h - 3, dw, 3, C_HIGHLIGHT);
 
-    /* Clean white title horizontally & vertically centered in header */
-    int32_t title_w = s5_ui_gfx_measure_text(0u, dlg->title);
+    /* Clean white title horizontally & vertically centered in header (already resolved by s5_ui_show_dialog) */
+    int32_t title_w = ui_measure_text(0u, dlg->title);
     int32_t title_ty = ui_text_vcenter(dy, hdr_h - 3, 0u);
     if (title_w <= dw - 64) {
-        ui_draw_text_col(surf_h, S5_UI_COL_WHITE, 0u, dx + (dw - title_w) / 2, title_ty, dlg->title);
+        ui_draw_fdl_str(surf_h, S5_UI_COL_WHITE, 0u, dx + (dw - title_w) / 2, title_ty, dlg->title);
     } else {
         ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, dx + 32, title_ty, dw - 64, 0, dlg->title);
     }
@@ -1433,16 +1438,161 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
             ui_fill_solid_rect(surf_h, bx, by, bw, bh, C_SURF_MUTED);
         }
 
-        int32_t tw = s5_ui_gfx_measure_text(0u, dlg->btn_labels[b]);
+        int32_t tw = ui_measure_text(0u, dlg->btn_labels[b]);
         int32_t btn_pad = 12;
         int32_t btn_ty = ui_text_vcenter(by, bh, 0u);
         if (tw <= bw - 2 * btn_pad) {
-            ui_draw_text_col(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
-                             bx + (bw - tw) / 2, btn_ty, dlg->btn_labels[b]);
+            ui_draw_fdl_str(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
+                            bx + (bw - tw) / 2, btn_ty, dlg->btn_labels[b]);
         } else {
             ui_draw_text_fit(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
                              bx + btn_pad, btn_ty, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
         }
+    }
+}
+
+static void ui_osk_fmt_len(char *dst, uint32_t cap, uint8_t page, uint8_t len, uint8_t max_len) {
+    static const char *const k_modes[3] = { "abc", "ABC", "!@#" };
+    const char *m = k_modes[page < 3u ? page : 0u];
+    uint32_t p = 0u;
+    while (*m && p + 1u < cap) dst[p++] = *m++;
+    if (p + 2u < cap) { dst[p++] = ' '; dst[p++] = ' '; }
+    char t[8];
+    uint32_t n = 0u;
+    uint32_t v = len;
+    if (v == 0u) t[n++] = '0';
+    else { while (v > 0u && n < sizeof(t)) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0u && p + 1u < cap) dst[p++] = t[--n];
+    if (p + 1u < cap) dst[p++] = '/';
+    n = 0u;
+    v = max_len;
+    if (v == 0u) t[n++] = '0';
+    else { while (v > 0u && n < sizeof(t)) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0u && p + 1u < cap) dst[p++] = t[--n];
+    dst[p] = '\0';
+}
+
+static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
+                          const S5UiOskView *osk) {
+    if (!osk || !osk->active) return;
+
+    ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
+
+    int32_t ow = (vp_w >= 912) ? 880 : (vp_w - 32);
+    int32_t oh = (vp_h >= 580) ? 556 : (vp_h - 32);
+    if (ow < 240) ow = vp_w;
+    if (oh < 200) oh = vp_h;
+    int32_t ox = (vp_w - ow) / 2;
+    int32_t oy = (vp_h - oh) / 2;
+
+    /* Scale vertical layout proportionally on smaller surfaces (e.g. 640x480 EVF)
+     * so Row 4 action buttons never overflow below oy + oh. */
+    int32_t hdr_h  = (oh >= 520) ? 58 : (oh * 58 / 556);
+    int32_t box_h  = (oh >= 520) ? 54 : (oh * 54 / 556);
+    int32_t gap_x  = 6;
+    int32_t gap_y  = (oh >= 520) ? 6 : 4;
+    int32_t pad_y  = (oh >= 520) ? 14 : 8;
+    int32_t act_h  = (oh >= 520) ? 56 : (oh * 56 / 556);
+    int32_t cell_h = 62;
+    int32_t avail_grid = oh - (hdr_h + pad_y + box_h + pad_y + 4 * gap_y + act_h + 16);
+    if (avail_grid < 4 * cell_h) {
+        cell_h = avail_grid / 4;
+        if (cell_h < 20) cell_h = 20;
+    }
+
+    ui_fill_solid_rect(surf_h, ox, oy, ow, oh, C_SURF);
+    ui_fill_solid_rect(surf_h, ox, oy, ow, hdr_h, C_SURF_RAISED);
+    ui_fill_solid_rect(surf_h, ox, oy + hdr_h - 3, ow, 3, C_HIGHLIGHT);
+
+    /* Header: Title (left) + Mode & Len counter (right) */
+    char meta[24];
+    ui_osk_fmt_len(meta, sizeof(meta), osk->page, osk->len, osk->max_len);
+    int32_t meta_w = ui_measure_text(1u, meta);
+    int32_t hdr_ty = ui_text_vcenter(oy, hdr_h - 3, 0u);
+    int32_t meta_ty = ui_text_vcenter(oy, hdr_h - 3, 1u);
+    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, ox + 20, hdr_ty, ow - meta_w - 56, 0, osk->title);
+    ui_draw_fdl_str(surf_h, S5_UI_COL_AMBER, 1u, ox + ow - meta_w - 20, meta_ty, meta);
+
+    /* Input text box */
+    int32_t pad_x = 18;
+    int32_t box_x = ox + pad_x;
+    int32_t box_y = oy + hdr_h + pad_y;
+    int32_t box_w = ow - pad_x * 2;
+    ui_fill_solid_rect(surf_h, box_x, box_y, box_w, box_h, C_LINE);
+    ui_fill_solid_rect(surf_h, box_x + 1, box_y + 1, box_w - 2, box_h - 2, C_BLACK);
+
+    /* Show rightmost slice that fits inside text box in O(N) right-to-left scan + Amber caret */
+    int32_t max_txt_w = box_w - 36;
+    uint32_t tlen = 0u;
+    while (osk->text[tlen] && tlen < S5_UI_OSK_TEXT_MAX - 1u) tlen++;
+    uint32_t start_idx = tlen;
+    int32_t acc_w = 0;
+    while (start_idx > 0u) {
+        char one[2] = { osk->text[start_idx - 1u], '\0' };
+        int32_t gw = ui_measure_text(0u, one);
+        if (acc_w + gw > max_txt_w) break;
+        acc_w += gw;
+        start_idx--;
+    }
+    const char *vis = osk->text + start_idx;
+    int32_t txt_w = acc_w;
+    int32_t txt_ty = ui_text_vcenter(box_y, box_h, 0u);
+    if (*vis)
+        ui_draw_fdl_str(surf_h, S5_UI_COL_WHITE, 0u, box_x + 14, txt_ty, vis);
+    ui_fill_solid_rect(surf_h, box_x + 16 + txt_w, box_y + 8, 3, (box_h > 16) ? (box_h - 16) : 4, C_HIGHLIGHT);
+
+    /* 4 x 10 Character Key Grid */
+    int32_t grid_y = box_y + box_h + pad_y;
+    int32_t cell_w = (box_w - 9 * gap_x) / 10;
+
+    for (uint8_t r = 0u; r < 4u; ++r) {
+        const char *rstr = s5_ui_osk_row_chars(osk->page, r);
+        int32_t cy = grid_y + (int32_t)r * (cell_h + gap_y);
+        for (uint8_t c = 0u; c < 10u; ++c) {
+            int32_t cx = box_x + (int32_t)c * (cell_w + gap_x);
+            int foc = (osk->row == r && osk->col == c);
+            ui_fill_solid_rect(surf_h, cx, cy, cell_w, cell_h, foc ? C_HIGHLIGHT : C_SURF_RAISED);
+            char ch_s[2];
+            ch_s[0] = rstr[c];
+            ch_s[1] = '\0';
+            int32_t cw = ui_measure_text(0u, ch_s);
+            int32_t cty = ui_text_vcenter(cy, cell_h, 0u);
+            ui_draw_fdl_str(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
+                            cx + (cell_w - cw) / 2, cty, ch_s);
+        }
+    }
+
+    /* Row 4: 5 Action Buttons (Mode, Space, Del, Cancel, OK) */
+    static const char *const k_act_keys[5] = {
+        "CORE.osk.mode", "CORE.osk.space", "CORE.osk.del", "CORE.cancel", "CORE.ok"
+    };
+    uint8_t lang = s5_ui_get_lang();
+    int32_t act_y = grid_y + 4 * (cell_h + gap_y) + 4;
+    int32_t act_w = (box_w - 4 * gap_x) / 5;
+    for (uint8_t b = 0u; b < 5u; ++b) {
+        int32_t bx = box_x + (int32_t)b * (act_w + gap_x);
+        int foc = (osk->row == 4u && osk->col == b);
+        if (foc)
+            ui_fill_cut_tr(surf_h, bx, act_y, act_w, act_h, 10, C_HIGHLIGHT);
+        else
+            ui_fill_solid_rect(surf_h, bx, act_y, act_w, act_h, C_SURF_MUTED);
+        const char *lbl = s5_ui_tr_lang(k_act_keys[b], lang);
+        int32_t lw = ui_measure_text(1u, lbl);
+        int32_t lty = ui_text_vcenter(act_y, act_h, 1u);
+        if (lw <= act_w - 12)
+            ui_draw_fdl_str(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 1u,
+                            bx + (act_w - lw) / 2, lty, lbl);
+        else
+            ui_draw_text_fit(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 1u,
+                             bx + 6, lty, act_w - 12, 0, lbl);
+    }
+
+    /* Bottom compact key hint */
+    const char *hint = s5_ui_tr_lang("CORE.osk.hint", lang);
+    int32_t hw = ui_measure_text(1u, hint);
+    int32_t hy = act_y + act_h + 10;
+    if (hy + 26 <= oy + oh) {
+        ui_draw_fdl_str(surf_h, S5_UI_COL_MUTED, 1u, ox + (ow - hw) / 2, hy, hint);
     }
 }
 
@@ -1471,11 +1621,11 @@ int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevro
 
     if (focus_zone == S5_UI_FOCUS_L1) {
         int32_t max_w = (S5_UI_L1_W - S5_UI_LIST_PAD * 2) - S5_UI_ROW_TEXT_PAD - 2;
-        if (label && label[0] && s5_ui_gfx_measure_text(0u, label) > max_w)
+        if (label && label[0] && ui_measure_text(0u, label) > max_w)
             lbl_t = 1;
     } else if (focus_zone == S5_UI_FOCUS_L2) {
         int32_t max_w = (S5_UI_L2_W - S5_UI_LIST_PAD * 2) - S5_UI_ROW_TEXT_PAD - 2;
-        if (label && label[0] && s5_ui_gfx_measure_text(0u, label) > max_w)
+        if (label && label[0] && ui_measure_text(0u, label) > max_w)
             lbl_t = 1;
     } else {
         int32_t sb_x = vp_w - S5_UI_LIST_PAD - S5_UI_SB_W;
@@ -1485,8 +1635,8 @@ int s5_ui_render_check_truncated(uint8_t focus_zone, int has_l2, int show_chevro
         int32_t val_right_pad = show_chevron ? (S5_UI_ROW_TEXT_PAD + 22) : S5_UI_ROW_TEXT_PAD;
         int32_t content_w = rw - S5_UI_ROW_TEXT_PAD - val_right_pad;
         if (content_w < 0) content_w = 0;
-        int32_t lw = (label && label[0]) ? s5_ui_gfx_measure_text(0u, label) : 0;
-        int32_t vw = (value && value[0]) ? s5_ui_gfx_measure_text(0u, value) : 0;
+        int32_t lw = (label && label[0]) ? ui_measure_text(0u, label) : 0;
+        int32_t vw = (value && value[0]) ? ui_measure_text(0u, value) : 0;
         if (vw == 0) {
             if (lw > content_w) lbl_t = 1;
         } else {
@@ -1587,7 +1737,7 @@ static void ui_render_rail_col(int32_t surf_h, int32_t vp_h, int32_t hdr_h, int3
         const uint32_t *dn_col = can_dn ? (is_focused_col ? C_HIGHLIGHT : C_ARROW_LIT) : C_ARROW_DIM;
         char ctxt[12];
         ui_fmt_page_counter(ctxt, sizeof(ctxt), (uint32_t)sel + 1u, (uint32_t)count);
-        int32_t cw = s5_ui_gfx_measure_text(1u, ctxt);
+        int32_t cw = ui_measure_text(1u, ctxt);
 
         int32_t band_y0 = row_y0 + (int32_t)S5_UI_RAIL_ROWS_MAX * row_step + S5_UI_LIST_PAD;
         int32_t band_h = vp_h - band_y0;
@@ -1598,8 +1748,8 @@ static void ui_render_rail_col(int32_t surf_h, int32_t vp_h, int32_t hdr_h, int3
         ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, band_h, C_RAIL_FOOTER);
         ui_fill_solid_rect(surf_h, rail_x, band_y0, rail_w, 1, C_LINE);
         ui_draw_tri(surf_h, rail_x + 30, band_cy, 7, 5, 0, up_col);
-        ui_draw_text_col(surf_h, is_focused_col ? S5_UI_COL_AMBER : S5_UI_COL_MUTED, 1u,
-                         rail_x + (rail_w - cw) / 2, ui_text_vcenter(band_y0, band_h, 1u), ctxt);
+        ui_draw_fdl_str(surf_h, is_focused_col ? S5_UI_COL_AMBER : S5_UI_COL_MUTED, 1u,
+                        rail_x + (rail_w - cw) / 2, ui_text_vcenter(band_y0, band_h, 1u), ctxt);
         ui_draw_tri(surf_h, rail_x + rail_w - 30, band_cy, 7, 5, 1, dn_col);
     }
 }
@@ -1607,6 +1757,7 @@ static void ui_render_rail_col(int32_t surf_h, int32_t vp_h, int32_t hdr_h, int3
 /* ========================= MAIN CONTROL PANEL ========================= */
 
 static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h, int has_toast) {
+    uint8_t frame_lang = s5_ui_get_lang();
     uint32_t cursor = 0u, scroll_top = 0u, depth = 1u;
     S5UiHandle nav_stack[S5_UI_NAV_DEPTH];
     s5_ui_get_rail_view(&s_render_rail);
@@ -1641,7 +1792,7 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     /* Optical centering over fixed S5_UI_L1_W [0..252] so "// Luminol" stays rock-steady when L1 collapses/expands */
     int32_t slash_w = 20;
     int32_t gap_w   = 13;
-    int32_t raw_tw  = s5_ui_gfx_measure_text(0u, hdr_title);
+    int32_t raw_tw  = ui_measure_text(0u, hdr_title);
     int32_t l1_txt_cap = S5_UI_L1_W - slash_w - gap_w - 24;
     int32_t hdr_max_w = (raw_tw <= l1_txt_cap || has_toast) ? l1_txt_cap : (vp_w - 190);
     if (hdr_max_w < 80) hdr_max_w = 80;
@@ -1698,22 +1849,27 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
     uint32_t rows_to_draw = (total_items > scroll_top) ? (total_items - scroll_top) : 0u;
     if (rows_to_draw > S5_UI_ROWS_PER_PAGE) rows_to_draw = S5_UI_ROWS_PER_PAGE;
 
-    g_ui_diag.rx = rx;
-    g_ui_diag.rw = rw;
-    g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
+    if (S5_LOG_ENABLED()) {
+        g_ui_diag.rx = rx;
+        g_ui_diag.rw = rw;
+        g_ui_diag.row_count = (rows_to_draw > S5_UI_DIAG_MAX_ROWS) ? (uint8_t)S5_UI_DIAG_MAX_ROWS : (uint8_t)rows_to_draw;
+    } else {
+        g_ui_diag.row_count = 0u;
+    }
 
     if (rows_to_draw == 0u) {
-        const char *empty_msg = "当前分类暂无项目";
-        int32_t ew = s5_ui_gfx_measure_text(0u, empty_msg);
-        ui_draw_text_col(surf_h, S5_UI_COL_MUTED, 0u,
-                         rx + (rw - ew) / 2, ui_text_vcenter(hdr_h, vp_h - hdr_h, 0u), empty_msg);
+        const char *empty_msg = s5_ui_tr_lang("CORE.empty_cat", frame_lang);
+        int32_t ew = ui_measure_text(0u, empty_msg);
+        ui_draw_fdl_str(surf_h, S5_UI_COL_MUTED, 0u,
+                        rx + (rw - ew) / 2, ui_text_vcenter(hdr_h, vp_h - hdr_h, 0u), empty_msg);
     }
 
     for (uint32_t r = 0u; r < rows_to_draw; ++r) {
         uint32_t idx = scroll_top + r;
         S5UiHandle item_id = s_render_vis_ids[idx];
-        const S5UiItemSpec *sp = s5_ui_get_item_spec(item_id);
-        if (!sp) continue;
+        S5UiItemSpec sp_copy;
+        if (!s5_ui_get_item_spec_copy(item_id, &sp_copy) || !sp_copy.label) continue;
+        const S5UiItemSpec *sp = &sp_copy;
 
         int32_t ry = ry0 + (int32_t)r * rstep;
         int32_t rbar_h = rh / 2;
@@ -1751,10 +1907,11 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
         int32_t content_w = val_right_x - lbl_x;
         int32_t text_y = ui_text_vcenter(ry, rh, 0u);
 
+        const char *lbl_txt = s5_ui_tr_lang(sp->label, frame_lang);
         if (vbuf[0] == '\0') {
-            ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, content_w, 0, sp->label);
-            if (r < S5_UI_DIAG_MAX_ROWS) {
-                g_ui_diag.rows[r].lw = s5_ui_gfx_measure_text(0u, sp->label);
+            ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, content_w, 0, lbl_txt);
+            if (S5_LOG_ENABLED() && r < S5_UI_DIAG_MAX_ROWS) {
+                g_ui_diag.rows[r].lw = ui_measure_text(0u, lbl_txt);
                 g_ui_diag.rows[r].vw = 0;
                 g_ui_diag.rows[r].lbl_w = content_w;
                 g_ui_diag.rows[r].val_w = 0;
@@ -1764,8 +1921,8 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
             int32_t min_gap = 16;
             int32_t avail = content_w - min_gap;
             if (avail < 0) avail = 0;
-            int32_t lw = s5_ui_gfx_measure_text(0u, sp->label);
-            int32_t vw = s5_ui_gfx_measure_text(0u, vbuf);
+            int32_t lw = ui_measure_text(0u, lbl_txt);
+            int32_t vw = ui_measure_text(0u, vbuf);
             int32_t lbl_w, val_w;
             if (lw + vw <= avail) {
                 lbl_w = lw;
@@ -1783,14 +1940,14 @@ static void ui_render_panel(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t 
                     val_w = avail - half;
                 }
             }
-            if (r < S5_UI_DIAG_MAX_ROWS) {
+            if (S5_LOG_ENABLED() && r < S5_UI_DIAG_MAX_ROWS) {
                 g_ui_diag.rows[r].lw = lw;
                 g_ui_diag.rows[r].vw = vw;
                 g_ui_diag.rows[r].lbl_w = lbl_w;
                 g_ui_diag.rows[r].val_w = val_w;
                 g_ui_diag.rows[r].val_rx = val_right_x;
             }
-            ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, lbl_w, 0, sp->label);
+            ui_draw_text_fit(surf_h, lbl_col, 0u, lbl_x, text_y, lbl_w, 0, lbl_txt);
             ui_draw_text_fit(surf_h, val_col, 0u, val_right_x - val_w, text_y, val_w, 1, vbuf);
         }
 
@@ -1842,7 +1999,7 @@ static void ui_render_toast(int32_t vp_w, int32_t surf_h, const char *toast, int
         int32_t slot_r = vp_w - 32;
         int32_t max_w = slot_r - slot_l;
         if (max_w < 120) max_w = 120;
-        int32_t raw_tw = s5_ui_gfx_measure_text(1u, toast);
+        int32_t raw_tw = ui_measure_text(1u, toast);
         int32_t max_txt_w = max_w - 48;
         if (max_txt_w < 60) max_txt_w = 60;
         int32_t txt_w = (raw_tw <= max_txt_w) ? raw_tw : max_txt_w;
@@ -1917,15 +2074,12 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 
 /* ========================= EGL SWAP ENTRYPOINT (COMPLETE STATE SAVE/RESTORE) ========================= */
 
-static S5UiDialogView s_render_dlg_snap;
-static char           s_render_toast_snap[S5_UI_TOAST_MAX];
-
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (s_render_closed)
         return;
-    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
-    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
-    if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
+    /* Read-only fast-path check BEFORE acquiring s_render_busy (NEVER mutate static snapshots here!) */
+    if (!g_ui_state.visible && !g_ui_state.dialog_open && !s5_ui_is_osk_open() &&
+        !s5_ui_has_active_huds() && !s5_ui_get_active_toast())
         return;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
@@ -1944,7 +2098,14 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_render_busy = 1u;
 #endif
     s5_dmb_sy();
-    if (s_render_closed)
+    int has_osk = 0;
+    if (s_render_closed || s5_ui_is_mutating())
+        goto out_unlock;
+
+    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
+    has_osk       = s5_ui_snapshot_osk(&s_render_osk_snap);
+    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
+    if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();
@@ -2027,7 +2188,7 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     g_ui_diag.mat_img_sy   = mat_img[4];
     g_ui_diag.mat_img_tx   = mat_img[6];
     g_ui_diag.mat_img_ty   = mat_img[7];
-    if (!g_ui_diag.captured) {
+    if (S5_LOG_ENABLED() && !g_ui_diag.captured) {
         g_ui_diag.captured = 1u;
         g_ui_diag.need_flush = 1u;
     }
@@ -2067,6 +2228,9 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
+    if (has_osk)
+        ui_render_osk(vp_w, vp_h, surf_w, surf_h, &s_render_osk_snap);
+
     if (has_dlg)
         ui_render_dialog(vp_w, vp_h, surf_w, surf_h, &s_render_dlg_snap);
 
@@ -2104,6 +2268,13 @@ out_restore:
     (void)ui_check_vg_err(S5_UI_VG_STAGE_RESTORE, cur_ctx, surf);
 
 out_unlock:
+    /* Unconditionally volatile-wipe 64 B OSK snapshot buffer after any render frame so
+     * plaintext Wi-Fi PSK bytes (even after a torn seqlock copy) never linger in static .bss */
+    {
+        volatile char *op = (volatile char *)s_render_osk_snap.text;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            op[i] = '\0';
+    }
 #ifndef S5_HOST_TEST
     s5_dmb_sy();
     __sync_lock_release(&s_render_busy);

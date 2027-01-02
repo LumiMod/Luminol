@@ -20,12 +20,11 @@ burst cadence hooks (`0x064A847C`, `0x064A7428`, `0x064A64D6`):
      - Electronic shutter Burst-H AFC (is_eshut=1, is_afc=1, orig=0) -> MUST stay 0!
      - Electronic shutter Burst-M AFS (is_eshut=1, is_afc=0, orig=6) -> MUST stay 6!
      - Electronic shutter Burst-L AFS (is_eshut=1, is_afc=0, orig=24) -> MUST stay 24!
-  5. A:\BURST.LOG Export + Clear Records + B:\BURST.LOG Fallback:
-     - Triggers "导出测速日志" UI action, asserts A:\BURST.LOG contains BOTH Stock (150.0ms /
-       6.67fps, orig_vd=4 used_vd=4) and Unlocked (84.0ms / 11.90fps, orig_vd=4 used_vd=0)
-       sessions and per-frame lines.
-     - Triggers "清空测速记录", verifies counters reset to 0 and exports B:\BURST.LOG fallback
-       when A:\BURST.LOG write is refused.
+  5. Unified A:\S5_DK.LOG Telemetry + Clear Records + B:\S5_DK.LOG Fallback:
+     - Verifies unified A:\S5_DK.LOG contains BOTH Stock (150.0ms / 6.67fps, vd=4->4) and
+       Unlocked (84.0ms / 11.90fps, vd=4->0) telemetry and that legacy BURST.LOG is never created.
+     - Triggers "清空测速记录", verifies cleared session state & B:\S5_DK.LOG failover when
+       A:\S5_DK.LOG write is refused.
   6. ABI v3 Teardown & Hot-Reload Lifecycle (`S5_DEINIT_UNLOAD` + `s5_plugin_hot_load` + `dram_sleep`):
      - Executes real `s5_plugin_unload("burst.s5p")`: asserts `rc==0`, `S5_PLG_UNLOADED (7)`,
        plugin arena zeroed, and all 3 hook sites byte-exact restored to stock.
@@ -144,6 +143,7 @@ def main() -> None:
             vq.enable_normal_mmu(g, trap=RET_TRAP)
 
             sd = dict(sd_template)
+            sd["A:\\S5_UD_A.BIN"] = vq.make_debug_kv_bytes(1)
             vg = vq.OpenVGCanvas(960, 640)
             h, _c, canvas = vq.make_hle(sd, vg)
 
@@ -176,7 +176,7 @@ def main() -> None:
                     drv = g_in.rreg(0)
                     mode = g_in.rreg(3)
                     path = g_in.rmem(g_in.rreg(2), 64).split(b"\x00", 1)[0].decode("ascii", errors="replace")
-                    if drv == 1 and mode != 0x0001 and "BURST.LOG" in path.upper():
+                    if drv == 1 and mode != 0x0001 and "S5_DK.LOG" in path.upper():
                         g_in.wreg(0, 0xA406)
                         return
                 orig_fs_open(g_in)
@@ -293,36 +293,48 @@ def main() -> None:
             print("[PASS] QEMU Test 4 (Safety Passthrough): M-SH=1, AFC=0, Burst-M=6, Burst-L=24 untouched")
 
             # ------------------------------------------------------------------
-            # Test 5: Export A:\BURST.LOG + Clear Records + B:\BURST.LOG Fallback
+            # Test 5: Unified A:\S5_DK.LOG Telemetry + Clear Records + B:\S5_DK.LOG Failover (zero BURST.LOG)
             # ------------------------------------------------------------------
-            key(K_DOWN)   # Row 1 (INFO)
-            key(K_DOWN)   # Row 2 (INFO)
-            key(K_DOWN)   # Row 3 ("导出测速日志")
-            key(K_SET)
-
-            assert "A:\\BURST.LOG" in sd, "A:\\BURST.LOG was not written!"
-            log_txt = sd["A:\\BURST.LOG"].decode("utf-8", errors="replace")
-            assert "mode=0(STOCK)" in log_txt and "orig_vd=4 used_vd=4" in log_txt and "avg=150.0ms (6.67fps)" in log_txt, (
-                f"Stock session missing/mismatch in BURST.LOG:\n{log_txt}"
-            )
-            assert "mode=1(UNLOCK)" in log_txt and "orig_vd=4 used_vd=0" in log_txt and "avg=84.0ms (11.90fps)" in log_txt, (
-                f"Unlocked session missing/mismatch in BURST.LOG:\n{log_txt}"
-            )
-
             vq.run_thumb(g, 0x064C3CDA, MAIN_SP, {RET_TRAP}, h, r0=1, r1=2, lr=RET_TRAP)
             canvas.save_png(DEVKIT_ROOT / "out" / "burst_ui.png")
 
-            # Test Clear action + B:\ fallback export
-            key(K_DOWN)   # Row 4 ("清空测速记录")
+            # Close menu -> flushes unified A:\S5_DK.LOG (containing burst ring-log telemetry)
+            key(0x2000)
+            assert "A:\\BURST.LOG" not in sd and "B:\\BURST.LOG" not in sd, "BURST.LOG must not be written!"
+            assert "A:\\S5_DK.LOG" in sd, "Unified A:\\S5_DK.LOG was not written!"
+            log_txt = sd["A:\\S5_DK.LOG"].decode("utf-8", errors="replace")
+            assert "[burst] S1 vd=4->4 avg=150.0ms 6.67fps" in log_txt, (
+                f"Stock session missing/mismatch in unified S5_DK.LOG:\n{log_txt}"
+            )
+            assert "[burst] S2 vd=4->0 avg=84.0ms 11.90fps" in log_txt, (
+                f"Unlocked session missing/mismatch in unified S5_DK.LOG:\n{log_txt}"
+            )
+
+            # Re-open menu -> Row 3 ("清空测速记录") -> verify cleared state + B:\S5_DK.LOG failover!
+            vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)
+            key(0)
+            key(K_DOWN)   # Row 1 (INFO)
+            key(K_DOWN)   # Row 2 (INFO)
+            key(K_DOWN)   # Row 3 ("清空测速记录")
             key(K_SET)
             refuse_drive_a_write[0] = True
-            key(K_UP)     # Back to Row 3 ("导出测速日志")
-            key(K_SET)
+            key(0x2000)   # Close menu -> A:\S5_DK.LOG refused -> falls back to B:\S5_DK.LOG
             refuse_drive_a_write[0] = False
-            assert "B:\\BURST.LOG" in sd, "B:\\BURST.LOG fallback was not written!"
-            blog_txt = sd["B:\\BURST.LOG"].decode("utf-8", errors="replace")
-            assert "sessions=0 frames=0" in blog_txt, f"Expected cleared log on B:\\BURST.LOG:\n{blog_txt}"
-            print("[PASS] QEMU Test 5 (BURST.LOG A:\\ Export + Clear + B:\\ Fallback): Stock 6.67fps vs Unlock 11.90fps logged")
+            assert "B:\\S5_DK.LOG" in sd and b"S5_CORE_V3_UI_OK\n" in sd["B:\\S5_DK.LOG"], (
+                "Unified B:\\S5_DK.LOG failover was not written!"
+            )
+            # Re-simulate a fresh burst after clear -> session_id MUST restart from S1!
+            cur_tick_ms[0] += 5000
+            sync_tick()
+            sim_burst(frames=2, busy_ms=84, wait_ms=0, orig_vd=4)
+            vq.run_thumb(g, 0x0685942A, MAIN_SP, {0x0685942E}, h, r0=0, r1=1)
+            key(0)
+            key(0x2000)
+            post_clear_log = sd["A:\\S5_DK.LOG"].decode("utf-8", errors="replace")
+            assert "[burst] S1 vd=4->0 avg=84.0ms 11.90fps" in post_clear_log, (
+                f"Expected cleared burst state restarting at S1:\n{post_clear_log}"
+            )
+            print("[PASS] QEMU Test 5 (Unified S5_DK.LOG Telemetry + Clear Restart S1 + B:\\ Failover, 0 BURST.LOG): PASS!")
 
             # ------------------------------------------------------------------
             # Test 6: ABI v3 Hot-Unload + Hot-Reload + Core dram_sleep Teardown
@@ -390,7 +402,7 @@ def main() -> None:
             assert g.rmem(VA_SHOT_END_CALL, 4) == stock_end_call
             print("[PASS] QEMU Test 7 (Runtime Fingerprint Fail-Closed): mismatched prologue rejected with rc=-3 and 0 hooks")
 
-        print("\n--- Sample A:\\BURST.LOG (first 25 lines) ---")
+        print("\n--- Sample Unified A:\\S5_DK.LOG (first 25 lines) ---")
         for line in log_txt.splitlines()[:25]:
             print("  " + line)
 

@@ -374,7 +374,7 @@ static void lht_dma_finish(LabHttpServer *h, uint32_t idx) {
         h->api->file_close(s->fd);
         s->fd_open = 0u;
     }
-    if (h->api && h->api->log_str && h->dma_bytes > 0u) {
+    if (S5_API_LOG_ENABLED(h->api) && h->api->log_str && h->dma_bytes > 0u) {
         uint32_t dt = lht_now_ms() - h->dma_t0_ms;
         if (dt == 0u) dt = 1u;
         uint32_t kb = h->dma_bytes >> 10;
@@ -703,7 +703,7 @@ static void lht_handle_gallery_info(LabHttpServer *h, uint32_t idx, const char *
 }
 
 static void lht_log_kv(LabHttpServer *h, const char *tag, uint32_t v1, uint32_t v2, const char *s1) {
-    if (!h || !h->api || !h->api->log_str) return;
+    if (!h || !S5_API_LOG_ENABLED(h->api) || !h->api->log_str) return;
     uint8_t buf[96];
     uint32_t p = 0u;
     lht_append(buf, &p, sizeof(buf) - 2u, tag);
@@ -1342,7 +1342,7 @@ static void lht_on_accept(void *ctx, int32_t listener_id, int32_t conn_id,
         }
     }
     if (free_i < 0) {
-        if (h->api && h->api->log_str) h->api->log_str("[H] !full\n");
+        S5_API_LOG(h->api, "[H] !full\n");
         if (h->api && h->api->net_tcp_close) (void)h->api->net_tcp_close(conn_id);
         return;
     }
@@ -1395,7 +1395,7 @@ static void lht_on_event(void *ctx, int32_t conn_id, uint32_t ev_type,
         /* 15s Plan B DMA watchdog safety net (prevents permanent dma_inflight wedge) */
         if (h->dma_inflight && h->dma_owner == (int8_t)idx && now != 0u &&
             h->dma_submit_ms != 0u && (now - h->dma_submit_ms) >= 15000u) {
-            if (h->api && h->api->log_str) h->api->log_str("[DMA] timeout!\n");
+            S5_API_LOG(h->api, "[DMA] timeout!\n");
             h->dma_inflight = 0u;
             lht_close_slot(h, (uint32_t)idx, 1);
             return;
@@ -1467,7 +1467,7 @@ static LabHttpServer *lab_http_start(const S5CoreApi *api, LabGalState *gal, Lab
     }
     h->listener_id = lid;
     h->running     = 1u;
-    if (api->log_str) api->log_str("[lab] HTTPS :443 listening\n");
+    S5_API_LOG(api, "[lab] HTTPS :443 listening\n");
     return h;
 }
 

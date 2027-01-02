@@ -79,6 +79,35 @@
 #define SDD_IOCTL_SET_CURR_LIM  0x33u
 #define SDD_ERR_NOT_SUPPORT     0x16u
 
+static const S5TrEntry k_sd_tr[] = {
+    TRANSLATION("sd.apply_now",       S5_LANG_EN, "Apply & Refresh Now"),
+    TRANSLATION("sd.apply_now",       S5_LANG_ZH, "立即热切并刷新状态"),
+    TRANSLATION("sd.cache_fix",       S5_LANG_EN, "Slot 1 Cache Fix"),
+    TRANSLATION("sd.cache_fix",       S5_LANG_ZH, "槽1 UHS-I缓存修复"),
+    TRANSLATION("sd.curr_fix",        S5_LANG_EN, "UHS-I Current Fix"),
+    TRANSLATION("sd.curr_fix",        S5_LANG_ZH, "UHS-I电流限制修复"),
+    TRANSLATION("sd.diag",            S5_LANG_EN, "Cache & PB Stats"),
+    TRANSLATION("sd.diag",            S5_LANG_ZH, "缓存与回放状态"),
+    TRANSLATION("sd.no_card",         S5_LANG_EN, "No Card"),
+    TRANSLATION("sd.no_card",         S5_LANG_ZH, "无卡"),
+    TRANSLATION("sd.not_init",        S5_LANG_EN, "Not Init"),
+    TRANSLATION("sd.not_init",        S5_LANG_ZH, "未初始化"),
+    TRANSLATION("sd.pb_fix",          S5_LANG_EN, "Playback Remount Fix"),
+    TRANSLATION("sd.pb_fix",          S5_LANG_ZH, "回放误重挂修复"),
+    TRANSLATION("sd.slot1",           S5_LANG_EN, "Slot 1 Status"),
+    TRANSLATION("sd.slot1",           S5_LANG_ZH, "槽1 SD状态"),
+    TRANSLATION("sd.slot2",           S5_LANG_EN, "Slot 2 Status"),
+    TRANSLATION("sd.slot2",           S5_LANG_ZH, "槽2 SD状态"),
+    TRANSLATION("sd.tab",             S5_LANG_EN, "SD Card Fix"),
+    TRANSLATION("sd.tab",             S5_LANG_ZH, "SD卡加速"),
+    TRANSLATION("sd.toast_refreshed", S5_LANG_EN, "SD status refreshed (already max)"),
+    TRANSLATION("sd.toast_refreshed", S5_LANG_ZH, "SD 状态已刷新 (无需重复升级)"),
+    TRANSLATION("sd.toast_upgraded",  S5_LANG_EN, "SD current limit upgraded"),
+    TRANSLATION("sd.toast_upgraded",  S5_LANG_ZH, "SD 电流档位已热切升级"),
+    TRANSLATION("sd.wifi_uhs2",       S5_LANG_EN, "WiFi Keep UHS-II (Exp)"),
+    TRANSLATION("sd.wifi_uhs2",       S5_LANG_ZH, "WiFi保持UHS-II(实验)"),
+};
+
 typedef struct {
     uint32_t ctx_va;
     uint8_t  unit;
@@ -437,9 +466,9 @@ static void ui_act_apply_now(void *ctx) {
     if (s_ui) {
         s_ui->invalidate();
         if (n > 0u)
-            s_ui->toast("SD 电流档位已热切升级", 1500u);
+            s_ui->toast("sd.toast_upgraded", 1500u);
         else
-            s_ui->toast("SD 状态已刷新 (无需重复升级)", 1500u);
+            s_ui->toast("sd.toast_refreshed", 1500u);
     }
 }
 
@@ -449,12 +478,12 @@ static void fmt_slot_info(uint32_t slot, char *buf, uint32_t cap) {
     buf[0] = '\0';
     uint32_t ctx = sdfix_get_slot_ctx(slot, 0);
     if (ctx == 0u) {
-        str_app(buf, &p, cap, "未初始化");
+        str_app(buf, &p, cap, S5_UI_TR(s_ui, "sd.not_init"));
         return;
     }
     uint32_t sectors = rd_u32(ctx + CTX_OFF_SECTORS);
     if (sectors == 0u) {
-        str_app(buf, &p, cap, "无卡");
+        str_app(buf, &p, cap, S5_UI_TR(s_ui, "sd.no_card"));
         return;
     }
     uint8_t  uhs2    = rd_u8(ctx + CTX_OFF_UHS2_ACTIVE);
@@ -533,7 +562,8 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
     s_hook  = (const S5HookSvc  *)ctx->query_service(S5_SVC_HOOK,  1u);
     s_sched = (const S5SchedSvc *)ctx->query_service(S5_SVC_SCHED, 1u);
     s_ui    = (const S5UiSvc    *)ctx->query_service(S5_SVC_UI,    1u);
-    if (!s_sys || !s_hook || !s_sched || !s_ui)
+    if (!s_sys || !s_hook || !s_sched || !s_ui ||
+        s_ui->struct_size < (uint32_t)(offsetof(S5UiSvc, close) + sizeof(s_ui->close)))
         return -1;
 
     if (!sdfix_verify_fingerprints())
@@ -557,7 +587,9 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
     s_next_wifi      = 0;
     s_next_pb        = 0;
 
-    S5UiHandle page = s_ui->add_l1_tab("SD卡加速", FOURCC_SDFX);
+    (void)S5_UI_REG_TR(s_ui, k_sd_tr);
+
+    S5UiHandle page = s_ui->add_l1_tab("sd.tab", FOURCC_SDFX);
     if (page < 0)
         return -10;
 
@@ -565,41 +597,41 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "UHS-I电流限制修复", .get_val = ui_get_fix_curr, .set_val = ui_set_fix_curr,
+            .label = "sd.curr_fix", .get_val = ui_get_fix_curr, .set_val = ui_set_fix_curr,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "槽1 UHS-I缓存修复", .get_val = ui_get_fix_cache, .set_val = ui_set_fix_cache,
+            .label = "sd.cache_fix", .get_val = ui_get_fix_cache, .set_val = ui_set_fix_cache,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 8u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "回放误重挂修复", .get_val = ui_get_fix_pb_remount, .set_val = ui_set_fix_pb_remount,
+            .label = "sd.pb_fix", .get_val = ui_get_fix_pb_remount, .set_val = ui_set_fix_pb_remount,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 3u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "WiFi保持UHS-II(实验)", .get_val = ui_get_keep_uhs2, .set_val = ui_set_keep_uhs2,
+            .label = "sd.wifi_uhs2", .get_val = ui_get_keep_uhs2, .set_val = ui_set_keep_uhs2,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 4u, .kind = S5_UI_ACTION,
-            .flags = 0u, .label = "立即热切并刷新状态", .on_action = ui_act_apply_now,
+            .flags = 0u, .label = "sd.apply_now", .on_action = ui_act_apply_now,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 5u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-            .label = "槽1 SD状态", .format_val = ui_fmt_slot1,
+            .label = "sd.slot1", .format_val = ui_fmt_slot1,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 6u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-            .label = "槽2 SD状态", .format_val = ui_fmt_slot2,
+            .label = "sd.slot2", .format_val = ui_fmt_slot2,
         },
         {
             .plugin_fourcc = FOURCC_SDFX, .item_id = 7u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_LIVE, .refresh_ms = 500u,
-            .label = "缓存与回放状态", .format_val = ui_fmt_diag,
+            .label = "sd.diag", .format_val = ui_fmt_diag,
         },
     };
 
@@ -617,7 +649,7 @@ static int sdfix_on_register(const S5PluginCtx *ctx) {
     }
 
     s_sys->trace_push('K');
-    s_sys->log_str("[sd_fix] SD UHS-I current/cache/playback-remount fix ready\n");
+    S5_SYS_LOG(s_sys, "[sd_fix] SD UHS-I current/cache/playback-remount fix ready\n");
     return 0;
 }
 

@@ -113,10 +113,10 @@ typedef struct {
 typedef uint32_t (*orig_lv_aspect_fn)(uint32_t a0, uint32_t aspect, uint32_t a2);
 
 static const char *const VP_OG3K_LABELS[VP_OG3K_COUNT] = {
-    "关闭 (原厂)",
-    "仅 48p (NTSC)",
-    "仅 60p/50p",
-    "全开 48/50/60p",
+    "vp.og3k.off",
+    "vp.og3k.48p",
+    "vp.og3k.60p50p",
+    "vp.og3k.all",
 };
 
 static const uint16_t VP_QIDS_OG3K_48_NTSC[] = { 0x009Du };

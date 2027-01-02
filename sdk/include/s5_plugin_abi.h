@@ -33,8 +33,11 @@
 #define S5_DEVLINK_STAGE_SIZE      S5_MM_DEVLINK_STAGE_SIZE
 #define S5_PLUGIN_ARENA2_ADDR      S5_MM_PLG_ARENA2_BASE    /* Arena 2 pre-gate cave: 108 KB RWX (0x070DD000..0x070F7FFF) */
 #define S5_PLUGIN_ARENA2_SIZE      S5_MM_PLG_ARENA2_SIZE
+#define S5_PB1_BASE_ADDR           0x07267000u  /* 05_postboot1.bin cached Low-VA load base */
 #define S5_PB3_BASE_ADDR           0x07707000u  /* 07_postboot3.bin cached Low-VA load base */
-#define S5_PB3_LOAD_MAGIC          0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot3 */
+#define S5_PB5_BASE_ADDR           0x07F07000u  /* 09_postboot5.bin cached Low-VA load base */
+#define S5_PB_LOAD_MAGIC           0x44414F4Cu  /* "LOAD" header magic once TID 254 loads postboot1/3/5 */
+#define S5_PB3_LOAD_MAGIC          S5_PB_LOAD_MAGIC
 #define S5_PLUGIN_ARENA_SEG_COUNT  3u
 #define S5_PLUGIN_ARENA_TOTAL_SIZE (S5_PLUGIN_ARENA_SIZE + S5_PLUGIN_ARENA1_SIZE + S5_PLUGIN_ARENA2_SIZE) /* 1,012 KB */
 #define S5_PLUGIN_MAX_COUNT        24u
@@ -51,6 +54,8 @@
 #define S5_PLG_UNLOADED           7u
 #define S5_PLG_QUIESCING          8u
 
+#define S5_PLUGIN_CATALOG_MAX     32u
+
 /* Streaming File I/O flags & seek origins (compatible with Panasonic FS whence 1/2/4) */
 #ifndef S5_FOPEN_READ
 #define S5_FOPEN_READ    0u
@@ -65,16 +70,33 @@
  *   [S5PluginHeader (32 B)] [payload (payload_size B, 4B-aligned)] [relocs (reloc_count * 4 B)]
  *   CRC32 is computed over payload[0..payload_size) || relocs[0..reloc_count*4).
  */
+#define S5_PLG_HDR_FLAG_HOTRUN     (1u << 0) /* One-shot RAM execution snippet (cannot be persistent-loaded) */
+
 typedef struct {
     uint32_t magic;        /* S5_PLUGIN_HDR_MAGIC ("S5P3") */
     uint32_t abi_major;    /* S5_PLUGIN_ABI_MAJOR (3) */
-    uint32_t entry_off;    /* Thumb offset from load_base (|1) of s5_plugin_entry() */
+    uint32_t entry_off;    /* Thumb offset from load_base (|1) of s5_plugin_entry() or s5_hotrun_main() */
     uint32_t payload_size; /* 4-byte padded progbits length (exact start of .bss) */
     uint32_t bss_size;     /* bytes to zero at load_base + payload_size */
     uint32_t reloc_count;  /* number of uint32_t R_ARM_ABS32 byte offsets following payload */
     uint32_t crc32;        /* IEEE 802.3 CRC32 over payload + reloc table */
-    uint32_t flags;        /* reserved, 0 */
+    uint32_t flags;        /* S5_PLG_HDR_FLAG_* (0 for persistent plugins) */
 } S5PluginHeader;
+
+typedef struct S5HotRunCtx S5HotRunCtx;
+struct S5HotRunCtx {
+    uint32_t    abi_major;      /* S5_PLUGIN_ABI_MAJOR (3) */
+    const char *arg;            /* Optional argument string (never NULL, "" if omitted) */
+    char       *out_buf;        /* Output text buffer (allocated by caller) */
+    uint32_t    out_cap;        /* Capacity of out_buf in bytes (including NUL terminator) */
+    uint32_t    out_len;        /* Current bytes written (excluding NUL) */
+    const void *(*query_service)(uint32_t fourcc, uint32_t min_ver);
+    void        (*out_str)(S5HotRunCtx *ctx, const char *s);
+    void        (*out_u32)(S5HotRunCtx *ctx, uint32_t v);
+    void        (*out_hex)(S5HotRunCtx *ctx, uint32_t v);
+};
+
+typedef int32_t (*s5_hotrun_entry_fn)(S5HotRunCtx *ctx);
 
 typedef enum {
     S5_DEINIT_UNLOAD    = 0u, /* Hot-unload via DevLink: full quiescence & cleanup */
@@ -91,8 +113,10 @@ typedef struct S5PluginCtx {
     int         (*unregister_service)(uint32_t fourcc);
 } S5PluginCtx;
 
-#define S5_PLG_FLAG_NONE        0u
-#define S5_PLG_FLAG_ALLOW_NEON  (1u << 0) /* Legacy/informational: VFPv4-D32 + NEONv2 (softfp) is enabled by default for all plugins */
+#define S5_PLG_FLAG_NONE          0u
+/* Resident plugins with boot-lifetime hooks cannot be replaced live. */
+#define S5_PLG_FLAG_REBOOT_ONLY   (1u << 1)
+#define S5_PLG_FLAG_ALLOW_NEON    (1u << 0) /* Legacy/informational: VFPv4-D32 + NEONv2 (softfp) is enabled by default for all plugins */
 
 typedef struct S5PluginDesc {
     uint32_t    magic;          /* S5_PLUGIN_DESC_MAGIC ("S5D3") */
@@ -244,6 +268,8 @@ typedef struct {
     uint16_t      (*net_udp_get_port)(int32_t udp_id);
     int           (*net_wifi_ctrl)(const S5NetWifiCtrlReq *req);
     int           (*net_send_phys)(int32_t handle, const S5NetSendPhysDesc *desc);
+    int           (*net_bench_set_enabled)(int enable);
+    int           (*net_bench_is_enabled)(void);
     int           (*bt_adv_raw)(uint8_t connectable, uint16_t interval_ms,
                                 const uint8_t *adv_data, uint8_t adv_len,
                                 const uint8_t *scan_rsp, uint8_t scan_rsp_len);
@@ -258,7 +284,162 @@ typedef struct {
     int           (*file_exists)(const char *path);
     int           (*dir_exists)(const char *dir_path);
     int           (*file_size64)(uint32_t fd, uint64_t *out_size);
+    /* Sys v2 unified debug-log control (ABI v3.2) */
+    int           (*log_is_enabled)(void);
+    int           (*log_flush)(void);
+    /* UI v2 i18n translation table (ABI v3.3) */
+    uint8_t       (*ui_get_lang)(void);
+    uint8_t       (*ui_get_lang_mode)(void);
+    int           (*ui_set_lang_mode)(uint8_t mode);
+    int           (*ui_register_translations)(const S5TrEntry *entries, uint32_t count);
+    const char   *(*ui_tr)(const char *key);
+    /* Sys v3 runtime plugin management & one-shot RAM hotrun (ABI v3.4) */
+    int           (*plugin_hot_load)(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
+                                     uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
+    int           (*plugin_unload)(const char *name);
+    int           (*plugin_hot_run)(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
+                                    char *out_buf, uint32_t out_cap, int32_t *out_rc);
+    const struct S5PluginLedger *(*plugin_get_ledger)(void);
+    /* Net v2 CPU3 Linux instant shell exec */
+    int           (*net_c3_exec)(const char *cmd, s5_net_c3_exec_cb cb, void *ctx, uint32_t *out_seq);
+    void          (*net_c3_exec_abort)(uint32_t seq);
+    /* Hook v2 stale retained-DRAM BL self-heal */
+    int           (*hook_heal_stale_bl)(uint32_t callsite, uint32_t stock_word);
+    /* Net v3 symmetric Plan B RECV_PHYS + Reliable Bulk-UDP zero-copy transport */
+    int           (*net_recv_phys)(int32_t conn_id, const S5NetRecvPhysDesc *desc);
+    int           (*net_budp_open)(uint16_t local_port, uint16_t flags, s5_net_budp_cb on_event, void *ctx);
+    int           (*net_budp_send_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int           (*net_budp_recv_phys)(int32_t budp_id, const S5NetBudpXfer *xfer);
+    int           (*net_budp_close)(int32_t budp_id);
+    uint16_t      (*net_budp_get_port)(int32_t budp_id);
+    /* Sys v5 ring-log inspection & Core hardware pairing key auth bridge */
+    uint32_t      (*log_read_linear)(char *dst, uint32_t cap, uint32_t *out_seq);
+    void          (*log_clear)(void);
+    int           (*auth_verify_secret)(const char *input, uint32_t len,
+                                        const char *custom_secret, uint32_t *out_retry_sec);
+    uint32_t      (*auth_get_epoch)(void);
 } S5CoreApi;
+
+/* ============================================================================
+ * Unified Plugin Debug Log Helpers & Macros (Global Settings -> Debug Log)
+ *
+ * All plugin logs MUST use these macros and NEVER write per-plugin *.LOG files
+ * on the SD card. All logs consolidate into the persistent RAM ring buffer and
+ * the single unified A:\S5_DK.LOG (fallback B:\S5_DK.LOG).
+ * Note: *_LOG_FLUSH is task-context ONLY (never call from ISR or POWER_OFF).
+ * ============================================================================ */
+static inline int s5_sys_log_enabled(const S5SysSvc *sys) {
+    return (sys &&
+            sys->struct_size >= (uint32_t)(offsetof(S5SysSvc, log_is_enabled) + sizeof(sys->log_is_enabled)) &&
+            sys->log_is_enabled && sys->log_is_enabled() != 0) ? 1 : 0;
+}
+
+static inline int s5_sys_log_flush(const S5SysSvc *sys) {
+    if (!s5_sys_log_enabled(sys))
+        return 0;
+    if (sys->struct_size < (uint32_t)(offsetof(S5SysSvc, log_flush) + sizeof(sys->log_flush)) || !sys->log_flush)
+        return -1;
+    return sys->log_flush();
+}
+
+static inline int s5_api_log_enabled(const S5CoreApi *api) {
+    return (api &&
+            api->struct_size >= (uint32_t)(offsetof(S5CoreApi, log_is_enabled) + sizeof(api->log_is_enabled)) &&
+            api->log_is_enabled && api->log_is_enabled() != 0) ? 1 : 0;
+}
+
+static inline int s5_api_log_flush(const S5CoreApi *api) {
+    if (!s5_api_log_enabled(api))
+        return 0;
+    if (api->struct_size < (uint32_t)(offsetof(S5CoreApi, log_flush) + sizeof(api->log_flush)) || !api->log_flush)
+        return -1;
+    return api->log_flush();
+}
+
+#define S5_SYS_LOG_ENABLED(sys)  s5_sys_log_enabled((sys))
+#define S5_SYS_LOG(sys, msg) \
+    do { \
+        const S5SysSvc *_s5_sys_ = (sys); \
+        if (s5_sys_log_enabled(_s5_sys_) && _s5_sys_->log_str) \
+            _s5_sys_->log_str((msg)); \
+    } while (0)
+#define S5_SYS_LOG_BLOCK(sys, ...) \
+    do { \
+        const S5SysSvc *_s5_sys_ = (sys); \
+        if (s5_sys_log_enabled(_s5_sys_) && _s5_sys_->log_str) { __VA_ARGS__ } \
+    } while (0)
+#define S5_SYS_LOG_FLUSH(sys)    ((void)s5_sys_log_flush((sys)))
+
+#define S5_API_LOG_ENABLED(api)  s5_api_log_enabled((api))
+#define S5_API_LOG(api, msg) \
+    do { \
+        const S5CoreApi *_s5_api_ = (api); \
+        if (s5_api_log_enabled(_s5_api_) && _s5_api_->log_str) \
+            _s5_api_->log_str((msg)); \
+    } while (0)
+#define S5_API_LOG_BLOCK(api, ...) \
+    do { \
+        const S5CoreApi *_s5_api_ = (api); \
+        if (s5_api_log_enabled(_s5_api_) && _s5_api_->log_str) { __VA_ARGS__ } \
+    } while (0)
+#define S5_API_LOG_FLUSH(api)    ((void)s5_api_log_flush((api)))
+
+/* ============================================================================
+ * Internationalization Helpers (UI v2: S5_UI_REG_TR / S5_UI_TR / S5_API_*)
+ * Safe against older v1 Core (no-op register / passthrough lookup if v2 absent).
+ * ============================================================================ */
+static inline uint8_t s5_ui_svc_lang(const S5UiSvc *ui) {
+    if (ui &&
+        ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, get_lang) + sizeof(ui->get_lang)) &&
+        ui->get_lang)
+        return ui->get_lang();
+    return S5_LANG_EN;
+}
+
+static inline int s5_ui_svc_reg_tr(const S5UiSvc *ui, const S5TrEntry *entries, uint32_t count) {
+    if (ui &&
+        ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, register_translations) + sizeof(ui->register_translations)) &&
+        ui->register_translations)
+        return ui->register_translations(entries, count);
+    return 0;
+}
+
+static inline const char *s5_ui_svc_tr(const S5UiSvc *ui, const char *key) {
+    if (ui &&
+        ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, tr) + sizeof(ui->tr)) &&
+        ui->tr)
+        return ui->tr(key);
+    return key ? key : "";
+}
+
+static inline uint8_t s5_api_lang(const S5CoreApi *api) {
+    if (api &&
+        api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_get_lang) + sizeof(api->ui_get_lang)) &&
+        api->ui_get_lang)
+        return api->ui_get_lang();
+    return S5_LANG_EN;
+}
+
+static inline int s5_api_reg_tr(const S5CoreApi *api, const S5TrEntry *entries, uint32_t count) {
+    if (api &&
+        api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_register_translations) + sizeof(api->ui_register_translations)) &&
+        api->ui_register_translations)
+        return api->ui_register_translations(entries, count);
+    return 0;
+}
+
+static inline const char *s5_api_tr(const S5CoreApi *api, const char *key) {
+    if (api &&
+        api->struct_size >= (uint32_t)(offsetof(S5CoreApi, ui_tr) + sizeof(api->ui_tr)) &&
+        api->ui_tr)
+        return api->ui_tr(key);
+    return key ? key : "";
+}
+
+#define S5_UI_REG_TR(ui, arr)   s5_ui_svc_reg_tr((ui), (arr), S5_TR_COUNT(arr))
+#define S5_UI_TR(ui, key)       s5_ui_svc_tr((ui), (key))
+#define S5_API_REG_TR(api, arr) s5_api_reg_tr((api), (arr), S5_TR_COUNT(arr))
+#define S5_API_TR(api, key)     s5_api_tr((api), (key))
 
 static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     if (!ctx || !out || ctx->abi_major != S5_PLUGIN_ABI_MAJOR || !ctx->query_service)
@@ -279,17 +460,35 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
     const S5PhotoSvc *ph    = (const S5PhotoSvc *)ctx->query_service(S5_SVC_PHOTO, 1u);
     const S5NetSvc   *net   = (const S5NetSvc *)ctx->query_service(S5_SVC_NET, 1u);
     const S5BtSvc    *bt    = (const S5BtSvc *)ctx->query_service(S5_SVC_BT, 1u);
-    if (!sys || sys->struct_size < (uint32_t)sizeof(S5SysSvc) ||
-        !hk  || hk->struct_size  < (uint32_t)sizeof(S5HookSvc))
+    if (!sys || sys->struct_size < (uint32_t)(offsetof(S5SysSvc, hw_cold_reboot) + sizeof(sys->hw_cold_reboot)) ||
+        !hk  || hk->struct_size  < (uint32_t)(offsetof(S5HookSvc, hook_active_count) + sizeof(hk->hook_active_count)))
         return -2;
 
     out->dcache_clean = sys->dcache_clean; out->dcache_clean_inv = sys->dcache_clean_inv;
     out->icache_sync_smp = sys->icache_sync_smp; out->yield_ms = sys->yield_ms;
     out->tick_ms = sys->tick_ms; out->log_str = sys->log_str; out->trace_push = sys->trace_push;
     out->fw_sha256 = sys->fw_sha256; out->hw_cold_reboot = sys->hw_cold_reboot;
+    if (sys->struct_size >= (uint32_t)(offsetof(S5SysSvc, log_flush) + sizeof(sys->log_flush))) {
+        out->log_is_enabled = sys->log_is_enabled;
+        out->log_flush      = sys->log_flush;
+    }
+    if (sys->struct_size >= (uint32_t)(offsetof(S5SysSvc, plugin_get_ledger) + sizeof(sys->plugin_get_ledger))) {
+        out->plugin_hot_load   = sys->plugin_hot_load;
+        out->plugin_unload     = sys->plugin_unload;
+        out->plugin_hot_run    = sys->plugin_hot_run;
+        out->plugin_get_ledger = sys->plugin_get_ledger;
+    }
+    if (sys->struct_size >= (uint32_t)(offsetof(S5SysSvc, auth_get_epoch) + sizeof(sys->auth_get_epoch))) {
+        out->log_read_linear    = sys->log_read_linear;
+        out->log_clear          = sys->log_clear;
+        out->auth_verify_secret = sys->auth_verify_secret;
+        out->auth_get_epoch     = sys->auth_get_epoch;
+    }
 
     out->hook_bl = hk->hook_bl; out->hook_inline = hk->hook_inline;
     out->hook_remove = hk->hook_remove; out->hook_active_count = hk->hook_active_count;
+    if (hk->struct_size >= (uint32_t)(offsetof(S5HookSvc, heal_stale_bl) + sizeof(hk->heal_stale_bl)))
+        out->hook_heal_stale_bl = hk->heal_stale_bl;
 
     if (sched && sched->struct_size >= (uint32_t)sizeof(S5SchedSvc)) {
         out->sched_add_timer = sched->add_timer; out->sched_del_timer = sched->del_timer;
@@ -319,7 +518,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->kv_exists = kv->exists; out->kv_del = kv->del;
         out->kv_clear_self = kv->clear_self; out->kv_flush = kv->flush;
     }
-    if (ui && ui->struct_size >= (uint32_t)sizeof(S5UiSvc)) {
+    if (ui && ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, close) + sizeof(ui->close))) {
         out->gfx_rect_rgba8 = ui->gfx_rect_rgba8; out->gfx_fill_rrect = ui->gfx_fill_rrect;
         out->gfx_draw_text = ui->gfx_draw_text; out->gfx_measure_text = ui->gfx_measure_text;
         out->fw_egl_query_surface = ui->fw_egl_query_surface; out->fw_commit_ui = ui->fw_commit_ui;
@@ -330,6 +529,13 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->ui_mark_cfg_dirty = ui->mark_cfg_dirty; out->ui_toast = ui->toast;
         out->ui_show_dialog = ui->show_dialog; out->ui_close_dialog = ui->close_dialog;
         out->ui_is_open = ui->is_open; out->ui_open = ui->open; out->ui_close = ui->close;
+        if (ui->struct_size >= (uint32_t)(offsetof(S5UiSvc, tr) + sizeof(ui->tr))) {
+            out->ui_get_lang              = ui->get_lang;
+            out->ui_get_lang_mode         = ui->get_lang_mode;
+            out->ui_set_lang_mode         = ui->set_lang_mode;
+            out->ui_register_translations = ui->register_translations;
+            out->ui_tr                    = ui->tr;
+        }
     }
     if (key && key->struct_size >= (uint32_t)sizeof(S5KeySvc)) {
         out->key_register = key->register_hook; out->key_unregister = key->unregister_hook;
@@ -346,7 +552,7 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->photo_set_active = ph->set_active; out->photo_notify_cfg_changed = ph->notify_cfg_changed;
         out->photo_get_dag_stats = ph->get_dag_stats; out->photo_set_exif = ph->set_exif;
     }
-    if (net && net->struct_size >= (uint32_t)sizeof(S5NetSvc)) {
+    if (net && net->struct_size >= (uint32_t)(offsetof(S5NetSvc, send_phys) + sizeof(net->send_phys))) {
         out->net_set_enabled = net->set_enabled; out->net_is_enabled = net->is_enabled;
         out->net_get_status = net->get_status; out->net_tcp_listen = net->tcp_listen;
         out->net_tcp_unlisten = net->tcp_unlisten; out->net_tcp_connect = net->tcp_connect;
@@ -357,8 +563,24 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->net_zc_tx_send_tcp = net->zc_tx_send_tcp; out->net_zc_tx_send_udp = net->zc_tx_send_udp;
         out->net_zc_rx_retain = net->zc_rx_retain; out->net_zc_rx_release = net->zc_rx_release;
         out->net_wifi_ctrl = net->wifi_ctrl; out->net_send_phys = net->send_phys;
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, wifi_bench_is_enabled) + sizeof(net->wifi_bench_is_enabled))) {
+            out->net_bench_set_enabled = net->wifi_bench_set_enabled;
+            out->net_bench_is_enabled  = net->wifi_bench_is_enabled;
+        }
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, c3_exec_abort) + sizeof(net->c3_exec_abort))) {
+            out->net_c3_exec       = net->c3_exec;
+            out->net_c3_exec_abort = net->c3_exec_abort;
+        }
+        if (net->struct_size >= (uint32_t)(offsetof(S5NetSvc, budp_get_port) + sizeof(net->budp_get_port))) {
+            out->net_recv_phys      = net->recv_phys;
+            out->net_budp_open      = net->budp_open;
+            out->net_budp_send_phys = net->budp_send_phys;
+            out->net_budp_recv_phys = net->budp_recv_phys;
+            out->net_budp_close     = net->budp_close;
+            out->net_budp_get_port  = net->budp_get_port;
+        }
     }
-    if (bt && bt->struct_size >= (uint32_t)sizeof(S5BtSvc)) {
+    if (bt && bt->struct_size >= (uint32_t)(offsetof(S5BtSvc, adv_raw) + sizeof(bt->adv_raw))) {
         out->bt_set_enabled = bt->set_enabled; out->bt_get_status = bt->get_status;
         out->bt_register_cb = bt->register_cb; out->bt_unregister_cb = bt->unregister_cb;
         out->bt_hci_send = bt->hci_send; out->bt_scan_start = bt->scan_start;
@@ -366,6 +588,20 @@ static inline int s5_plugin_bind_api(const S5PluginCtx *ctx, S5CoreApi *out) {
         out->bt_adv_stop = bt->adv_stop; out->bt_adv_raw = bt->adv_raw;
     }
     return 0;
+}
+
+static inline int s5_hotrun_bind_api(const S5HotRunCtx *hctx, S5CoreApi *out) {
+    if (!hctx || !out)
+        return -1;
+    S5PluginCtx pctx;
+    pctx.abi_major          = hctx->abi_major;
+    pctx.abi_minor          = S5_PLUGIN_ABI_MINOR;
+    pctx.plugin_slot        = -1;
+    pctx.plugin_name        = "hotrun";
+    pctx.query_service      = hctx->query_service;
+    pctx.register_service   = 0;
+    pctx.unregister_service = 0;
+    return s5_plugin_bind_api(&pctx, out);
 }
 
 typedef struct {
@@ -379,7 +615,7 @@ typedef struct {
     uint8_t  reserved[3];
 } S5PluginRecord;
 
-typedef struct {
+typedef struct S5PluginLedger {
     uint32_t       magic;                        /* 0x474C5053 ("SPLG") */
     uint8_t        list_found;                   /* 1 if LIST.TXT existed */
     uint8_t        list_drive;                   /* 0='A', 1='B' */
@@ -393,6 +629,14 @@ typedef struct {
     S5PluginRecord records[S5_PLUGIN_MAX_COUNT];
 } S5PluginLedger;
 
+typedef struct {
+    char    name[S5_PLUGIN_NAME_MAX]; /* Canonical 8.3 filename e.g. "lut17.s5p" */
+    uint8_t enabled;                  /* 1 = enabled in LIST.TXT, 0 = disabled (# or SD scan) */
+    uint8_t in_list_txt;              /* 1 = listed in LIST.TXT (active or # commented), 0 = SD scan only */
+    int8_t  ledger_slot;              /* 0..S5_PLUGIN_MAX_COUNT-1 if present in g_plugin_ledger, else -1 */
+    uint8_t reserved;
+} S5PluginCatalogEntry;
+
 extern S5PluginLedger g_plugin_ledger;
 
 void     s5_plugin_mgr_init(void);
@@ -401,11 +645,31 @@ void     s5_plugin_notify_config_ready(void);
 int      s5_plugin_hot_load(const char *name, const uint8_t *s5p_buf, uint32_t s5p_len,
                             uint32_t *out_slot, uint32_t *out_load_base, int32_t *out_init_rc);
 int      s5_plugin_unload(const char *name);
+int      s5_plugin_hot_run(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
+                           char *out_buf, uint32_t out_cap, int32_t *out_rc);
+const S5PluginLedger *s5_plugin_get_ledger(void);
+uint32_t s5_plugin_catalog_count(void);
+uint32_t s5_plugin_catalog_snapshot(S5PluginCatalogEntry *out_buf, uint32_t max_entries);
+int      s5_plugin_catalog_get(uint32_t idx, S5PluginCatalogEntry *out_entry);
+int      s5_plugin_catalog_find(const char *name);
+int      s5_plugin_catalog_scan_sd(void);
+int      s5_plugin_catalog_set_enabled(const char *name, int enable);
+int      s5_plugin_catalog_move(const char *name, int delta);
+int      s5_plugin_catalog_needs_reboot(void);
+int      s5_plugin_list_save(void);
+void     s5_plugin_list_wait_idle(void);
 void     s5_plugin_deinit_all(s5_deinit_reason_t reason);
 int32_t     s5_plugin_find_owner_by_pc(uintptr_t pc);
 const char *s5_plugin_find_name_by_pc(uintptr_t pc);
 uint32_t s5_plugin_arena_free_bytes(void);
 void     s5_plugin_trace_push(char tag);
 void     s5_plugin_trace_clear(void);
+
+#ifdef S5_HOST_TEST
+typedef const S5PluginDesc *(*s5_host_plugin_resolver_fn)(const char *name, uint32_t load_base);
+typedef int32_t (*s5_host_hotrun_resolver_fn)(S5HotRunCtx *ctx, uint32_t load_base);
+void     s5_plugin_host_set_resolver(s5_host_plugin_resolver_fn fn);
+void     s5_plugin_host_set_hotrun_resolver(s5_host_hotrun_resolver_fn fn);
+#endif
 
 #endif /* S5_PLUGIN_ABI_H */

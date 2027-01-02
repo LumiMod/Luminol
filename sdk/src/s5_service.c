@@ -8,7 +8,7 @@ _Static_assert(S5_PLUGIN_MAX_COUNT <= 32u, "consumer_mask bitfield requires <= 3
 typedef struct {
     uint8_t     used;
     int8_t      owner_slot;    /* -1 = Core, 0..S5_PLUGIN_MAX_COUNT-1 = plugin */
-    uint8_t     pad[2];
+    uint16_t    core_pin_cnt;  /* Active Core calls pinning a plugin-owned service */
     uint32_t    fourcc;
     uint32_t    version;
     const void *vtable;
@@ -42,6 +42,7 @@ void s5_service_init(void) {
     for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
         s_svcs[i].used          = 0u;
         s_svcs[i].owner_slot    = -1;
+        s_svcs[i].core_pin_cnt  = 0u;
         s_svcs[i].fourcc        = 0u;
         s_svcs[i].version       = 0u;
         s_svcs[i].vtable        = 0;
@@ -53,6 +54,7 @@ void s5_service_shutdown(void) {
     s5_mutex_lock(&s_svc_lock);
     for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
         s_svcs[i].used          = 0u;
+        s_svcs[i].core_pin_cnt  = 0u;
         s_svcs[i].vtable        = 0;
         s_svcs[i].consumer_mask = 0u;
     }
@@ -63,6 +65,7 @@ void s5_service_shutdown_poweroff(void) {
     int got_lock = s5_mutex_trylock_bounded(&s_svc_lock, 1024u);
     for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
         s_svcs[i].used          = 0u;
+        s_svcs[i].core_pin_cnt  = 0u;
         s_svcs[i].vtable        = 0;
         s_svcs[i].consumer_mask = 0u;
     }
@@ -109,7 +112,7 @@ int s5_service_try_release_owner(int32_t owner_slot) {
     s5_mutex_lock(&s_svc_lock);
     for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
         if (s_svcs[i].used && (int32_t)s_svcs[i].owner_slot == owner_slot &&
-            (s_svcs[i].consumer_mask & ~self_bit) != 0u) {
+            ((s_svcs[i].consumer_mask & ~self_bit) != 0u || s_svcs[i].core_pin_cnt != 0u)) {
             s5_mutex_unlock(&s_svc_lock);
             return S5_ERR_BUSY;
         }
@@ -162,6 +165,7 @@ int s5_service_register(uint32_t fourcc, uint32_t version, const void *vtable) {
     }
     s_svcs[free_idx].used          = 1u;
     s_svcs[free_idx].owner_slot    = owner;
+    s_svcs[free_idx].core_pin_cnt  = 0u;
     s_svcs[free_idx].fourcc        = fourcc;
     s_svcs[free_idx].version       = version;
     s_svcs[free_idx].vtable        = vtable;
@@ -185,7 +189,7 @@ int s5_service_unregister(uint32_t fourcc) {
             }
             if (s_svcs[i].owner_slot >= 0) {
                 uint32_t self_bit = 1u << (uint32_t)s_svcs[i].owner_slot;
-                if ((s_svcs[i].consumer_mask & ~self_bit) != 0u) {
+                if ((s_svcs[i].consumer_mask & ~self_bit) != 0u || s_svcs[i].core_pin_cnt != 0u) {
                     s5_mutex_unlock(&s_svc_lock);
                     return S5_ERR_BUSY;
                 }
@@ -219,6 +223,36 @@ const void *s5_service_query(uint32_t fourcc, uint32_t min_version) {
     }
     s5_mutex_unlock(&s_svc_lock);
     return res;
+}
+
+const void *s5_service_acquire(uint32_t fourcc, uint32_t min_version) {
+    if (fourcc == 0u) return 0;
+    s5_mutex_lock(&s_svc_lock);
+    const void *res = 0;
+    for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
+        if (s_svcs[i].used && s_svcs[i].fourcc == fourcc && s_svcs[i].version >= min_version) {
+            if (s_svcs[i].core_pin_cnt < 0xFFFFu) {
+                s_svcs[i].core_pin_cnt++;
+                res = s_svcs[i].vtable;
+            }
+            break;
+        }
+    }
+    s5_mutex_unlock(&s_svc_lock);
+    return res;
+}
+
+void s5_service_release(uint32_t fourcc) {
+    if (fourcc == 0u) return;
+    s5_mutex_lock(&s_svc_lock);
+    for (uint32_t i = 0u; i < S5_SVC_MAX_COUNT; ++i) {
+        if (s_svcs[i].used && s_svcs[i].fourcc == fourcc) {
+            if (s_svcs[i].core_pin_cnt > 0u)
+                s_svcs[i].core_pin_cnt--;
+            break;
+        }
+    }
+    s5_mutex_unlock(&s_svc_lock);
 }
 
 uint32_t s5_service_count(void) {
