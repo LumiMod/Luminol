@@ -15,6 +15,7 @@ Suites:
     - sdfix    : tools/test_sdfix_qemu.py        (6 SD driver speed & playback UHS-II guard tests)
     - menubg   : tools/test_menubg_qemu.py       (5 OpenVG menu wallpaper tests)
     - wfm      : tools/test_wfm_qemu.py          (8 Hardware WFM/VSC PB1 self-heal + opacity pulse tests)
+    - lumisens : tools/test_lumisens_qemu.py     (rotated Live View exposure HUD and teardown)
     - custom   : tools/test_custom_suite_qemu.py (6 5-plugin custom suite + CAS/cinhud/wfm tests)
     - lidareye : tools/test_lidareye_qemu.py     (5 LidarEye S5D gate bypass tests)
     - vpnroff  : tools/test_vpatch_nroff_qemu.py (10 merged v_patch NR/sharpening boot-time, rec-lock, LV/panel, POWER_OFF & replay tests)
@@ -77,6 +78,7 @@ SUITE_META = (
     ("sdfix",  "L2", " ~3s", "6 SD Driver Speed Fix (sd_fix.s5p: UHS-I 200mA->800mA, Slot1 cache, playback UHS-II guard, Wi-Fi UHS-II, unload) tests"),
     ("menubg", "L2", " ~4s", "5 1.42 MiB PB3 cave zero-copy OpenVG menu wallpaper + make_bg.py + hot-unload tests"),
     ("wfm",    "L2", " ~4s", "8 Hardware Waveform & Vectorscope (wfm.s5p) PB1 self-heal, opacity pulse & HDMI rect tests"),
+    ("lumisens", "L2", " ~2s", "LumiSense ARM service mocks, layout guard, live HUD and teardown"),
     ("custom", "L2", " ~6s", "6 5-plugin custom suite (lut17 + v_patch + wfm + cinhud + dualiso) tests"),
     ("cnlang", "L2", " ~1s", "4 pure-RAM zero-EEPROM 27-language unlock + native Setup priority + PB1 restore tests"),
     ("lidareye","L2"," ~4s", "5 LidarEye (lidareye.s5p) 09_postboot5 S5D gate bypass + USB/PTP spoof tests"),
@@ -94,7 +96,7 @@ TIER_MAP = {
     "all": ALL_SUITES,
     "l2": (
         "core", "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
-        "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "custom", "lidareye",
+        "shutoff", "qsleep", "burst", "sdfix", "menubg", "cnlang", "wfm", "lumisens", "custom", "lidareye",
         "devlink", "allplg", "netssh", "lumixlab", "galios", "geotag",
     ),
     "l3": ("pvc03v", "deploy"),
@@ -167,6 +169,7 @@ def _save_failure_bundle(
             "v_patch.s5p": _sha256_if_exists(mods_dir / "v_patch.s5p"),
             "sfx.s5p": _sha256_if_exists(mods_dir / "sfx.s5p"),
             "wfm.s5p": _sha256_if_exists(mods_dir / "wfm.s5p"),
+            "lumisens.s5p": _sha256_if_exists(mods_dir / "lumisens.s5p"),
             "cinhud.s5p": _sha256_if_exists(mods_dir / "cinhud.s5p"),
             "dualiso.s5p": _sha256_if_exists(mods_dir / "dualiso.s5p"),
             "shutoff.s5p": _sha256_if_exists(mods_dir / "shutoff.s5p"),
@@ -219,6 +222,8 @@ def _build_suite_cmd(suite: str, args: argparse.Namespace, qemu_bin: Path) -> li
         return [sys.executable, str(TOOLS_DIR / "test_menubg_qemu.py"), *common]
     if suite == "wfm":
         return [sys.executable, str(TOOLS_DIR / "test_wfm_qemu.py"), *common]
+    if suite == "lumisens":
+        return [sys.executable, str(TOOLS_DIR / "test_lumisens_qemu.py"), *common]
     if suite == "custom":
         return [sys.executable, str(TOOLS_DIR / "test_custom_suite_qemu.py"), *common]
     if suite == "cnlang":
