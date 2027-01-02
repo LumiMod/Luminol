@@ -486,7 +486,7 @@ def main() -> None:
         help="Also compile and run Gate 2 host unit tests with ASan + UBSan",
     )
     plugin_test_suites = [
-        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+        "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse", "filmroll",
         "shutoff", "qsleep", "burst", "sdfix",
         "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab",
     ]
@@ -647,6 +647,15 @@ def main() -> None:
         galios_test_src, "-o", str(galios_exe),
     ], check=True)
     subprocess.run([str(galios_exe)], check=True)
+    filmroll_args = [
+        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DS5_HOST_TEST",
+        "-I", str(DEVKIT_ROOT / "sdk" / "include"),
+        "-I", str(DEVKIT_ROOT / "sdk" / "include" / "generated"),
+        str(DEVKIT_ROOT / "tests" / "test_filmroll.c"),
+    ]
+    filmroll_exe = build_dir / _exe("test_filmroll")
+    subprocess.run([*filmroll_args, "-O2", "-o", str(filmroll_exe)], check=True)
+    subprocess.run([str(filmroll_exe)], check=True)
     if args.sanitize_host:
         print("\n--- [Gate 2+] Tier 1 Host-Native Unit Tests (ASan + UBSan) ---")
         host_san_exe = build_dir / _exe("host_mock_test_san")
@@ -700,6 +709,12 @@ def main() -> None:
             galios_test_src, "-o", str(galios_san_exe),
         ], check=True)
         subprocess.run([str(galios_san_exe)], check=True)
+        filmroll_san_exe = build_dir / _exe("test_filmroll_san")
+        subprocess.run([
+            *filmroll_args, "-O1", "-g", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", str(filmroll_san_exe),
+        ], check=True)
+        subprocess.run([str(filmroll_san_exe)], check=True)
 
     internal_base_fw = build_dir / "S5___V29_DEVKIT_BASE.bin"
     legacy_base_fw = out_dir / "S5___V29_DEVKIT_BASE.bin"
@@ -815,6 +830,7 @@ def main() -> None:
             "# flash.s5p\n"
             "# shutoff.s5p\n"
             "# timelaps.s5p  # Native Time Lapse Shot exposure (A mode + Auto ISO)\n"
+            "# filmroll.s5p  # Experimental blind roll counter for 24 MP single shots\n"
             "# cn_lang.s5p\n"
             "# burst.s5p\n"
             "# sd_fix.s5p\n"
@@ -1010,7 +1026,7 @@ def main() -> None:
     extra_suites: list[str] = []
     if args.all_tests:
         extra_suites.extend([
-            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse",
+            "fdl_cjk", "vpatch", "vpnroff", "lut17", "hdrgm", "sfx", "flash", "timelapse", "filmroll",
             "shutoff", "qsleep", "burst", "sdfix",
             "menubg", "cnlang", "wfm", "custom", "lidareye", "devlink", "allplg", "netssh", "lumixlab", "pvc03v", "deploy",
         ])
