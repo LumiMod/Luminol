@@ -62,9 +62,11 @@
 
 typedef struct {
     const S5CoreApi *api;
+    const S5BtSvc   *bt_svc;
     S5GattServer     gatt;
     int32_t          bt_cb_id;
     uint8_t          bt_active;
+    uint8_t          lease_held;
     uint8_t          adv_pairing;
     uint8_t          ble_connected;
     uint8_t          step_mask;       /* bit0=Init, bit1=UUID, bit2=AppInfo, bit3=Friendly */
@@ -601,6 +603,16 @@ static void lab_ble_init(LabBleState *b, const S5CoreApi *api) {
                  lab_ble_hci_tx, b, lab_ble_on_read, lab_ble_on_write, lab_ble_on_conn, b);
 }
 
+static inline int lab_bt_has_lease_v2(const S5BtSvc *s) {
+    return (s && s->version >= 2u && s->struct_size >= (uint32_t)sizeof(S5BtSvc)) ? 1 : 0;
+}
+
+static void lab_ble_release_lease(LabBleState *b) {
+    if (b->lease_held && lab_bt_has_lease_v2(b->bt_svc) && b->bt_svc->lease_release)
+        (void)b->bt_svc->lease_release();
+    b->lease_held = 0u;
+}
+
 static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) {
     if (!b || !b->api) return -1;
     if (!enable) {
@@ -614,6 +626,7 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
             b->bt_active     = 0u;
             b->ble_connected = 0u;
         }
+        lab_ble_release_lease(b);
         b->gatt.connected   = 0u;
         b->gatt.conn_handle = 0xFFFFu;
         b->ap_req_pending   = 0u;
@@ -627,11 +640,22 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
         return 0;
     }
 
+    int newly_lease = 0;
+    if (!b->lease_held && lab_bt_has_lease_v2(b->bt_svc) && b->bt_svc->lease_acquire) {
+        int lrc = b->bt_svc->lease_acquire("lumixlab");
+        if (lrc != S5_NET_OK)
+            return lrc;
+        b->lease_held = 1u;
+        newly_lease   = 1;
+    }
     int newly_held = 0;
     if (!b->net_held && b->api->net_set_enabled) {
         int nrc = b->api->net_set_enabled(1);
-        if (nrc != S5_NET_OK)
+        if (nrc != S5_NET_OK) {
+            if (newly_lease)
+                lab_ble_release_lease(b);
             return nrc;
+        }
         b->net_held = 1u;
         newly_held  = 1;
     }
@@ -642,6 +666,8 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
                 b->net_held = 0u;
                 (void)b->api->net_set_enabled(0);
             }
+            if (newly_lease)
+                lab_ble_release_lease(b);
             return b->bt_cb_id;
         }
     }
@@ -660,6 +686,8 @@ static int lab_ble_set_active(LabBleState *b, int enable, uint8_t pairing_mode) 
                 b->net_held = 0u;
                 (void)b->api->net_set_enabled(0);
             }
+            if (newly_lease)
+                lab_ble_release_lease(b);
             return brc;
         }
     }

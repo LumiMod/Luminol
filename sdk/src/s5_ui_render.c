@@ -997,6 +997,10 @@ void s5_ui_ensure_cjk_font(void) {
 #endif
 }
 
+static S5UiDialogView s_render_dlg_snap;
+static S5UiOskView    s_render_osk_snap;
+static char           s_render_toast_snap[S5_UI_TOAST_MAX];
+
 void s5_ui_render_reset(void) {
     s_render_closed = 0u;
     s5_dmb_sy();
@@ -1027,6 +1031,9 @@ void s5_ui_render_shutdown(void) {
     s_sc_reopen_skip_calls       = 0u;
     s5_dmb_sy();
 #endif
+    /* Wipe any cached plaintext OSK input on shutdown/power-off */
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+        ((volatile char *)s_render_osk_snap.text)[i] = '\0';
 }
 
 /* Pure-integer proportional advance table for ASCII 0x20..0x7E in 1/32 em units */
@@ -1441,6 +1448,151 @@ static void ui_render_dialog(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t
             ui_draw_text_fit(surf_h, focused ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
                              bx + btn_pad, btn_ty, bw - 2 * btn_pad, 0, dlg->btn_labels[b]);
         }
+    }
+}
+
+static void ui_osk_fmt_len(char *dst, uint32_t cap, uint8_t page, uint8_t len, uint8_t max_len) {
+    static const char *const k_modes[3] = { "abc", "ABC", "!@#" };
+    const char *m = k_modes[page < 3u ? page : 0u];
+    uint32_t p = 0u;
+    while (*m && p + 1u < cap) dst[p++] = *m++;
+    if (p + 2u < cap) { dst[p++] = ' '; dst[p++] = ' '; }
+    char t[8];
+    uint32_t n = 0u;
+    uint32_t v = len;
+    if (v == 0u) t[n++] = '0';
+    else { while (v > 0u && n < sizeof(t)) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0u && p + 1u < cap) dst[p++] = t[--n];
+    if (p + 1u < cap) dst[p++] = '/';
+    n = 0u;
+    v = max_len;
+    if (v == 0u) t[n++] = '0';
+    else { while (v > 0u && n < sizeof(t)) { t[n++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (n > 0u && p + 1u < cap) dst[p++] = t[--n];
+    dst[p] = '\0';
+}
+
+static void ui_render_osk(int32_t vp_w, int32_t vp_h, int32_t surf_w, int32_t surf_h,
+                          const S5UiOskView *osk) {
+    if (!osk || !osk->active) return;
+
+    ui_fill_solid_rect(surf_h, 0, 0, surf_w, surf_h, C_DIALOG_SCRIM);
+
+    int32_t ow = (vp_w >= 912) ? 880 : (vp_w - 32);
+    int32_t oh = (vp_h >= 580) ? 556 : (vp_h - 32);
+    if (ow < 240) ow = vp_w;
+    if (oh < 200) oh = vp_h;
+    int32_t ox = (vp_w - ow) / 2;
+    int32_t oy = (vp_h - oh) / 2;
+
+    /* Scale vertical layout proportionally on smaller surfaces (e.g. 640x480 EVF)
+     * so Row 4 action buttons never overflow below oy + oh. */
+    int32_t hdr_h  = (oh >= 520) ? 58 : (oh * 58 / 556);
+    int32_t box_h  = (oh >= 520) ? 54 : (oh * 54 / 556);
+    int32_t gap_x  = 6;
+    int32_t gap_y  = (oh >= 520) ? 6 : 4;
+    int32_t pad_y  = (oh >= 520) ? 14 : 8;
+    int32_t act_h  = (oh >= 520) ? 56 : (oh * 56 / 556);
+    int32_t cell_h = 62;
+    int32_t avail_grid = oh - (hdr_h + pad_y + box_h + pad_y + 4 * gap_y + act_h + 16);
+    if (avail_grid < 4 * cell_h) {
+        cell_h = avail_grid / 4;
+        if (cell_h < 20) cell_h = 20;
+    }
+
+    ui_fill_solid_rect(surf_h, ox, oy, ow, oh, C_SURF);
+    ui_fill_solid_rect(surf_h, ox, oy, ow, hdr_h, C_SURF_RAISED);
+    ui_fill_solid_rect(surf_h, ox, oy + hdr_h - 3, ow, 3, C_HIGHLIGHT);
+
+    /* Header: Title (left) + Mode & Len counter (right) */
+    char meta[24];
+    ui_osk_fmt_len(meta, sizeof(meta), osk->page, osk->len, osk->max_len);
+    int32_t meta_w = ui_measure_text(1u, meta);
+    int32_t hdr_ty = ui_text_vcenter(oy, hdr_h - 3, 0u);
+    int32_t meta_ty = ui_text_vcenter(oy, hdr_h - 3, 1u);
+    ui_draw_text_fit(surf_h, S5_UI_COL_WHITE, 0u, ox + 20, hdr_ty, ow - meta_w - 56, 0, osk->title);
+    ui_draw_fdl_str(surf_h, S5_UI_COL_AMBER, 1u, ox + ow - meta_w - 20, meta_ty, meta);
+
+    /* Input text box */
+    int32_t pad_x = 18;
+    int32_t box_x = ox + pad_x;
+    int32_t box_y = oy + hdr_h + pad_y;
+    int32_t box_w = ow - pad_x * 2;
+    ui_fill_solid_rect(surf_h, box_x, box_y, box_w, box_h, C_LINE);
+    ui_fill_solid_rect(surf_h, box_x + 1, box_y + 1, box_w - 2, box_h - 2, C_BLACK);
+
+    /* Show rightmost slice that fits inside text box in O(N) right-to-left scan + Amber caret */
+    int32_t max_txt_w = box_w - 36;
+    uint32_t tlen = 0u;
+    while (osk->text[tlen] && tlen < S5_UI_OSK_TEXT_MAX - 1u) tlen++;
+    uint32_t start_idx = tlen;
+    int32_t acc_w = 0;
+    while (start_idx > 0u) {
+        char one[2] = { osk->text[start_idx - 1u], '\0' };
+        int32_t gw = ui_measure_text(0u, one);
+        if (acc_w + gw > max_txt_w) break;
+        acc_w += gw;
+        start_idx--;
+    }
+    const char *vis = osk->text + start_idx;
+    int32_t txt_w = acc_w;
+    int32_t txt_ty = ui_text_vcenter(box_y, box_h, 0u);
+    if (*vis)
+        ui_draw_fdl_str(surf_h, S5_UI_COL_WHITE, 0u, box_x + 14, txt_ty, vis);
+    ui_fill_solid_rect(surf_h, box_x + 16 + txt_w, box_y + 8, 3, (box_h > 16) ? (box_h - 16) : 4, C_HIGHLIGHT);
+
+    /* 4 x 10 Character Key Grid */
+    int32_t grid_y = box_y + box_h + pad_y;
+    int32_t cell_w = (box_w - 9 * gap_x) / 10;
+
+    for (uint8_t r = 0u; r < 4u; ++r) {
+        const char *rstr = s5_ui_osk_row_chars(osk->page, r);
+        int32_t cy = grid_y + (int32_t)r * (cell_h + gap_y);
+        for (uint8_t c = 0u; c < 10u; ++c) {
+            int32_t cx = box_x + (int32_t)c * (cell_w + gap_x);
+            int foc = (osk->row == r && osk->col == c);
+            ui_fill_solid_rect(surf_h, cx, cy, cell_w, cell_h, foc ? C_HIGHLIGHT : C_SURF_RAISED);
+            char ch_s[2];
+            ch_s[0] = rstr[c];
+            ch_s[1] = '\0';
+            int32_t cw = ui_measure_text(0u, ch_s);
+            int32_t cty = ui_text_vcenter(cy, cell_h, 0u);
+            ui_draw_fdl_str(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 0u,
+                            cx + (cell_w - cw) / 2, cty, ch_s);
+        }
+    }
+
+    /* Row 4: 5 Action Buttons (Mode, Space, Del, Cancel, OK) */
+    static const char *const k_act_keys[5] = {
+        "CORE.osk.mode", "CORE.osk.space", "CORE.osk.del", "CORE.cancel", "CORE.ok"
+    };
+    uint8_t lang = s5_ui_get_lang();
+    int32_t act_y = grid_y + 4 * (cell_h + gap_y) + 4;
+    int32_t act_w = (box_w - 4 * gap_x) / 5;
+    for (uint8_t b = 0u; b < 5u; ++b) {
+        int32_t bx = box_x + (int32_t)b * (act_w + gap_x);
+        int foc = (osk->row == 4u && osk->col == b);
+        if (foc)
+            ui_fill_cut_tr(surf_h, bx, act_y, act_w, act_h, 10, C_HIGHLIGHT);
+        else
+            ui_fill_solid_rect(surf_h, bx, act_y, act_w, act_h, C_SURF_MUTED);
+        const char *lbl = s5_ui_tr_lang(k_act_keys[b], lang);
+        int32_t lw = ui_measure_text(1u, lbl);
+        int32_t lty = ui_text_vcenter(act_y, act_h, 1u);
+        if (lw <= act_w - 12)
+            ui_draw_fdl_str(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 1u,
+                            bx + (act_w - lw) / 2, lty, lbl);
+        else
+            ui_draw_text_fit(surf_h, foc ? S5_UI_COL_DARK : S5_UI_COL_WHITE, 1u,
+                             bx + 6, lty, act_w - 12, 0, lbl);
+    }
+
+    /* Bottom compact key hint */
+    const char *hint = s5_ui_tr_lang("CORE.osk.hint", lang);
+    int32_t hw = ui_measure_text(1u, hint);
+    int32_t hy = act_y + act_h + 10;
+    if (hy + 26 <= oy + oh) {
+        ui_draw_fdl_str(surf_h, S5_UI_COL_MUTED, 1u, ox + (ow - hw) / 2, hy, hint);
     }
 }
 
@@ -1922,15 +2074,12 @@ static void ui_resolve_visible_viewport(uint32_t surf, int32_t surf_w, int32_t s
 
 /* ========================= EGL SWAP ENTRYPOINT (COMPLETE STATE SAVE/RESTORE) ========================= */
 
-static S5UiDialogView s_render_dlg_snap;
-static char           s_render_toast_snap[S5_UI_TOAST_MAX];
-
 void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (s_render_closed)
         return;
-    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
-    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
-    if (!g_ui_state.visible && !has_dlg && !has_toast && !s5_ui_has_active_huds())
+    /* Read-only fast-path check BEFORE acquiring s_render_busy (NEVER mutate static snapshots here!) */
+    if (!g_ui_state.visible && !g_ui_state.dialog_open && !s5_ui_is_osk_open() &&
+        !s5_ui_has_active_huds() && !s5_ui_get_active_toast())
         return;
 
     /* 0. Re-entrancy & strict EGL API / Context / Surface pre-flight validation!
@@ -1949,7 +2098,14 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_render_busy = 1u;
 #endif
     s5_dmb_sy();
+    int has_osk = 0;
     if (s_render_closed || s5_ui_is_mutating())
+        goto out_unlock;
+
+    int has_dlg   = s5_ui_snapshot_dialog(&s_render_dlg_snap);
+    has_osk       = s5_ui_snapshot_osk(&s_render_osk_snap);
+    int has_toast = s5_ui_snapshot_toast(s_render_toast_snap, sizeof(s_render_toast_snap));
+    if (!g_ui_state.visible && !has_dlg && !has_osk && !has_toast && !s5_ui_has_active_huds())
         goto out_unlock;
 
     uint32_t cur_api  = s5_fw_egl_query_api();
@@ -2072,6 +2228,9 @@ void s5_ui_render_overlay(uint32_t dpy, uint32_t surf) {
     else if (s5_ui_has_active_huds())
         s5_ui_render_active_huds(vp_w, vp_h);
 
+    if (has_osk)
+        ui_render_osk(vp_w, vp_h, surf_w, surf_h, &s_render_osk_snap);
+
     if (has_dlg)
         ui_render_dialog(vp_w, vp_h, surf_w, surf_h, &s_render_dlg_snap);
 
@@ -2109,6 +2268,13 @@ out_restore:
     (void)ui_check_vg_err(S5_UI_VG_STAGE_RESTORE, cur_ctx, surf);
 
 out_unlock:
+    /* Unconditionally volatile-wipe 64 B OSK snapshot buffer after any render frame so
+     * plaintext Wi-Fi PSK bytes (even after a torn seqlock copy) never linger in static .bss */
+    {
+        volatile char *op = (volatile char *)s_render_osk_snap.text;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_render_osk_snap.text); ++i)
+            op[i] = '\0';
+    }
 #ifndef S5_HOST_TEST
     s5_dmb_sy();
     __sync_lock_release(&s_render_busy);

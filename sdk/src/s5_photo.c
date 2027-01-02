@@ -412,6 +412,10 @@ static void photo_poll_heal_internal(int from_poll) {
     s5_dcache_clean_inv(S5_VA_PB3_EXIF_SW_CALL, 4u);
     const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)S5_VA_PB3_EXIF_SW_CALL;
     uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+    if (w != S5_PB3_EXIF_SW_STOCK && s_hk_exif_sw == S5_HOOK_INVALID_ID) {
+        if (s5_hook_heal_stale_bl(S5_VA_PB3_EXIF_SW_CALL, S5_PB3_EXIF_SW_STOCK) > 0)
+            w = S5_PB3_EXIF_SW_STOCK;
+    }
     if (w != S5_PB3_EXIF_SW_STOCK) {
         s5_trylock_release(&s_photo_heal_lock);
         return;

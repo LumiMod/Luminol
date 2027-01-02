@@ -1,13 +1,14 @@
-/* Ultra-Minimal Stage-1 Bootstrap Loader @ 0x070FA000 (co-resident with Safe-To-Flash Gate @ 0x070F8000).
+/* Ultra-Minimal Stage-1 Bootstrap Loader @ 0x070FA000 (co-resident with Safe-To-Flash Gate v2.2 @ 0x070F8000).
  *
  * Design philosophy:
- *   - ZERO hardcoded UI / EGL / LUT / Menu / JPEG hooks in NAND!
- *   - ONLY wakes up on first physical button (0x06642F5C) or soft key (0x064759C6),
- *     verifies & loads A:\S5_DEVKIT.BIN (fallback B:\S5_DEVKIT.BIN), syncs 4-core I-Cache,
- *     and calls s5_devkit_main(env).
+ *   - ZERO hardcoded UI / EGL / LUT / Menu / JPEG hooks in NAND, ZERO VFS/SD driver hooks!
+ *   - Primary auto-boot trigger: TID 285 100 Hz UI heartbeat (0x06475E62, strictly post-Ch4),
+ *     edge-detecting stock VFS mount handles (0x08C97CB0/0x08C97CB4) to boot A:\S5_DK.BIN
+ *     (fallback B:\S5_DK.BIN) <= 10 ms after SD mount with zero key press required.
+ *   - Fallback triggers: soft key dispatch (0x064759C6) and physical button gate (0x06642F5C).
  *   - 100% of ALL feature hooks are installed dynamically at runtime by the SD module's
  *     clean-slate Dynamic Hook Engine (s5_hook.c), with zero NAND reflashing!
- *   - Includes warm-reboot boot-loop breaker (0x07202000) & SD hot-insert retry.
+ *   - Includes warm-reboot boot-loop breaker (0x07202000) & SD hot-insert auto-boot retry.
  */
 #include <stdint.h>
 #include "s5_devkit_abi.h"
@@ -49,7 +50,9 @@ static void ldr_icache_sync_smp(uint32_t addr, uint32_t bytes) {
     );
 }
 
-#define VA_LOADER_SYSTIM_MS 0x08AB6394u
+#define VA_LOADER_SYSTIM_MS   0x08AB6394u
+#define VA_STOCK_MOUNT_DRV_A  0x08C97CB0u /* Slot 1 (A:) mounted VFS handle (0 = unmounted) */
+#define VA_STOCK_MOUNT_DRV_B  0x08C97CB4u /* Slot 2 (B:) mounted VFS handle (0 = unmounted) */
 
 /* 16-entry nibble-wise IEEE 802.3 CRC32 table (64 B .rodata, ~4x faster than bit-by-bit) */
 static const uint32_t LDR_CRC32_NIB[16] = {
@@ -127,19 +130,9 @@ static uint32_t ldr_fs_read_dma(uint32_t fd, uint8_t *io, uint32_t len) {
     return stat[1];
 }
 
-static void ldr_try_bootstrap(void) {
-    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
-    if (env->magic == S5_DK_ENV_MAGIC && (env->loaded || env->safe_mode))
+static void ldr_try_bootstrap_locked(volatile S5BootstrapEnv *env) {
+    if (env->loaded || env->safe_mode)
         return;
-
-    volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
-    if (__sync_lock_test_and_set(lock, 1u) != 0u)
-        return;
-    env = ldr_get_env();
-    if (env->loaded || env->safe_mode) {
-        __sync_lock_release(lock);
-        return;
-    }
 
     /* Warm-Reboot Boot-Loop Breaker @ 0x07202000 (S5_BOOT_GUARD_ADDR) */
     volatile S5BootGuard *bg = (volatile S5BootGuard *)(uintptr_t)S5_BOOT_GUARD_ADDR;
@@ -147,7 +140,6 @@ static void ldr_try_bootstrap(void) {
         env->safe_mode = 1u;
         env->load_err  = S5_LOAD_ERR_SAFE_MODE;
         ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
-        __sync_lock_release(lock);
         return;
     }
 
@@ -242,7 +234,6 @@ static void ldr_try_bootstrap(void) {
             __asm__ volatile("dmb sy" ::: "memory");
             env->loaded = 1u;
             ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
-            __sync_lock_release(lock);
             return;
         }
         last_err = S5_LOAD_ERR_BAD_HDR;
@@ -250,10 +241,74 @@ static void ldr_try_bootstrap(void) {
 
     env->load_err = last_err;
     ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+}
+
+static void ldr_try_bootstrap(void) {
+    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    if (env->magic == S5_DK_ENV_MAGIC) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        if (env->loaded || env->safe_mode)
+            return;
+    }
+
+    volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
+    if (__sync_lock_test_and_set(lock, 1u) != 0u)
+        return;
+    env = ldr_get_env();
+    ldr_try_bootstrap_locked(env);
     __sync_lock_release(lock);
 }
 
-/* Minimal Bootstrap Trigger #1: Soft Key Dispatch @ 0x064759C6 (transparent passthrough to stock) */
+/* Primary Auto-Boot Trigger: uiTSK 100 Hz Heartbeat @ 0x06475E62 (TID 285, strictly post-Ch4).
+ * Edge-detects stock VFS mount handles (0x08C97CB0/0x08C97CB4) for zero-key cold/hot auto-boot
+ * within <= 10 ms and zero FS I/O when a mounted card lacks S5_DK.BIN. */
+__attribute__((section(".text.ldr_ui_heartbeat_boot")))
+void ldr_ui_heartbeat_boot(void) {
+    volatile S5BootstrapEnv *env = (volatile S5BootstrapEnv *)(uintptr_t)S5_BOOT_ENV_ADDR;
+    uint32_t env_ready = (env->magic == S5_DK_ENV_MAGIC);
+    if (env_ready) {
+        __asm__ volatile("dmb ish" ::: "memory");
+        if (env->loaded || env->safe_mode) {
+            s5_fw_ui_heartbeat();
+            return;
+        }
+    }
+
+    uint32_t da = *(const volatile uint32_t *)(uintptr_t)VA_STOCK_MOUNT_DRV_A;
+    uint32_t db = *(const volatile uint32_t *)(uintptr_t)VA_STOCK_MOUNT_DRV_B;
+    uint32_t prev_a = env_ready ? env->last_drv_a : 0u;
+    uint32_t prev_b = env_ready ? env->last_drv_b : 0u;
+    uint32_t mount_edge = ((da != 0u && da != prev_a) || (db != 0u && db != prev_b));
+    uint32_t unmount_edge = (env_ready && ((da == 0u && prev_a != 0u) || (db == 0u && prev_b != 0u)));
+
+    if (mount_edge || unmount_edge) {
+        volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)S5_LOADER_LOCK_ADDR;
+        if (__sync_lock_test_and_set(lock, 1u) == 0u) {
+            env = ldr_get_env();
+            if (!env->loaded && !env->safe_mode) {
+                da = *(const volatile uint32_t *)(uintptr_t)VA_STOCK_MOUNT_DRV_A;
+                db = *(const volatile uint32_t *)(uintptr_t)VA_STOCK_MOUNT_DRV_B;
+                uint32_t do_boot = ((da != 0u && da != env->last_drv_a) ||
+                                    (db != 0u && db != env->last_drv_b));
+                if (do_boot) {
+                    env->last_drv_a = da;
+                    env->last_drv_b = db;
+                    ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+                    ldr_try_bootstrap_locked(env);
+                } else {
+                    if (da == 0u) env->last_drv_a = 0u;
+                    if (db == 0u) env->last_drv_b = 0u;
+                    ldr_dcache_clean(S5_BOOT_ENV_ADDR, (uint32_t)sizeof(S5BootstrapEnv));
+                }
+            }
+            __sync_lock_release(lock);
+        }
+    }
+
+    s5_fw_ui_heartbeat();
+}
+
+/* Fallback Bootstrap Trigger #1: Soft Key Dispatch @ 0x064759C6 (transparent passthrough to stock) */
 __attribute__((section(".text.ldr_soft_key_boot")))
 void ldr_soft_key_boot(uint32_t *ev) {
     if (ev && ev[1] == 1u)

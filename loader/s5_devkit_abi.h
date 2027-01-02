@@ -10,7 +10,7 @@
  *
  * Non-colliding 03_program.bin tail RWX cave map (0x070DC95C..0x07267000):
  *   0x070DD000..0x070F7FFF (108 KB) : Plugin Arena 2 (pre-gate 03_program tail cave, 100% 0xFF)
- *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.1 (5,224 B)
+ *   0x070F8000..0x070F9FFF (  8 KB) : LOCKED — lumix-s5-safe-updater In-Camera Gate v2.2 (5,384 B)
  *   0x070FA000..0x070FBFFF (  8 KB) : Stage-1 Minimal Bootstrapper (ZERO hardcoded feature hooks!)
  *   0x070FC000..0x070FFFFF ( 16 KB) : S5BootstrapEnv (+0x0000), Spinlock (+0x0100), 14KB DMA (+0x0400)
  *   0x07100000..0x0713FFFF (256 KB) : Hot-pluggable SD module A:\S5_DK.BIN (~80KB payload + ~49KB bss, official FDL font)
@@ -25,6 +25,7 @@
  * High-VA Dynamic Hook Trampoline Pool & Shared Caves (07_postboot3.bin tail — 0 bytes patched in NAND!
  * Canonical SSOT ownership with compile-time non-overlap assertions lives in sdk/include/s5_memmap.h):
  *   0x879F7900..0x879FB8FF ( 16 KB) : High-VA Dynamic Hook Trampoline Pool (512 x 32B slots; engine caps at 128)
+ *   0x879FFFF8..0x879FFFFF (  8 B ) : CPU3 Stage-1 (s5ldr) status_word (+0x00) & boot_marker "C3LD" (+0x04)
  *   0x87A00000..0x87A5FFFF (384 KB) : s5_net Cross-CPU Shared-Memory Rings & Zero-Copy Pools
  *   0x07A60000..0x07EE6FFF (4.53MB) : s5_heap PB3 Fallback Pool (primary heap = 16 MiB Bank-0 DRAM)
  * ============================================================================ */
@@ -48,7 +49,7 @@
 #define S5_DK_HDR_MAGIC           0x4B443553u  /* "S5DK" */
 #define S5_DK_ENV_MAGIC           0x334B4453u  /* "SDK3" */
 #define S5_DK_ABI_MAJOR           3u
-#define S5_DK_ABI_MINOR           1u
+#define S5_DK_ABI_MINOR           2u
 #define S5_BOOT_GUARD_MAGIC       0x47423553u  /* "S5BG" */
 #define S5_BOOT_GUARD_MAX_FAILS   2u
 
@@ -70,7 +71,7 @@ typedef struct {
 typedef struct {
     uint32_t magic;            /* +0x00: S5_DK_ENV_MAGIC ("SDK3") */
     uint16_t abi_major;        /* +0x04: 3 */
-    uint16_t abi_minor;        /* +0x06: S5_DK_ABI_MINOR (1) */
+    uint16_t abi_minor;        /* +0x06: S5_DK_ABI_MINOR (2) */
     uint32_t struct_size;      /* +0x08: sizeof(S5BootstrapEnv) */
     uint8_t  loaded;           /* +0x0C: 1 once S5_DEVKIT.BIN init succeeded */
     uint8_t  safe_mode;        /* +0x0D: 1 if boot-loop breaker tripped -> stock only */
@@ -88,8 +89,13 @@ typedef struct {
     uint32_t dma_bounce_size;
     /* ABI v3.1 telemetry (appended for 100% backward compatibility via struct_size) */
     uint32_t stage1_ms;        /* Stage-1 SD read + CRC32 + BSS zero duration in ms */
+    /* ABI v3.2 zero-key auto-boot edge detection (appended for 100% backward compatibility via struct_size) */
+    uint32_t last_drv_a;       /* last observed Slot 1 mount handle (0x08C97CB0) for edge detection */
+    uint32_t last_drv_b;       /* last observed Slot 2 mount handle (0x08C97CB4) for edge detection */
 } S5BootstrapEnv;
 
+_Static_assert(sizeof(S5BootstrapEnv) <= 0x100u,
+               "S5BootstrapEnv collides with S5_LOADER_LOCK_ADDR");
 _Static_assert(S5_LOADER_DMA_BUF_ADDR + S5_LOADER_DMA_BUF_SIZE <= S5_MOD_LOAD_ADDR,
                "Stage-1 DMA bounce buffer overflows BootEnv into Core slot");
 

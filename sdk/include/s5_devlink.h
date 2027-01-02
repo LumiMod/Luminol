@@ -15,7 +15,7 @@
  * ============================================================================ */
 
 #define S5_DEVLINK_MAGIC              0x4B4E4C44u /* "DLNK" */
-#define S5_DEVLINK_VERSION            1u
+#define S5_DEVLINK_VERSION            2u          /* v2: multi-chunk streaming FILE_WRITE (>256 KiB S5_DK.BIN) */
 
 /* Custom Panasonic-safe USB PTP Vendor Opcodes (zero collision with 0x10xx, 0x91xx..0x98xx) */
 #define S5_PTP_OP_DEVLINK_MIN         0x9D01u

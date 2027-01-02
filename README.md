@@ -1,9 +1,15 @@
 <div align="center">
 
-# Luminol
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/luminol-logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/luminol-logo.png">
+  <img src="docs/assets/luminol-logo.png" alt="Luminol — Much Better LUMIX S5" width="560">
+</picture>
 
-面向 **Panasonic LUMIX DC-S5(D)（官方 V2.90）** 的功能增强套件。<br>
-仅需一次刷入底座固件，免刷机SD卡插件加载。
+<br>
+
+为 **Panasonic LUMIX DC-S5(D)** 打造的功能增强套件<br>
+仅需一次刷入底座固件，免刷机SD卡插件加载
 
 [![License](https://img.shields.io/github/license/LumiMod/Luminol?style=flat-square)](LICENSE)
 ![Target](https://img.shields.io/badge/target-DC--S5%20%2F%20S5D%20V2.90-2b3137?style=flat-square)
@@ -17,7 +23,8 @@
 - **插件驱动的功能增强**
   - **实时 3D LUT 直出与监看（`lut17` / `spktr`）**：SD 卡直读 `.S5L` / `.VLT` / `.CUB`，支持 17³ / 33³ 机内直出 JPEG、取景实时预览、EXIF 写入与复古日期水印；另提供 Beta 级全光谱物理胶片引擎 `spktr`。
   - **视频规格、时长与 0% 降噪解锁（`v_patch`）**：解除 30 分钟录制上限，解锁 MOV 6K Open Gate 23.98p（200M）、5.9K（200M / 可选 250M / 265M）、4K / C4K / 4:3 变形 400M ALL-I 与 1080p 200M ALL-I 等 10-bit 规格；另提供可选的 0% 视频 NR/锐化开关（开机应用、重启生效）。
-  - **LUMIX Lab 兼容与无线调试（`lumixlab` / `netssh`）**：内置零开销 CPU3 跨核桥接，直接连接原版官方 LUMIX Lab App（BLE 配对、USB-C 有线与独立 Wi-Fi 热点传图/传 LUT）与无线调试。
+  - **LUMIX Lab 兼容与无线调试（`lumixlab` / Core 内置无线调试）**：内置零开销 CPU3 跨核桥接，直接连接原版官方 LUMIX Lab App（BLE 配对、USB-C 有线与独立 Wi-Fi 热点传图/传 LUT）与无线调试。
+  - **蓝牙 GPS 定位与时间同步（`geotag`）**：配合开源 iOS 客户端 **[Luminol-iOS](https://github.com/LumiMod/Luminol-iOS)**，开机后台自动重连，实时为 JPEG 与 RAW 照片写入地理坐标并自动校准机身时间与时区；全程不开启相机 Wi-Fi，支持取景界面状态指示。详见[`使用说明`](docs/user/plugins.md#19-超低功耗蓝牙-gps-同步--geotags5p可选)。
   - **更多实用插件**：涵括闪光灯四合一优化（`flash`，缩短 TTL 时滞、解除 60fps 锁频、修复 M 档连拍锁速）、混合变焦与无级裁切变焦（`hzoom`，1.00×–3.00× 取景与成片 1:1 对齐、EXIF 35mm 等效焦距写入与一键回 1.00×）、28 槽提示音静音/自定义（`sfx`）、硬件波形图/矢量示波器（`wfm`）、录制红框与温度 HUD（`cinhud`）、双原生 ISO 手动锁定（`dualiso`）、菜单壁纸（`menu_bg`）、关机快门帘保护（`shutoff`）与纯内存 27 国语言解锁（`cn_lang`）等
   - **延时摄影自定义曝光** (`timelaps`)：DC-S5 V2.90 在 A 档和自动 ISO 下可选 ISO 优先或快门优先，并可设参数范围和切换条件。参见[使用说明](docs/user/plugins.md#18-延时摄影自定义曝光)。
 - **SD 卡与插件热插拔**：可以按 `LIST.TXT` 自由开关与排序插件，连续异常重启自动熔断退回原厂。
@@ -40,7 +47,6 @@
 新机从官方 V2.90 首次刷入底座前，部署工具会强制先备份你的 **机身唯一出厂校准（EEPROM）**，再经安全校验与纯内存解锁由官方菜单完成刷写。请使用电量 `>= 80%` 的原厂电池，完整分步指南与应急救砖见 [`docs/user/install-and-rescue.md`](docs/user/install-and-rescue.md)。
 
 **千万注意：**
-
 1. **严禁放置 `MC801e.upd`**：切勿在任何 SD 卡根目录创建或保留名为 `MC801e.upd` 的文件（会跳过出厂校准保护）；通道 4 盲刷救砖仅使用 `MC801.upd`。
 2. **FAT32 8.3 短文件名**：`<= 32 GB` 的 FAT32 卡须遵守纯 ASCII 8.3 短文件名（主名 `<= 8`、后缀 `<= 3`）；刷机时保持卡槽 1 根目录简洁并清理 `._*` 隐藏文件。
 

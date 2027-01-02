@@ -59,6 +59,7 @@ const EXPECTED_DATA_TOTAL_LEN = 0x0560D800;
 
 // 已知合法机内 Safe-To-Flash 硬门禁载荷指纹（均位于 0x070F8000）
 const KNOWN_GATES = [
+  { id: 'v2.2',      label: 'Safe-To-Flash 硬门禁 v2.2 (52 保护区: 补齐通道 4 活动 VFS/SDD/硬件延时底层驱动)', size: 5384, sha256: '360cba9def93f1cdf01578fd28b6705411480c98121deb14b9d5993fe375efc8', legacy: false },
   { id: 'v2.1',      label: 'Safe-To-Flash 硬门禁 v2.1 (通道 4 与附件直通 + 0x063B0000 机身显示版本校验)', size: 5224, sha256: '592421bf06e434da079623a1dba3c44259d3acd6ccdf3c3a1016778d7d9f5668', legacy: false },
   { id: 'v2',        label: 'Safe-To-Flash 硬门禁 v2 (通道 4 与附件直通，无门禁自保限制)',                  size: 5144, sha256: 'ef2559ce686d67843234b2c1ea8f4ebaf6a0fe452d1588df4466b4073b4951e1', legacy: false },
   { id: 'v1-legacy', label: 'Safe-To-Flash 硬门禁 v1 (旧版，建议升级 v2)',                                 size: 1340, sha256: '7633946aebd3b5dc166708b5920f52f97b685f8ba005a208f469c83fb3a990f1', legacy: true  },
@@ -137,12 +138,14 @@ const V29_PARTITION_MAGIC_CHECKS = new Map([
   [44, { label: 'hm_d_nw_sng "CDNN" 魔数 (0x067E087C 强检)',       off: 0x00, bytes: Buffer.from('43444e4e', 'hex') }],
 ]);
 
-// 官方 V2.9 03_program.bin 中 48 个核心受保护代码/数据区间（合计 1,965,678 B）
+// 官方 V2.9 03_program.bin 中 52 个核心受保护代码/数据区间（合计 1,995,604 B）
 const V29_PROTECTED_PROGRAM_REGIONS = [
   { name: 'rtos_boot_vectors_pre_ver',        desc: 'ARM 异常向量、EEPROM 模板与早启动初始化 (0x063B0000 机身版本前)', lo: 0x06280000, hi: 0x063B0000, sha256: 'c651a8f9443a363b65ec831ba50da3550087e54ad2e2b287fbb33ce152e618c5' },
   { name: 'rtos_boot_early_post_ver',         desc: 'RTOS 早启动初始化 (0x063B0004 机身版本后)',                       lo: 0x063B0004, hi: 0x063C88AE, sha256: '64b7dd938d940b5319e10948898fa7c80f54909f1d9cd877374edd57f5971ad2' },
   { name: 'uiTSK001_early_boot_ch4_gate',     desc: 'uiTSK001 入口与通道 4 早期门控 (0x063C8BE2)',                     lo: 0x063C88AE, hi: 0x063C9000, sha256: '137c96a01c6e09720d259618590d78a5b26926213ce7b27960ae1d187f7c3c13' },
+  { name: 'ch4_slot1_sdd_wrapper',            desc: '卡槽 1 SDD 初始化/块封装 (通道 4 依赖)',                          lo: 0x063CA2D6, hi: 0x063CA778, sha256: 'c69820fc70f767e8d06c2ae2c444fe5d3101582861ea0d6aa2200a054522f1a3' },
   { name: 'ch4_sd_mount_and_flash_launcher',  desc: '通道 4 进度回调、挂起任务/挂载 SD/选包启动 (0x063CA778)',         lo: 0x063CA778, hi: 0x063CA960, sha256: '1f48102f066cd81dd740361f9ace91139219bdae73d629d2b84b9f98f913432e' },
+  { name: 'ch4_active_vfs_mount_drv',         desc: '通道 4 活动 VFS 挂载/卸载实现与卷表驱动 (0x063E5264/0x063EA55C)', lo: 0x063E374A, hi: 0x063EA750, sha256: 'e63ddbc4ddcd1ba18e8879b77ec46f0332653443d0168d343a983e5a3f32d007' },
   { name: 'nand_emmc_ll_driver',              desc: 'NAND/eMMC 底层块/ECC/BBT 硬件驱动',                              lo: 0x06403540, hi: 0x06407820, sha256: '4efd122bc2826f6fa11273f20a70b9b9209f4676303fc02b8d0e59e7a43ad893' },
   { name: 'cpu_cache_maint_driver',           desc: 'L1/L2 D-Cache Clean 与 I-Cache Invalidate 核心驱动',              lo: 0x0640FDC8, hi: 0x064100B4, sha256: 'b499e7c8c47821ee7723b170682533165af6d255d527d54048e2d990f089fe16' },
   { name: 'sdmmc_host_ctrl_driver',           desc: 'SD/MMC 主控底层驱动 A',                                          lo: 0x06415B30, hi: 0x0641BA00, sha256: '64a055938d629b231ec31e1a4a4aeea67d67b26511d94fdf997f3f921999717d' },
@@ -154,12 +157,14 @@ const V29_PROTECTED_PROGRAM_REGIONS = [
   { name: 'rtos_sus_tsk_api',                 desc: 'RTOS 任务挂起 API (sus_tsk)',                                     lo: 0x06535968, hi: 0x06535A00, sha256: 'b4d0c06c33d3f8b76e6a46980f25250ec8037eb34c1c4f2ce94720106118e95b' },
   { name: 'ch4_dial_key_sd_and_ev125_prod',   desc: 'AF-ON/PLAY/拨盘/SD 检测 + 事件 125 生产者 TID 254/postboot 加载', lo: 0x065439C0, hi: 0x06549620, sha256: '7a8221f7ca6ffe386a462c6c187138bcfaf05916cd85bcfdcf752d5375c72a11' },
   { name: 'ch4_early_key_helpers',            desc: '通道 4 早启动按键辅助硬件检测',                                   lo: 0x06549D20, hi: 0x06549E80, sha256: '5cf4065819f81996f8a5101ca94eaa5158e52c1fb7b5cd7a22955fdb485113e5' },
+  { name: 'ch4_hw_timer_read',                desc: '通道 4 硬件定时器底层读数驱动 (0x06554D72)',                      lo: 0x06554D72, hi: 0x06554DA0, sha256: 'bc495b63d01bebf0e47a2625dac1ece73b9725daa9b692e322d8b65ab74cb0c8' },
   { name: 'sd_file_exists_api',               desc: 'SD 文件存在检查 (file_exists)',                                   lo: 0x065C6C60, hi: 0x065C6CE0, sha256: 'f5c618efb0e2f7fa34febbef68b39f0e3b149fce52abb7dc86ba03398e4c458b' },
   { name: 'sd_mount_unmount_api',             desc: 'SD 卡挂载/卸载与文件系统分发',                                    lo: 0x065D2F20, hi: 0x065D4480, sha256: '5730a2f549ad23dd37898de7f500863b01eae09885def9e1abec11e322a569ff' },
   { name: 'irq_c_dispatcher',                 desc: 'C 语言主中断分发器 (ARM IRQ 入口直调)',                           lo: 0x065DD080, hi: 0x065DD180, sha256: '710abde900a53087b162bed8fb33edabc76d1af30e1cd1ff0ad9379492b634a3' },
   { name: 'hw_reset_power_ctrl',              desc: '硬件电源与复位控制器 (0x7C0151F0)',                               lo: 0x066806C0, hi: 0x06680740, sha256: '4f30b415e7dfcb3f59515100b20992f8ccf7c102de6849150b213082b494259e' },
   { name: 'libc_strcmp_arm',                  desc: 'ARM strcmp/strncmp (MC801 机型与分区名匹配)',                     lo: 0x066BDD24, hi: 0x066BDDF0, sha256: '8998df176f4806967bba838608d14d83a5c074bbde72e2dd678278a53d6eb002' },
   { name: 'libc_mem_cache_rtos_helpers',      desc: 'memcpy/memset/memclr4/sprintf/dly_tsk/缓存封装/DMA 分配',         lo: 0x066C1A60, hi: 0x066C2670, sha256: 'c19c075284a19a10b8a6dd98d0e8d39255d23599076ada20984d7ad68c833cdb' },
+  { name: 'ch4_delay_timer_poll',             desc: '通道 4 延时轮询封装 (0x067076D4 -> 0x06554D72)',                  lo: 0x067076D4, hi: 0x067076E4, sha256: 'ceef95c02c345e381841886d47c1e4a21ac9900108d0ea34dafee3aa2a9b17d6' },
   { name: 'libc_memcmp',                      desc: 'memcmp (SHA-256/头校验与机内门禁直调)',                           lo: 0x0672D660, hi: 0x0672D6C0, sha256: '2ed209dd9134ce533d532d258fb3ed35ab71974e942a9a255627d9b3a67f791d' },
   { name: 'fs_close_and_open_fat_exfat',      desc: 'FAT/exFAT 打开与关闭核心驱动',                                    lo: 0x067DA140, hi: 0x067DC2A0, sha256: '0fb0581d9e6383ddf31aa9af82463dadaa8b5f596eabc392497ff21157c4531a' },
   { name: 'model_id_mc801_getter',            desc: '机型字符串 MC801 获取函数',                                       lo: 0x067FF130, hi: 0x067FF180, sha256: 'f6a3843e1847b8d627cbebbda7a8af77e649a31ffd29ed1723c9e350237d8888' },
@@ -640,10 +645,10 @@ function main() {
   info(`与官方 V2.9 完全一致组件: ${stockCount}/48；已变更组件: ${modified.length === 0 ? '无（100% 纯官方 V2.9）' : modified.map((m) => `[${m.idx}]${m.name}`).join(', ')}`);
 
   // --------------------------------------------------------------------------
-  // 阶段 3: 官方 V2.9 03_program.bin 47 处受保护核心区、门禁完整性与策略开关核验
+  // 阶段 3: 官方 V2.9 03_program.bin 核心受保护区、门禁完整性与策略开关核验
   // --------------------------------------------------------------------------
   if (progPlain) {
-    console.log('\n[阶段 3] 官方 V2.9 03_program.bin 47 处核心保护区、机内硬门禁完整性与开关核验');
+    console.log(`\n[阶段 3] 官方 V2.9 03_program.bin ${V29_PROTECTED_PROGRAM_REGIONS.length} 处核心保护区、机内硬门禁完整性与开关核验`);
 
     // 3.1 核验 5 处更新器结构守卫
     let guardOk = true;
